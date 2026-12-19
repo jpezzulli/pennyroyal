@@ -340,9 +340,7 @@ class SetupSessionTests(FixtureMixin):
         # not chosen -- so the wizard prints it as a line and moves on.
         answers = self.basics(str(self.next_model))
         answers[-1] = "not-a-number"  # the media menu rejects junk first
-        code, output, path = self.run_setup(
-            answers + ["1"] + ["n", "y"]
-        )
+        code, output, path = self.run_setup(answers + ["1"] + ["n", "y"])
         self.assertEqual(code, 0, output)
         self.assertIn("Pick one of the listed numbers", output)
         self.assertIn("Model profile: next", output)
@@ -482,9 +480,10 @@ class SetupSessionTests(FixtureMixin):
         self.assertEqual(plan.errors, [])
         # Cancel at the save gate writes nothing, same as native.
         cancel = self.base / "cancel.env"
-        answers = (
-            [given.get(n, "") for n in names] + ["", "2"]
-        )  # save gate: pick row 2 = no
+        answers = [given.get(n, "") for n in names] + [
+            "",
+            "2",
+        ]  # save gate: pick row 2 = no
         out2 = io.StringIO()
         code = ps.run_session(
             "container",
@@ -518,9 +517,7 @@ class SetupSessionTests(FixtureMixin):
         ):
             answers = self.basics("")
             answers[6] = ""  # Enter at the GPU menu
-            code, output, path = self.run_setup(
-                answers + ["n", "y"], existing=existing
-            )
+            code, output, path = self.run_setup(answers + ["n", "y"], existing=existing)
             self.assertEqual(code, 0, output)
             self.assertIn("where a device belongs", output)
             self.assertIn("Enter will use the default instead", output)
@@ -529,10 +526,7 @@ class SetupSessionTests(FixtureMixin):
             answers = self.basics("")
             answers[6] = "2"  # manual row, then an explicit UUID
             code, output, path = self.run_setup(
-                answers[:6]
-                + ["2", "GPU-deadbeef-0000"]
-                + answers[7:]
-                + ["n", "y"],
+                answers[:6] + ["2", "GPU-deadbeef-0000"] + answers[7:] + ["n", "y"],
                 existing=existing,
             )
             self.assertEqual(code, 0, output)
@@ -565,9 +559,7 @@ class SetupSessionTests(FixtureMixin):
         ):
             answers = self.basics("")
             answers[6] = ""  # Enter
-            code, output, path = self.run_setup(
-                answers + ["n", "y"], existing=existing
-            )
+            code, output, path = self.run_setup(answers + ["n", "y"], existing=existing)
             self.assertEqual(code, 0, output)
             self.assertNotIn("may not contain", output)
             self.assertIn("Enter keeps the current value", output)
@@ -821,9 +813,7 @@ class SetupSessionTests(FixtureMixin):
             )
             + "\nSGLANG_SM120_ONLINE_MXFP8=false\n"
         )
-        code, output, path = self.run_setup(
-            base + ["n", "y"], existing=existing
-        )
+        code, output, path = self.run_setup(base + ["n", "y"], existing=existing)
         self.assertEqual(code, 0, output)
         self.assertNotIn("Online FP8", output)
         self.assertEqual(pc.read_env_file(path)["SGLANG_SM120_ONLINE_MXFP8"], "false")
@@ -909,9 +899,7 @@ class SetupSessionTests(FixtureMixin):
         )
         keeps = self.basics("")
         keeps[6] = "0,1,2"  # cuda:2 is a third card beside the one model rank
-        code, output, path = self.run_setup(
-            keeps + ["n", "y"], existing=existing
-        )
+        code, output, path = self.run_setup(keeps + ["n", "y"], existing=existing)
         self.assertEqual(code, 0, output)
         self.assertIn("[3] cuda:2 — the device saved in this file", output)
         self.assertEqual(
@@ -1038,8 +1026,7 @@ class SetupSessionTests(FixtureMixin):
             stdin=io.StringIO(
                 "".join(
                     line + "\n"
-                    for line in self.basics(str(self.next_model))
-                    + ["n", "y"]
+                    for line in self.basics(str(self.next_model)) + ["n", "y"]
                 )
             ),
             stdout=out,
@@ -1238,9 +1225,7 @@ class SetupSessionTests(FixtureMixin):
             self.config_path,
             {},
             ps.Prompt(
-                stdin=io.StringIO(
-                    "\n".join([""] * len(names) + ["n", "2"]) + "\n"
-                ),
+                stdin=io.StringIO("\n".join([""] * len(names) + ["n", "2"]) + "\n"),
                 stdout=out,
             ),
             self.repo,
@@ -1454,9 +1439,7 @@ class SetupSessionTests(FixtureMixin):
         )
         answers = self.basics("")
         answers[6] = "0,1"  # the two cards are there; only the scales are wrong
-        code, output, path = self.run_setup(
-            answers + ["n", "2"], existing=existing
-        )
+        code, output, path = self.run_setup(answers + ["n", "2"], existing=existing)
         self.assertEqual(code, 3, output)
         self.assertIn("packed scales are single-rank", output)
         self.assertIn(str(self.config_path), output)
@@ -2250,8 +2233,7 @@ class SetupSessionTests(FixtureMixin):
         ):
             with self.subTest(inherited=inherited):
                 code, output, _ = self.run_setup(
-                    self.basics(str(self.next_model))
-                    + ["n", key, answer, "y"],
+                    self.basics(str(self.next_model)) + ["n", key, answer, "y"],
                     environ=inherited,
                 )
                 self.assertEqual(code, 0, output)
@@ -2950,7 +2932,6 @@ class SetupSessionTests(FixtureMixin):
         self.assertIn(
             "draft: the NEXTN draft inside the target", "\n".join(plan.summary)
         )
-
 
     def test_inherited_passthrough_settings_reach_the_generated_files(self):
         # The review's first defect: the operator never answered these two, the

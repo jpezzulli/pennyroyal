@@ -1299,9 +1299,7 @@ def architecture_issue(path: Path) -> Optional[Issue]:
         )
     found = next(iter(recognised))
     retired = (
-        f" (the {found} profile is retired in 3.3)"
-        if found in RETIRED_PROFILES
-        else ""
+        f" (the {found} profile is retired in 3.3)" if found in RETIRED_PROFILES else ""
     )
     return Issue(
         "error",

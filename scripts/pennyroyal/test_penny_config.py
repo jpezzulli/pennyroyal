@@ -1942,8 +1942,7 @@ class LauncherTests(FixtureMixin):
 
         def run(args, environ=()):
             return subprocess.run(
-                [str(ROOT / "run-penny"), "--config", str(self.config_path)]
-                + args,
+                [str(ROOT / "run-penny"), "--config", str(self.config_path)] + args,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -2982,6 +2981,7 @@ class ContainerPlanTests(FixtureMixin):
         )
         run_sh = self.generated(plan)[self.base / "launch out" / "run.sh"]
         self.assertIn("  -e SGLANG_HICACHE_TORCH_PINNED_ALLOC=false\n", run_sh)
+
 
 class MMPreprocessCachePlanTests(FixtureMixin):
     """One optional pair of settings, default off, on both launch routes.
