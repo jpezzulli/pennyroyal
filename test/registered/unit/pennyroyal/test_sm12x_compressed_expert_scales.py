@@ -1331,14 +1331,12 @@ def test_the_retired_flag_is_read_by_nothing_in_the_supported_flow():
         for relative in (
             "configs/pennyroyal/qfn-execution.sh",
             "configs/pennyroyal/serve-flash-next-frspec.sh",
-            "configs/pennyroyal/serve-flash-next.sh",
             "configs/pennyroyal/pennyroyal.env.example",
             "docker/pennyroyal/compose.yaml",
             "docker/pennyroyal/.env.example",
             "docker/pennyroyal/entrypoint.sh",
             "docker/pennyroyal/launch/run.sh",
             "docker/pennyroyal/launch/config/start-flash-next-frspec.sh",
-            "docker/pennyroyal/launch/config/start-flash-next.sh",
             "scripts/pennyroyal/penny_config.py",
         )
         if csf.RETIRED_PACKED_FLAG in (root / relative).read_text()

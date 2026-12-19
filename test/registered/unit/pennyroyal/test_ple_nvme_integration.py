@@ -8,10 +8,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 REPO = Path(__file__).resolve().parents[4]
 HELPER = REPO / "configs" / "pennyroyal" / "ple-backend.sh"
-NEXT_RECIPES = (
-    REPO / "configs" / "pennyroyal" / "serve-flash-next-frspec.sh",
-    REPO / "configs" / "pennyroyal" / "serve-flash-next.sh",
-)
+NEXT_RECIPES = (REPO / "configs" / "pennyroyal" / "serve-flash-next-frspec.sh",)
 
 
 def _run_helper(body: str, **updates: str) -> subprocess.CompletedProcess[str]:

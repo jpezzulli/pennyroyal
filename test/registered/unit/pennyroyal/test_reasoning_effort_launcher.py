@@ -30,11 +30,7 @@ COMPOSE = REPO / "docker" / "pennyroyal" / "compose.yaml"
 ENTRYPOINT = REPO / "docker" / "pennyroyal" / "entrypoint.sh"
 ENV_EXAMPLE = REPO / "docker" / "pennyroyal" / ".env.example"
 BASE_SHA = "11fd1f9b2e79fb3d2e07bfcad088aa6c07dbb2fb"
-RECIPES = (
-    "serve-flash-next.sh",
-    "serve-flash-next-frspec.sh",
-    "serve-qwen38-27b-dflash2.sh",
-)
+RECIPES = ("serve-flash-next-frspec.sh",)
 QUALIFIED_DEFAULT_KWARGS = (
     '{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"medium"}'
 )
@@ -412,31 +408,14 @@ def test_recipes_source_and_run_the_tp_guard():
     for name in RECIPES:
         source = (CONFIGS / name).read_text()
         assert 'source "$SCRIPT_DIR/tp-devices.sh"' in source, name
-        if name == "serve-flash-next-frspec.sh":
-            # The FR-Spec guard moved into the launcher's one interpreter: the
-            # recipe sizes its default device list with the same rule and hands
-            # the topology to the launcher, which refuses a grant short of it
-            # before the checkpoint is read.
-            required = source.index("pennyroyal_required_devices")
-            assert required < source.index("export CUDA_DEVICE_ORDER"), name
-            assert '--tp-size "$TP_SIZE"' in source, name
-            assert "pennyroyal_check_tp_devices" not in source, name
-            continue
-        call = source.index("pennyroyal_check_tp_devices")
-        cudvd = source.index("export CUDA_DEVICE_ORDER")
-        assert cudvd < call, name
-        # Never silently ignore the request: the guard sits before the launch.
-        assert call < source.index("launch_args=(serve"), name
-        # Its $PYTHON probe must see the durable cache environment and must
-        # not preempt it: the guard runs after the cache exports and before
-        # the recipe's next Python invocation (NVMe preflight / version hash).
-        assert source.index('export HF_HOME="$CACHE_BASE/huggingface"') < call, name
-        next_python = min(
-            source.index(marker)
-            for marker in ('source "$SCRIPT_DIR/ple-backend.sh"', '"$PYTHON" -c')
-            if marker in source
-        )
-        assert call < next_python, name
+        # The FR-Spec guard moved into the launcher's one interpreter: the
+        # recipe sizes its default device list with the same rule and hands
+        # the topology to the launcher, which refuses a grant short of it
+        # before the checkpoint is read.
+        required = source.index("pennyroyal_required_devices")
+        assert required < source.index("export CUDA_DEVICE_ORDER"), name
+        assert '--tp-size "$TP_SIZE"' in source, name
+        assert "pennyroyal_check_tp_devices" not in source, name
     # TP_SIZE does not grant access is said where operators read it.
     readme = (REPO / "docker" / "pennyroyal" / "README.md").read_text()
     run_md = (REPO / "RUN.md").read_text()

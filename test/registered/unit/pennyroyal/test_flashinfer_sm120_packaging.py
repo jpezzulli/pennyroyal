@@ -41,14 +41,8 @@ BASELINE = REPO / "docker" / "pennyroyal" / "native-baseline.json"
 CHECK = REPO / "docker/pennyroyal/check_install.py"
 BUILD_GUIDE = REPO / "BUILD.md"
 NEXT_SCRIPTS = (
-    REPO / "configs/pennyroyal/serve-flash-next.sh",
     REPO / "configs/pennyroyal/serve-flash-next-frspec.sh",
-    REPO / "docker/pennyroyal/launch/config/start-flash-next.sh",
     REPO / "docker/pennyroyal/launch/config/start-flash-next-frspec.sh",
-)
-OTHER_SCRIPTS = (
-    REPO / "configs/pennyroyal/serve-qwen38-27b-dflash2.sh",
-    REPO / "docker/pennyroyal/launch/config/start-27b-dflash2.sh",
 )
 GDN_EXPORT = (
     'export FLASHINFER_GDN_FP16_ACCUM_MMA="${FLASHINFER_GDN_FP16_ACCUM_MMA:-1}"'
@@ -793,11 +787,11 @@ def test_the_build_subprocess_gets_the_explicit_cuda_host_compiler(tmp_path):
 def test_the_launchers_default_the_generic_rtx_targets():
     """No unset native environment may reintroduce an SM120-only generic JIT.
 
-    The six profile launchers carry the architecture-only compiler fallback; a
+    The maintained launch scripts carry the architecture-only compiler fallback; a
     user-set TORCH_CUDA_ARCH_LIST must still win, and the dedicated SM120
     fused-MoE target lives elsewhere (accepted-sources cuda_arch_list).
     """
-    for script in (*NEXT_SCRIPTS, *OTHER_SCRIPTS):
+    for script in NEXT_SCRIPTS:
         text = script.read_text()
         assert (
             'TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.6 8.9 12.0+PTX}"' in text
@@ -922,7 +916,7 @@ def test_the_documented_update_aligns_the_family_before_the_step():
     assert "switch --detach pennyroyal-v" not in guide
 
 
-def test_next_recipes_default_the_accepted_gdn_mode_and_27b_does_not():
+def test_the_next_recipes_default_the_accepted_gdn_mode():
     for script in NEXT_SCRIPTS:
         text = script.read_text()
         lines = text.splitlines()
@@ -961,10 +955,6 @@ def test_next_recipes_default_the_accepted_gdn_mode_and_27b_does_not():
         assert lines[field_at[0]].startswith(
             lines[sibling[0]][: -len(lines[sibling[0]].lstrip())]
         ), script
-    for script in OTHER_SCRIPTS:
-        text = script.read_text()
-        assert "FLASHINFER_GDN_FP16_ACCUM_MMA" not in text, script
-        assert "gdn_fp16_accum_mma" not in text, script
     # The accepted source keeps the mode off; no global FlashInfer default moved.
     assert (
         "FLASHINFER_GDN_FP16_ACCUM_MMA"

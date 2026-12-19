@@ -141,7 +141,7 @@ def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
     """
     recipes = REPO / "configs" / "pennyroyal"
     qfn = (recipes / "serve-flash-next-frspec.sh").read_text()
-    # Both recipe variants use the shared FR-Spec topology policy. The policy
+    # The recipe uses the shared FR-Spec topology policy. The policy
     # defaults the packed scales on TP1 and keeps the operator's explicit name.
     assert '--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"' in qfn, qfn
     assert (
@@ -155,9 +155,6 @@ def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
         'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" -- "${launch_args[@]}"'
         in qfn
     ), "the launch line must still reach the server through one interpreter"
-    assert (
-        "--moe-runner-backend" not in (recipes / "serve-flash-next.sh").read_text()
-    ), "the accepted Fast Startup launcher is untouched by this change"
 
 
 @needs_runtime

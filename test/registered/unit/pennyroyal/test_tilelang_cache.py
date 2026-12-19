@@ -4,9 +4,9 @@ TileLang derives its cache directory from ~ alone, so a container started with
 `--user 1001:1001` (no passwd entry, so runc falls back to HOME=/) tried to
 create /.tilelang at import time and died with EACCES, while the documented
 default UID 1000 kept its compiled kernels in the disposable image layer and
-recompiled them on every restart. Every launch path -- the native recipes, the
-image's own profiles, the shipped and configurator-generated mounted startup
-files, both model profiles -- now names the cache under the durable cache root,
+recompiled them on every restart. Every launch path -- the native recipe, the
+image's own profile, the shipped and configurator-generated mounted startup
+file -- now names the cache under the durable cache root,
 creates it before the launch runs its interpreter, and still honours an explicit
 operator TILELANG_CACHE_DIR: nothing bakes a value into the image, because ENV
 cannot be told apart from the operator's own identical choice. No GPU and no
@@ -34,19 +34,13 @@ ENTRYPOINT = CONTAINER / "entrypoint.sh"
 # compiler cache to ~.
 LAUNCH_PATHS = (
     CONFIGS / "serve-flash-next-frspec.sh",
-    CONFIGS / "serve-flash-next.sh",
-    CONFIGS / "serve-qwen38-27b-dflash2.sh",
     CONTAINER / "launch" / "config" / "start-flash-next-frspec.sh",
-    CONTAINER / "launch" / "config" / "start-flash-next.sh",
-    CONTAINER / "launch" / "config" / "start-27b-dflash2.sh",
 )
 EXPORT = 'export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-$CACHE_BASE/tilelang}"'
 CREATED = 'mkdir -p "$TILELANG_CACHE_DIR"'
 # The image's own profile routing, so the stand-in lands where the real one is.
 RECIPE_BY_PROFILE = {
     "next": "serve-flash-next-frspec.sh",
-    "next-plain": "serve-flash-next.sh",
-    "27b": "serve-qwen38-27b-dflash2.sh",
 }
 # Where a launch path first hands work to an interpreter that imports SGLang
 # (the optional NVMe preflight, the identity probe, the server itself). The
@@ -84,17 +78,12 @@ def test_the_generated_startup_file_carries_the_route(tmp_path):
     (tmp_path / "models" / "some-model").mkdir()
     for name in ("config.json", "model.safetensors.index.json"):
         (tmp_path / "models" / "some-model" / name).write_text('{"marker": "x"}')
-    # The default profile is now the Flash-Next DFlash2 path, which needs a
-    # draft of its own; an unrecognised checkpoint stays profile-agnostic.
-    (tmp_path / "models" / "some-draft").mkdir()
-    (tmp_path / "models" / "some-draft" / "config.json").write_text('{"marker": "x"}')
     saved = {
         "HOST_MODELS_ROOT": str(tmp_path / "models"),
         "HOST_CACHE_BASE": str(tmp_path / "cache"),
         "HOST_NIXL_STORAGE_BASE": str(tmp_path / "nixl"),
         "LAUNCH_DIR": str(tmp_path / "generated"),
         "TARGET_MODEL": "/models/some-model",
-        "DRAFT_MODEL": "/models/some-draft",
     }
     env_file = tmp_path / "container.env"
     env_file.write_text(pc.serialize_env([("", sorted(saved.items()))]))

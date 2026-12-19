@@ -35,7 +35,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
-# configs/pennyroyal/serve-flash-next*.sh and serve-qwen38-27b-dflash2.sh all set
+# configs/pennyroyal/serve-flash-next-frspec.sh sets
 # --context-length 524288 --page-size 64 (page ids are full-KV pages).
 FULL_PAGE = 64
 SERVED_PAGES = 524288 // FULL_PAGE  # 8192

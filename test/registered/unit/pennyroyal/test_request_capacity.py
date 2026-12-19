@@ -110,11 +110,8 @@ def test_the_frspec_defaults_leave_every_wider_topology_the_qualified_pair(tp):
     assert run_frspec_capacity(tp).stdout.strip() == "4 24"
 
 
-@pytest.mark.parametrize(
-    "recipe", ["serve-flash-next.sh", "serve-flash-next-frspec.sh"]
-)
-def test_both_next_recipes_bind_capacity_to_arguments_and_namespace(recipe):
-    source = (CONFIGS / recipe).read_text()
+def test_the_next_recipe_binds_capacity_to_arguments_and_namespace():
+    source = (CONFIGS / "serve-flash-next-frspec.sh").read_text()
     assert 'source "$SCRIPT_DIR/request-capacity.sh"' in source
     assert '--max-running-requests "$MAX_RUNNING_REQUESTS"' in source
     assert '--max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE"' in source
@@ -123,20 +120,14 @@ def test_both_next_recipes_bind_capacity_to_arguments_and_namespace(recipe):
     assert "CONTEXT_LENGTH=524288" in source
 
 
-def test_27b_recipe_keeps_its_own_capacity():
-    source = (CONFIGS / "serve-qwen38-27b-dflash2.sh").read_text()
-    assert "request-capacity.sh" not in source
-    assert "--max-running-requests 4" in source
-
-
 def test_compose_leaves_capacity_to_the_selected_profile_recipe():
     container = REPO / "docker" / "pennyroyal"
     compose = yaml.safe_load((container / "compose.yaml").read_text())
     environment = compose["services"]["pennyroyal"]["environment"]
-    # No literal 4/24 in the Compose file: with the default profile now
-    # next-dflash2, a hardwired 4/24 would override that recipe's qualified
-    # 6/36. The ${VAR:-} form forwards a named value untouched and an unset one
-    # as blank, which the recipes' ${VAR:-default} reads as 'not chosen'.
+    # No literal 4/24 in the Compose file: on the single-GPU FR-Spec profile a
+    # hardwired 4/24 would override that recipe's qualified 7/36. The ${VAR:-}
+    # form forwards a named value untouched and an unset one as blank, which the
+    # recipes' ${VAR:-default} reads as 'not chosen'.
     assert environment["MAX_RUNNING_REQUESTS"] == "${MAX_RUNNING_REQUESTS:-}"
     assert environment["MAX_MAMBA_CACHE_SIZE"] == "${MAX_MAMBA_CACHE_SIZE:-}"
     assert environment["MAX_TOTAL_TOKENS"] == "${MAX_TOTAL_TOKENS:-}"

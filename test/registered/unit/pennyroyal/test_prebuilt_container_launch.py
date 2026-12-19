@@ -44,7 +44,6 @@ CONTROLLED = (
     "HOST_NIXL_STORAGE_BASE",
     "NVIDIA_GPU",
     "TARGET_MODEL",
-    "DRAFT_MODEL",
     "CACHE_BASE",
     "NIXL_STORAGE_BASE",
     "NIXL_CONFIG",
@@ -248,20 +247,25 @@ def test_launcher_mounts_directories_and_runs_the_mounted_script(tmp_path):
     assert values_after(argv, "-e") == ["NIXL_CONFIG=/nixl-config/nixl conf.toml"]
 
 
-def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
-    # The accepted FlashInfer GDN fix is opted in per Next profile, in the
-    # launched process's own environment: the image recipe and the operator's
-    # mounted startup file both default it, an explicit opt-out survives, and
-    # the 27B profile never sees the variable at all. The mode also separates the
-    # persisted NIXL identity, because the two kernels write different numbers.
-    mounted = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
-    plain = prepared_config(tmp_path, "start-27b-dflash2.sh") / "start-27b-dflash2.sh"
+def test_next_defaults_the_accepted_gdn_mode(tmp_path):
+    # The accepted FlashInfer GDN fix is opted in by the shipped Next launch, in
+    # the launched process's own environment: the image recipe and the operator's
+    # mounted startup file both default it and an explicit opt-out survives. The
+    # mode also separates the persisted NIXL identity, because the two kernels
+    # write different numbers.
+    mounted = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh")
+        / "start-flash-next-frspec.sh"
+    )
     for startup, via_entrypoint in (
         (mounted, True),
-        (RECIPES / "serve-flash-next.sh", False),
+        (RECIPES / "serve-flash-next-frspec.sh", False),
     ):
         result, _, server_env, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint
+            tmp_path,
+            startup,
+            through_entrypoint=via_entrypoint,
+            env=qualified_env(tmp_path),
         )
         assert result.returncode == 0, (startup, result.stderr)
         assert server_env["gdn_fp16_accum_mma"] == "1", startup
@@ -272,7 +276,7 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
                 tmp_path,
                 startup,
                 through_entrypoint=via_entrypoint,
-                env={"FLASHINFER_GDN_FP16_ACCUM_MMA": value},
+                env=qualified_env(tmp_path, FLASHINFER_GDN_FP16_ACCUM_MMA=value),
             )
             assert result.returncode == 0, (startup, result.stderr)
             assert env["gdn_fp16_accum_mma"] == value, env
@@ -285,28 +289,10 @@ def test_next_profiles_default_the_accepted_gdn_mode(tmp_path):
             tmp_path,
             startup,
             through_entrypoint=via_entrypoint,
-            env={"FLASHINFER_GDN_FP16_ACCUM_MMA": "0"},
+            env=qualified_env(tmp_path, FLASHINFER_GDN_FP16_ACCUM_MMA="0"),
         )
         assert result.returncode == 0, (startup, result.stderr)
         assert opted_out["gdn_fp16_accum_mma"] == "0", startup
-    for startup, via_entrypoint in (
-        (plain, True),
-        (RECIPES / "serve-qwen38-27b-dflash2.sh", False),
-    ):
-        result, _, server_env, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint
-        )
-        assert result.returncode == 0, (startup, result.stderr)
-        assert server_env["gdn_fp16_accum_mma"] == "unset", startup
-        # The 27B namespace is untouched by the Next-only knob.
-        result, _, opted_out, _ = launch(
-            tmp_path,
-            startup,
-            through_entrypoint=via_entrypoint,
-            env={"FLASHINFER_GDN_FP16_ACCUM_MMA": "0"},
-        )
-        assert result.returncode == 0, (startup, result.stderr)
-        assert opted_out["namespace"] == server_env["namespace"], startup
 
 
 def test_frspec_tokenizer_parallelism_defaults_on_and_accepts_opt_out(tmp_path):
@@ -338,31 +324,6 @@ def test_frspec_tokenizer_parallelism_defaults_on_and_accepts_opt_out(tmp_path):
                 setting,
                 server_env,
             )
-    # Deprecated profiles take no new tuning: they keep forcing the variable false,
-    # an explicit opt-in included, so their launches are unchanged. 27B is checked
-    # in the launched process's own environment; the rest are read from the files an
-    # operator edits, which is the same guarantee the FR-Spec route gives by launching.
-    for name in ("serve-flash-next.sh", "start-flash-next.sh"):
-        root = RECIPES if name.startswith("serve") else CONFIGS
-        assert (
-            "export TOKENIZERS_PARALLELISM=false\n" in (root / name).read_text()
-        ), name
-    for startup, recipe in (
-        ("start-flash-next-dflash2.sh", RECIPES / "serve-flash-next-dflash2.sh"),
-    ):
-        for path in (prepared_config(tmp_path, startup) / startup, recipe):
-            assert "export TOKENIZERS_PARALLELISM=false\n" in path.read_text(), path
-    result, _, server_env, _ = launch(
-        tmp_path,
-        prepared_config(tmp_path, "start-27b-dflash2.sh") / "start-27b-dflash2.sh",
-        env=qualified_env(tmp_path, TOKENIZERS_PARALLELISM="true"),
-    )
-    assert result.returncode == 0, result.stderr
-    assert server_env["tokenizers_parallelism"] == "false", server_env
-    assert (
-        "export TOKENIZERS_PARALLELISM=false\n"
-        in (RECIPES / "serve-qwen38-27b-dflash2.sh").read_text()
-    )
 
 
 def test_the_qualified_tp1_load_reaches_the_server_on_every_frspec_route(tmp_path):
@@ -542,13 +503,14 @@ def test_a_standalone_direct_fill_keeps_its_own_ple_read(tmp_path):
 
 
 def test_the_qualified_load_leaves_every_other_launch_alone(tmp_path):
-    # Isolation in both directions. The two-rank FR-Spec launch -- measured
-    # without this front -- and the plain NEXTN launch beside it gain no default,
-    # and a non-packed runner gains no warm start either. And the new startup
-    # file mounted on an image whose helper has never carried the selection
-    # boots the launch that image always gave: the guarded call skips a function
-    # it never had, and the older helper's own TP1 runner has no packed bytes to
-    # cache.
+    # Isolation in both directions. The FR-Spec launches beside the qualified
+    # single-device one -- the two-rank launch measured without this front and
+    # the wider topology that carries no packed bytes to cache -- gain no
+    # default, and a non-packed runner gains no warm start either. And the new
+    # startup file mounted on an image whose helper has never carried the
+    # selection boots the launch that image always gave: the guarded call skips
+    # a function it never had, and the older helper's own TP1 runner has no
+    # packed bytes to cache.
     absent = {
         "bulk_load": "__unset__",
         "bulk_page_cache": "__unset__",
@@ -559,16 +521,36 @@ def test_the_qualified_load_leaves_every_other_launch_alone(tmp_path):
         prepared_config(tmp_path, "start-flash-next-frspec.sh", tp="2")
         / "start-flash-next-frspec.sh"
     )
-    for label, startup, kwargs in (
-        ("frspec tp2", frspec_tp2, {"env": qualified_env(tmp_path, TP_SIZE="2")}),
+    wider_dir = tmp_path / "tp3"
+    wider_dir.mkdir()
+    frspec_tp3 = (
+        prepared_config(wider_dir, "start-flash-next-frspec.sh", tp="3")
+        / "start-flash-next-frspec.sh"
+    )
+    for label, roots, startup, kwargs in (
         (
-            "plain mounted",
-            prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh",
-            {},
+            "frspec tp2",
+            tmp_path,
+            frspec_tp2,
+            {"env": qualified_env(tmp_path, TP_SIZE="2", FAKE_CUDA_DEVICES="2")},
         ),
-        ("plain built-in", None, {"profile": "next-plain"}),
+        (
+            "frspec tp3 mounted",
+            wider_dir,
+            frspec_tp3,
+            {"env": qualified_env(wider_dir, TP_SIZE="3", FAKE_CUDA_DEVICES="3")},
+        ),
+        (
+            "frspec tp3 built-in",
+            tmp_path,
+            None,
+            {
+                "profile": "next",
+                "env": qualified_env(tmp_path, TP_SIZE="3", FAKE_CUDA_DEVICES="3"),
+            },
+        ),
     ):
-        result, _, server_env, _ = launch(tmp_path, startup, **kwargs)
+        result, _, server_env, _ = launch(roots, startup, **kwargs)
         assert result.returncode == 0, (label, result.stderr)
         assert {name: server_env[name] for name in absent} == absent, (
             label,
@@ -1122,84 +1104,31 @@ def test_the_entry_point_takes_the_capability_marker_and_nothing_else(tmp_path):
     environment alone: one accepted argument, and every other one refused by name, so this
     cannot become the place a startup script grows an interface.
     """
-    for profile in ("next", "next-plain"):
+    result, argv, _, _ = launch(
+        tmp_path,
+        None,
+        profile=("next", "--moe-scale-selector"),
+        env=qualified_env(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--moe-scale-selector" not in argv, argv
+    for extra in ("--moe-runner-backend", "--tp"):
         result, argv, _, _ = launch(
             tmp_path,
             None,
-            profile=(profile, "--moe-scale-selector"),
-            env=qualified_env(tmp_path),
-        )
-        assert result.returncode == 0, (profile, result.stderr)
-        assert "--moe-scale-selector" not in argv, (profile, argv)
-    for profile, extra in (("next", "--moe-runner-backend"), ("next", "--tp")):
-        result, argv, _, _ = launch(
-            tmp_path,
-            None,
-            profile=(profile, extra),
+            profile=("next", extra),
             env=qualified_env(tmp_path),
         )
         assert result.returncode != 0 and argv is None, extra
         assert extra in result.stderr, result.stderr
-
-
-def test_the_alternate_cutlass_launch_refuses_a_packed_request_it_does_not_make(
-    tmp_path,
-):
-    """The plain Next launcher names no runner, so it cannot carry the selection either.
-
-    Packing is the FR-Spec launchers' SM12x target's; this route resolves the CUTLASS kernel
-    and would boot -- unpacked -- on a launch line that read as if it had been asked. So it
-    refuses both spellings of the request, keeps its ordinary launch (with the legacy
-    variable consumed rather than left to be diagnosed), and touches no other profile.
-    """
-    for label, startup, kwargs in (
-        ("native", RECIPES / "serve-flash-next.sh", {"through_entrypoint": False}),
-        ("mounted", None, {}),
-        ("image route", None, {"profile": "next-plain"}),
-    ):
-        script = startup
-        if label == "mounted":
-            script = (
-                prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
-            )
-        for request in ({"PENNY_MOE_RUNNER_BACKEND": csf_packed_selector},):
-            result, argv, _, _ = launch(
-                tmp_path, script, env=qualified_env(tmp_path, **request), **kwargs
-            )
-            assert result.returncode != 0 and argv is None, (
-                label,
-                request,
-                result.stderr,
-            )
-            assert "FR-Spec" in result.stderr, (label, request, result.stderr)
-        # An ordinary launch of this profile is the launch it was.
-        result, argv, server_env, _ = launch(
-            tmp_path, script, env=qualified_env(tmp_path), **kwargs
-        )
-        assert result.returncode == 0, (label, result.stderr)
-        assert "--moe-runner-backend" not in argv, (label, argv)
-        assert server_env["expert_scales"] == "unset", (label, server_env)
-    # And the retired name asks for nothing here either, in either truthiness: this
-    # launcher never had an SM12x target to pack, and still has nothing to say about a
-    # variable it does not read.
-    script = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
-    for retired in ("1", "0", ""):
-        result, argv, server_env, _ = launch(
-            tmp_path,
-            script,
-            env=qualified_env(tmp_path, SGLANG_SM12X_COMPRESSED_EXPERT_SCALES=retired),
-        )
-        assert result.returncode == 0, (retired, result.stderr)
-        assert "--moe-runner-backend" not in argv, (retired, argv)
-        assert server_env["expert_scales"] == (retired or "unset"), server_env
-    # The deprecated profiles are not this rule's business.
-    for name in ("start-flash-next-dflash2.sh", "start-27b-dflash2.sh"):
+    # The retired profile names are refused rather than quietly served by another
+    # recipe: nothing here translates next-plain, next-dflash2 or 27b into next.
+    for retired in ("next-plain", "next-dflash2", "27b"):
         result, argv, _, _ = launch(
-            tmp_path,
-            prepared_config(tmp_path, name) / name,
-            env=qualified_env(tmp_path, PENNY_MOE_RUNNER_BACKEND=csf_packed_selector),
+            tmp_path, None, profile=retired, env=qualified_env(tmp_path)
         )
-        assert result.returncode == 0, (name, result.stderr)
+        assert result.returncode != 0 and argv is None, retired
+        assert retired in result.stderr, (retired, result.stderr)
 
 
 def test_a_value_that_mentions_a_key_does_not_stand_in_for_it(tmp_path):
@@ -1339,8 +1268,14 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
                 tp,
                 server_env,
             )
-            for report_flag in ("--enable-strict-thinking", "--enable-cache-report"):
-                assert (report_flag in argv) == single_device, (label, tp, report_flag)
+            # Strict thinking is the shipped launch's own choice, at every
+            # topology and width; the cache report rides the eligible
+            # single-device selection alone.
+            assert "--enable-strict-thinking" in argv, (label, tp)
+            assert ("--enable-cache-report" in argv) == single_device, (
+                label,
+                tp,
+            )
 
     # An operator opt-out on one lever is carried verbatim and never re-defaulted,
     # while the untouched levers still take the qualified TP1 value; the same is
@@ -1367,7 +1302,7 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
 
     # A width chosen against the qualified default, on either route and in either
     # file form, is the launch that choice always was: the tiered widths, no
-    # report flags and no group. A default-scales runner at TP1 is the same
+    # cache report and no tested group. A default-scales runner at TP1 is the same
     # opt-out by runner. The capacity default belongs to the topology, not to
     # the width, and stays where the device qualified it.
     tiered_mounted = (
@@ -1393,7 +1328,9 @@ def test_frspec_launch_paths_select_the_tp_aware_execution_stack(tmp_path):
             tmp_path, startup, env=qualified_env(tmp_path, **preset), **kwargs
         )
         assert result.returncode == 0, (label, result.stderr)
-        assert "--enable-strict-thinking" not in argv, label
+        # The width and runner opt-outs take the cache report back off; the
+        # shipped launch keeps strict thinking on at every policy and runner.
+        assert "--enable-strict-thinking" in argv, label
         assert "--enable-cache-report" not in argv, label
         assert {name: server_env[name] for name in tested_group} == dict.fromkeys(
             tested_group, "__unset__"
@@ -1522,38 +1459,6 @@ def test_an_unlisted_tp2_runner_choice_stops_every_frspec_route(tmp_path):
     ], result.stderr
 
 
-def test_plain_next_launcher_is_the_alternate_cutlass_path(tmp_path):
-    # next-plain is the existing alternate CUTLASS target path: it names no target
-    # runner (SM120 auto resolves to flashinfer_cutlass), so it earns no FR-Spec /
-    # SM12x claim, and it names no profile to the shared helper either. The two-rank
-    # promotion is the FR-Spec launch's alone, so on every route this recipe keeps
-    # the launch it had: the levers default on at TP1 as they always did, stay
-    # untouched at TP2, and its own measured 0.981 never follows the fraction.
-    flags = ("wide_fp8lin", "hc_wide", "wide_lmhead", "mqa_grp")
-    untouched = {name: "unset" for name in flags}
-    for tp in ("1", "2"):
-        mounted = prepared_config(tmp_path, "start-flash-next.sh", tp=tp)
-        for label, startup, via_entrypoint, profile in (
-            ("native", RECIPES / "serve-flash-next.sh", False, {}),
-            ("built-in", None, True, {"profile": "next-plain"}),
-            ("mounted", mounted / "start-flash-next.sh", True, {}),
-        ):
-            result, argv, server_env, _ = launch(
-                tmp_path,
-                startup,
-                through_entrypoint=via_entrypoint,
-                env=qualified_env(tmp_path, TP_SIZE=tp, FAKE_CUDA_DEVICES=tp),
-                **profile,
-            )
-            assert result.returncode == 0, (label, tp, result.stderr)
-            assert argv_after(argv, "--tp") == tp, (label, tp)
-            assert _runner_values(argv) == [], (label, tp)  # auto, no target runner
-            assert argv_after(argv, "--load-format") == "fastsafetensors", (label, tp)
-            assert argv_after(argv, "--mem-fraction-static") == "0.981", (label, tp)
-            expect = untouched if tp == "2" else {name: "1" for name in flags}
-            assert {name: server_env[name] for name in flags} == expect, (label, tp)
-
-
 # The helper exactly as the published v3.2.0 image carries it: no profile argument,
 # no fraction selector, and no reading of PENNY_MOE_RUNNER_BACKEND at all. An
 # operator who kept that image's pin and picked up this startup file is a real
@@ -1663,8 +1568,8 @@ def test_launcher_default_startup_keeps_the_script_own_nixl_config(tmp_path):
 
 def test_the_baked_image_command_starts_the_native_mtp_recipe(tmp_path):
     # A bare container start hands the Dockerfile CMD to the entry point, so the
-    # baked default has to name the maintained native-MTP profile. An explicit
-    # DFlash2 choice still has to reach its own routed recipe.
+    # baked default has to name the shipped native-MTP profile, and a retired
+    # profile name has to be refused rather than served by another recipe.
     dockerfile = (ENTRYPOINT.parent / "Dockerfile").read_text()
     cmd_lines = [line for line in dockerfile.splitlines() if line.startswith("CMD [")]
     assert cmd_lines == ['CMD ["next"]'], cmd_lines
@@ -1691,7 +1596,6 @@ def test_the_baked_image_command_starts_the_native_mtp_recipe(tmp_path):
                 SGLANG_ENV_CAPTURE=str(env_capture),
                 HOME=str(tmp_path / "home"),
                 TARGET_MODEL=str(target_checkpoint(tmp_path)),
-                DRAFT_MODEL=str(draft_checkpoint(tmp_path)),
                 **{"FAKE_CUDA_DEVICES": "2", **qualified_defaults()},
             ),
             text=True,
@@ -1700,17 +1604,6 @@ def test_the_baked_image_command_starts_the_native_mtp_recipe(tmp_path):
         )
         argv = capture.read_text().splitlines() if capture.exists() else []
         return result, argv
-
-    result, argv = dispatch("next-dflash2")
-    assert result.returncode == 0, result.stderr
-    assert argv_after(argv, "--speculative-algorithm") == "DFLASH"
-    assert argv_after(argv, "--speculative-num-steps") == "5"
-    assert argv_after(argv, "--speculative-num-draft-tokens") == "6"
-    assert argv_after(argv, "--speculative-adaptive-config").endswith(
-        "adaptive-dflash2.json"
-    )
-    assert argv_after(argv, "--speculative-token-map").endswith("flash-next-64k.pt")
-    assert "--cuda-graph-bs-decode" not in argv
 
     result, argv = dispatch("next")
     # The built-in FR-Spec profile reaches its launcher, and the launcher is the
@@ -1723,18 +1616,19 @@ def test_the_baked_image_command_starts_the_native_mtp_recipe(tmp_path):
     )
     assert "--hicache-storage-backend" in argv
 
-    # A missing argument selects the same maintained native-MTP default, and so
+    # A missing argument selects the same shipped native-MTP default, and so
     # the same one-interpreter launch.
     result, argv = dispatch(None)
     assert result.returncode == 0, result.stderr
     assert argv_after(argv, "--speculative-algorithm") == "NEXTN"
     assert "--hicache-storage-backend" in argv
 
-    result, argv = dispatch("next-plain")
-    assert result.returncode == 0, result.stderr
-    assert argv_after(argv, "--speculative-algorithm") == "NEXTN"
-    assert argv_after(argv, "--speculative-num-steps") == "7"
-    assert "--speculative-token-map" not in argv
+    # The retired names are refused, and never translated into another model or
+    # recipe: no server is started for any of them.
+    for retired in ("next-plain", "next-dflash2", "27b"):
+        result, argv = dispatch(retired)
+        assert result.returncode != 0 and argv == [], retired
+        assert retired in result.stderr, retired
 
 
 def test_launcher_resolves_relative_host_paths(tmp_path):
@@ -1870,10 +1764,6 @@ def make_checkpoint(path: Path, marker: str) -> Path:
 
 def target_checkpoint(tmp_path: Path) -> Path:
     return make_checkpoint(tmp_path / "model-share", "target")
-
-
-def draft_checkpoint(tmp_path: Path) -> Path:
-    return make_checkpoint(tmp_path / "model-share" / "draft", "draft")
 
 
 def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -2126,7 +2016,6 @@ def prepared_config(
         for toml in ("nixl-posix.toml", "nixl-posix-frspec.toml"):
             (directory / toml).write_text((CONFIGS / toml).read_text())
     target = str(target_checkpoint(tmp_path))
-    draft = str(draft_checkpoint(tmp_path))
     for name in names:
         text = (CONFIGS / name).read_text()
         for old, new in (
@@ -2134,12 +2023,6 @@ def prepared_config(
                 'TARGET_MODEL="/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"',
                 f'TARGET_MODEL="{target}"',
             ),
-            ('TARGET_MODEL="/models/Qwen3.8-27B-FP8"', f'TARGET_MODEL="{target}"'),
-            (
-                'DRAFT_MODEL="/models/incoai-Qwen3.8-Flash-Next-DFlash2"',
-                f'DRAFT_MODEL="{draft}"',
-            ),
-            ('DRAFT_MODEL="/models/Qwen3.8-27B-DFlash2"', f'DRAFT_MODEL="{draft}"'),
             ("NIXL=on\n", f"NIXL={nixl}\n"),
         ):
             if old in text or new == old:
@@ -2170,8 +2053,8 @@ def prepared_config(
         if policy is not None:
             # The settings block, not the shell, is where a container operator
             # chooses the width policy: this is the edit ./configure-penny makes.
-            # The FR-Spec file ships the line blank (the image resolves it) and
-            # the plain file ships it as the tiered default; either way the one
+            # The shipped line is blank, which leaves the choice to the image
+            # (fixed-w4 on the single-device FR-Spec launch), and the one
             # settings-block line is what gets written.
             stated = re.search(r"(?m)^PENNY_MTP_POLICY=.*$", text)
             assert stated, name
@@ -2231,7 +2114,6 @@ def launch(
             SGLANG_CAPTURE=str(capture),
             SGLANG_ENV_CAPTURE=str(env_capture),
             TARGET_MODEL=str(target_checkpoint(tmp_path)),
-            DRAFT_MODEL=str(draft_checkpoint(tmp_path)),
             # Two GPUs granted by Docker unless the test says otherwise, and a
             # per-test override of any qualified default (one dict, so an
             # override cannot collide with the default it replaces).
@@ -2250,17 +2132,9 @@ def launch(
 def test_examples_are_editable_startup_files_with_container_paths(tmp_path):
     assert (LAUNCH / "run.sh").is_file()
     assert sorted(path.name for path in CONFIGS.glob("start-*.sh")) == [
-        "start-27b-dflash2.sh",
-        "start-flash-next-dflash2.sh",
-        "start-flash-next-frspec.sh",
-        "start-flash-next.sh",
+        "start-flash-next-frspec.sh"
     ]
-    for name in (
-        "start-flash-next.sh",
-        "start-flash-next-frspec.sh",
-        "start-flash-next-dflash2.sh",
-        "start-27b-dflash2.sh",
-    ):
+    for name in ("start-flash-next-frspec.sh",):
         text = (CONFIGS / name).read_text()
         assert 'TARGET_MODEL="/models/' in text, name
         assert 'REPO_ROOT="${REPO_ROOT:-/opt/pennyroyal}"' in text, name
@@ -2278,9 +2152,11 @@ def test_examples_are_editable_startup_files_with_container_paths(tmp_path):
 
 
 def test_mounted_startup_reaches_the_server_unchanged(tmp_path):
-    config = prepared_config(tmp_path, "start-flash-next.sh")
+    config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
     result, argv, server_env, (root, cache, nixl) = launch(
-        tmp_path, config / "start-flash-next.sh"
+        tmp_path,
+        config / "start-flash-next-frspec.sh",
+        env=qualified_env(tmp_path),
     )
     assert result.returncode == 0, result.stderr
     assert argv is not None and argv[0] == "serve"
@@ -2288,21 +2164,27 @@ def test_mounted_startup_reaches_the_server_unchanged(tmp_path):
     for flag, value in (
         ("--quantization", "modelopt_fp4"),
         ("--kv-cache-dtype", "fp8_e4m3"),
-        ("--mem-fraction-static", "0.981"),
+        ("--load-format", "fastsafetensors"),
+        ("--mem-fraction-static", "0.97"),
+        ("--moe-runner-backend", "flashinfer_sm12x_nvfp4_penny"),
         ("--context-length", "524288"),
         ("--page-size", "64"),
         ("--mamba-track-interval", "64"),
-        ("--max-running-requests", "4"),
-        ("--max-mamba-cache-size", "24"),
+        ("--max-running-requests", "7"),
+        ("--max-mamba-cache-size", "36"),
         ("--hicache-size", "32"),
         ("--hicache-storage-backend", "nixl"),
         ("--speculative-algorithm", "NEXTN"),
-        ("--speculative-num-draft-tokens", "8"),
+        ("--speculative-num-draft-tokens", "4"),
     ):
         assert argv_after(argv, flag) == value, flag
+    assert "--enable-strict-thinking" in argv
     assert "--ple-offload-embedding" in argv  # RAM PLE stays on
     assert argv_after(argv, "--chat-template").endswith(
         "configs/pennyroyal/templates/froggeric-v22.5.jinja"
+    )
+    assert argv_after(argv, "--speculative-token-map").endswith(
+        "configs/pennyroyal/frspec/flash-next-64k.pt"
     )
     assert json.loads(argv_after(argv, "--default-chat-template-kwargs")) == {
         "enable_thinking": True,
@@ -2311,7 +2193,7 @@ def test_mounted_startup_reaches_the_server_unchanged(tmp_path):
     }
     # The NIXL operational config travels from the mounted directory to SGLang.
     assert argv_after(argv, "--hicache-storage-backend-extra-config") == (
-        f"@{config / 'nixl-posix.toml'}"
+        f"@{config / 'nixl-posix-frspec.toml'}"
     )
     assert argv_after(argv, "--model-path") == str(tmp_path / "model-share")
     # The writable roots, the derived namespace and the GPU view Docker granted
@@ -2329,23 +2211,27 @@ def test_tilelang_kernels_stay_on_the_durable_mount(tmp_path):
     # An arbitrary --user gets HOME=/, so a launch path that leaves the TileLang
     # cache to ~ aborts at its first import (#65); the documented default UID
     # keeps the kernels in the disposable image layer instead. Checked in the
-    # launched process's own environment, for both profiles and both routes, and
+    # launched process's own environment, on both routes, and
     # an explicit operator path stays the operator's.
     for startup, recipe in (
-        ("start-flash-next.sh", RECIPES / "serve-flash-next.sh"),
-        ("start-27b-dflash2.sh", RECIPES / "serve-qwen38-27b-dflash2.sh"),
+        ("start-flash-next-frspec.sh", RECIPES / "serve-flash-next-frspec.sh"),
     ):
         config = prepared_config(tmp_path, startup)
         for path, via_entrypoint in ((config / startup, True), (recipe, False)):
             result, _, server_env, (_, cache, _) = launch(
-                tmp_path, path, through_entrypoint=via_entrypoint
+                tmp_path,
+                path,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path),
             )
             assert result.returncode == 0, (path, result.stderr)
             assert server_env["tilelang"] == str(cache / "tilelang"), path
             assert (cache / "tilelang").is_dir(), path
         chosen = tmp_path / "operator kernels"
         result, _, server_env, _ = launch(
-            tmp_path, config / startup, env={"TILELANG_CACHE_DIR": str(chosen)}
+            tmp_path,
+            config / startup,
+            env=qualified_env(tmp_path, TILELANG_CACHE_DIR=str(chosen)),
         )
         assert result.returncode == 0, result.stderr
         assert server_env["tilelang"] == str(chosen), server_env
@@ -2355,16 +2241,18 @@ def test_tilelang_kernels_stay_on_the_durable_mount(tmp_path):
 def test_startup_names_the_release_once_on_every_route(tmp_path):
     # Where an operator looks when a launch dies in preflight: the release and
     # its source, once, before any preflight step, on the mounted container route
-    # and the native recipe route, for both model profiles. The stand-in image
+    # and the native recipe route. The stand-in image
     # root is a tagless single-commit checkout, like the published image.
     for startup, recipe in (
-        ("start-flash-next.sh", RECIPES / "serve-flash-next.sh"),
-        ("start-27b-dflash2.sh", RECIPES / "serve-qwen38-27b-dflash2.sh"),
+        ("start-flash-next-frspec.sh", RECIPES / "serve-flash-next-frspec.sh"),
     ):
         config = prepared_config(tmp_path, startup)
         for path, via_entrypoint in ((config / startup, True), (recipe, False)):
             result, _, _, (root, _, _) = launch(
-                tmp_path, path, through_entrypoint=via_entrypoint
+                tmp_path,
+                path,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path),
             )
             assert result.returncode == 0, (path, result.stderr)
             revision = subprocess.run(
@@ -2379,40 +2267,20 @@ def test_startup_names_the_release_once_on_every_route(tmp_path):
             assert lines.count(banner) == 1, (path, result.stdout)
 
 
-def test_mounted_startup_27b_keeps_its_profile(tmp_path):
-    config = prepared_config(tmp_path, "start-27b-dflash2.sh")
-    result, argv, _, _ = launch(tmp_path, config / "start-27b-dflash2.sh")
-    assert result.returncode == 0, result.stderr
-    assert argv[0] == "serve"
-    for flag, value in (
-        ("--speculative-algorithm", "DFLASH"),
-        ("--speculative-num-draft-tokens", "8"),
-        ("--speculative-draft-window-size", "2048"),
-        ("--speculative-draft-kv-cache-dtype", "fp8_e4m3"),
-        ("--hicache-size", "96"),
-        ("--hicache-storage-backend", "nixl"),
-        ("--max-mamba-cache-size", "24"),
-        ("--mamba-track-interval", "256"),
-        ("--decode-attention-backend", "trtllm_mha"),
-    ):
-        assert argv_after(argv, flag) == value, flag
-    assert argv_after(argv, "--speculative-draft-model-path").endswith("draft")
-    assert argv_after(argv, "--hicache-storage-backend-extra-config") == (
-        f"@{config / 'nixl-posix.toml'}"
-    )
-
-
 def test_disk_tier_off_is_a_setting_inside_every_example(tmp_path):
     nixl = tmp_path / "nixl root"
     nixl.mkdir(parents=True, exist_ok=True)
     (nixl / "old-namespace" / "bucket").mkdir(parents=True)
     (nixl / "old-namespace" / "bucket" / "entry").write_bytes(b"cached")
-    for name in ("start-flash-next.sh", "start-27b-dflash2.sh"):
+    for name in ("start-flash-next-frspec.sh",):
         # No NIXL toml was supplied and only the image's own /nixl default
         # exists, so this launch cannot touch the disk tier at all.
         config = prepared_config(tmp_path, name, nixl="off", with_nixl_config=False)
         result, argv, server_env, _ = launch(
-            tmp_path, config / name, keep_nixl_root=True
+            tmp_path,
+            config / name,
+            keep_nixl_root=True,
+            env=qualified_env(tmp_path),
         )
         assert result.returncode == 0, (name, result.stderr)
         for flag in (
@@ -2426,9 +2294,9 @@ def test_disk_tier_off_is_a_setting_inside_every_example(tmp_path):
         assert argv_after(argv, "--hicache-io-backend") == "kernel", name
         assert argv_after(argv, "--hicache-mem-layout") == "page_first", name
         assert argv_after(argv, "--hicache-write-policy") == "write_through", name
-        assert argv_after(argv, "--hicache-size") in ("32", "96"), name
-        assert argv_after(argv, "--speculative-algorithm") in ("NEXTN", "DFLASH"), name
-        assert "--ple-offload-embedding" in argv or name != "start-flash-next.sh", name
+        assert argv_after(argv, "--hicache-size") == "32", name
+        assert argv_after(argv, "--speculative-algorithm") == "NEXTN", name
+        assert "--ple-offload-embedding" in argv, name
         assert server_env["namespace"] == "unset", name
     # No NIXL work also means nothing created in, or deleted from, the root.
     assert (nixl / "old-namespace" / "bucket" / "entry").read_bytes() == b"cached"
@@ -2457,23 +2325,29 @@ def test_container_startup_keeps_every_granted_gpu_visible(tmp_path):
     # The exec entrypoint skips the built-in profile's device discovery, so the
     # startup script must keep the whole Docker-granted set visible; narrowing
     # it to 0..TP_SIZE-1 hides the optional cuda:N media processor.
-    plain = prepared_config(tmp_path, "start-flash-next.sh")
+    next_config = prepared_config(tmp_path, "start-flash-next-frspec.sh")
     result, _, server_env, _ = launch(
-        tmp_path, plain / "start-flash-next.sh", env={"CUDA_VISIBLE_DEVICES": "1"}
+        tmp_path,
+        next_config / "start-flash-next-frspec.sh",
+        env=qualified_env(tmp_path, CUDA_VISIBLE_DEVICES="1"),
     )
     assert result.returncode == 0, result.stderr
     assert server_env["cuda"] == "1"  # an explicit selection still wins
 
-    dedicated = prepared_config(tmp_path, "start-flash-next.sh", media="cuda:1")
-    startup = dedicated / "start-flash-next.sh"
-    result, argv, server_env, _ = launch(tmp_path, startup)
+    dedicated = prepared_config(tmp_path, "start-flash-next-frspec.sh", media="cuda:1")
+    startup = dedicated / "start-flash-next-frspec.sh"
+    result, argv, server_env, _ = launch(tmp_path, startup, env=qualified_env(tmp_path))
     assert result.returncode == 0, result.stderr
     assert server_env["cuda"] == "0,1"
     assert argv_after(argv, "--tp") == "1"
     assert argv_after(argv, "--image-processor-backend") == "torchvision"
 
     # The TP guard still refuses a device Docker never granted.
-    result, argv, _, _ = launch(tmp_path, startup, env={"FAKE_CUDA_DEVICES": "1"})
+    result, argv, _, _ = launch(
+        tmp_path,
+        startup,
+        env=qualified_env(tmp_path, FAKE_CUDA_DEVICES="1"),
+    )
     assert result.returncode != 0 and argv is None
     assert "needs at least 2 visible CUDA device(s)" in result.stderr
 
@@ -2490,11 +2364,17 @@ def test_container_startup_keeps_every_granted_gpu_visible(tmp_path):
 
 
 def test_missing_nixl_config_is_not_replaced_by_an_image_default(tmp_path):
-    config = prepared_config(tmp_path, "start-flash-next.sh", with_nixl_config=False)
-    result, argv, _, _ = launch(tmp_path, config / "start-flash-next.sh")
+    config = prepared_config(
+        tmp_path, "start-flash-next-frspec.sh", with_nixl_config=False
+    )
+    result, argv, _, _ = launch(
+        tmp_path,
+        config / "start-flash-next-frspec.sh",
+        env=qualified_env(tmp_path),
+    )
     assert result.returncode != 0 and argv is None
     assert "NIXL config missing" in result.stderr
-    assert str(config / "nixl-posix.toml") in result.stderr
+    assert str(config / "nixl-posix-frspec.toml") in result.stderr
 
 
 def test_frspec_startup_keeps_its_pinned_assets(tmp_path):
@@ -2508,22 +2388,22 @@ def test_frspec_startup_keeps_its_pinned_assets(tmp_path):
 
 
 def test_mounted_recipe_launches_exactly_like_the_image_recipe(tmp_path):
-    """Same environment in, same server argv out -- for both NIXL profiles."""
+    """Same environment in, same server argv out."""
     for startup, recipe in (
-        ("start-flash-next.sh", RECIPES / "serve-flash-next.sh"),
-        ("start-27b-dflash2.sh", RECIPES / "serve-qwen38-27b-dflash2.sh"),
+        ("start-flash-next-frspec.sh", RECIPES / "serve-flash-next-frspec.sh"),
     ):
         config = prepared_config(tmp_path, startup)
         nixl_config = config / "nixl.toml"
-        nixl_config.write_text((CONFIGS / "nixl-posix.toml").read_text())
+        nixl_config.write_text((CONFIGS / "nixl-posix-frspec.toml").read_text())
+        env = qualified_env(tmp_path, NIXL_CONFIG=str(nixl_config))
         mounted_result, mounted_argv, _, (root, _, _) = launch(
-            tmp_path, config / startup, env={"NIXL_CONFIG": str(nixl_config)}
+            tmp_path, config / startup, env=env
         )
         recipe_result, recipe_argv, _, _ = launch(
             tmp_path,
             recipe,
             through_entrypoint=False,
-            env={"NIXL_CONFIG": str(nixl_config)},
+            env=env,
         )
         assert mounted_result.returncode == 0, mounted_result.stderr
         assert recipe_result.returncode == 0, recipe_result.stderr
@@ -2560,62 +2440,36 @@ def without_storage_args(argv: list[str]) -> list[str]:
     return kept
 
 
-def test_forwarded_settings_survive_the_mounted_script_for_every_profile(tmp_path):
+def test_forwarded_settings_survive_the_mounted_script(tmp_path):
     # What the operator saved is what the server sees: the launcher can forward
-    # these with -e, and the mounted startup files keep their qualified default
+    # these with -e, and the mounted startup file keeps its qualified default
     # only when nothing was forwarded. Checked in the launched process's own
     # environment, not in a plan dictionary.
-    profiles = ("start-flash-next.sh", "start-27b-dflash2.sh")
-    for name in profiles:
-        config = prepared_config(tmp_path, name)
-        startup = config / name
-        default_result, default_argv, default_env, _ = launch(tmp_path, startup)
-        assert default_result.returncode == 0, (name, default_result.stderr)
-        # Nothing forwarded: the qualified defaults stay exactly as qualified.
-        assert default_env["forward_unknown_tools"] == "true", name
-        assert default_env["nccl_p2p_disable"] == "unset", name
-        assert '"reasoning_effort":"medium"' in argv_after(
-            default_argv, "--default-chat-template-kwargs"
-        ), name
-        result, argv, server_env, _ = launch(
-            tmp_path, startup, env={"SGLANG_FORWARD_UNKNOWN_TOOLS": "false"}
-        )
-        assert result.returncode == 0, (name, result.stderr)
-        assert server_env["forward_unknown_tools"] == "false", (
-            name,
-            server_env["forward_unknown_tools"],
-        )
-        # The value is not merely exported: the tool parser still qualifies.
-        assert argv_after(argv, "--tool-call-parser") == "qwen3_coder", name
-    # The FR-Spec example cannot launch against the stand-in checkpoint (its
-    # pinned tokenizer guard stops it, as it should), so the same guarantee is
-    # read from the file the operator edits instead.
-    frspec = (CONFIGS / "start-flash-next-frspec.sh").read_text()
-    assert (
-        "export SGLANG_FORWARD_UNKNOWN_TOOLS=" '"${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}"'
-    ) in frspec
-    assert "export SGLANG_FORWARD_UNKNOWN_TOOLS=true" not in frspec
-    # The 27b recipe pins its capacity pair, TP and PLE placement in the launch
-    # line, so an ambient value there is decoration: the saved settings must be
-    # refused up front (penny_config's profile check), not quietly ignored. Its
-    # KV cap is the exception — unset stays automatic and an explicit cap
-    # travels to the server.
+    name = "start-flash-next-frspec.sh"
+    config = prepared_config(tmp_path, name)
+    startup = config / name
+    default_result, default_argv, default_env, _ = launch(
+        tmp_path, startup, env=qualified_env(tmp_path)
+    )
+    assert default_result.returncode == 0, (name, default_result.stderr)
+    # Nothing forwarded: the qualified defaults stay exactly as qualified.
+    assert default_env["forward_unknown_tools"] == "true", name
+    assert default_env["nccl_p2p_disable"] == "unset", name
+    assert '"reasoning_effort":"medium"' in argv_after(
+        default_argv, "--default-chat-template-kwargs"
+    ), name
     result, argv, server_env, _ = launch(
         tmp_path,
-        RECIPES / "serve-qwen38-27b-dflash2.sh",
-        through_entrypoint=False,
-        env={
-            "MAX_RUNNING_REQUESTS": "8",
-            "MAX_MAMBA_CACHE_SIZE": "48",
-            "MAX_TOTAL_TOKENS": "262144",
-            "TP_SIZE": "2",
-        },
+        startup,
+        env=qualified_env(tmp_path, SGLANG_FORWARD_UNKNOWN_TOOLS="false"),
     )
-    assert result.returncode == 0, result.stderr
-    assert argv_after(argv, "--max-running-requests") == "4"
-    assert argv_after(argv, "--max-mamba-cache-size") == "24"
-    assert argv_after(argv, "--tp") == "1"
-    assert argv_after(argv, "--max-total-tokens") == "262144"
+    assert result.returncode == 0, (name, result.stderr)
+    assert server_env["forward_unknown_tools"] == "false", (
+        name,
+        server_env["forward_unknown_tools"],
+    )
+    # The value is not merely exported: the tool parser still qualifies.
+    assert argv_after(argv, "--tool-call-parser") == "qwen3_coder", name
 
 
 def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
@@ -2651,7 +2505,7 @@ def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
     env_file = tmp_path / "container.env"
     env_file.write_text(
         pc.serialize_env(
-            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next-plain",)
+            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
         )
     )
     plan = pc.build_plan(
@@ -2689,13 +2543,15 @@ def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
         for index, value in enumerate(argv)
         if value == "-e" and "=" in argv[index + 1]
     )
-    startup = plan.launch_dir / "config" / "start-flash-next.sh"
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
     generated = startup.read_text()
     assert "TARGET_MODEL=/models/penny-model" in generated, generated
     startup.write_text(
         generated.replace("TARGET_MODEL=/models/penny-model", f'TARGET_MODEL="{model}"')
     )
-    result, server_argv, server_env, _ = launch(tmp_path, startup, env=passed_through)
+    result, server_argv, server_env, _ = launch(
+        tmp_path, startup, env={**qualified_env(tmp_path), **passed_through}
+    )
     assert result.returncode == 0, result.stderr
     assert server_env["forward_unknown_tools"] == "false", server_env
     assert server_env["cache"] == str(cache / "sglang"), server_env
@@ -2717,7 +2573,11 @@ def test_a_generated_launch_forwards_the_saved_value_end_to_end(tmp_path):
         k: v for k, v in passed_through.items() if k != "FLASHINFER_GDN_FP16_ACCUM_MMA"
     }
     assert "FLASHINFER_GDN_FP16_ACCUM_MMA" not in unforwarded
-    result, _, default_env, _ = launch(tmp_path, startup, env=unforwarded)
+    result, _, default_env, _ = launch(
+        tmp_path,
+        startup,
+        env={**qualified_env(tmp_path), **unforwarded},
+    )
     assert result.returncode == 0, result.stderr
     assert default_env["gdn_fp16_accum_mma"] == "1", default_env
     # Saved 0 and nothing saved are different representations of the recurrent
@@ -2830,9 +2690,14 @@ def test_native_recipes_take_the_same_disk_tier_switch(tmp_path):
     # requirement), and keeps the GPU radix cache, the host-RAM tier, the model
     # and the speculation flags exactly as they were. No data is deleted: the
     # namespace derivation simply never runs.
-    for recipe in ("serve-flash-next.sh", "serve-qwen38-27b-dflash2.sh"):
+    for recipe in ("serve-flash-next-frspec.sh",):
         path = RECIPES / recipe
-        on_result, on_argv, on_env, _ = launch(tmp_path, path, through_entrypoint=False)
+        on_result, on_argv, on_env, _ = launch(
+            tmp_path,
+            path,
+            through_entrypoint=False,
+            env=qualified_env(tmp_path),
+        )
         assert on_result.returncode == 0, (recipe, on_result.stderr)
         assert "--hicache-storage-backend" in on_argv, recipe
         assert on_env["namespace"] != "unset", recipe
@@ -2840,7 +2705,7 @@ def test_native_recipes_take_the_same_disk_tier_switch(tmp_path):
             tmp_path,
             path,
             through_entrypoint=False,
-            env={"NIXL": "off"},
+            env={**qualified_env(tmp_path), "NIXL": "off"},
             nixl_root=tmp_path / "no nixl root here",
         )
         assert off_result.returncode == 0, (recipe, off_result.stderr)
@@ -2857,9 +2722,9 @@ def test_native_recipes_take_the_same_disk_tier_switch(tmp_path):
     # A value that is neither on nor off is a mistake, not a new mode.
     bogus, argv, _, _ = launch(
         tmp_path,
-        RECIPES / "serve-flash-next.sh",
+        RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
-        env={"NIXL": "sometimes"},
+        env=qualified_env(tmp_path, NIXL="sometimes"),
     )
     assert bogus.returncode != 0 and argv is None
     assert "NIXL must be on or off" in bogus.stderr
@@ -2883,29 +2748,35 @@ def test_the_mtp_policy_selection_reaches_the_real_launch_argv(tmp_path):
     # Not an enum parse: the server binary records the argv it was handed, for
     # the native recipe (which reads the exported value) and for the same
     # selection written into the mounted startup script (which is where a
-    # container launch keeps the setting, beside the capacity knobs).
+    # container launch keeps the setting, beside the capacity knobs). A blank
+    # line is not a fourth policy: on the single-device FR-Spec launch the image
+    # resolves it to the qualified fixed-w4.
     identities = {}
     for value, asset, steps, draft_tokens in MTP_POLICIES + (
-        (None, "adaptive-next.json", "7", "8"),
+        (None, "adaptive-next-fixed-w4.json", "3", "4"),
     ):
         mounted = (
-            prepared_config(tmp_path, "start-flash-next.sh", policy=value or "tiered")
-            / "start-flash-next.sh"
+            prepared_config(tmp_path, "start-flash-next-frspec.sh", policy=value)
+            / "start-flash-next-frspec.sh"
         )
+        resolved = value or "fixed-w4"
         for startup, via_entrypoint, env in (
             (
-                RECIPES / "serve-flash-next.sh",
+                RECIPES / "serve-flash-next-frspec.sh",
                 False,
                 {} if value is None else {"PENNY_MTP_POLICY": value},
             ),
             (mounted, True, {}),
         ):
             result, argv, server_env, _ = launch(
-                tmp_path, startup, through_entrypoint=via_entrypoint, env=env
+                tmp_path,
+                startup,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path, **env),
             )
             assert result.returncode == 0, (value, startup, result.stderr)
             # The startup report names the same selection the argv carries.
-            assert f"MTP width policy: {value or 'tiered'}" in result.stdout, value
+            assert f"MTP width policy: {resolved}" in result.stdout, value
             assert argv_after(argv, "--speculative-num-steps") == steps, value
             assert argv_after(argv, "--speculative-eagle-topk") == "1", value
             assert (
@@ -2918,67 +2789,52 @@ def test_the_mtp_policy_selection_reaches_the_real_launch_argv(tmp_path):
             # The selection is cache identity, so no policy can be served out of
             # another one's persisted namespace.
             identities[value or "unset"] = server_env["namespace"]
-    assert identities["unset"] == identities["tiered"], identities
+    assert identities["unset"] == identities["fixed-w4"], identities
     assert len(set(identities.values())) == 3, identities
 
     # A value exported in front of the mounted startup script changes nothing:
     # the settings block decides there, exactly as it decides TP_SIZE and the
     # HiCache tier, so a saved or hand-edited launch cannot be steered by an
     # inherited shell.
-    shipped = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
-    _, exported_argv, _, _ = launch(
-        tmp_path, shipped, through_entrypoint=True, env={"PENNY_MTP_POLICY": "fixed-w4"}
+    shipped = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh", policy="tiered")
+        / "start-flash-next-frspec.sh"
     )
-    _, plain_argv, _, _ = launch(tmp_path, shipped, through_entrypoint=True)
+    _, exported_argv, _, _ = launch(
+        tmp_path,
+        shipped,
+        through_entrypoint=True,
+        env=qualified_env(tmp_path, PENNY_MTP_POLICY="adaptive"),
+    )
+    _, plain_argv, _, _ = launch(
+        tmp_path, shipped, through_entrypoint=True, env=qualified_env(tmp_path)
+    )
     assert exported_argv == plain_argv
     assert argv_after(plain_argv, "--speculative-adaptive-config").endswith(
         "adaptive-next.json"
     )
-
-    # The two DFlash2 recipes and the 27B recipe route their own widths and never
-    # read the setting: an exported value there changes neither their launch line
-    # nor the cache identity they persist under (the knob is native-only, not a
-    # reason these profiles cannot be selected).
-    for startup in (
-        RECIPES / "serve-flash-next-dflash2.sh",
-        prepared_config(tmp_path, "start-flash-next-dflash2.sh")
-        / "start-flash-next-dflash2.sh",
-        RECIPES / "serve-qwen38-27b-dflash2.sh",
-    ):
-        via_entrypoint = startup.name.startswith("start-")
-        _, baseline_argv, baseline_env, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint
-        )
-        _, argv, server_env, _ = launch(
-            tmp_path,
-            startup,
-            through_entrypoint=via_entrypoint,
-            env={"PENNY_MTP_POLICY": "fixed-w4"},
-        )
-        assert argv == baseline_argv, startup
-        assert server_env["namespace"] == baseline_env["namespace"], startup
-        if startup.name == "serve-flash-next-dflash2.sh":
-            # The routed Flash-Next profile keeps its own widest block and file.
-            assert argv_after(argv, "--speculative-num-steps") == "5", startup
-            assert argv_after(argv, "--speculative-num-draft-tokens") == "6", startup
-            assert argv_after(argv, "--speculative-adaptive-config").endswith(
-                "adaptive-dflash2.json"
-            ), startup
 
 
 def test_an_unusable_mtp_policy_stops_the_launch_with_a_reason(tmp_path):
     # Refused on both routes: an inherited value reaching the recipe, and a value
     # written into the startup script by hand or by setup.
     mounted = (
-        prepared_config(tmp_path, "start-flash-next.sh", policy="w6")
-        / "start-flash-next.sh"
+        prepared_config(tmp_path, "start-flash-next-frspec.sh", policy="w6")
+        / "start-flash-next-frspec.sh"
     )
     for startup, via_entrypoint, env in (
-        (RECIPES / "serve-flash-next.sh", False, {"PENNY_MTP_POLICY": "w6"}),
+        (
+            RECIPES / "serve-flash-next-frspec.sh",
+            False,
+            {"PENNY_MTP_POLICY": "w6"},
+        ),
         (mounted, True, {}),
     ):
         result, argv, _, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint, env=env
+            tmp_path,
+            startup,
+            through_entrypoint=via_entrypoint,
+            env=qualified_env(tmp_path, **env),
         )
         assert result.returncode != 0 and argv is None, startup
         assert "PENNY_MTP_POLICY must be tiered, adaptive or fixed-w4" in result.stderr
@@ -2989,7 +2845,10 @@ def test_the_launcher_adds_no_environment_of_its_own(tmp_path):
     # generated settings put in its docker arguments, so a container runs the
     # PENNY_MTP_POLICY in the startup script: no ambient shell can reach it. (The
     # allocator override is a separate, opt-in forward and is not exported here.)
-    startup = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
+    startup = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh")
+        / "start-flash-next-frspec.sh"
+    )
     models, cache, nixl = host_dirs(tmp_path)
     options = [
         "--startup",
@@ -3088,7 +2947,7 @@ def test_a_generated_launch_runs_the_policy_the_setup_saved(tmp_path):
     env_file = tmp_path / "container.env"
     env_file.write_text(
         pc.serialize_env(
-            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next-plain",)
+            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
         )
     )
     # The save runs with a different policy in the shell: saved wins, as it does
@@ -3107,7 +2966,7 @@ def test_a_generated_launch_runs_the_policy_the_setup_saved(tmp_path):
     ), plan.summary
     pc.write_container_files(plan)
     run_sh = plan.launch_dir / "run.sh"
-    startup = plan.launch_dir / "config" / "start-flash-next.sh"
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
     generated = startup.read_text()
     assert "PENNY_MTP_POLICY=adaptive" in generated, generated
     startup.write_text(
@@ -3136,7 +2995,9 @@ def test_a_generated_launch_runs_the_policy_the_setup_saved(tmp_path):
         ], argv
         # And the container side, by the image's own exec path: the generated
         # startup file carries the setting, so nothing needs to be forwarded.
-        result, server_argv, _, _ = launch(tmp_path, startup, env=exported)
+        result, server_argv, _, _ = launch(
+            tmp_path, startup, env={**qualified_env(tmp_path), **exported}
+        )
         assert result.returncode == 0, result.stderr
         return argv_after(server_argv, "--speculative-adaptive-config"), argv_after(
             server_argv, "--speculative-num-steps"
@@ -3170,18 +3031,13 @@ def test_a_generated_launch_runs_the_policy_the_setup_saved(tmp_path):
 # ------------------------------------- optional shared image preprocessing cache
 
 # One directory plus one MiB budget, and the pair means the same thing on every
-# public launch path: the four native recipes (which read the exported pair, the
-# route the built-in container profiles and Compose take) and their four mounted
-# startup copies (whose settings block decides, the way ./configure-penny writes
-# it). Both the FR-Spec pair are checked here: the recipe with the pinned
-# tokenizer cannot complete against a stand-in checkpoint, but the pair is still
-# resolved, and refused, before that check runs.
-CACHE_PROFILES = (
-    ("serve-flash-next.sh", "start-flash-next.sh"),
-    ("serve-flash-next-frspec.sh", "start-flash-next-frspec.sh"),
-    ("serve-flash-next-dflash2.sh", "start-flash-next-dflash2.sh"),
-    ("serve-qwen38-27b-dflash2.sh", "start-27b-dflash2.sh"),
-)
+# public launch path: the native recipe (which reads the exported pair, the
+# route the built-in container profile and Compose take) and its mounted
+# startup copy (whose settings block decides, the way ./configure-penny writes
+# it). The recipe with the pinned tokenizer cannot complete against a stand-in
+# checkpoint, but the pair is still resolved, and refused, before that check
+# runs.
+CACHE_PROFILES = (("serve-flash-next-frspec.sh", "start-flash-next-frspec.sh"),)
 
 
 def test_the_image_cache_pair_reaches_the_real_argv_on_every_launch_path(tmp_path):
@@ -3239,16 +3095,11 @@ def test_an_image_without_the_helper_launches_unchanged_and_says_why_when_asked(
     tmp_path,
 ):
     # The pair is off by default, and the shared helper is a new file: an image
-    # pinned to v3.1.5 does not carry it. Every mounted startup file therefore has
+    # pinned to v3.1.5 does not carry it. The mounted startup file therefore has
     # to launch that image exactly as it launched before these settings existed,
     # and refuse by name - rather than quietly ignoring - a cache it cannot build.
     image_root_without(tmp_path, "mm-preprocess-cache.sh")
-    for startup_name in (
-        "start-flash-next.sh",
-        "start-flash-next-frspec.sh",
-        "start-flash-next-dflash2.sh",
-        "start-27b-dflash2.sh",
-    ):
+    for startup_name in ("start-flash-next-frspec.sh",):
         startup = prepared_config(tmp_path, startup_name) / startup_name
         result, argv, _, _ = launch(tmp_path, startup, env=qualified_env(tmp_path))
         assert result.returncode == 0, (startup_name, result.stderr)
@@ -3262,11 +3113,11 @@ def test_an_image_without_the_helper_launches_unchanged_and_says_why_when_asked(
     startup = (
         prepared_config(
             tmp_path,
-            "start-flash-next.sh",
+            "start-flash-next-frspec.sh",
             mm_cache="/cache/mm work",
             mm_budget="256",
         )
-        / "start-flash-next.sh"
+        / "start-flash-next-frspec.sh"
     )
     result, argv, _, _ = launch(tmp_path, startup, env=qualified_env(tmp_path))
     assert result.returncode != 0, argv
@@ -3274,12 +3125,12 @@ def test_an_image_without_the_helper_launches_unchanged_and_says_why_when_asked(
     assert "v3.1.6" in result.stderr, result.stderr
 
 
-def test_the_built_in_image_profiles_take_the_same_pair(tmp_path):
-    # The route a bare `docker run` of the image takes: the entrypoint plus a
-    # profile name, with no mounted startup file to carry the settings. The pair
-    # has to reach the server argv there too, on all four built-in profiles.
+def test_the_built_in_image_profile_takes_the_same_pair(tmp_path):
+    # The route a bare `docker run` of the image takes: the entrypoint plus the
+    # one profile name, with no mounted startup file to carry the settings. The
+    # pair has to reach the server argv there too.
     directory = "/mm cache with space/shared"
-    for profile in ("next", "next-plain", "next-dflash2", "27b"):
+    for profile in ("next",):
         result, argv, _, _ = launch(
             tmp_path,
             None,
@@ -3299,7 +3150,7 @@ def test_the_built_in_image_profiles_take_the_same_pair(tmp_path):
     # Nothing exported: the built-in profile launches without either flag, which
     # is the launch every existing image user gets after this update.
     result, argv, _, _ = launch(
-        tmp_path, None, profile="next-plain", env=qualified_env(tmp_path)
+        tmp_path, None, profile="next", env=qualified_env(tmp_path)
     )
     assert result.returncode == 0, result.stderr
     assert "--mm-preprocess-cache-dir" not in argv
@@ -3312,7 +3163,7 @@ def test_the_built_in_image_profiles_take_the_same_pair(tmp_path):
     result, argv, _, _ = launch(
         tmp_path,
         None,
-        profile="next-plain",
+        profile="next",
         env=qualified_env(
             tmp_path,
             **{
@@ -3332,11 +3183,14 @@ def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
     # sets the budget: one flag, no directory, and an explicit 0 that means the
     # per-worker cache is off. Nothing is asked for, nothing is launched, and the
     # report says so.
-    startup = prepared_config(tmp_path, "start-flash-next.sh") / "start-flash-next.sh"
+    startup = (
+        prepared_config(tmp_path, "start-flash-next-frspec.sh")
+        / "start-flash-next-frspec.sh"
+    )
     for budget in ("0", "256"):
         for target, via_entrypoint, env in (
             (
-                RECIPES / "serve-flash-next.sh",
+                RECIPES / "serve-flash-next-frspec.sh",
                 False,
                 {"PENNY_MM_PREPROCESS_CACHE_SIZE_MB": budget},
             ),
@@ -3344,11 +3198,16 @@ def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
         ):
             if via_entrypoint:
                 target = (
-                    prepared_config(tmp_path, "start-flash-next.sh", mm_budget=budget)
-                    / "start-flash-next.sh"
+                    prepared_config(
+                        tmp_path, "start-flash-next-frspec.sh", mm_budget=budget
+                    )
+                    / "start-flash-next-frspec.sh"
                 )
             result, argv, _, _ = launch(
-                tmp_path, target, through_entrypoint=via_entrypoint, env=env
+                tmp_path,
+                target,
+                through_entrypoint=via_entrypoint,
+                env=qualified_env(tmp_path, **env),
             )
             assert result.returncode == 0, (budget, target, result.stderr)
             assert argv_after(argv, "--mm-preprocess-cache-size-mb") == budget
@@ -3361,7 +3220,10 @@ def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
     # Neither setting at all: no flag, and the report says the cache is off. That
     # is the launch every existing saved file and startup script still has.
     result, argv, _, _ = launch(
-        tmp_path, RECIPES / "serve-flash-next.sh", through_entrypoint=False
+        tmp_path,
+        RECIPES / "serve-flash-next-frspec.sh",
+        through_entrypoint=False,
+        env=qualified_env(tmp_path),
     )
     assert result.returncode == 0, result.stderr
     assert "--mm-preprocess-cache-size-mb" not in argv
@@ -3379,23 +3241,26 @@ def test_a_directory_without_a_positive_budget_stops_the_launch(tmp_path):
     zeroed = {**directory, "PENNY_MM_PREPROCESS_CACHE_SIZE_MB": "0"}
     relative = {**directory, "PENNY_MM_PREPROCESS_CACHE_SIZE_MB": "512"}
     relative["PENNY_MM_PREPROCESS_CACHE_DIR"] = "relative/mm"
-    plain = (
-        prepared_config(tmp_path, "start-flash-next.sh", mm_cache="/dev/shm/mm")
-        / "start-flash-next.sh"
-    )
     frspec = (
         prepared_config(tmp_path, "start-flash-next-frspec.sh", mm_cache="/dev/shm/mm")
         / "start-flash-next-frspec.sh"
     )
     for startup, via_entrypoint, env, reason in (
-        (RECIPES / "serve-flash-next.sh", False, directory, "needs a positive"),
-        (RECIPES / "serve-flash-next.sh", False, zeroed, "needs a positive"),
-        (RECIPES / "serve-flash-next.sh", False, relative, "must be an absolute"),
-        (plain, True, {}, "needs a positive"),
+        (RECIPES / "serve-flash-next-frspec.sh", False, directory, "needs a positive"),
+        (RECIPES / "serve-flash-next-frspec.sh", False, zeroed, "needs a positive"),
+        (
+            RECIPES / "serve-flash-next-frspec.sh",
+            False,
+            relative,
+            "must be an absolute",
+        ),
         (frspec, True, {}, "needs a positive"),
     ):
         result, argv, _, _ = launch(
-            tmp_path, startup, through_entrypoint=via_entrypoint, env=env
+            tmp_path,
+            startup,
+            through_entrypoint=via_entrypoint,
+            env=qualified_env(tmp_path, **env),
         )
         assert result.returncode != 0 and argv is None, (startup, env, result.stdout)
         assert reason in result.stderr, (startup, env, result.stderr)
@@ -3430,7 +3295,7 @@ def test_a_generated_launch_keeps_the_image_cache_pair_it_was_saved(tmp_path):
     env_file = tmp_path / "container.env"
     env_file.write_text(
         pc.serialize_env(
-            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next-plain",)
+            [("", sorted(saved.items()))], header=(f"{pc.PROFILE_KEY}=next",)
         )
     )
     # A different pair in the caller's shell: the saved settings win, as they do
@@ -3447,7 +3312,7 @@ def test_a_generated_launch_keeps_the_image_cache_pair_it_was_saved(tmp_path):
     assert [issue.message for issue in plan.errors] == []
     assert plan.env["PENNY_MM_PREPROCESS_CACHE_DIR"] == "/cache/mm work", plan.env
     pc.write_container_files(plan)
-    startup = plan.launch_dir / "config" / "start-flash-next.sh"
+    startup = plan.launch_dir / "config" / "start-flash-next-frspec.sh"
     generated = startup.read_text()
     assert "PENNY_MM_PREPROCESS_CACHE_DIR='/cache/mm work'" in generated, generated
     assert "PENNY_MM_PREPROCESS_CACHE_SIZE_MB=1024" in generated, generated
@@ -3458,7 +3323,9 @@ def test_a_generated_launch_keeps_the_image_cache_pair_it_was_saved(tmp_path):
     def server_arguments(**exported):
         # The generated script, run by the image's own exec path, with whatever
         # the caller's shell happens to carry.
-        result, server_argv, _, _ = launch(tmp_path, startup, env=exported)
+        result, server_argv, _, _ = launch(
+            tmp_path, startup, env={**qualified_env(tmp_path), **exported}
+        )
         assert result.returncode == 0, result.stderr
         return server_argv
 
@@ -3503,26 +3370,14 @@ def test_a_generated_launch_keeps_the_image_cache_pair_it_was_saved(tmp_path):
 # is not claimed here.
 
 FLASH_NEXT_ROUTES = (
-    ("native", RECIPES / "serve-flash-next.sh", {"through_entrypoint": False}),
     (
-        "native-frspec",
+        "native",
         RECIPES / "serve-flash-next-frspec.sh",
         {"through_entrypoint": False},
     ),
-    (
-        "native-dflash2",
-        RECIPES / "serve-flash-next-dflash2.sh",
-        {"through_entrypoint": False},
-    ),
     ("baked-next", None, {"profile": "next"}),
-    ("baked-plain", None, {"profile": "next-plain"}),
-    ("baked-dflash2", None, {"profile": "next-dflash2"}),
 )
-STARTUP_FILES = (
-    "start-flash-next.sh",
-    "start-flash-next-frspec.sh",
-    "start-flash-next-dflash2.sh",
-)
+STARTUP_FILES = ("start-flash-next-frspec.sh",)
 
 
 def test_tp1_keeps_the_qualified_export_and_tp2_defaults_it_off(tmp_path):
@@ -3551,7 +3406,7 @@ def test_tp1_keeps_the_qualified_export_and_tp2_defaults_it_off(tmp_path):
 def test_tp2_leaves_the_word_to_the_setting_it_replaces(tmp_path):
     _, _, env, _ = launch(
         tmp_path,
-        RECIPES / "serve-flash-next.sh",
+        RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
         env=qualified_env(
             tmp_path, TP_SIZE="2", PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
@@ -3562,7 +3417,7 @@ def test_tp2_leaves_the_word_to_the_setting_it_replaces(tmp_path):
     # broken configuration: the variable the launcher writes outranks it.
     _, _, env, _ = launch(
         tmp_path,
-        RECIPES / "serve-flash-next.sh",
+        RECIPES / "serve-flash-next-frspec.sh",
         through_entrypoint=False,
         env=qualified_env(
             tmp_path, TP_SIZE="2", PYTORCH_ALLOC_CONF="expandable_segments:True"
@@ -3570,21 +3425,6 @@ def test_tp2_leaves_the_word_to_the_setting_it_replaces(tmp_path):
     )
     assert env["alloc_conf"] == "expandable_segments:False", env
     assert env["alloc_alias"] == "expandable_segments:True", env
-
-
-def test_the_pinned_27b_export_never_follows_the_switch(tmp_path):
-    _, _, env, _ = launch(
-        tmp_path,
-        RECIPES / "serve-qwen38-27b-dflash2.sh",
-        through_entrypoint=False,
-        env=qualified_env(tmp_path, TP_SIZE="2"),
-    )
-    assert env["alloc_conf"] == "expandable_segments:True", env
-    config = prepared_config(tmp_path, "start-27b-dflash2.sh", tp="2")
-    _, _, env, _ = launch(
-        tmp_path, config / "start-27b-dflash2.sh", env=qualified_env(tmp_path)
-    )
-    assert env["alloc_conf"] == "expandable_segments:True", env
 
 
 def test_native_frspec_disk_tier_off_needs_no_nixl_root(tmp_path):

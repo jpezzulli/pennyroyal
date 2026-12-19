@@ -22,11 +22,9 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 REPO = Path(__file__).resolve().parents[4]
 CONFIGS = REPO / "configs" / "pennyroyal"
 LAUNCH = REPO / "docker" / "pennyroyal" / "launch" / "config"
-# Every Flash-Next launch path: native and container, FR-Spec and plain.
+# Every Flash-Next launch path: the native recipe and its mounted container copy.
 LAUNCHERS = (
-    CONFIGS / "serve-flash-next.sh",
     CONFIGS / "serve-flash-next-frspec.sh",
-    LAUNCH / "start-flash-next.sh",
     LAUNCH / "start-flash-next-frspec.sh",
 )
 FRSPEC_RECIPE = CONFIGS / "serve-flash-next-frspec.sh"
