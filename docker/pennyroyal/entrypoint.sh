@@ -53,11 +53,9 @@ case "$profile" in
       '  next      Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)' \
       '  --check   Check installed packages and POSIX plugin without a GPU' \
       '  exec CMD  Run an explicit utility command inside the image' \
-      'As of 3.3 next is the only shipped profile: next-plain, next-dflash2 and' \
-      '27b are retired with their recipes, so naming one says so instead of' \
-      'launching another model or recipe. A startup file you keep still runs by' \
-      'path. Set TARGET_MODEL. Mount model directories read-only and writable' \
-      '/cache and /nixl directories. See the container guide.'
+      'Set TARGET_MODEL to your Flash-Next ModelOpt NVFP4 checkpoint.' \
+      'Mount models read-only and give the container write access to /cache' \
+      'and /nixl. Use the startup files that match your image version.'
     exit 0 ;;
   --check) exec "$PYTHON" "$REPO_ROOT/docker/pennyroyal/check_install.py" ;;
   exec)
@@ -65,12 +63,8 @@ case "$profile" in
     exec "$@" ;;
   next) recipe=serve-flash-next-frspec.sh ;;
   next-plain|next-dflash2|27b)
-    # A retired selection is never translated into the profile that survived:
-    # the target, the draft and the speculation method all differ, so the launch
-    # an operator asked for is not the launch they would have got.
-    echo "Profile '$profile' is retired as of 3.3: only 'next' ships, and its" >&2
-    echo "recipe is gone from this image rather than redirected to another one." >&2
-    echo "Run 'next', or keep the old startup file and run it by path." >&2
+    echo "Profile '$profile' was retired in 3.3. Use 'next' with Flash-Next ModelOpt NVFP4." >&2
+    echo "To keep '$profile', use the 3.2.2 image and its matching launch files." >&2
     exit 2 ;;
   *) echo "Unknown profile: $profile (use --help)" >&2; exit 2 ;;
 esac
