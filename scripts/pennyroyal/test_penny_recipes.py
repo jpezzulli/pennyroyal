@@ -575,13 +575,15 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
 
     def _tested_settings(
         self, tp: str, preset: dict[str, str] = {}, policy: str | None = "fixed-w4"
-    ) -> tuple[dict[str, str], int]:
-        """The group and report-flag count one selection leaves behind.
+    ) -> tuple[dict[str, str], list[str]]:
+        """The group and the launch-line flags one selection leaves behind.
 
         The runner is resolved exactly as both FR-Spec entry points resolve it,
         the policy is the caller's resolved value (None names nothing at all),
         and the settings helper answers for the launch line. A name the helper
-        exported is reported as its value; one it left alone as __absent__.
+        exported is reported as its value; one it left alone as __absent__. The
+        flags come back as the list the entry point would splice, comma-joined so
+        one launch line survives the report's own field separator.
         """
         import subprocess
 
@@ -607,7 +609,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             + " ".join(self.TESTED_NAMES)
             + '; do printf "%s=%s " "$name" '
             '"${!name-__absent__}"; done; '
-            'printf "flags=%s" "${#PENNY_FRSPEC_TESTED_ARGS[@]}"'
+            'printf "flags=%s" "$(IFS=,; printf "%s" "${PENNY_FRSPEC_TESTED_ARGS[*]}")"'
         )
         run = subprocess.run(
             ["bash", "-c", script, "bash"],
@@ -618,7 +620,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         resolved = dict(pair.split("=", 1) for pair in run.stdout.split())
         group = {name: resolved[name] for name in self.TESTED_NAMES}
-        return group, int(resolved["flags"])
+        return group, [flag for flag in resolved["flags"].split(",") if flag]
 
     def _resolved_capacity(self, tp: str, preset: dict[str, str] = {}) -> str:
         """Capacity and policy as a FR-Spec launch reads them after the defaults.
@@ -709,15 +711,18 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # fixed W4 width together. The nine names default on and the sampler
         # directory defaults to the shipped resolution; every other selection --
         # tiered or adaptive width, the default-scales runner, any wider TP --
-        # exports none of the group and adds neither report flag. An explicit
-        # developer value survives in either direction, and a blank is 'not
-        # chosen' like every other launch default here.
+        # exports none of the group and adds no cache report. The thinking
+        # filter belongs to the recipe rather than to that one selection, so
+        # every case below carries it, exactly once. An explicit developer value
+        # survives in either direction, and a blank is 'not chosen' like every
+        # other launch default here.
         eligible = {name: "1" for name in self.TESTED_NAMES} | {
             "SGLANG_PENNY_W4_SAMPLER_DIR": "package"
         }
+        strict = ["--enable-strict-thinking"]
         group, flags = self._tested_settings("1")
         self.assertEqual(group, eligible)
-        self.assertEqual(flags, 2)
+        self.assertEqual(flags, strict + ["--enable-cache-report"])
         absent = {name: "__absent__" for name in self.TESTED_NAMES}
         for label, args in {
             "tiered": {"policy": "tiered"},
@@ -733,14 +738,15 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             with self.subTest(opt_out=label):
                 group, flags = self._tested_settings("1", **args)
                 self.assertEqual(group, absent, label)
-                self.assertEqual(flags, 0, label)
+                self.assertEqual(flags, strict, label)
         for tp in ("2", "3"):
             with self.subTest(tp=tp):
                 # Wider than the single device the group was measured on: no
-                # export, whatever else the launch selects.
+                # export, whatever else the launch selects, and the required
+                # thinking filter still reaches the launch line once.
                 group, flags = self._tested_settings(tp, policy="tiered")
                 self.assertEqual(group, absent)
-                self.assertEqual(flags, 0)
+                self.assertEqual(flags, strict)
         opted_group, opted_flags = self._tested_settings(
             "1",
             {
@@ -751,15 +757,17 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         self.assertEqual(opted_group["SGLANG_TRITON_PDL"], "0")
         self.assertEqual(opted_group["SGLANG_PENNY_W4_SAMPLER_DIR"], "/opt/w4-sampler")
         self.assertEqual(opted_group["SGLANG_PENNY_M16_BOTH"], "1")
-        self.assertEqual(opted_flags, 2)
+        self.assertEqual(opted_flags, strict + ["--enable-cache-report"])
         blank, _ = self._tested_settings("1", {"SGLANG_TRITON_PDL": ""})
         self.assertEqual(blank["SGLANG_TRITON_PDL"], "1")
-        # The report flags ride the two entry points' launch lines through the
-        # one array the helper fills, so no route can carry one flag alone.
+        # Both arguments ride the two entry points' launch lines through the one
+        # array the helper fills, so no route can carry either one twice, and no
+        # route can lose the required filter.
         for launcher in FRSPEC_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('"${PENNY_FRSPEC_TESTED_ARGS[@]}"', text)
+                self.assertEqual(text.count("--enable-strict-thinking"), 0, launcher)
 
     def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
         # The plain NEXTN wrappers share this helper and share the levers, but they

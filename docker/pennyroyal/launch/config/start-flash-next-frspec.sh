@@ -242,10 +242,12 @@ if declare -F pennyroyal_frspec_mem_fraction > /dev/null; then
 else
   export PENNY_MEM_FRACTION_STATIC=0.97
 fi
-# The tested internal group and its two extra arguments belong to the one
-# eligible launch -- TP1 with the packed runner and the fixed W4 width, as just
-# resolved -- and to nothing else. An image predating the helper exports
-# nothing and appends nothing, and values exported ahead of this file survive.
+# The thinking filter this recipe carries at every topology and behind every
+# width and runner choice, plus the tested internal group and its cache-report
+# argument, which belong to the one eligible launch -- TP1 with the packed
+# runner and the fixed W4 width, as just resolved -- and to nothing else. An
+# image predating the helper exports nothing and appends nothing, and values
+# exported ahead of this file survive.
 PENNY_FRSPEC_TESTED_ARGS=()
 if declare -F pennyroyal_frspec_tested_settings > /dev/null; then
   pennyroyal_frspec_tested_settings "$TP_SIZE"
@@ -491,7 +493,8 @@ launch_args=(serve \
   --chat-template "$CHAT_TEMPLATE" --image-processor-backend "$IMAGE_PROCESSOR_BACKEND" \
   "${PENNY_MM_PREPROCESS_CACHE_ARGS[@]}" \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
-  # The thinking-filter and cache-report arguments of the tested selection only.
+  # The thinking filter this recipe always carries, and the cache-report
+  # argument of the tested selection only.
   "${PENNY_FRSPEC_TESTED_ARGS[@]}" \
   --enable-request-time-stats-logging --enable-metrics \
   --default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS" \

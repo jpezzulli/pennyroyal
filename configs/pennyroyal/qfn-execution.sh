@@ -175,20 +175,28 @@ pennyroyal_frspec_tp1_defaults() {
   PENNY_MTP_POLICY="${PENNY_MTP_POLICY:-fixed-w4}"
 }
 
-# The tested internal group of the one launch this release is selected on:
-# TP1 with the packed SM12x runner and the fixed W4 policy, read from the
-# resolved values. Tiered or adaptive width, the default-scales runner and any
-# wider topology export none of the group and add no arguments. Each name is
-# defaulted only when unset or blank, so an explicit developer value -- the
-# sampler directory included -- reaches the runtime untouched; the sampler
-# default names the shipped resolution, not a path. --enable-strict-thinking
-# (which influences token filtering) and --enable-cache-report travel as one
-# array the entry points append to the launch line. None of these names is a
+# The launch-line arguments of the FR-Spec recipe, filled once for both its
+# entry points so neither route can carry a flag the other does not. The
+# thinking filter is required of this recipe at every supported combination:
+# --enable-strict-thinking is in the array unconditionally, so a launch that
+# takes the tested group off -- tiered or adaptive width, the default-scales
+# runner, a rank count wider than two -- still gets it, and gets it exactly once,
+# because every entry point appends this one array and nothing else adds it.
+# --enable-cache-report and the internal group below stay with the one launch
+# this release is selected on: TP1 with the packed SM12x runner and the fixed W4
+# policy, read from the resolved values. Tiered or adaptive width, the
+# default-scales runner and any wider topology export none of the group and add
+# no flag but the required one. Each name is defaulted only when unset or blank,
+# so an explicit developer value -- the sampler directory included -- reaches the
+# runtime untouched; the sampler default names the shipped resolution, not a
+# path. The array keeps its name because a startup file mounted from an earlier
+# release appends that name and no other: renaming it would drop the required
+# flag from that launch in silence rather than failing. None of these names is a
 # NIXL namespace field, and the helper runs before any argument, hash or cache
 # identity is derived.
 pennyroyal_frspec_tested_settings() {
   local tp_size="${1:-1}"
-  PENNY_FRSPEC_TESTED_ARGS=()
+  PENNY_FRSPEC_TESTED_ARGS=(--enable-strict-thinking)
   if [[ "$tp_size" == 1 && "${PENNY_MTP_POLICY:-}" == fixed-w4 &&
         "${PENNY_MOE_RUNNER_BACKEND:-}" == flashinfer_sm12x_nvfp4_penny ]]; then
     export SGLANG_PENNY_M16_BOTH="${SGLANG_PENNY_M16_BOTH:-1}"
@@ -201,7 +209,7 @@ pennyroyal_frspec_tested_settings() {
     export SGLANG_TRITON_PDL="${SGLANG_TRITON_PDL:-1}"
     export SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}"
     export SGLANG_PENNY_W4_SAMPLER_DIR="${SGLANG_PENNY_W4_SAMPLER_DIR:-package}"
-    PENNY_FRSPEC_TESTED_ARGS=(--enable-strict-thinking --enable-cache-report)
+    PENNY_FRSPEC_TESTED_ARGS+=(--enable-cache-report)
   fi
 }
 
