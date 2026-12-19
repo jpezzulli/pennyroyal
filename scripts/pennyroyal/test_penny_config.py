@@ -188,9 +188,8 @@ class FixtureMixin(unittest.TestCase):
         base = Path(self.mkdtemp())
         self.base = base
         self.repo = base / "repo"
-        for recipe in pc.RECIPE_BY_PROFILE.values():
-            stub = self.repo / "configs" / "pennyroyal" / recipe
-            make_executable(stub, "#!/usr/bin/env bash\nexit 0\n")
+        stub = self.repo / "configs" / "pennyroyal" / pc.NATIVE_RECIPE
+        make_executable(stub, "#!/usr/bin/env bash\nexit 0\n")
         self.venv = base / "venv with space"
         make_executable(self.venv / "bin" / "sglang", "#!/usr/bin/env bash\nexit 0\n")
         make_executable(self.venv / "bin" / "python", "#!/usr/bin/env bash\nexit 0\n")
@@ -440,27 +439,19 @@ class HiCacheSizePlanTests(FixtureMixin):
     def summary_has(self, plan: pc.Plan, prefix: str) -> str:
         return "\n".join(line for line in plan.summary if line.startswith(prefix))
 
-    def test_unset_size_leaves_the_recipe_default_alone_per_profile(self):
-        for profile, default in (("next", "32"), ("next-plain", "32"), ("27b", "96")):
-            with self.subTest(profile=profile):
-                dense = profile == "27b"
-                plan = self.native_plan(
-                    self.native_env(
-                        TARGET_MODEL=str(
-                            self.dense_model if dense else self.next_model
-                        ),
-                        DRAFT_MODEL=str(self.draft_model) if dense else None,
-                    ),
-                    profile=profile,
-                )
-                self.assertEqual(plan.errors, [])
-                # Nothing is exported: the recipe's own literal still decides.
-                self.assertNotIn("PENNY_HICACHE_SIZE_GB", plan.env)
-                self.assertTrue(
-                    self.summary_has(
-                        plan, f"RAM cache (HiCache): {default} GB as " f"--hicache-size"
-                    )
-                )
+    def test_unset_size_leaves_the_recipe_default_alone(self):
+        plan = self.native_plan(self.native_env())
+        self.assertEqual(plan.errors, [])
+        # Nothing is exported: the recipe's own literal still decides, and the
+        # summary names it (32 GB, in decimal GB, not GiB).
+        self.assertNotIn("PENNY_HICACHE_SIZE_GB", plan.env)
+        self.assertTrue(
+            self.summary_has(
+                plan,
+                f"RAM cache (HiCache): {pc.PROFILE_HICACHE_SIZE_GB} GB as "
+                f"--hicache-size",
+            )
+        )
 
     def test_explicit_small_size_is_exported_and_reported(self):
         for size in ("1", "2"):
@@ -559,9 +550,7 @@ class RecipeHiCacheSizeTests(unittest.TestCase):
     """
 
     RECIPES = {
-        "serve-flash-next.sh": "32",
         "serve-flash-next-frspec.sh": "32",
-        "serve-qwen38-27b-dflash2.sh": "96",
     }
 
     def source(self, recipe: str) -> str:
@@ -820,10 +809,18 @@ class DiscoveryTests(FixtureMixin):
         self.assertEqual(config.profile, "next")
         self.assertEqual(config.values, {})
 
-    def test_unknown_profile_is_rejected(self):
+    def test_unknown_and_retired_profiles_are_rejected(self):
         with self.assertRaises(pc.ConfigError):
             pc.validate_profile("27b-pro-max", "native")
-        self.assertEqual(pc.validate_profile("container:27b", "container"), "27b")
+        self.assertEqual(pc.validate_profile("container:next", "container"), "next")
+        for retired in pc.RETIRED_PROFILES:
+            for request in (retired, f"container:{retired}"):
+                with self.subTest(profile=request):
+                    with self.assertRaises(pc.ConfigError) as caught:
+                        pc.validate_profile(request, "container")
+                    message = str(caught.exception)
+                    self.assertIn(f"{retired} is retired in 3.3", message)
+                    self.assertIn("next is the only profile; use next", message)
 
 
 def runtime_max_cache_gb_parser():
@@ -1138,78 +1135,51 @@ class NativePlanTests(FixtureMixin):
         self.assertNotIn("MAX_TOTAL_TOKENS", plan.env)
         self.assertEqual(plan.env["SGLANG_HICACHE_NIXL_MAX_CACHE_GB"], "0")
 
-    def test_profile_switch_requires_the_draft(self):
-        plan = self.native_plan(self.native_env(), profile="27b")
-        self.assertTrue(any("DRAFT_MODEL" in issue.message for issue in plan.errors))
+    def test_a_retired_profile_refuses_the_launch_and_leaves_the_file(self):
+        # A saved request for a retired profile is a refusal, not a substitution:
+        # nothing loads, nothing launches, and the operator's own file is not
+        # rewritten behind their back. An exported one is refused the same way.
+        for retired in pc.RETIRED_PROFILES:
+            with self.subTest(profile=retired):
+                path = self.write_native_config(self.native_env(), profile=retired)
+                before = path.read_bytes()
+                with self.assertRaises(pc.ConfigError) as caught:
+                    pc.load_config("native", path, {}, self.repo)
+                message = str(caught.exception)
+                self.assertIn(f"{retired} is retired in 3.3", message)
+                self.assertIn("next is the only profile; use next", message)
+                self.assertEqual(path.read_bytes(), before)
+                blank = self.write_native_config(self.native_env(), profile="")
+                with self.assertRaises(pc.ConfigError):
+                    pc.load_config(
+                        "native", blank, {pc.PROFILE_KEY: retired}, self.repo
+                    )
+
+    def test_a_saved_draft_path_is_kept_and_never_passed(self):
+        # 3.2 files can still name a DRAFT_MODEL. Next drafts with the NEXTN
+        # weights inside its own target, so the saved line stays in the file,
+        # reaches no launch, and is never asked for or refused.
         plan = self.native_plan(
-            self.native_env(
-                TARGET_MODEL=str(self.dense_model), DRAFT_MODEL=str(self.draft_model)
-            ),
-            profile="27b",
+            {**self.native_env(), "DRAFT_MODEL": str(self.draft_model)}
         )
         self.assertEqual(plan.errors, [])
-        self.assertEqual(plan.env["DRAFT_MODEL"], str(self.draft_model))
-
-    def test_recipe_choice_follows_profile(self):
-        for profile, recipe in pc.RECIPE_BY_PROFILE.items():
-            dense = profile == "27b"
-            plan = self.native_plan(
-                self.native_env(
-                    TARGET_MODEL=str(self.dense_model if dense else self.next_model),
-                    DRAFT_MODEL=str(self.draft_model) if dense else None,
-                ),
-                profile=profile,
-            )
-            self.assertEqual(Path(plan.argv[0]).name, recipe)
-
-    def test_next_model_on_27b_profile_is_a_clear_mixup_error(self):
-        plan = self.native_plan(
-            {
-                "REPO_ROOT": str(self.repo),
-                "VENV_PATH": str(self.venv),
-                "TARGET_MODEL": str(self.next_model),
-                "DRAFT_MODEL": str(self.draft_model),
-                "CACHE_BASE": str(self.cache),
-                "NIXL_STORAGE_BASE": str(self.nixl),
-            },
-            profile="27b",
+        self.assertNotIn("DRAFT_MODEL", plan.env)
+        self.assertIn(
+            "draft: the NEXTN draft inside the target",
+            "\n".join(plan.summary),
         )
-        self.assertIn("clear mixup", self.messages(plan, "error"))
+        # The bytes reload the same way, so a re-save cannot lose them.
+        reloaded = pc.read_env_file(plan.config.path)
+        self.assertEqual(reloaded["DRAFT_MODEL"], str(self.draft_model))
+        self.assertEqual(self.native_plan(self.native_env()).errors, [])
 
-    def test_27b_model_on_next_profile_is_a_clear_mixup_error(self):
+    def test_27b_model_on_the_next_profile_is_a_clear_mixup_error(self):
         plan = self.native_plan(
             {**self.native_env(), "TARGET_MODEL": str(self.dense_model)}
         )
-        self.assertIn("clear mixup", self.messages(plan, "error"))
-
-    def test_next_plain_shares_the_next_family(self):
-        plan = self.native_plan(
-            {**self.native_env(), "TARGET_MODEL": str(self.next_model)},
-            profile="next-plain",
-        )
-        self.assertEqual(plan.errors, [])
-        self.assertEqual(self.messages(plan, "warn"), "")
-
-    def test_draft_checkpoint_metadata_is_checked_too(self):
-        # A dense draft on 27b is fine; a Next draft is a clear mixup error.
-        plan = self.native_plan(
-            {
-                **self.native_env(),
-                "TARGET_MODEL": str(self.dense_model),
-                "DRAFT_MODEL": str(self.draft_model),
-            },
-            profile="27b",
-        )
-        self.assertEqual(plan.errors, [])
-        plan = self.native_plan(
-            {
-                **self.native_env(),
-                "TARGET_MODEL": str(self.dense_model),
-                "DRAFT_MODEL": str(self.next_model),
-            },
-            profile="27b",
-        )
-        self.assertIn("clear mixup", self.messages(plan, "error"))
+        messages = self.messages(plan, "error")
+        self.assertIn("clear mixup", messages)
+        self.assertIn("the 27b profile is retired in 3.3", messages)
 
     def test_unknown_architecture_and_missing_config_are_not_rejected(self):
         plan = self.native_plan(
@@ -1373,9 +1343,8 @@ class NativePlanTests(FixtureMixin):
 
     def test_a_saved_blank_legacy_device_key_asks_for_the_recipe_range(self):
         # CUDA_VISIBLE_DEVICES saved blank is the forwarded legacy key, not zero
-        # devices: the maintained recipe derives its own 0..TP_SIZE-1 list (and
-        # the 27b recipe's pinned TP1 resolves to device 0), which is exactly as
-        # wide as the ranks -- so only a dedicated preprocessor outgrows it.
+        # devices: the recipe derives its own 0..TP_SIZE-1 list, which is exactly
+        # as wide as the ranks -- so only a dedicated preprocessor outgrows it.
         blank = {**self.native_env(TP_SIZE="2"), "CUDA_VISIBLE_DEVICES": ""}
         plan = self.native_plan(blank)
         self.assertEqual(plan.errors, [])
@@ -1390,17 +1359,6 @@ class NativePlanTests(FixtureMixin):
             "leaves the devices to the recipe", self.messages(sidecar, "error")
         )
         self.assertIn("needs 3", self.messages(sidecar, "error"))
-        legacy_27b = self.native_plan(
-            {
-                **self.native_env(
-                    TARGET_MODEL=str(self.dense_model),
-                    DRAFT_MODEL=str(self.draft_model),
-                    CUDA_VISIBLE_DEVICES="",
-                )
-            },
-            profile="27b",
-        )
-        self.assertEqual(legacy_27b.errors, [])
 
     def test_the_preprocessing_sidecar_stays_the_extra_device_it_always_was(self):
         # The recipe's own sizing: the model ranks take the logical devices
@@ -1487,37 +1445,6 @@ class NativePlanTests(FixtureMixin):
         self.assertEqual(suppressed.errors, [])
         self.assertEqual(suppressed.env["PENNY_MOE_RUNNER_BACKEND"], "")
 
-    def test_the_plain_nextn_recipe_is_never_asked_to_pack(self):
-        # serve-flash-next.sh runs the CUTLASS runner at any topology and refuses
-        # the packed name; the FR-Spec profile beside it keeps packed TP1. The
-        # next-plain wording recommends no SM12x override, because that recipe
-        # has no SM12x runner to name.
-        messages = self.messages(
-            self.native_plan(
-                self.native_env(PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER),
-                profile="next-plain",
-            ),
-            "error",
-        )
-        self.assertIn("runs the CUTLASS runner", messages)
-        self.assertIn("no SM12x target to pack at any TP_SIZE", messages)
-        self.assertIn("choose the next profile", messages)
-        self.assertNotIn("flashinfer_sm12x_nvfp4) here", messages)
-        # The DFlash2 recipe names no target runner at all, so it is outside
-        # this rule: an unrelated saved selector is forwarded, not refused.
-        self.assertEqual(
-            self.native_plan(
-                self.native_env(
-                    GPU="0,1",
-                    TP_SIZE="2",
-                    DRAFT_MODEL=str(self.custom_model),
-                    PENNY_MOE_RUNNER_BACKEND=pc.PACKED_MOE_RUNNER,
-                ),
-                profile="next-dflash2",
-            ).errors,
-            [],
-        )
-
     def test_the_packed_refusal_matches_the_recipe_selector(self):
         # One drift guard against the rule itself: the shipped helper is what
         # both FR-Spec entry points run, so ask it about the two topologies this
@@ -1551,24 +1478,6 @@ class NativePlanTests(FixtureMixin):
             ).errors
             refused = any("packed scales" in issue.message for issue in errors)
             self.assertEqual(refused, recipe_refuses(tp), f"TP_SIZE={tp}")
-
-    def test_the_27b_pinned_tp1_is_not_counted_against_the_device_list(self):
-        # That recipe's launch line pins TP1, so the saved TP2 is refused as a
-        # knob the profile does not have -- not as a missing second card.
-        messages = self.messages(
-            self.native_plan(
-                self.native_env(
-                    TARGET_MODEL=str(self.dense_model),
-                    DRAFT_MODEL=str(self.draft_model),
-                    GPU="0",
-                    TP_SIZE="2",
-                ),
-                profile="27b",
-            ),
-            "error",
-        )
-        self.assertIn("is not a setting of the 27b profile", messages)
-        self.assertNotIn("distinct GPU device(s)", messages)
 
     def test_unknown_keys_are_preserved_and_exported(self):
         values = dict(self.native_env())
@@ -1739,22 +1648,16 @@ class MTPPolicySelectionTests(FixtureMixin):
         # (the recipe answers, so an older image keeps the policy it was qualified
         # with), and the summary reports that answer for the ranks named. The
         # qualified single-GPU FR-Spec launch -- TP_SIZE omitted, blank or 1 --
-        # routes fixed-w4 with its 7/36 capacity pair; TP2 up and next-plain stay
-        # tiered with 4/24, so no new default reaches a topology that did not
-        # qualify on it.
-        for values, profile, expected in (
-            ({}, "next", "fixed-w4"),
-            ({"TP_SIZE": ""}, "next", "fixed-w4"),
-            ({"TP_SIZE": "1"}, "next", "fixed-w4"),
-            ({"TP_SIZE": "2", "GPU": "0,1"}, "next", "tiered"),
-            ({}, "next-plain", "tiered"),
-            ({"TP_SIZE": "1"}, "next-plain", "tiered"),
-            ({"TP_SIZE": "2", "GPU": "0,1"}, "next-plain", "tiered"),
+        # routes fixed-w4 with its 7/36 capacity pair; TP2 stays tiered with 4/24,
+        # so no new default reaches a topology that did not qualify on it.
+        for values, expected in (
+            ({}, "fixed-w4"),
+            ({"TP_SIZE": ""}, "fixed-w4"),
+            ({"TP_SIZE": "1"}, "fixed-w4"),
+            ({"TP_SIZE": "2", "GPU": "0,1"}, "tiered"),
         ):
-            with self.subTest(profile=profile, **values):
-                plan = self.native_plan(
-                    {**self.native_env(), **values}, profile=profile
-                )
+            with self.subTest(**values):
+                plan = self.native_plan({**self.native_env(), **values})
                 self.assertEqual(plan.errors, [])
                 self.assertNotIn("PENNY_MTP_POLICY", plan.env)
                 self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "not set")
@@ -1841,44 +1744,6 @@ class MTPPolicySelectionTests(FixtureMixin):
         )
         self.assertEqual(plan.env["PENNY_MTP_POLICY"], "wide")
         self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "inherited environment")
-
-    def test_the_other_profiles_keep_their_own_routing(self):
-        # The DFlash2 recipes route their widths from their own policy file, so
-        # this selector is not a setting either one reads. Saved, exported or
-        # neither, they launch what they always launched and their summary says
-        # what it always said: hiding the knob from setup must not turn a saved
-        # native value into a reason a profile switch fails.
-        for profile in ("next-dflash2", "27b"):
-            for saved in ("fixed-w4", "adaptive", ""):
-                for environ in ({}, {"PENNY_MTP_POLICY": "adaptive"}):
-                    with self.subTest(profile=profile, saved=saved, environ=environ):
-                        plan = self.native_plan(
-                            {
-                                **self.native_env(),
-                                "TARGET_MODEL": str(self.dense_model),
-                                "DRAFT_MODEL": str(self.draft_model),
-                                "PENNY_MTP_POLICY": saved,
-                            },
-                            profile=profile,
-                            environ=environ,
-                        )
-                        self.assertNotIn(
-                            "PENNY_MTP_POLICY", self.messages(plan, "error")
-                        )
-                        self.assertEqual(
-                            [
-                                line
-                                for line in plan.summary
-                                if "MTP width policy" in line
-                            ],
-                            [],
-                        )
-                        self.assertIn(
-                            pc.RECIPE_BY_PROFILE[profile], Path(plan.argv[0]).name
-                        )
-                        # The recipe line is a single path: no policy flag rides
-                        # along, and the profile's own policy file is unchanged.
-                        self.assertNotIn("--speculative-adaptive", plan.argv)
 
     def test_compose_forwards_the_policy_the_launcher_and_recipe_agree_on(self):
         compose = (ROOT / pc.COMPOSE_RELPATH).read_text()
@@ -2057,6 +1922,65 @@ class LauncherTests(FixtureMixin):
         self.assertEqual(run.returncode, 0)
         self.assertIn("--show-config", run.stdout)
         self.assertIn("--mode {native,container}", run.stdout)
+        # The usage block names the one profile rather than a menu of them.
+        self.assertIn("next (the only profile; beats an inherited one)", run.stdout)
+        for retired in pc.RETIRED_PROFILES:
+            self.assertNotIn(retired, run.stdout)
+
+    def test_run_penny_profile_selection_and_retired_requests(self):
+        # The explicit selection, the inherited one and the saved one, at the
+        # CLI: an explicit empty or retired value is refused before the exec,
+        # an explicit next outranks an inherited retired name (so the printed
+        # plan is the one --profile next reloads), a retired name with nothing
+        # to outrank it is refused, and a retired name in the file is refused
+        # even beside --profile next -- no checkpoint qualified for a retired
+        # profile is reused, and the operator's file is never rewritten.
+        capture = self.base / "never"
+        stub = self.repo / "configs/pennyroyal/serve-flash-next-frspec.sh"
+        stub.write_text(f'#!/usr/bin/env bash\nprintf ran > "{capture}"\n')
+        stub.chmod(0o755)
+
+        def run(args, environ=()):
+            return subprocess.run(
+                [str(ROOT / "run-penny"), "--config", str(self.config_path)]
+                + args,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=dict(os.environ, **dict(environ)),
+            )
+
+        ambient = {pc.PROFILE_KEY: "27b"}
+        for label, args, wanted in (
+            ("empty", ["--profile="], 2),
+            ("retired", ["--profile", "27b"], 2),
+            ("explicit next", ["--profile", "next"], 0),
+            ("inherited only", [], 2),
+        ):
+            # A blank saved selector: the file says nothing, so the call is
+            # between the flag and the environment.
+            self.write_native_config(self.native_env(), profile="")
+            capture.unlink(missing_ok=True)
+            with self.subTest(file="blank profile", case=label):
+                result = run(args, ambient)
+                self.assertEqual(result.returncode, wanted, result.stderr)
+                if wanted == 2:
+                    self.assertIn("next is the only profile", result.stderr)
+                    self.assertFalse(capture.exists())
+                else:
+                    self.assertTrue(capture.exists())
+        # A retired name the file itself carries is refused with --profile next
+        # too, and the file comes back as it was written.
+        for retired in pc.RETIRED_PROFILES:
+            self.write_native_config(self.native_env(), profile=retired)
+            before = self.config_path.read_bytes()
+            capture.unlink(missing_ok=True)
+            with self.subTest(profile=retired):
+                result = run(["--profile", "next"])
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"{retired} is retired in 3.3", result.stderr)
+                self.assertFalse(capture.exists())
+                self.assertEqual(self.config_path.read_bytes(), before)
 
 
 class ContainerPlanTests(FixtureMixin):
@@ -2077,8 +2001,6 @@ class ContainerPlanTests(FixtureMixin):
         self.host_root = self.base / "host models"
         self.host_root.mkdir()
         (self.host_root / "RadixArk-Qwen3.8-Flash-Next-NVFP4").mkdir()
-        (self.host_root / "Qwen3.8-27B-FP8").mkdir()
-        (self.host_root / "Qwen3.8-27B-DFlash2").mkdir()
         self.env_dir = self.repo / "docker" / "pennyroyal"
         self.env_file = self.env_dir / ".env"
 
@@ -2157,34 +2079,40 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return capture.read_text().splitlines()
 
-    def test_default_target_follows_the_selected_profile(self):
-        plan = self.container_plan(self.base_values(), profile="next")
+    def test_the_default_target_is_the_qualified_next_checkpoint(self):
+        plan = self.container_plan(self.base_values())
         self.assertEqual(
-            plan.env["TARGET_MODEL"], "/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"
+            plan.env["TARGET_MODEL"],
+            "/models/RadixArk-Qwen3.8-Flash-Next-NVFP4",
         )
         self.assertEqual(
             Path(plan.argv[plan.argv.index("--startup") + 1]).name,
             "start-flash-next-frspec.sh",
         )
-        plan = self.container_plan(self.base_values(), profile="next-plain")
-        self.assertEqual(
-            Path(plan.argv[plan.argv.index("--startup") + 1]).name,
-            "start-flash-next.sh",
-        )
         self.assertEqual(
             Path(plan.argv[plan.argv.index("--nixl-config") + 1]).name,
-            "nixl-posix.toml",
+            "nixl-posix-frspec.toml",
         )
+        # No external draft: the NEXTN draft is inside the target, so the plan
+        # carries no DRAFT_MODEL for a setup that never saved one.
         self.assertNotIn("DRAFT_MODEL", plan.env)
-        plan = self.container_plan(self.base_values(), profile="27b")
-        self.assertEqual(plan.env["TARGET_MODEL"], "/models/Qwen3.8-27B-FP8")
-        self.assertEqual(plan.env["DRAFT_MODEL"], "/models/Qwen3.8-27B-DFlash2")
         self.assertEqual(plan.errors, [])
 
-    def test_explicit_paths_always_win_over_profile_defaults(self):
-        values = {**self.base_values(), "TARGET_MODEL": "/models/Qwen3.8-27B-FP8"}
-        plan = self.container_plan(values, profile="next")
-        self.assertEqual(plan.env["TARGET_MODEL"], "/models/Qwen3.8-27B-FP8")
+    def test_a_retired_saved_profile_generates_nothing(self):
+        # The container route refuses a retired profile at the load, the same
+        # way the native route does: no plan, no launch files, no rewrite.
+        for retired in pc.RETIRED_PROFILES:
+            with self.subTest(profile=retired):
+                with self.assertRaises(pc.ConfigError) as caught:
+                    self.container_plan(self.base_values(), profile=retired)
+                self.assertIn(f"{retired} is retired in 3.3", str(caught.exception))
+                self.assertFalse((self.base / "launch out").exists())
+
+    def test_an_explicit_target_wins_over_the_default_checkpoint(self):
+        (self.host_root / "penny-model").mkdir()
+        values = {**self.base_values(), "TARGET_MODEL": "/models/penny-model"}
+        plan = self.container_plan(values)
+        self.assertEqual(plan.env["TARGET_MODEL"], "/models/penny-model")
 
     def test_online_fp8_forwarding_only_carries_concrete_choices(self):
         # Default: nothing saved, so the generated run.sh forwards no opt-out
@@ -2224,11 +2152,11 @@ class ContainerPlanTests(FixtureMixin):
         self.assertIn("absolute host path", self.messages(plan, "error"))
 
     def test_launch_command_names_the_generated_run_sh_and_its_options(self):
-        plan = self.container_plan(self.base_values(), profile="27b")
+        plan = self.container_plan(self.base_values())
         launch_dir = self.base / "launch out"
         self.assertEqual(Path(plan.argv[0]), launch_dir / "run.sh")
         for option, wanted in (
-            ("--startup", str(launch_dir / "config" / "start-27b-dflash2.sh")),
+            ("--startup", str(launch_dir / "config" / pc.CONTAINER_STARTUP)),
             ("--image", pc.DEFAULT_IMAGE),
             ("--models", str(self.host_root)),
             ("--cache", str(self.base / "cache")),
@@ -2236,14 +2164,16 @@ class ContainerPlanTests(FixtureMixin):
             ("--gpu", "0"),
             ("--user", "1000:1000"),
             ("--nixl-root", str(self.base / "nixl")),
-            ("--nixl-config", str(launch_dir / "config" / "nixl-posix.toml")),
+            ("--nixl-config", str(launch_dir / "config" / pc.CONTAINER_NIXL_TOML)),
         ):
             self.assertEqual(plan.argv[plan.argv.index(option) + 1], wanted, option)
         # The printed command is exactly that argv: run.sh options beat its own
         # settings, so the launch cannot drift onto an ambient value.
         self.assertEqual(shlex.split(plan.next_command), plan.argv)
-        self.assertEqual(plan.env["PENNYROYAL_PROFILE"], "27b")
-        self.assertEqual(plan.env["TARGET_MODEL"], "/models/Qwen3.8-27B-FP8")
+        self.assertEqual(plan.env["PENNYROYAL_PROFILE"], "next")
+        self.assertEqual(
+            plan.env["TARGET_MODEL"], "/models/RadixArk-Qwen3.8-Flash-Next-NVFP4"
+        )
         # No release number is pinned in the tests: the generated run.sh
         # must carry whatever the default and the saved file resolve to.
         self.assertIn(
@@ -2358,7 +2288,7 @@ class ContainerPlanTests(FixtureMixin):
         native = self.native_plan(self.native_env(), environ={"TP_SIZE": "01"})
         container = self.container_plan(values, environ={"TP_SIZE": "01"})
         self.regenerate({**values, "NVIDIA_GPU": "0,1", "TP_SIZE": "2"})
-        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.CONTAINER_STARTUP
         text = startup.read_text()
         self.assertIn("TP_SIZE=2\n", text)
         plans = [native, container]
@@ -2372,16 +2302,77 @@ class ContainerPlanTests(FixtureMixin):
                     plan.errors,
                 )
 
-    def test_existing_folder_reports_profile_mismatch_before_launch(self):
+    def test_an_existing_folder_for_a_retired_profile_is_reported(self):
+        # A folder saved before 3.3 mounts the startup file that profile had.
+        # The folder is the launch, so --check names it and asks for a
+        # regeneration; it never rewrites the operator's file or pretends the
+        # settings file has outranked it.
         values = self.base_values()
-        self.regenerate(values, profile="next-plain")
+        self.regenerate(values)
+        run_sh = Path(values["LAUNCH_DIR"]) / "run.sh"
+        original = run_sh.read_text()
+        retired = original.replace(
+            f'STARTUP="$SCRIPT_DIR/config/{pc.CONTAINER_STARTUP}"',
+            'STARTUP="$SCRIPT_DIR/config/start-27b-dflash2.sh"',
+        )
+        self.assertNotEqual(retired, original)
         env = {pc.MOE_RUNNER_KEY: pc.PACKED_MOE_RUNNER}
-        plan = self.container_plan(values, profile="next", environ=env)
-        message = self.messages(plan, "error")
-        self.assertIn(pc.STARTUP_BY_PROFILE["next-plain"], message)
-        self.assertIn("regenerate", message)
+        # A launcher whose GPU line is an expression (an older or hand-edited
+        # file) still gets the startup checked, and so does an explicit
+        # --profile: the command it prints names this profile's own file.
+        for label, text, cli_profile in (
+            ("generated", retired, ""),
+            ("explicit profile", retired, "next"),
+            ("expression gpu", retired.replace("GPU=0\n", 'GPU="$NVIDIA_GPU"\n'), ""),
+            (
+                "expression gpu and profile",
+                retired.replace("GPU=0\n", 'GPU="$NVIDIA_GPU"\n'),
+                "next",
+            ),
+        ):
+            with self.subTest(folder=label):
+                run_sh.write_text(text)
+                # The same load the CLI does, with --profile recorded or not.
+                config = pc.load_config(
+                    "container",
+                    self.env_file,
+                    env,
+                    self.repo,
+                    cli_profile=cli_profile or None,
+                )
+                message = self.messages(
+                    pc.build_plan("container", config, env, repo_root=self.repo),
+                    "error",
+                )
+                self.assertIn("start-27b-dflash2.sh", message)
+                self.assertIn("regenerate", message.lower())
+        # A startup file of the operator's own, beside this profile's, is theirs:
+        # only a retired selection or a missing startup file is a refusal.
+        custom_dir = Path(values["LAUNCH_DIR"]) / "config"
+        (custom_dir / "my-start.sh").write_text("#!/usr/bin/env bash\n")
+        run_sh.write_text(
+            original.replace(
+                f'STARTUP="$SCRIPT_DIR/config/{pc.CONTAINER_STARTUP}"',
+                'STARTUP="$SCRIPT_DIR/config/my-start.sh"',
+            )
+        )
+        self.assertEqual(self.container_plan(values, environ=env).errors, [])
+        run_sh.write_text(original)
+        # A folder that carries no startup file at all cannot run this plan.
+        startup = custom_dir / pc.CONTAINER_STARTUP
+        startup_text = startup.read_text()
+        startup.unlink()
+        message = self.messages(self.container_plan(values, environ=env), "error")
+        self.assertIn(pc.CONTAINER_STARTUP, message)
+        self.assertIn("regenerate", message.lower())
+        startup.write_text(startup_text)
+        # A proposal for a new folder is still judged on its own answers.
         proposal = pc.build_plan(
-            "container", plan.config, env, repo_root=self.repo, adopt_generated=False
+            "container",
+            pc.load_config("container", self.env_file, env, self.repo),
+            env,
+            repo_root=self.repo,
+            adopt_generated=False,
         )
         self.assertEqual(proposal.errors, [])
 
@@ -2473,7 +2464,7 @@ class ContainerPlanTests(FixtureMixin):
         # Blank that line, the shape the current recipe ships: the folder asks the
         # recipe at its own single rank, and neither the settings file's blank nor
         # a shell export talks it out of the policy the launch routes.
-        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
+        startup = Path(values["LAUNCH_DIR"]) / "config" / pc.CONTAINER_STARTUP
         startup.write_text(
             startup.read_text().replace(
                 "PENNY_MTP_POLICY=adaptive\n", "PENNY_MTP_POLICY=\n", 1
@@ -2521,9 +2512,7 @@ class ContainerPlanTests(FixtureMixin):
         # And a folder that froze a name the selector does not carry is refused
         # now, not at the first ./run.sh: that line is the launch, nothing else
         # validates it, and 'typo' has no fallback to land on.
-        tp2_startup = (
-            Path(values["LAUNCH_DIR"]) / "config" / pc.STARTUP_BY_PROFILE["next"]
-        )
+        tp2_startup = Path(values["LAUNCH_DIR"]) / "config" / pc.CONTAINER_STARTUP
         tp2_startup.write_text(
             tp2_startup.read_text().replace(
                 "PENNY_MTP_POLICY=\n", "PENNY_MTP_POLICY=typo\n", 1
@@ -2663,17 +2652,19 @@ class ContainerPlanTests(FixtureMixin):
         ]
         self.assertIn("\nMAX_RUNNING_REQUESTS=\n", startup)
         self.assertNotIn("MAX_RUNNING_REQUESTS=8", startup)
-        # The shipped file still states its own pair for the plain Next startup,
-        # and a blank setting there is left alone in the same way.
-        plain = self.generated(
-            self.container_plan(
-                {**self.base_values(), "MAX_RUNNING_REQUESTS": ""},
-                profile="next-plain",
-                environ={"MAX_RUNNING_REQUESTS": "8"},
-            )
-        )[self.base / "launch out" / "config" / "start-flash-next.sh"]
-        self.assertIn("\nMAX_RUNNING_REQUESTS=4\n", plain)
-        self.assertNotIn("MAX_RUNNING_REQUESTS=8", plain)
+
+    def test_a_saved_draft_path_stays_out_of_the_generated_launch(self):
+        # A 3.2 file's DRAFT_MODEL line survives in the settings, but this launch
+        # takes no external draft, so neither the environment nor the generated
+        # startup script says anything about one.
+        plan = self.container_plan(
+            {**self.base_values(), "DRAFT_MODEL": "/models/Qwen3.8-27B-DFlash2"}
+        )
+        self.assertEqual(plan.errors, [])
+        startup = self.generated(plan)[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        self.assertNotIn("DRAFT_MODEL", startup)
 
     def test_saved_values_win_and_ambient_values_pass_through(self):
         plan = self.container_plan(
@@ -2706,19 +2697,16 @@ class ContainerPlanTests(FixtureMixin):
         ]
         self.assertIn("TARGET_MODEL=/models/ambient", startup)
 
-    def test_27b_profile_defaults_land_in_the_generated_startup_script(self):
-        plan = self.container_plan(self.base_values(), profile="27b")
-        self.assertEqual(plan.env["TARGET_MODEL"], "/models/Qwen3.8-27B-FP8")
-        self.assertEqual(plan.env["DRAFT_MODEL"], "/models/Qwen3.8-27B-DFlash2")
-        startup = self.generated(plan)[
-            self.base / "launch out" / "config" / "start-27b-dflash2.sh"
-        ]
-        self.assertIn("TARGET_MODEL=/models/Qwen3.8-27B-FP8", startup)
-        self.assertIn("DRAFT_MODEL=/models/Qwen3.8-27B-DFlash2", startup)
-        self.assertNotIn("RadixArk", startup)
-        # The host path with a space survives the generated file and docker.
+    def test_the_launch_mounts_the_models_root_and_names_the_target(self):
+        # The host path with a space survives the generated file and docker, and
+        # the startup script states the qualified default checkpoint.
+        plan = self.container_plan(self.base_values())
         argv = self.run_printed_command(plan)
         self.assertIn(f"{self.host_root}:/models:ro", argv)
+        startup = self.generated(plan)[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        self.assertIn("TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4", startup)
 
     def test_missing_compose_cli_is_detected_not_raised(self):
         # The parent host has no docker CLI at all; probing must answer
@@ -2752,7 +2740,7 @@ class ContainerPlanTests(FixtureMixin):
         compose = compose_command()
         if compose is None:
             self.skipTest("docker compose CLI not installed on this host")
-        self.container_plan(self.base_values(), profile="27b")
+        self.container_plan(self.base_values())
         # The fixture compose.yaml is a stub, so point at the real repo file to
         # prove manual operation resolves the same .env without any prefix.
         run = subprocess.run(
@@ -2781,10 +2769,6 @@ class ContainerPlanTests(FixtureMixin):
         )
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn(str(self.host_root), run.stdout)
-        # The compose file still defaults DRAFT_MODEL to the optional
-        # next-dflash2 profile's draft; the 27b command above still overrides
-        # everything it saves.
-        self.assertIn("/models/incoai-Qwen3.8-Flash-Next-DFlash2", run.stdout)
 
     def test_compose_asks_an_image_to_prove_it_carries_the_selector(self):
         # An image only runs the launch code it was built with, so a bare `docker compose
@@ -2822,7 +2806,9 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(rendered(), ["next"])
         # The documented default of the passthrough line: an empty value is no selection.
         self.assertEqual(rendered(PENNY_MOE_RUNNER_BACKEND=""), ["next"])
-        self.assertEqual(rendered(PENNYROYAL_PROFILE="next-plain"), ["next-plain"])
+        self.assertEqual(
+            rendered(PENNYROYAL_PROFILE="container:next"), ["container:next"]
+        )
         for selector in ("flashinfer_sm12x_nvfp4", "flashinfer_sm12x_nvfp4_penny"):
             self.assertEqual(
                 rendered(PENNY_MOE_RUNNER_BACKEND=selector),
@@ -2831,12 +2817,7 @@ class ContainerPlanTests(FixtureMixin):
 
     def test_models_root_needs_readability_not_writability(self):
         readonly_root = self.base / "readonly models"
-        for name in (
-            "RadixArk-Qwen3.8-Flash-Next-NVFP4",
-            "Qwen3.8-27B-FP8",
-            "Qwen3.8-27B-DFlash2",
-        ):
-            (readonly_root / name).mkdir(parents=True)
+        (readonly_root / "RadixArk-Qwen3.8-Flash-Next-NVFP4").mkdir(parents=True)
         os.chmod(readonly_root, 0o500)  # r-x: mounted read-only anyway
         values = {**self.base_values(), "HOST_MODELS_ROOT": str(readonly_root)}
         plan = self.container_plan(values)
@@ -2886,7 +2867,7 @@ class ContainerPlanTests(FixtureMixin):
                 "--config",
                 str(self.config_path),
                 "--profile",
-                "27b",
+                "next",
                 "--show-config",
             ],
             capture_output=True,
@@ -2903,7 +2884,7 @@ class ContainerPlanTests(FixtureMixin):
                 "--config",
                 str(self.config_path.absolute()),
                 "--profile",
-                "27b",
+                "next",
             ],
         )
 
@@ -3001,45 +2982,6 @@ class ContainerPlanTests(FixtureMixin):
         )
         run_sh = self.generated(plan)[self.base / "launch out" / "run.sh"]
         self.assertIn("  -e SGLANG_HICACHE_TORCH_PINNED_ALLOC=false\n", run_sh)
-
-    def test_an_explicit_dflash2_save_generates_the_routed_launch(self):
-        # A saved explicit next-dflash2 choice survives the default change:
-        # the generated launch is still the routed DFlash2 pair — run.sh
-        # points at its startup file with the release default image, and that
-        # file carries the qualified width, FR-Spec map, policy and graph
-        # settings — with the retired block-width knob gone.
-        (self.host_root / "incoai-Qwen3.8-Flash-Next-DFlash2").mkdir()
-        plan = self.container_plan(self.base_values(), profile="next-dflash2")
-        self.assertEqual([i.message for i in plan.errors], [])
-        files = self.generated(plan)
-        run_sh = files[self.base / "launch out" / "run.sh"]
-        self.assertIn(
-            'STARTUP="$SCRIPT_DIR/config/start-flash-next-dflash2.sh"', run_sh
-        )
-        self.assertIn(pc.DEFAULT_IMAGE, run_sh)
-        startup = files[
-            self.base / "launch out" / "config" / "start-flash-next-dflash2.sh"
-        ]
-        self.assertIn("--speculative-token-map", startup)
-        self.assertIn("--speculative-adaptive", startup)
-        self.assertIn("--disable-prefill-cuda-graph", startup)
-        self.assertNotIn("--cuda-graph-bs", startup)
-        self.assertNotIn("SPECULATIVE_NUM_DRAFT_TOKENS", startup)
-        # The draft path the generated file states is the Flash-Next draft.
-        self.assertIn("DRAFT_MODEL=/models/incoai-Qwen3.8-Flash-Next-DFlash2", startup)
-
-    def test_a_saved_block_width_is_named_not_ignored(self):
-        # 3.0-era files may carry SPECULATIVE_NUM_DRAFT_TOKENS for this profile.
-        # Routing has no such knob, so the plan refuses it with a reason.
-        (self.host_root / "incoai-Qwen3.8-Flash-Next-DFlash2").mkdir()
-        plan = self.container_plan(
-            {**self.base_values(), "SPECULATIVE_NUM_DRAFT_TOKENS": "4"},
-            profile="next-dflash2",
-        )
-        messages = self.messages(plan, "error")
-        self.assertIn("SPECULATIVE_NUM_DRAFT_TOKENS=4", messages)
-        self.assertIn("is not a setting of the next-dflash2 profile", messages)
-
 
 class MMPreprocessCachePlanTests(FixtureMixin):
     """One optional pair of settings, default off, on both launch routes.
@@ -3546,46 +3488,38 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertIn("--nixl-root", plan.argv)
 
     def test_disk_tier_off_aligns_the_mount_and_the_runtime_arguments(self):
-        for profile, script in (
-            ("next", "start-flash-next-frspec.sh"),
-            ("next-plain", "start-flash-next.sh"),
-            ("27b", "start-27b-dflash2.sh"),
-        ):
-            with self.subTest(profile=profile):
-                plan = self.container_plan(
-                    {
-                        **self.base_values(),
-                        "LAUNCH_DIR": str(self.base / profile),
-                        "NIXL": "off",
-                        "HOST_NIXL_STORAGE_BASE": "",
-                    },
-                    profile=profile,
-                )
-                # No root is required, so nothing about a missing one is held
-                # against the launch, and nothing in it is deleted either.
-                self.assertEqual(plan.errors, [])
-                self.assertNotIn("NIXL", self.messages(plan, "warn"))
-                self.assertIn("--no-nixl", plan.argv)
-                self.assertNotIn("--nixl-root", plan.argv)
-                self.assertNotIn("--nixl-config", plan.argv)
-                files = self.generated(plan)
-                run_sh = files[plan.launch_dir / "run.sh"]
-                startup = files[plan.launch_dir / "config" / script]
-                self.assertIn("\nNIXL=off\n", run_sh)
-                self.assertIn("\nNIXL=off\n", startup)
-                # The backend config the startup script drops is not shipped
-                # either, and the RAM tier line it keeps is untouched.
-                self.assertFalse(any(path.name.startswith("nixl-") for path in files))
-                self.assertNotIn("SGLANG_HICACHE_NIXL_MAX_CACHE_GB", run_sh)
-                self.assertIn("--enable-hierarchical-cache", startup)
-                self.assertIn(
-                    "GPU radix cache and host-RAM HiCache stay on",
-                    "\n".join(plan.summary),
-                )
-                self.assertEqual(
-                    self.run_printed_command(plan)[-3:],
-                    ["exec", "bash", f"/config/{script}"],
-                )
+        plan = self.container_plan(
+            {
+                **self.base_values(),
+                "NIXL": "off",
+                "HOST_NIXL_STORAGE_BASE": "",
+            }
+        )
+        # No root is required, so nothing about a missing one is held against the
+        # launch, and nothing in it is deleted either.
+        self.assertEqual(plan.errors, [])
+        self.assertNotIn("NIXL", self.messages(plan, "warn"))
+        self.assertIn("--no-nixl", plan.argv)
+        self.assertNotIn("--nixl-root", plan.argv)
+        self.assertNotIn("--nixl-config", plan.argv)
+        files = self.generated(plan)
+        run_sh = files[plan.launch_dir / "run.sh"]
+        startup = files[plan.launch_dir / "config" / pc.CONTAINER_STARTUP]
+        self.assertIn("\nNIXL=off\n", run_sh)
+        self.assertIn("\nNIXL=off\n", startup)
+        # The backend config the startup script drops is not shipped either, and
+        # the RAM tier line it keeps is untouched.
+        self.assertFalse(any(path.name.startswith("nixl-") for path in files))
+        self.assertNotIn("SGLANG_HICACHE_NIXL_MAX_CACHE_GB", run_sh)
+        self.assertIn("--enable-hierarchical-cache", startup)
+        self.assertIn(
+            "GPU radix cache and host-RAM HiCache stay on",
+            "\n".join(plan.summary),
+        )
+        self.assertEqual(
+            self.run_printed_command(plan)[-3:],
+            ["exec", "bash", f"/config/{pc.CONTAINER_STARTUP}"],
+        )
 
     def test_disk_tier_off_is_not_an_unlimited_budget(self):
         # A 0 budget means the cache is on with no cap; only NIXL=off removes
@@ -3609,26 +3543,10 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertIn("NIXL disk tier: on", summary)
         self.assertIn("NIXL disk budget: 0 GiB = no cap", summary)
 
-    def test_qualified_27b_knobs_stay_with_their_recipe(self):
-        # The 27b recipe pins its capacity, TP and PLE placement in its own
-        # launch line, so a saved choice there cannot move the server: the plan
-        # refuses it and the generated file keeps the shipped literals instead of
-        # pretending the operator's value is in charge.
-        plan = self.container_plan(
-            {**self.base_values(), "MAX_RUNNING_REQUESTS": "6", "TP_SIZE": "2"},
-            profile="27b",
-        )
-        self.assertIn(
-            "is not a setting of the 27b profile", self.messages(plan, "error")
-        )
-        startup = self.generated(plan)[
-            self.base / "launch out" / "config" / "start-27b-dflash2.sh"
-        ]
-        self.assertNotIn("MAX_RUNNING_REQUESTS=6", startup)
-        self.assertIn("\nTP_SIZE=1\n", startup)
-        self.assertNotIn("--nvme-ple", plan.argv)
-        # On the Next profile the same saved TP is a real setting and is written
-        # -- with both cards named, which is what a two-rank file has to say.
+    def test_a_saved_tp_size_is_written_into_the_generated_startup(self):
+        # TP_SIZE is a real setting of this recipe, so the choice the operator
+        # saved is what the generated file says -- with both cards named, which
+        # is what a two-rank file has to say.
         plan = self.container_plan(
             {**self.base_values(), "TP_SIZE": "2", "NVIDIA_GPU": "0,1"}
         )
@@ -3638,57 +3556,30 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         ]
         self.assertIn("\nTP_SIZE=2\n", startup)
 
-    def test_a_plain_save_keeps_each_profiles_own_recipe(self):
-        # With nothing chosen beyond the required paths, a generated startup
+    def test_a_plain_save_writes_the_one_recipe_with_the_saved_paths(self):
+        # With nothing chosen beyond the required paths, the generated startup
         # file is the shipped recipe with the model paths written out: the
-        # profile keeps its own draft, HiCache size, TP and launch line, so a
-        # re-save cannot quietly move 27B onto the Next recipe or the reverse.
-        for profile, script, wanted in (
-            (
-                "next",
-                "start-flash-next-frspec.sh",
-                (
-                    "TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4\n",
-                    "HICACHE_SIZE_GB=32\n",
-                    "--speculative-token-map",
-                ),
-            ),
-            (
-                "next-plain",
-                "start-flash-next.sh",
-                (
-                    "TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4\n",
-                    "HICACHE_SIZE_GB=32\n",
-                    '--speculative-num-steps "$PENNY_MTP_SPEC_STEPS"',
-                ),
-            ),
-            (
-                "27b",
-                "start-27b-dflash2.sh",
-                (
-                    "TARGET_MODEL=/models/Qwen3.8-27B-FP8\n",
-                    "DRAFT_MODEL=/models/Qwen3.8-27B-DFlash2\n",
-                    "HICACHE_SIZE_GB=96\n",
-                ),
-            ),
+        # qualified HiCache size, TP1 and FR-Spec launch line stay as they ship.
+        plan = self.container_plan(self.base_values())
+        self.assertEqual(plan.errors, [])
+        files = self.generated(plan)
+        startup = files[
+            self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
+        ]
+        for line in (
+            "TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4\n",
+            f"HICACHE_SIZE_GB={pc.PROFILE_HICACHE_SIZE_GB}\n",
+            "--speculative-token-map",
+            "--speculative-adaptive",
         ):
-            with self.subTest(profile=profile):
-                plan = self.container_plan(self.base_values(), profile=profile)
-                self.assertEqual(plan.errors, [])
-                files = self.generated(plan)
-                startup = files[self.base / "launch out" / "config" / script]
-                for line in wanted:
-                    self.assertIn(line, startup)
-                self.assertIn("\nTP_SIZE=1\n", startup)
-                # The accepted adaptive policy is a Next recipe setting: 27B
-                # stays on DFlash2 and says nothing about it.
-                self.assertEqual("--speculative-adaptive" in startup, profile != "27b")
-                # The generated launcher selects the current release, the same
-                # one the manual run.sh defaults to.
-                self.assertIn(
-                    f"IMAGE={pc.DEFAULT_IMAGE}\n",
-                    files[self.base / "launch out" / "run.sh"],
-                )
+            self.assertIn(line, startup)
+        self.assertIn("\nTP_SIZE=1\n", startup)
+        # The generated launcher selects the current release, the same one the
+        # manual run.sh defaults to.
+        self.assertIn(
+            f"IMAGE={pc.DEFAULT_IMAGE}\n",
+            files[self.base / "launch out" / "run.sh"],
+        )
 
     def test_regenerated_next_launches_keep_the_accepted_policy_guard(self):
         # The width policy is selected and hashed by the image's shared selector,
@@ -3696,31 +3587,25 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         # by keeping the source line and the policy hash it exports. What a save
         # adds is one ordinary settings line naming the choice, in the same block
         # as the capacity and PLE settings it sits beside.
-        for profile, script in (
-            ("next", "start-flash-next-frspec.sh"),
-            ("next-plain", "start-flash-next.sh"),
-        ):
-            with self.subTest(profile=profile):
-                plan = self.container_plan(
-                    {**self.base_values(), "PENNY_MTP_POLICY": "adaptive"},
-                    profile=profile,
-                )
-                files = self.generated(plan)
-                startup = files[self.base / "launch out" / "config" / script]
-                self.assertIn('source "$IMAGE_CONFIGS/mtp-policy.sh"', startup)
-                self.assertIn("PENNY_MTP_POLICY=adaptive", startup)
-                self.assertIn(
-                    '--field "speculative_adaptive_policy_sha256=$ADAPTIVE_SHA"',
-                    startup,
-                )
-                self.assertIn("--speculative-adaptive", startup)
-                # Nothing is forwarded to second-guess that line: the settings
-                # block is the truth for a generated launch, as it is for every
-                # other setting in it, so run.sh grows no special passthrough.
-                self.assertNotIn(
-                    "PENNY_MTP_POLICY=",
-                    files[self.base / "launch out" / "run.sh"],
-                )
+        plan = self.container_plan(
+            {**self.base_values(), "PENNY_MTP_POLICY": "adaptive"}
+        )
+        files = self.generated(plan)
+        startup = files[self.base / "launch out" / "config" / pc.CONTAINER_STARTUP]
+        self.assertIn('source "$IMAGE_CONFIGS/mtp-policy.sh"', startup)
+        self.assertIn("PENNY_MTP_POLICY=adaptive", startup)
+        self.assertIn(
+            '--field "speculative_adaptive_policy_sha256=$ADAPTIVE_SHA"',
+            startup,
+        )
+        self.assertIn("--speculative-adaptive", startup)
+        # Nothing is forwarded to second-guess that line: the settings block is
+        # the truth for a generated launch, as it is for every other setting in
+        # it, so run.sh grows no special passthrough.
+        self.assertNotIn(
+            "PENNY_MTP_POLICY=",
+            files[self.base / "launch out" / "run.sh"],
+        )
 
     def test_a_generated_file_states_the_policy_it_was_given(self):
         # One settings line, resolved the ordinary way: the saved choice wins over
@@ -3753,15 +3638,8 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                     self.base / "launch out" / "config" / "start-flash-next-frspec.sh"
                 ]
                 self.assertIn(f"PENNY_MTP_POLICY={expected}", startup)
-        # A startup script without the setting (the DFlash2 pair) gets no line,
-        # exactly as a pinned knob gets none: the recipe there routes its own width.
-        startup = self.generated(
-            self.container_plan(
-                {**self.base_values(), "PENNY_MTP_POLICY": "fixed-w4"},
-                profile="next-dflash2",
-            )
-        )[self.base / "launch out" / "config" / "start-flash-next-dflash2.sh"]
-        self.assertNotIn("PENNY_MTP_POLICY", startup)
+        # A save that names no policy writes no line at all, so the folder keeps
+        # the policy the shipped script itself carries.
 
     def test_a_container_save_with_no_choice_freezes_no_policy(self):
         # Nothing saved and nothing exported: the settings carry no policy, the
@@ -3774,9 +3652,9 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         # predating the topology resolution (v3.2.2 and older) answers the same
         # blank with the tiered and its own capacity pair, so no capacity numbers,
         # policy file or launch flags are claimed here.
-        def shipped_text(profile: str) -> str:
+        def shipped_text() -> str:
             return (
-                ROOT / pc.LAUNCH_RELPATH / "config" / pc.STARTUP_BY_PROFILE[profile]
+                ROOT / pc.LAUNCH_RELPATH / "config" / pc.CONTAINER_STARTUP
             ).read_text()
 
         def shipped_line(text: str, lhs: str) -> str:
@@ -3784,36 +3662,33 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                 line for line in text.splitlines() if line.startswith(f"{lhs}=")
             )
 
-        for values, environ, profile, expected, note in (
+        for values, environ, expected, note in (
             (
                 {},
                 {},
-                "next",
                 "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
                 "(unset:",
             ),
             (
                 {"PENNY_MTP_POLICY": ""},
                 {"PENNY_MTP_POLICY": "adaptive"},
-                "next",
                 "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
                 "(saved blank:",
             ),
-            ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "next", "tiered", "(unset:"),
-            ({}, {}, "next-plain", "tiered", "(unset:"),
+            ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "tiered", "(unset:"),
         ):
-            with self.subTest(profile=profile, **values, environ=environ):
+            with self.subTest(**values, environ=environ):
                 plan = self.container_plan(
-                    {**self.base_values(), **values}, profile=profile, environ=environ
+                    {**self.base_values(), **values}, environ=environ
                 )
                 self.assertEqual(plan.errors, [])
                 self.assertEqual(plan.env.get("PENNY_MTP_POLICY", ""), "")
                 startup = self.generated(plan)[
-                    self.base / "launch out" / "config" / pc.STARTUP_BY_PROFILE[profile]
+                    self.base / "launch out" / "config" / pc.CONTAINER_STARTUP
                 ]
                 # Neither the policy nor the two capacities it travels with are
                 # written down: what the shipped file says is what launches.
-                text = shipped_text(profile)
+                text = shipped_text()
                 for lhs in (
                     "PENNY_MTP_POLICY",
                     "MAX_RUNNING_REQUESTS",
@@ -3822,7 +3697,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
                     try:
                         expected_line = shipped_line(text, lhs)
                     except StopIteration:
-                        self.fail(f"shipped {profile} startup carries no {lhs} line")
+                        self.fail(f"the shipped startup carries no {lhs} line")
                     self.assertIn(f"{expected_line}\n", startup)
                 summary = "\n".join(plan.summary)
                 line = [line for line in plan.summary if "MTP width policy" in line][0]
@@ -3924,53 +3799,10 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         self.assertIn("SGLANG_FORWARD_UNKNOWN_TOOLS=false", argv)
         self.assertNotIn("SGLANG_FORWARD_UNKNOWN_TOOLS=true", argv)
 
-    def test_unsupported_27b_settings_are_refused_not_ignored(self):
-        # The 27b recipe pins 4/24, TP1 and RAM PLE in its own launch line, so a
-        # saved choice there would be forwarded and then quietly dropped. Its KV
-        # cap is the opposite case: unset means automatic sizing and a saved cap
-        # reaches the server, so MAX_TOTAL_TOKENS is not refused any more.
-        for name, value in (
-            ("MAX_RUNNING_REQUESTS", "8"),
-            ("MAX_MAMBA_CACHE_SIZE", "48"),
-            ("TP_SIZE", "2"),
-            ("PENNY_PLE_BACKEND", "nvme"),
-        ):
-            with self.subTest(name=name):
-                plan = self.container_plan(
-                    {**self.base_values(), name: value}, profile="27b"
-                )
-                messages = self.messages(plan, "error")
-                self.assertIn(f"{name}={value}", messages)
-                self.assertIn("is not a setting of the 27b profile", messages)
-                # Every key here has a literal in the recipe, so the operator
-                # learns what actually runs.
-                self.assertIn("launches with", messages)
-
-    def test_27b_honours_an_explicit_kv_cap(self):
-        # Auto sizing is the default; a deliberate cap survives to the launch.
-        plan = self.container_plan(
-            {**self.base_values(), "MAX_TOTAL_TOKENS": "262144"}, profile="27b"
-        )
-        self.assertEqual(plan.errors, [])
-        run_sh = self.generated(plan)[self.base / "launch out" / "run.sh"]
-        self.assertIn("  -e MAX_TOTAL_TOKENS=262144", run_sh)
-
-    def test_27b_accepts_what_its_recipe_actually_uses(self):
-        # Compatible saved values (the profile's own numbers) and an unset key
-        # stay silent: nothing here invents 27b tuning or blocks an older file.
-        plan = self.container_plan(
-            {
-                **self.base_values(),
-                "MAX_RUNNING_REQUESTS": "4",
-                "MAX_MAMBA_CACHE_SIZE": "24",
-                "TP_SIZE": "1",
-            },
-            profile="27b",
-        )
-        self.assertEqual(plan.errors, [])
-        plan = self.container_plan(self.base_values(), profile="27b")
-        self.assertEqual(plan.errors, [])
-        # The Next profiles read every one of these, so they stay available.
+    def test_a_saved_capacity_choice_reaches_the_generated_launch(self):
+        # Auto sizing is the default and a deliberate cap survives to the launch.
+        # The recipe reads every capacity and topology knob, so a saved set is
+        # written into the file the container actually runs.
         plan = self.container_plan(
             {
                 **self.base_values(),
@@ -4304,11 +4136,11 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         )
 
     def test_the_nixl_toml_is_only_required_while_the_tier_is_mounted(self):
-        # A checkout without the profile's NIXL TOML still plans an off launch:
-        # nothing in that path reads the file, so it must not be demanded.
+        # A checkout without the NIXL TOML still plans an off launch: nothing in
+        # that path reads the file, so it must not be demanded.
         empty = self.base / "partial-templates"
         (empty / "docker" / "pennyroyal" / "launch" / "config").mkdir(parents=True)
-        for relative in ("run.sh", "config/start-flash-next.sh"):
+        for relative in ("run.sh", f"config/{pc.CONTAINER_STARTUP}"):
             source = ROOT / pc.LAUNCH_RELPATH / relative
             target = empty / "docker" / "pennyroyal" / "launch" / relative
             target.write_text(source.read_text())
@@ -4316,7 +4148,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         path = self.base / "partial.env"
         path.write_text(
             pc.serialize_env(
-                [("", sorted(values.items()))], header=(f"{pc.PROFILE_KEY}=next-plain",)
+                [("", sorted(values.items()))], header=(f"{pc.PROFILE_KEY}=next",)
             )
         )
         config = pc.load_config("container", path, {}, empty)
@@ -4329,7 +4161,7 @@ class ContainerLaunchGenerationTests(FixtureMixin):
         values["NIXL"] = "on"
         path.write_text(
             pc.serialize_env(
-                [("", sorted(values.items()))], header=(f"{pc.PROFILE_KEY}=next-plain",)
+                [("", sorted(values.items()))], header=(f"{pc.PROFILE_KEY}=next",)
             )
         )
         on_plan = pc.build_plan(

@@ -46,33 +46,31 @@ from typing import Mapping, Optional
 
 PROFILE_KEY = "PENNYROYAL_PROFILE"
 MODES = ("native", "container")
-PROFILES = ("next", "next-plain", "27b", "next-dflash2")
-RECIPE_BY_PROFILE = {
-    "next": "serve-flash-next-frspec.sh",
-    "next-plain": "serve-flash-next.sh",
-    "next-dflash2": "serve-flash-next-dflash2.sh",
-    "27b": "serve-qwen38-27b-dflash2.sh",
-}
-# As of 3.2 the two native-MTP Flash-Next profiles are the only maintained
-# launch path and keep receiving updates and testing; the 27B and Flash-Next
-# DFlash2 profiles are deprecated (legacy IDs and saved selections still load,
-# and the ordinary native-MTP profile stays the default). The label is where the
-# wizard, the saved-config summary, and --show-config describe each profile.
-PROFILE_LABEL = {
-    "next": "Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)",
-    "next-plain": "Flash-Next NVFP4 + native NEXTN MTP without FR-Spec",
-    "next-dflash2": "Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths) (deprecated)",
-    "27b": "Qwen3.8-27B FP8 + DFlash2 (deprecated)",
-}
-# The --hicache-size literals the serve recipes pass when the operator
-# chose nothing. --hicache-size counts decimal GB (server_args.hicache_size is
-# an INT and the host pool sizes itself at host_size * 1e9 bytes), not GiB.
-PROFILE_HICACHE_SIZE_GB = {
-    "next": "32",
-    "next-plain": "32",
-    "next-dflash2": "32",
-    "27b": "96",
-}
+# 3.3 ships one profile: Flash-Next NVFP4 on the native NEXTN MTP recipe under
+# FR-Spec, at TP1 and TP2. The profiles retired in 3.3 stay named here so a
+# saved file, an exported PENNYROYAL_PROFILE or a --profile argument that asks
+# for one is refused with the correction rather than silently served by next.
+PROFILE = "next"
+RETIRED_PROFILES = ("next-plain", "next-dflash2", "27b")
+# The startup files those profiles' generated folders were written to mount, so a
+# folder left behind by 3.2 can be named rather than only noticed as a missing
+# setting the plan cannot launch.
+RETIRED_STARTUPS = (
+    "start-flash-next.sh",
+    "start-flash-next-dflash2.sh",
+    "start-27b-dflash2.sh",
+)
+PROFILE_LABEL = "Flash-Next NVFP4 + FR-Spec/native NEXTN MTP"
+ONLY_PROFILE_RULE = f"{PROFILE} is the only profile; use {PROFILE}"
+# The one recipe, and the one startup script and NIXL TOML a container save
+# copies out of the shipped docker/pennyroyal/launch examples.
+NATIVE_RECIPE = "serve-flash-next-frspec.sh"
+CONTAINER_STARTUP = "start-flash-next-frspec.sh"
+CONTAINER_NIXL_TOML = "nixl-posix-frspec.toml"
+# The --hicache-size literal the recipe passes when the operator chose nothing.
+# --hicache-size counts decimal GB (server_args.hicache_size is an INT and the
+# host pool sizes itself at host_size * 1e9 bytes), not GiB.
+PROFILE_HICACHE_SIZE_GB = "32"
 CONTAINER_MODELS_TARGET = "/models"
 DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.0"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
@@ -82,18 +80,6 @@ COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # generated launch itself needs no host Python, no source checkout, no Compose,
 # no .env and no configurator at container boot.
 LAUNCH_RELPATH = "docker/pennyroyal/launch"
-STARTUP_BY_PROFILE = {
-    "next": "start-flash-next-frspec.sh",
-    "next-plain": "start-flash-next.sh",
-    "next-dflash2": "start-flash-next-dflash2.sh",
-    "27b": "start-27b-dflash2.sh",
-}
-NIXL_TOML_BY_PROFILE = {
-    "next": "nixl-posix-frspec.toml",
-    "next-plain": "nixl-posix.toml",
-    "next-dflash2": "nixl-posix.toml",
-    "27b": "nixl-posix.toml",
-}
 # The optional Grafana Live push is one pair: where to push, and the path of the
 # file that holds the Grafana-issued bearer token. Neither line exists by
 # default, which is how every launch stayed before the pair existed. The runtime
@@ -132,8 +118,8 @@ GRAFANA_LIVE_TOKEN_FILE_RULE = (
 # would silently lose a setting the compose path already honours.
 #
 # FLASHINFER_GDN_FP16_ACCUM_MMA is the accepted private GDN override rather
-# than a KeySpec: the wizard never asks for it, and the 27b recipe does not name
-# it at all (Triton GDN), so a saved value there is unused, never refused.
+# than a KeySpec: the wizard never asks for it and the startup script names it
+# itself, so a saved value is forwarded or left alone, never refused.
 # The five execution-path overrides are the same kind of knob (measured on the
 # 3.2.0-tp2-test image, promoted to the FR-Spec TP2 default in 3.2.1): no wizard
 # question, no startup-script setting line, and both FR-Spec entry points read them
@@ -184,19 +170,17 @@ SPACE_RULE = "must not have leading or trailing spaces"
 # A budget is a count of MiB, so digits and nothing else: this is the same rule the
 # shared launcher helper applies, leading zeros included.
 WHOLE_MIB_RE = re.compile(r"^[0-9]+$")
-# The one public selector for the native-MTP width policy, and the profiles that
-# have it at all: the DFlash2 profiles route their own widths and never read it.
+# The one public selector for the native-MTP width policy.
 MTP_POLICY_KEY = "PENNY_MTP_POLICY"
 MTP_POLICY_CHOICES = ("tiered", "adaptive", "fixed-w4")
-# What one of these launches routes when no policy is named: fixed-w4 for the
-# single-GPU FR-Spec Next launch, tiered for every other native-MTP topology (TP2
-# and up, and next-plain). The key carries no KeySpec default, so an answer of
-# nothing saves nothing and lets the launch's own files answer -- which is also how
-# an image predating that resolution keeps the tiered it was qualified with. An
-# explicit saved or inherited value, tiered included, keeps precedence.
+# What this launch routes when no policy is named: fixed-w4 for the single-GPU
+# FR-Spec launch, tiered for every wider topology. The key carries no KeySpec
+# default, so an answer of nothing saves nothing and lets the launch's own files
+# answer -- which is also how an image predating that resolution keeps the
+# tiered it was qualified with. An explicit saved or inherited value, tiered
+# included, keeps precedence.
 MTP_POLICY_DEFAULT = "tiered"
 MTP_POLICY_DEFAULT_TP1 = "fixed-w4"
-MTP_POLICY_PROFILES = ("next", "next-plain")
 # name: (bundled policy file, --speculative-num-steps, --speculative-num-draft-tokens)
 # Kept in step with configs/pennyroyal/mtp-policy.sh, which is what the launch
 # itself reads; the check test compares the two so neither can drift alone.
@@ -211,34 +195,6 @@ MTP_POLICY_NOTE = {
     "existing hold, block 4 at two or more",
     "fixed-w4": "block 4 at every concurrency",
 }
-# Knobs the 27b recipe fixes in its own launch line (None: it has no such flag)
-# rather than reading from the environment, so a saved choice there cannot
-# reach the server. Values copied from configs/pennyroyal/
-# serve-qwen38-27b-dflash2.sh; the Next profiles read all of these from the
-# environment and are not listed.
-PROFILE_PINNED_KEYS = {
-    # The routed Flash-Next profile has no block-width knob: the policy fixes
-    # 6 at C1 and 4 at C2+, so the 3.0-era SPECULATIVE_NUM_DRAFT_TOKENS setting
-    # is named as unavailable instead of being forwarded and ignored.
-    "next-dflash2": {"SPECULATIVE_NUM_DRAFT_TOKENS": None},
-    "27b": {
-        "MAX_RUNNING_REQUESTS": "4",
-        "MAX_MAMBA_CACHE_SIZE": "24",
-        "TP_SIZE": "1",
-        "PENNY_PLE_BACKEND": "ram",
-    },
-}
-# Asked about for the Next profiles, meaningless for 27b, and harmless when an
-# older file still carries it: hidden from the wizard, never refused.
-# PENNY_MTP_POLICY is not a setting of either DFlash2 recipe (each routes its own
-# width from its own policy file), so setup does not offer it there. Hidden
-# rather than refused: an operator who exports the native selector globally, or
-# who saved it before switching profile, must still be able to switch, and the
-# value is simply unread by those recipes and those startup files.
-PROFILE_HIDDEN_KEYS = {
-    "27b": ("PENNY_PLE_NVME_MODEL", MTP_POLICY_KEY),
-    "next-dflash2": (MTP_POLICY_KEY,),
-}
 NATIVE_CONFIG_RELPATH = ".config/pennyroyal/pennyroyal.env"
 CONTAINER_CONFIG_RELPATH = ".config/pennyroyal/pennyroyal-container.env"
 DEFAULT_CONTAINER_LAUNCH_DIR = "~/pennyroyal-container"
@@ -250,27 +206,17 @@ FALSE_VALUES = ("0", "false", "no", "n", "off")
 JSON_BEGIN = "=== PENNYROYAL_CONFIG_JSON ==="
 JSON_END = "=== PENNYROYAL_CONFIG_END ==="
 
-# Best-effort Next/27B sanity signal using the metadata the qualified
-# checkpoints actually ship (architectures plus top-level and text_config
-# model_type). next-plain is a Next profile. Unknown architectures stay valid
-# so a supported custom quant checkpoint is never rejected by name; the
-# recipes keep ownership of weight-format and tokenizer checks, and we never
-# read all the weights here.
+# Best-effort Next sanity signal using the metadata the qualified checkpoints
+# actually ship (architectures plus top-level and text_config model_type). The
+# 27b entry is the retired checkpoint's own metadata, kept so a saved path that
+# still points at it is named as the mixup it is rather than waved through as
+# an unknown quant. Unknown architectures stay valid so a supported custom
+# quant checkpoint is never rejected by name; the recipes keep ownership of
+# weight-format and tokenizer checks, and we never read all the weights here.
 MODEL_METADATA = {
-    "next": ("Qwen4ExpForConditionalGeneration", "qwen4_exp", "qwen4_exp_text"),
+    PROFILE: ("Qwen4ExpForConditionalGeneration", "qwen4_exp", "qwen4_exp_text"),
     "27b": ("Qwen3_5ForConditionalGeneration", "qwen3_5", "qwen3_5_text"),
 }
-# Profile families: next, next-plain and next-dflash2 share the Next checkpoint
-# family, and a profile's family is what the metadata sanity check compares to.
-PROFILE_FAMILY = {
-    "next": "next",
-    "next-plain": "next",
-    "next-dflash2": "next",
-    "27b": "27b",
-}
-# Profiles whose recipe names a draft checkpoint, so a saved configuration
-# without DRAFT_MODEL is an error rather than a missing optional path.
-DRAFT_PROFILES = ("27b", "next-dflash2")
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _INT_RE = re.compile(r"^[0-9]+$")
@@ -305,9 +251,9 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         "DRAFT_MODEL",
-        "draft checkpoint directory (the DFlash2 profiles)",
+        "draft checkpoint directory (kept from older saved files: the NEXTN "
+        "draft is inside the target checkpoint, so no launch passes it)",
         "path",
-        prompt="Downloaded draft model directory (DFlash2 profiles only)",
     ),
     KeySpec(
         "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
@@ -321,7 +267,7 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
     KeySpec(
         "PENNY_HICACHE_SIZE_GB",
         "host-RAM HiCache tier in decimal GB (blank = the recipe's "
-        "qualified default: 32 for the Next profiles, 96 for 27b)",
+        f"qualified default: {PROFILE_HICACHE_SIZE_GB} GB)",
         "positive-int",
         prompt="RAM (HiCache) cache size in GB (1 GB = 1e9 bytes, not GiB; "
         "blank = the recipe's default for this profile)",
@@ -415,14 +361,13 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         MTP_POLICY_KEY,
         "native-MTP width policy: "
         + ", ".join(MTP_POLICY_CHOICES)
-        + " (the native-MTP profiles only; blank = the recipe's own policy for "
-        "this topology)",
+        + " (blank = the recipe's own policy for this topology)",
         "choice",
         MTP_POLICY_CHOICES,
         advanced=True,
         prompt="MTP width policy (blank = the recipe's own policy for this "
-        "topology: fixed-w4 for single-GPU next, tiered otherwise; name "
-        "tiered or adaptive to choose a different one)",
+        "topology: fixed-w4 for the single-GPU launch, tiered at two or more "
+        "ranks; name tiered or adaptive to choose a different one)",
     ),
     KeySpec(
         "MAX_RUNNING_REQUESTS",
@@ -950,18 +895,19 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
 
 
 def validate_profile(profile: str, mode: str = "native") -> str:
-    """Canonical profile name; the mode is selected by the entry point."""
+    """Canonical profile name; the mode is selected by the entry point.
+
+    A request for a profile retired in 3.3 is refused with the correction, and
+    never quietly served by another profile: the caller that read the file has
+    to launch nothing or say the new name itself.
+    """
     name = profile.strip().removeprefix("container:")
-    if name not in PROFILES:
-        raise ConfigError(
-            f"unknown profile {profile!r} for {mode} mode; choose "
-            f"from {', '.join(PROFILES)}"
-        )
-    return name
-
-
-def recipe_for(profile: str) -> str:
-    return RECIPE_BY_PROFILE[profile]
+    if name == PROFILE:
+        return name
+    retired = f" ({name} is retired in 3.3)" if name in RETIRED_PROFILES else ""
+    raise ConfigError(
+        f"unknown profile {profile!r}{retired} for {mode} mode; {ONLY_PROFILE_RULE}"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -987,7 +933,8 @@ class Config:
     unknown: dict[str, str] = field(default_factory=dict)
     path: Optional[Path] = None
     source: str = "built-in defaults"
-    # Profile as written in the file, so an override can be surfaced honestly.
+    # Profile as written in the file, so an inherited environment value is only
+    # consulted when the file itself says nothing about the profile.
     file_profile: str = ""
     # Where the profile came from and the explicit CLI profile, so the printed
     # next command is the same plan that was validated, from any directory.
@@ -1044,7 +991,7 @@ def config_from_text(
         values[name] = validate_value(spec, value, source)
     return Config(
         mode=mode,
-        profile=validate_profile(profile or default_profile(mode), mode),
+        profile=validate_profile(profile or PROFILE, mode),
         values=values,
         unknown=unknown,
         path=path,
@@ -1055,9 +1002,19 @@ def config_from_text(
 
 
 def load_config(
-    mode: str, path: Optional[Path], environ: dict[str, str], repo_root: Path
+    mode: str,
+    path: Optional[Path],
+    environ: dict[str, str],
+    repo_root: Path,
+    cli_profile: Optional[str] = None,
 ) -> Config:
-    """Read one saved file; a missing file falls back to defaults, no error."""
+    """Read one saved file; a missing file falls back to defaults, no error.
+
+    A profile the file itself names is validated first, so a retired name there
+    is a refusal whatever the caller also says. Only when the file says nothing
+    does the inherited environment get its turn -- and an explicit CLI selection
+    (``cli_profile``) outranks it, exactly as it does after this load.
+    """
     used: Optional[Path] = None
     if path is None:
         config = config_from_text(mode, "", None, "built-in defaults")
@@ -1074,20 +1031,13 @@ def load_config(
             config = config_from_text(
                 mode, "", used, f"built-in defaults ({used} does not exist yet)"
             )
-    if not config.file_profile:
+    if not config.file_profile and cli_profile is None:
         ambient = environ.get(PROFILE_KEY, "").strip()
         if ambient:
             config.profile = validate_profile(ambient, mode)
             config.profile_origin = f"{PROFILE_KEY} environment"
             config.source = f"{config.source} + {PROFILE_KEY} environment"
     return config
-
-
-def default_profile(mode: str) -> str:
-    """Newly generated setups start on the maintained native-MTP FR-Spec
-    profile; next-dflash2 stays fully selectable as an opt-in and saved files
-    keep theirs."""
-    return "next"
 
 
 @dataclass
@@ -1324,10 +1274,11 @@ def inspect_architecture(path: Path) -> tuple[tuple[str, ...], Optional[str]]:
     return tuple(found), None
 
 
-def architecture_issue(profile: str, role: str, path: Path) -> Optional[Issue]:
+def architecture_issue(path: Path) -> Optional[Issue]:
+    """Name a target checkpoint whose own metadata says it is not the Next one."""
     names, note = inspect_architecture(path)
     if note:
-        return Issue("warn", f"{role} {path}: {note}", key=_role_key(role))
+        return Issue("warn", f"target {path}: {note}", key="TARGET_MODEL")
     if not names:
         return None
     recognised = {
@@ -1338,28 +1289,27 @@ def architecture_issue(profile: str, role: str, path: Path) -> Optional[Issue]:
     }
     if not recognised:
         return None  # Unknown but supported custom checkpoint: the recipe decides.
-    family = PROFILE_FAMILY[profile]
-    if recognised == {family}:
+    if recognised == {PROFILE}:
         return None
-    if len(recognised) == 1:
-        found = next(iter(recognised))
+    if len(recognised) > 1:
         return Issue(
-            "error",
-            f"{role} {path} is a '{found}' checkpoint "
-            f"({', '.join(names)}) but the selected profile is "
-            f"'{profile}'; this is a clear mixup, not a custom quant. "
-            "Fix the profile or the path.",
-            key=_role_key(role),
+            "warn",
+            f"target {path}: metadata {', '.join(names)} is "
+            f"ambiguous for the '{PROFILE}' profile.",
         )
-    return Issue(
-        "warn",
-        f"{role} {path}: metadata {', '.join(names)} is "
-        f"ambiguous for the '{profile}' profile.",
+    found = next(iter(recognised))
+    retired = (
+        f" (the {found} profile is retired in 3.3)"
+        if found in RETIRED_PROFILES
+        else ""
     )
-
-
-def _role_key(role: str) -> str:
-    return "TARGET_MODEL" if role == "target" else "DRAFT_MODEL"
+    return Issue(
+        "error",
+        f"target {path} is a '{found}' checkpoint{retired} "
+        f"({', '.join(names)}); this is a clear mixup, not a custom quant, "
+        f"and {ONLY_PROFILE_RULE}. Fix the path.",
+        key="TARGET_MODEL",
+    )
 
 
 def _adopt(
@@ -1410,12 +1360,8 @@ def build_plan(
 
 
 def _profile_line(config: Config) -> str:
-    line = f"profile: {config.profile} ({PROFILE_LABEL[config.profile]})"
-    if config.file_profile and config.file_profile != config.profile:
-        line += (
-            f" [overridden for this run; {config.path} saves " f"{config.file_profile}]"
-        )
-    elif config.profile_origin in (f"{PROFILE_KEY} environment", "utility default"):
+    line = f"profile: {config.profile} ({PROFILE_LABEL})"
+    if config.profile_origin in (f"{PROFILE_KEY} environment", "utility default"):
         line += f" [from {config.profile_origin}]"
     return line
 
@@ -1428,7 +1374,7 @@ def _plan_native(
     plan.origins["REPO_ROOT"] = root_value.origin
     root = Path(_expand(root_value.value or str(discover_repo_root()), Path.cwd()))
     plan.repo_root = root
-    recipe = root / RECIPE_DIR_RELPATH / recipe_for(config.profile)
+    recipe = root / RECIPE_DIR_RELPATH / NATIVE_RECIPE
 
     venv = _adopt(plan, config, environ, "VENV_PATH", expand=root)
     sglang_exe = resolve(config, environ, "SGLANG_EXE").value
@@ -1449,7 +1395,9 @@ def _plan_native(
     plan.env["NIXL_STORAGE_BASE"] = nixl_base
 
     target = _expand(_adopt(plan, config, environ, "TARGET_MODEL", expand=root), root)
-    draft = _expand(_adopt(plan, config, environ, "DRAFT_MODEL", expand=root), root)
+    # No external draft is passed for next: the NEXTN draft is inside the target
+    # checkpoint, so a DRAFT_MODEL line an older file still carries is kept in the
+    # file and left out of the launch.
     for name in (
         "PENNY_PLE_BACKEND",
         "PENNY_PLE_NVME_MODEL",
@@ -1512,31 +1460,9 @@ def _plan_native(
             )
         )
     else:
-        issue = architecture_issue(config.profile, "target", Path(target))
+        issue = architecture_issue(Path(target))
         if issue:
             plan.issues.append(issue)
-    if config.profile in DRAFT_PROFILES:
-        if not draft:
-            plan.issues.append(
-                Issue(
-                    "error",
-                    f"profile {config.profile} needs DRAFT_MODEL "
-                    "(the DFlash2 checkpoint)",
-                    key="DRAFT_MODEL",
-                )
-            )
-        elif not Path(draft).is_dir():
-            plan.issues.append(
-                Issue(
-                    "error",
-                    f"draft model directory is missing: " f"{draft}",
-                    key="DRAFT_MODEL",
-                )
-            )
-        else:
-            issue = architecture_issue(config.profile, "draft", Path(draft))
-            if issue:
-                plan.issues.append(issue)
     # Use the resolved values, not raw sources: a saved blank suppression must
     # count as empty here too, exactly as it does for the recipe environment.
     if plan.env.get("PENNY_PLE_BACKEND", "").strip() == "nvme":
@@ -1556,7 +1482,6 @@ def _plan_native(
         runtime_identity=_runtime_identity(plan),
     )
     disk_tier = plan.env.get("NIXL", "on")
-    _profile_pinned_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
     _grafana_live_issues(plan)
@@ -1579,20 +1504,18 @@ def _plan_native(
         f"recipe: {recipe}",
         f"runtime: {sglang_exe}",
         f"target: {target or 'not set'} ({plan.origins.get('TARGET_MODEL', 'not set')})",
-        f"draft: {draft or 'not used by this profile'}",
+        "draft: the NEXTN draft inside the target (no external draft model)",
         f"cache root: {cache_base}",
         _disk_tier_line(disk_tier, nixl_base),
         f"GPU: {gpu}",
-        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", ""), config.profile),
+        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", "")),
         _mm_preprocess_cache_line(plan),
         _grafana_live_line(plan),
     ]
-    # The width policy is a setting of the native-MTP profiles only, so the
-    # DFlash2 summaries keep saying what they said before, and what they say for
-    # a policy nobody chose is the default for the ranks this launch names.
+    # What a policy nobody chose resolves to is the default for the ranks this
+    # launch names.
     policy_line = _mtp_policy_line(
         plan.env.get(MTP_POLICY_KEY, ""),
-        config.profile,
         plan.origins.get(MTP_POLICY_KEY, ""),
         _tp_ranks(plan)[1],
     )
@@ -1632,46 +1555,6 @@ def _disk_tier_line(nixl: str, root: str) -> str:
     return f"NIXL disk tier: on ({root})"
 
 
-def _profile_pinned_issues(plan: Plan) -> None:
-    """Name a saved setting the selected profile's recipe cannot honour.
-
-    The 27b recipe fixes its own capacity, TP and PLE placement in the launch
-    line, so an operator choice there would be accepted, forwarded and then
-    silently dropped by the server: the recipe's literal is what runs. Saying so
-    is the fail-loud rule this project already uses for unsupported paths, and
-    it never invents tuning the qualified profile does not have. A blank (or an
-    unset key) keeps meaning 'the recipe decides' and stays silent.
-    """
-    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {})
-    for name, value in sorted(pinned.items()):
-        chosen = (plan.env.get(name) or "").strip()
-        if not chosen:
-            continue
-        if value is None:
-            plan.issues.append(
-                Issue(
-                    "error",
-                    f"{name}={chosen} is not a setting of the "
-                    f"{plan.config.profile} profile: its recipe has no "
-                    f"{name.replace('_', ' ').lower()} knob at all; leave it unset "
-                    "for this profile",
-                    key=name,
-                )
-            )
-            continue
-        if chosen != value:
-            plan.issues.append(
-                Issue(
-                    "error",
-                    f"{name}={chosen} is not a setting of the "
-                    f"{plan.config.profile} profile: that recipe is qualified and "
-                    f"launches with {name}={value}; leave it unset (or use "
-                    f"{value}) rather than run on a value the recipe ignores",
-                    key=name,
-                )
-            )
-
-
 # A device selection is the list the launchers themselves take: CUDA device
 # indices and GPU/MIG instance identifiers, comma-separated, in the order the
 # launch should receive them (CUDA matches a unique UUID prefix, so an
@@ -1709,11 +1592,10 @@ def device_selection(value: str) -> tuple[list[str], list[str]]:
 
 PACKED_MOE_RUNNER = "flashinfer_sm12x_nvfp4_penny"
 MOE_RUNNER_KEY = "PENNY_MOE_RUNNER_BACKEND"
-# profile -> the ranks whose recipe can serve packed expert block scales at all:
-# qfn-execution.sh refuses packed above TP1, and serve-flash-next.sh runs the
-# CUTLASS runner. A profile absent here never reads the selector, so this
-# preflight says nothing about it and stays out of backend selection generally.
-PACKED_SCALES_RANKS = {"next": (1,), "next-plain": ()}
+# The ranks whose recipe can serve packed expert block scales at all:
+# qfn-execution.sh refuses packed above TP1. Any other request is refused here
+# rather than left for the launch line to refuse.
+PACKED_SCALES_RANKS = (1,)
 
 
 def _device_count_issue(
@@ -1801,14 +1683,13 @@ def _device_count_issue(
 
 def _packed_scales_issue(plan: Plan, environ: dict[str, str], tp: int) -> None:
     """Refuse packed expert scales on a topology that cannot carry them."""
-    ranks = PACKED_SCALES_RANKS.get(plan.config.profile)
     saved = plan.env.get(MOE_RUNNER_KEY)
     chosen = (saved if saved is not None else environ.get(MOE_RUNNER_KEY, "")).strip()
     # The value the launch will really see: what an existing generated folder
     # froze or the settings save outranks the caller's shell, and only a key
     # neither states is inherited. A blank is the explicit "the recipe decides",
     # refused here exactly as it is on the launch line.
-    if ranks is None or chosen != PACKED_MOE_RUNNER or tp in ranks:
+    if chosen != PACKED_MOE_RUNNER or tp in PACKED_SCALES_RANKS:
         return
     origin = plan.origins.get(MOE_RUNNER_KEY, "") if saved is not None else ""
     if origin == "generated launch files":
@@ -1835,43 +1716,30 @@ def _packed_scales_issue(plan: Plan, environ: dict[str, str], tp: int) -> None:
             f"it is inherited from your shell: unset {MOE_RUNNER_KEY}, or save it "
             f"blank so the recipe decides"
         )
-    if plan.config.profile == "next":
-        message = (
-            f"{MOE_RUNNER_KEY}={PACKED_MOE_RUNNER} asks for packed expert block "
-            f"scales, and packed scales are single-rank: the layout and its scratch "
-            f"are built for unsharded experts, so the recipe refuses them at {tp} "
-            f"ranks rather than serve the model's default scales to an operator who "
-            f"asked to pack. At TP_SIZE=2 an unset or blank selector selects those "
-            f"default scales (flashinfer_sm12x_nvfp4), and flashinfer_cutlass is "
-            f"the optional CUTLASS control. To keep {tp} ranks, {fix}; to pack, "
-            f"lower TP_SIZE to 1."
-        )
-        issue_key = "TP_SIZE"
-    else:
-        message = (
-            f"{MOE_RUNNER_KEY}={PACKED_MOE_RUNNER} asks for packed expert block "
-            f"scales, and the {plan.config.profile} recipe runs the CUTLASS runner: "
-            f"it has no SM12x target to pack at any TP_SIZE, so it refuses the name "
-            f"rather than ignore it. To clear the request, {fix}; to pack at all, "
-            f"choose the next profile."
-        )
-        issue_key = ""
-    plan.issues.append(Issue("error", message, key=issue_key, overridable=False))
+    message = (
+        f"{MOE_RUNNER_KEY}={PACKED_MOE_RUNNER} asks for packed expert block "
+        f"scales, and packed scales are single-rank: the layout and its scratch "
+        f"are built for unsharded experts, so the recipe refuses them at {tp} "
+        f"ranks rather than serve the model's default scales to an operator who "
+        f"asked to pack. At TP_SIZE=2 an unset or blank selector selects those "
+        f"default scales (flashinfer_sm12x_nvfp4), and flashinfer_cutlass is "
+        f"the optional CUTLASS control. To keep {tp} ranks, {fix}; to pack, "
+        f"lower TP_SIZE to 1."
+    )
+    plan.issues.append(Issue("error", message, key="TP_SIZE", overridable=False))
 
 
 def _tp_ranks(plan: Plan) -> tuple[str, int]:
     """The TP_SIZE text this launch uses and the ranks it says (0 when invalid).
 
     The one reading of the setting the topology refusals and the width-policy
-    summary share: a recipe that pins its own TP1 is not moved by a saved
-    TP_SIZE, an unset or blank selector is the recipe's qualified TP1, and a
-    generated startup is judged on the literal it froze (its own guard reads
+    summary share: an unset or blank selector is the recipe's qualified TP1, and
+    a generated startup is judged on the literal it froze (its own guard reads
     that line, an invalid one included).
     """
-    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {}).get("TP_SIZE", "")
     wanted = plan.env.get("TP_SIZE", "")
     if plan.origins.get("TP_SIZE") != "generated launch files":
-        wanted = pinned or wanted or "1"
+        wanted = wanted or "1"
     try:
         return wanted, int(
             validate_value(
@@ -1914,9 +1782,9 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
     listed = plan.env.get("CUDA_VISIBLE_DEVICES" if native else key, "")
     if native and listed == "" and "CUDA_VISIBLE_DEVICES" in plan.env:
         # A blank saved CUDA_VISIBLE_DEVICES is the forwarded legacy key, not
-        # zero devices: it asks the recipe for its own 0..TP_SIZE-1 list (the 27b
-        # recipe's TP1 literal resolves to device 0). That list is exactly as
-        # wide as the ranks, so only a dedicated preprocessor outgrows it.
+        # zero devices: it asks the recipe for its own 0..TP_SIZE-1 list, which
+        # is exactly as wide as the ranks, so only a dedicated preprocessor
+        # outgrows it.
         if required > tp:
             plan.issues.append(
                 Issue(
@@ -1936,6 +1804,13 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
 
 
 _FROZEN_GPU_RE = re.compile(r"^GPU=([^$\n]*)$", re.MULTILINE)
+# The startup file one generated run.sh was written to mount, in the only shape
+# this configurator emits. A line naming another file was written for a profile
+# 3.3 does not serve; any other shape (the shipped example's default, an edit
+# that computes the path) is the operator's own file and is not read here.
+_FROZEN_STARTUP_RE = re.compile(
+    r'^STARTUP="\$SCRIPT_DIR/config/([^"\n]*)"$', re.MULTILINE
+)
 _FROZEN_STARTUP_RES = {
     "TP_SIZE": re.compile(r"^[ \t]*(?:export[ \t]+)?TP_SIZE=([^$\n]*)$", re.MULTILINE),
     "SGLANG_MM_PREPROCESS_DEVICE": re.compile(
@@ -2010,29 +1885,43 @@ def _adopt_generated_launch_settings(
     run_text = _launch_file_text(Path(directory) / "run.sh")
     if not run_text:
         return
+    # What this folder mounts is decided before anything else can be skipped: a
+    # plain ./run.sh reads its own STARTUP line, and the command this check
+    # prints names this profile's file in the same folder. A folder generated
+    # for a retired profile, or one holding no startup file for this profile, can
+    # launch neither either way -- with or without an explicit --profile, and
+    # whatever else its launcher settings parse as frozen values below. A line
+    # that is not the emitted shape (the shipped example's default, an edit that
+    # computes the path) is the operator's own file and is not read here.
+    selected = _FROZEN_STARTUP_RE.search(run_text)
+    if selected and selected.group(1) in RETIRED_STARTUPS:
+        plan.issues.append(
+            Issue(
+                "error",
+                f"run.sh selects config/{selected.group(1)}, a profile 3.3 "
+                f"retired ({ONLY_PROFILE_RULE}). Regenerate this folder with "
+                f"./configure-penny --container, or point that line at "
+                f"config/{startup_name}; this check never rewrites it.",
+                key=PROFILE_KEY,
+                overridable=False,
+            )
+        )
+        return
+    if not (Path(directory) / "config" / startup_name).is_file():
+        plan.issues.append(
+            Issue(
+                "error",
+                f"this folder has no config/{startup_name}, so the launch this "
+                f"plan prints has no startup file: regenerate it with "
+                "./configure-penny --container, or write that file here.",
+                key=PROFILE_KEY,
+                overridable=False,
+            )
+        )
+        return
     gpu = _frozen_assignment(run_text, _FROZEN_GPU_RE)
     if gpu is None:
         return  # no generated launch here, or not the narrow emitted form
-    # A plain ./run.sh uses the profile chosen when this folder was generated.
-    # An explicit CLI profile instead supplies its own --startup argument.
-    if not plan.config.cli_profile:
-        lines = run_text.splitlines()
-        for profile, filename in STARTUP_BY_PROFILE.items():
-            if (
-                filename != startup_name
-                and f'STARTUP="$SCRIPT_DIR/config/{filename}"' in lines
-            ):
-                plan.issues.append(
-                    Issue(
-                        "error",
-                        f"run.sh selects {profile} ({filename}), but the settings select "
-                        f"{plan.config.profile}. Use the matching settings or regenerate "
-                        "the container folder for the new profile.",
-                        key=PROFILE_KEY,
-                        overridable=False,
-                    )
-                )
-                return
     # run.sh forwards the selector only when its own arguments do not state it,
     # and then from the caller's environment: a value somebody has since written
     # into the settings file reaches this folder only when it is regenerated.
@@ -2060,15 +1949,11 @@ def _adopt_generated_launch_settings(
             selector_origin if name == MOE_RUNNER_KEY else ("generated launch files")
         )
     policy = frozen.get(MTP_POLICY_KEY, "")
-    if (
-        policy
-        and plan.config.profile in MTP_POLICY_PROFILES
-        and policy not in MTP_POLICY_SPEC
-    ):
+    if policy and policy not in MTP_POLICY_SPEC:
         # The image's shared selector stops the launch on a name it does not carry
         # and nothing else validates this file, so a frozen typo is refused here
         # rather than by the first ./run.sh. A blank means "the image answers" and
-        # is not an error; a profile without the knob never reads the line.
+        # is not an error.
         plan.issues.append(
             Issue(
                 "error",
@@ -2082,68 +1967,50 @@ def _adopt_generated_launch_settings(
         )
 
 
-def profile_unavailable(profile: str, name: str) -> bool:
-    """True when the wizard should not offer a knob this profile does not have.
-
-    Broader than the pinned values alone: the prepared NVMe snapshot folder is
-    part of the PLE placement the 27b recipe does not have either, but a value
-    left in an older file is unused rather than wrong, so it is not refused.
-    """
-    if name in PROFILE_PINNED_KEYS.get(profile, {}):
-        return True
-    return name in PROFILE_HIDDEN_KEYS.get(profile, ())
-
-
-def _hicache_size_line(chosen: str, profile: str) -> str:
+def _hicache_size_line(chosen: str) -> str:
     """Say which --hicache-size the recipe will pass, and in which unit.
 
     The unit is decimal GB (server_args.hicache_size is an INT consumed as
     host_size * 1e9 bytes), never GiB, and it is separate from the PLE
     embedding table, which lives in its own host-RAM/NVMe placement.
     """
-    default = PROFILE_HICACHE_SIZE_GB[profile]
+    qualified = f"{PROFILE_HICACHE_SIZE_GB} GB"
     if chosen:
         return (
             f"RAM cache (HiCache): {chosen} GB as --hicache-size "
             f"(1 GB = 1e9 bytes, not GiB; the recipe default "
-            f"{default} GB is not used)"
+            f"{qualified} is not used)"
         )
     return (
-        f"RAM cache (HiCache): {default} GB as --hicache-size "
+        f"RAM cache (HiCache): {qualified} as --hicache-size "
         f"(1 GB = 1e9 bytes, not GiB; the recipe default for this "
         f"profile; unset keeps it)"
     )
 
 
-def mtp_policy_default(profile: str, tp_ranks: int) -> str:
-    """The policy this profile routes at this topology when nothing names one.
+def mtp_policy_default(tp_ranks: int) -> str:
+    """The policy this launch routes at this topology when nothing names one.
 
-    Owned by the recipes (configs/pennyroyal/mtp-policy.sh): the single-GPU
-    FR-Spec Next launch qualifies on fixed-w4, next-plain and every multi-rank
-    launch on tiered, and an image or checkout predating that resolution answers
-    the blank with tiered. This utility resolves no capacities and looks up no
-    installed version, so the preview only hints at which of the two applies.
+    Owned by the recipe (configs/pennyroyal/mtp-policy.sh): the single-GPU
+    FR-Spec launch qualifies on fixed-w4 and every wider launch on tiered, and an
+    image or checkout predating that resolution answers the blank with tiered.
+    This utility resolves no capacities and looks up no installed version, so the
+    preview only hints at which of the two applies.
     """
-    if profile == "next" and tp_ranks == 1:
+    if tp_ranks == 1:
         return MTP_POLICY_DEFAULT_TP1
     return MTP_POLICY_DEFAULT
 
 
-def _mtp_policy_line(
-    chosen: str, profile: str, origin: str = "", tp_ranks: int = 0
-) -> str:
+def _mtp_policy_line(chosen: str, origin: str = "", tp_ranks: int = 0) -> str:
     """Say which width policy this launch routes, and what it launches at.
 
-    Only the two native-MTP profiles have the setting: their recipe reads
-    PENNY_MTP_POLICY, and one value names both the bundled policy file and the
-    launch maximum that can carry it (a candidate wider than the launch width is
-    refused, not resized, under captured graphs). The DFlash2 recipes route their
-    own widths from their own policy file and never read the variable, so the
-    line is empty for them and their summary is unchanged. A named policy gets the
-    full statement: it is the operator's own decision and the flags are settled.
+    The recipe reads PENNY_MTP_POLICY, and one value names both the bundled
+    policy file and the launch maximum that can carry it (a candidate wider than
+    the launch width is refused, not resized, under captured graphs). A named
+    policy gets the full statement: it is the operator's own decision and the
+    flags are settled.
     """
-    if profile not in MTP_POLICY_PROFILES:
-        return ""
     if not chosen:
         # Nothing named: the launch's own files answer, and which answer a given
         # image or checkout holds is not this utility's to resolve, so no capacity
@@ -2152,7 +2019,7 @@ def _mtp_policy_line(
         # blank suppresses the shell, absence lets it through.
         hint = (
             "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered"
-            if mtp_policy_default(profile, tp_ranks) == MTP_POLICY_DEFAULT_TP1
+            if mtp_policy_default(tp_ranks) == MTP_POLICY_DEFAULT_TP1
             else "tiered"
         )
         how = "saved blank" if origin.startswith("saved file (blank") else "unset"
@@ -2662,26 +2529,21 @@ def _plan_container(
             )
     plan.env[PROFILE_KEY] = config.profile
 
-    # An unset target follows the selected profile instead of always Next;
+    # An unset target is the qualified Next checkpoint under the /models mount;
     # an explicit path from the file or the environment always wins.
     target = resolve(config, environ, "TARGET_MODEL")
     if target.value:
         plan.env["TARGET_MODEL"] = target.value
     else:
-        plan.env["TARGET_MODEL"] = CONTAINER_DEFAULT_TARGET[config.profile]
+        plan.env["TARGET_MODEL"] = CONTAINER_DEFAULT_TARGET
     plan.origins["TARGET_MODEL"] = target.origin or "profile default"
-    draft = resolve(config, environ, "DRAFT_MODEL")
-    if draft.value:
-        plan.env["DRAFT_MODEL"] = draft.value
-    elif config.profile in DRAFT_PROFILES:
-        plan.env["DRAFT_MODEL"] = CONTAINER_DEFAULT_DRAFT[config.profile]
-    plan.origins["DRAFT_MODEL"] = draft.origin or (
-        "profile default" if config.profile in DRAFT_PROFILES else "not used"
-    )
+    # A DRAFT_MODEL line an older file carries is left in the file: this launch
+    # takes no external draft, so the key reaches neither the container
+    # environment nor the generated startup script.
 
     disk_tier = plan.env.get("NIXL", "on")
-    startup_name = STARTUP_BY_PROFILE[config.profile]
-    toml_name = NIXL_TOML_BY_PROFILE[config.profile]
+    startup_name = CONTAINER_STARTUP
+    toml_name = CONTAINER_NIXL_TOML
     # The shipped examples are the template for the generated launch; a missing
     # one is a broken checkout, and nothing here guesses a replacement. The NIXL
     # TOML is only part of the picture while the disk tier is mounted: requiring
@@ -2786,11 +2648,9 @@ def _plan_container(
     plan.forced_env = dict(plan.env)
     models_root = plan.env.get("HOST_MODELS_ROOT", "")
     if models_root:
-        for name in ("TARGET_MODEL", "DRAFT_MODEL"):
-            path_value = plan.env.get(name, "")
-            if not path_value:
-                continue
-            issue = container_mount_issue(models_root, path_value, name)
+        target_path = plan.env.get("TARGET_MODEL", "")
+        if target_path:
+            issue = container_mount_issue(models_root, target_path, "TARGET_MODEL")
             if issue:
                 plan.issues.append(issue)
         # The prepared NVMe PLE snapshot is read inside the container like any
@@ -2814,7 +2674,6 @@ def _plan_container(
                 )
                 if issue:
                     plan.issues.append(issue)
-    _profile_pinned_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
     _grafana_live_issues(plan)
@@ -2835,23 +2694,22 @@ def _plan_container(
         f"launch directory: {launch_dir}",
         f"generated startup script: config/{startup_name}",
         f"image: {image}",
-        f"recipe in the image: configs/pennyroyal/{recipe_for(config.profile)}",
+        f"recipe in the image: configs/pennyroyal/{NATIVE_RECIPE}",
         f"host models root: {models_root or 'not set'} -> {CONTAINER_MODELS_TARGET}",
         f"target: {plan.env['TARGET_MODEL']} ({plan.origins['TARGET_MODEL']})",
-        f"draft: {plan.env.get('DRAFT_MODEL', 'not used by this profile')}",
+        "draft: the NEXTN draft inside the target (no external draft model)",
         f"writable caches: {plan.env.get('HOST_CACHE_BASE', 'not set')}",
         _disk_tier_line(disk_tier, plan.env.get("HOST_NIXL_STORAGE_BASE", "off")),
         f"runtime identity: {plan.env.get('USER_ID', '1000')}"
         f":{plan.env.get('GROUP_ID', '1000')}",
         f"API port: {port}",
         f"GPU: {gpu}",
-        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", ""), config.profile),
+        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", "")),
         _mm_preprocess_cache_line(plan),
         _grafana_live_line(plan),
     ]
     policy_line = _mtp_policy_line(
         plan.env.get(MTP_POLICY_KEY, ""),
-        config.profile,
         plan.origins.get(MTP_POLICY_KEY, ""),
         _tp_ranks(plan)[1],
     )
@@ -2864,16 +2722,9 @@ def _plan_container(
     return plan
 
 
-CONTAINER_DEFAULT_TARGET = {
-    "next": f"{CONTAINER_MODELS_TARGET}/RadixArk-Qwen3.8-Flash-Next-NVFP4",
-    "next-plain": f"{CONTAINER_MODELS_TARGET}/RadixArk-Qwen3.8-Flash-Next-NVFP4",
-    "next-dflash2": f"{CONTAINER_MODELS_TARGET}/RadixArk-Qwen3.8-Flash-Next-NVFP4",
-    "27b": f"{CONTAINER_MODELS_TARGET}/Qwen3.8-27B-FP8",
-}
-CONTAINER_DEFAULT_DRAFT = {
-    "next-dflash2": f"{CONTAINER_MODELS_TARGET}/incoai-Qwen3.8-Flash-Next-DFlash2",
-    "27b": f"{CONTAINER_MODELS_TARGET}/Qwen3.8-27B-DFlash2",
-}
+CONTAINER_DEFAULT_TARGET = (
+    f"{CONTAINER_MODELS_TARGET}/RadixArk-Qwen3.8-Flash-Next-NVFP4"
+)
 
 
 def _read_template(path: Path, purpose: str) -> str:
@@ -2888,9 +2739,8 @@ def _set_setting(text: str, template: str, lhs: str, value: str) -> str:
 
     Generation edits the same settings block the operator would edit by hand, so
     what lands on disk stays an ordinary runnable file. A setting the template
-    does not carry is skipped rather than invented: that is the profile's own
-    pinned value (the 27b recipe, for example, hard-codes its capacity and TP1),
-    and the shipped file remains the truth for it.
+    does not carry is skipped rather than invented: the shipped file remains the
+    truth for anything it does not name.
     """
     pattern = re.compile(rf"^({re.escape(lhs)}=)[^\n]*$", re.MULTILINE)
     return pattern.sub(lambda match: f"{match.group(1)}{value}", text, count=1)
@@ -2949,10 +2799,8 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
 
 def _render_startup(template: Path, plan: Plan, disk_tier: str) -> str:
     text = _read_template(template, "startup script")
-    pinned = PROFILE_PINNED_KEYS.get(plan.config.profile, {})
     choices = {
         "TARGET_MODEL": plan.env.get("TARGET_MODEL", ""),
-        "DRAFT_MODEL": plan.env.get("DRAFT_MODEL", ""),
         "HICACHE_SIZE_GB": plan.env.get("PENNY_HICACHE_SIZE_GB", ""),
         "TP_SIZE": plan.env.get("TP_SIZE", ""),
         "PENNY_PLE_BACKEND": plan.env.get("PENNY_PLE_BACKEND", ""),
@@ -2973,8 +2821,8 @@ def _render_startup(template: Path, plan: Plan, disk_tier: str) -> str:
         # is what the container launch reads, so a resolved choice belongs in
         # it and a setup that named no policy writes nothing (the shipped line
         # stays, which is how an older template keeps the answer it shipped with).
-        # A startup script without the setting (the DFlash2 pair) is skipped
-        # by the same check that skips a pinned knob.
+        # A startup script without the setting is skipped by the same check that
+        # skips any setting the shipped file does not name.
         MTP_POLICY_KEY: plan.env.get(MTP_POLICY_KEY, ""),
     }
     for lhs, value in choices.items():
@@ -2992,12 +2840,8 @@ def _render_startup(template: Path, plan: Plan, disk_tier: str) -> str:
                 text, template.name, lhs, quote_command_arg(value) if value else ""
             )
             continue
-        # A knob this profile's recipe pins is not the configurator's to write:
-        # the shipped file stays the truth for it, so a generated script can
-        # never claim a setting the launch line ignores (see the plan check in
-        # _profile_pinned_issues, which refuses such a saved choice anyway).
-        if lhs.removeprefix("export ") in pinned:
-            continue
+        # A setting the shipped file does not carry is not the configurator's to
+        # invent: what the shipped file says stays the truth for it.
         if value and _has_setting(text, lhs):
             text = _set_setting(text, template.name, lhs, quote_command_arg(value))
     return text
@@ -3008,16 +2852,15 @@ def container_launch_files(plan: Plan) -> list[tuple[Path, str]]:
 
     Copies of the shipped docker/pennyroyal/launch examples carrying the
     validated settings: run.sh (image, GPU, port, mounts, disk tier) plus the
-    profile's startup script, and its NIXL TOML only when the disk tier is on.
+    Next startup script, and its NIXL TOML only when the disk tier is on.
     """
     root = plan.repo_root or discover_repo_root()
     templates = Path(root) / LAUNCH_RELPATH
     launch_dir = plan.launch_dir or Path(
         _expand(plan.env.get("LAUNCH_DIR", "") or DEFAULT_CONTAINER_LAUNCH_DIR, root)
     )
-    profile = plan.config.profile
-    startup_name = STARTUP_BY_PROFILE[profile]
-    toml_name = NIXL_TOML_BY_PROFILE[profile]
+    startup_name = CONTAINER_STARTUP
+    toml_name = CONTAINER_NIXL_TOML
     disk_tier = plan.env.get("NIXL", "on")
     run_text = _read_template(templates / "run.sh", "run.sh")
     for lhs, value in (
@@ -3258,9 +3101,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--profile",
-        choices=PROFILES,
         default=None,
-        help="override the saved profile for this run",
+        help=f"select {PROFILE} over an inherited {PROFILE_KEY}; reconfigure a "
+        "retired profile saved in the file first",
     )
     parser.add_argument(
         "--check",
@@ -3299,12 +3142,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         repo_root = discover_repo_root()
         path, _origin = discover_config_path(args.mode, environ, repo_root, args.config)
-        config = load_config(args.mode, path, environ, repo_root)
-        if args.profile:
-            # An explicit CLI profile beats the saved file for this run only;
-            # it is not written back anywhere.
-            config.cli_profile = args.profile
-            config.profile = validate_profile(args.profile, args.mode)
+        chosen: Optional[str] = None
+        if args.profile is not None:
+            # An explicit selection is taken as given: an empty or unknown value
+            # is refused here rather than treated as a call that passed nothing.
+            chosen = validate_profile(args.profile, args.mode)
+        config = load_config(args.mode, path, environ, repo_root, cli_profile=chosen)
+        if chosen is not None:
+            # It beats the saved file and the environment for this run only, and
+            # is not written back anywhere; a retired name in the file is
+            # already a refusal above, so no incompatible checkpoint is reused.
+            config.cli_profile = chosen
+            config.profile = chosen
             config.profile_origin = "--profile"
         plan = build_plan(args.mode, config, environ)
     except ConfigError as exc:

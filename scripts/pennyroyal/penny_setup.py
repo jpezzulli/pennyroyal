@@ -167,7 +167,6 @@ _BASIC_ORDER = (
     "PENNYROYAL_IMAGE",
     "HOST_MODELS_ROOT",
     "TARGET_MODEL",
-    "DRAFT_MODEL",
     "NIXL",
     "HOST_CACHE_BASE",
     "HOST_NIXL_STORAGE_BASE",
@@ -199,11 +198,12 @@ _ADVANCED_ORDER = (
     "PENNY_BUILD_JOBS",
     "NIXL_PREFIX",
 )
-# Private kernel-path escape hatches: still validated, adopted, forwarded and
-# re-saved verbatim (see the saved-key preservation pass below), but never
-# asked about -- eligible Flash-Next SM120 launches choose the accepted paths
-# automatically, so a normal setup has no kernel questions to answer.
-_PRIVATE_KEYS = frozenset({"SGLANG_SM120_ONLINE_MXFP8"})
+# Keys the wizard never asks about: still validated, adopted, forwarded and
+# re-saved verbatim (see the saved-key preservation pass below). Eligible
+# Flash-Next SM120 launches choose the accepted kernel paths on their own, and
+# the NEXTN draft lives inside the target checkpoint, so a 3.2 file's
+# DRAFT_MODEL line is carried rather than asked about.
+_PRIVATE_KEYS = frozenset({"SGLANG_SM120_ONLINE_MXFP8", "DRAFT_MODEL"})
 # Default-off settings whose blank answer is a real decision. Enter keeps what is
 # already saved (that is what an empty answer means everywhere in this wizard), so
 # `none` is the usable way back to off: it saves the explicit blank line that
@@ -217,7 +217,6 @@ _DEFAULT_OFF_KEYS = (
 _CLEAR_ANSWERS = frozenset({"none", "off", "clear"})
 _ALWAYS_REQUIRED = (
     "TARGET_MODEL",
-    "DRAFT_MODEL",
     "REPO_ROOT",
     "VENV_PATH",
     "CACHE_BASE",
@@ -242,7 +241,6 @@ _EXPLANATIONS = {
     "PYTHON": "the python interpreter that starts the server, only worth "
     "changing for an unusual layout",
     "TARGET_MODEL": "the folder of the downloaded model you want to serve",
-    "DRAFT_MODEL": "the smaller model the DFlash2 profiles draft tokens with",
     "LAUNCH_DIR": "the folder this setup writes your container files into: "
     "run.sh plus the config folder it mounts; save here, and "
     "afterwards ./run.sh runs those files with no Python, "
@@ -256,7 +254,7 @@ _EXPLANATIONS = {
     "stay as they are, and nothing on disk is deleted. A 0 budget below "
     "is an uncapped cache, not this switch",
     "TP_SIZE": "how many GPUs one model is split across; blank keeps the "
-    "profile's qualified TP1 (TP2 also needs both cards named in "
+    "recipe's qualified TP1 (TP2 also needs both cards named in "
     "the device question below, e.g. 0,1)",
     "CACHE_BASE": "the folder for compiled kernels and runtime files. That is "
     "not the RAM model cache and nothing here deletes it",
@@ -315,11 +313,9 @@ _EXPLANATIONS = {
     "launch width that carries it. Enter saves "
     "nothing and leaves the choice to the recipe, "
     "which today means fixed-w4 on the single-GPU "
-    "FR-Spec launch and tiered elsewhere; an image "
-    "predating that keeps its tiered. A saved value "
-    "outranks the shell like any other setting, and "
-    "the DFlash2 profiles route their own widths and "
-    "do not have the knob",
+    "FR-Spec launch and tiered at two or more ranks; an "
+    "image predating that keeps its tiered. A saved "
+    "value outranks the shell like any other setting",
     "MAX_RUNNING_REQUESTS": "how many requests are admitted at once; leaving "
     "it blank uses the recipe default",
     "MAX_MAMBA_CACHE_SIZE": "how many recurrent-state slots are kept; blank "
@@ -344,12 +340,6 @@ _EXPLANATIONS = {
     "USER_ID": "the numeric user that owns the writable folders inside the "
     "container",
     "GROUP_ID": "the numeric group that owns those folders",
-    "PENNYROYAL_PROFILE": "which model recipe the saved file runs; the "
-    "maintained profiles are the native-MTP Flash-Next ones (FR-Spec on the "
-    "default recipe, or without it) and new setups start there; 27b and the "
-    "DFlash2 Flash-Next profile are deprecated as of 3.2 — still selectable, "
-    "still keeping their own draft and routing settings, but no longer taking "
-    "new tuning and their serving is not re-qualified",
 }
 
 # Installer plumbing that only matters when the shipped layout is not the one
@@ -674,36 +664,24 @@ def run_session(
     )
 
     specs = pc.specs_for(mode)
-    # A saved profile is normalized through the shared validator BEFORE it
-    # becomes the menu default or a target lookup key: an older
-    # 'container:next' file must preselect 'next', and a corrupt value must not
-    # become a default that Enter would silently return (or crash the later
-    # CONTAINER_DEFAULT_TARGET lookup). Enter on a fresh file keeps the current
-    # default profile (native-MTP Flash-Next with FR-Spec).
-    menu_default = pc.default_profile(mode)
-    if existing_profile:
+    # One model recipe, so there is no menu to pick from -- but the profile this
+    # save writes is resolved with the loader's own precedence: a nonempty saved
+    # line, else an exported PENNYROYAL_PROFILE, else next. A retired or corrupt
+    # request from either source stops the session with the correction instead of
+    # being switched to next behind the operator's back, and nothing is written
+    # on the way out. (configure-penny has no --profile: a wizard run starts from
+    # what the file and the environment already say.)
+    requested_profile = existing_profile or environ.get(pc.PROFILE_KEY, "").strip()
+    if requested_profile:
+        source = "saved file" if existing_profile else f"{pc.PROFILE_KEY} environment"
         try:
-            menu_default = pc.validate_profile(existing_profile, mode)
+            profile = pc.validate_profile(requested_profile, mode)
         except pc.ConfigError as exc:
-            prompt.say(f"  Saved profile is unusable: {exc}")
-            menu_default = ""
-    # The numbered profile menu is printed before the question is asked.
-    while True:
-        # Enter is allowed only once a valid row is the stated default; an
-        # unusable saved profile forces an explicit valid choice (choose()
-        # has no empty-default problem because the loop always re-asks).
-        _explain(prompt, pc.PROFILE_KEY, extra=f"variable {pc.PROFILE_KEY}")
-        candidate = prompt.choose(
-            "Model profile",
-            [(name, f"{name} — {pc.PROFILE_LABEL[name]}") for name in pc.PROFILES],
-            default=menu_default or pc.PROFILES[0],
-        )
-        try:
-            profile = pc.validate_profile(candidate, mode)
-            break
-        except pc.ConfigError as exc:
-            prompt.say(f"  {exc}")
-            menu_default = ""  # an empty Enter must ask again, never crash
+            prompt.say(f"Profile from the {source} is unusable: {exc}")
+            return 2
+    else:
+        profile = pc.PROFILE
+    prompt.say(f"Model profile: {profile} — {pc.PROFILE_LABEL}")
 
     gpus, gpu_note = pc.discover_gpus()
     answers: dict[str, str] = {}
@@ -740,18 +718,11 @@ def run_session(
             _prompt_gpu(prompt, answers, name, spec, default, gpus, gpu_note)
             continue
         if name == "TARGET_MODEL" and not default:
-            default = (
-                pc.CONTAINER_DEFAULT_TARGET[profile] if mode == "container" else ""
-            )
+            default = pc.CONTAINER_DEFAULT_TARGET if mode == "container" else ""
         if name == "REPO_ROOT" and not default:
             default = str(repo_root)
         if name == "VENV_PATH" and not default:
             default = str(repo_root / ".venv")
-        if name == "DRAFT_MODEL" and profile not in pc.DRAFT_PROFILES:
-            # Only the DFlash2 profiles draft with a second checkpoint; a NEXTN
-            # launch keeps its saved value (if any) instead of being asked about
-            # a model its recipe never passes.
-            continue
         if name == "NIXL_STORAGE_BASE" and not default and mode == "native":
             default = str(home / pc.DEFAULT_NATIVE_NIXL_BASE.removeprefix("~/"))
         if name == "LAUNCH_DIR" and not default:
@@ -764,8 +735,8 @@ def run_session(
         extra = ""
         if name == "PENNY_HICACHE_SIZE_GB":
             extra = (
-                f"blank keeps this profile's qualified default "
-                f"{pc.PROFILE_HICACHE_SIZE_GB[profile]} GB; anything from "
+                "blank keeps the qualified default "
+                f"{pc.PROFILE_HICACHE_SIZE_GB} GB; anything from "
                 f"1 GB up is honored"
             )
         _explain(prompt, name, extra=f"variable {name}{'; ' + extra if extra else ''}")
@@ -774,12 +745,6 @@ def run_session(
         answers[name] = prompt.ask_validated(
             label, spec, default=default, allow_empty=allow_empty
         )
-    if profile not in pc.DRAFT_PROFILES and "DRAFT_MODEL" in saved:
-        # Preserved rather than asked, exactly as above. Switching from 27b to a
-        # NEXTN profile keeps the old path in the file harmlessly; switching to
-        # another draft profile went through the question above, so a stale 27B
-        # draft can never ride along unexamined.
-        answers["DRAFT_MODEL"] = saved["DRAFT_MODEL"]
 
     if prompt.confirm(
         "\nConfigure the advanced section (capacity, PLE placement, runtime "
@@ -794,11 +759,6 @@ def run_session(
         )
         for name in ordered_names(mode, advanced=True):
             if name in answers:
-                continue
-            if pc.profile_unavailable(profile, name):
-                # The recipe for this profile has no such knob (27b capacity,
-                # TP, PLE placement); asking would offer tuning that cannot
-                # reach the server. A saved value still comes through below.
                 continue
             spec = specs[name]
             default = saved.get(name, "") or spec.default
