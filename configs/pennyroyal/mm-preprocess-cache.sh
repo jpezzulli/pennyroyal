@@ -1,8 +1,7 @@
 # Shared Pennyroyal launcher helper for the optional image preprocessing cache;
 # source before launch_args (see CONFIGURATION.md). One pair of settings, one
-# argument array, every launch path: the four native recipes and the four mounted
-# startup files read the settings here, so no route can accept what another
-# refuses.
+# argument array, every launch path: the native recipe and its mounted startup
+# copy read the settings here, so no route can accept what another refuses.
 #
 # PENNY_MM_PREPROCESS_CACHE_DIR is a private directory the tokenizer workers
 # share, and PENNY_MM_PREPROCESS_CACHE_SIZE_MB is its budget in MiB

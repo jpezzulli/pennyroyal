@@ -228,14 +228,12 @@ def main():
     sys.path.insert(0, str(root / ".ple-nvme"))
     import sglang_ssd_stream._io  # noqa: F401
 
-    for name in (
-        "serve-flash-next-frspec.sh",
-        "serve-flash-next.sh",
-        "serve-qwen38-27b-dflash2.sh",
-    ):
-        subprocess.run(
-            ["bash", "-n", str(root / "configs/pennyroyal" / name)], check=True
-        )
+    # The one recipe the image ships: the retired plain NEXTN and DFlash2/27B
+    # launch files are gone from it rather than left selectable.
+    subprocess.run(
+        ["bash", "-n", str(root / "configs/pennyroyal" / "serve-flash-next-frspec.sh")],
+        check=True,
+    )
     agent = nixl.nixl_agent(
         "penny-container-check",
         nixl.nixl_agent_config(

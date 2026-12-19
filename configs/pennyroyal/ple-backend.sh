@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the two Flash-Next recipes, not the 27B recipe.
+# Shared by the Flash-Next launch paths: the recipe and its mounted copy.
 # RAM mode leaves its original arguments, import path and namespace unchanged.
 PENNY_PLE_BACKEND="${PENNY_PLE_BACKEND:-ram}"
 PLE_ARGS=(--ple-offload-embedding)

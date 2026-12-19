@@ -1,5 +1,5 @@
-"""CPU-only checks that the approved fixed Next width policy reaches every
-public Flash-Next launch path and the generated container setup.
+"""CPU-only checks that the approved fixed Next width policy reaches the
+shipped Flash-Next launch paths and the generated container setup.
 
 The runtime implements adaptive speculative decoding behind the existing
 --speculative-adaptive flags; these checks propagate nothing themselves. They
@@ -45,19 +45,14 @@ ADAPTIVE_DFLASH2_SHA256 = (
     "596024aff550d363a8b25ec5b7b6f5bd9e375f5856c53e341fd4f186b791ae1a"
 )
 
+# The one profile this release ships, at both of its entry points: the native
+# recipe and the mounted startup file the released image runs. The plain NEXTN,
+# DFlash2 and 27B launch paths are retired in 3.3, so nothing here speaks for a
+# launch file that no longer ships; what outlives them is the shared helper and
+# the shipped policy assets.
 NEXT_LAUNCHERS = (
     CONFIGS / "serve-flash-next-frspec.sh",
-    CONFIGS / "serve-flash-next.sh",
     LAUNCH / "config" / "start-flash-next-frspec.sh",
-    LAUNCH / "config" / "start-flash-next.sh",
-)
-FRSPEC_LAUNCHERS = (
-    CONFIGS / "serve-flash-next-frspec.sh",
-    LAUNCH / "config" / "start-flash-next-frspec.sh",
-)
-PLAIN_LAUNCHERS = (
-    CONFIGS / "serve-flash-next.sh",
-    LAUNCH / "config" / "start-flash-next.sh",
 )
 
 
@@ -285,7 +280,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # cache root, not a refused boot) and the running server is what
         # validates the token IDs. Both paths still say plainly when the map or
         # the checkpoint tokenizer is not there to launch with.
-        for launcher in FRSPEC_LAUNCHERS:
+        for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn("--speculative-token-map", text)
@@ -310,7 +305,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         helper = self.text(CONFIGS / "qfn-execution.sh")
         self.assertIn("${requested:-flashinfer_sm12x_nvfp4_penny}", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
-        for launcher in FRSPEC_LAUNCHERS:
+        for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE"', text)
@@ -323,20 +318,10 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             self._resolve_execution("2", {})["runner"], "flashinfer_sm12x_nvfp4"
         )
 
-    def test_the_plain_next_launcher_leaves_the_runner_to_auto(self):
-        # The Fast Startup alternative is the existing alternate CUTLASS path: it
-        # names no runner and lets SM120 auto-resolution pick flashinfer_cutlass, so
-        # it earns no FR-Spec / SM12x qualification claim at any topology.
-        for launcher in PLAIN_LAUNCHERS:
-            text = self.text(launcher)
-            with self.subTest(launcher=str(launcher)):
-                self.assertNotIn("--moe-runner-backend", text)
-
-    def test_every_next_launcher_selects_the_accepted_loader(self):
-        # The accepted native server loads with FastSafetensors; the maintained
-        # launchers select it directly so a distinct install on the supported
-        # platform needs no host-specific wrapper appending --load-format. The
-        # retired DFlash2/27B recipes keep their own loader and are untouched.
+    def test_the_shipped_recipes_select_the_accepted_loader(self):
+        # The accepted native server loads with FastSafetensors; the shipped
+        # launch paths select it directly so a distinct install on the supported
+        # platform needs no host-specific wrapper appending --load-format.
         for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
@@ -371,8 +356,8 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # set -e and separate statements, exactly as both FR-Spec entry points call
         # the helpers, so a refusal is this shell's exit status and not whatever the
         # reporting printf after it happens to return. The profile argument is the
-        # caller's claim, and the empty form is the call the plain recipe and a
-        # retained older FR-Spec copy make.
+        # caller's claim, and the empty form is the call a retained older FR-Spec
+        # copy makes.
         claim = f" {profile}" if profile else ""
         # The fraction argument is the caller's own claim: omitted is the single-arg
         # call both FR-Spec entry points make, "" is a blank one that must fall back,
@@ -534,8 +519,8 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # on both. A blank argument falls back to that topology default exactly as an
         # omitted one does, and a nonempty one is the caller's own -- honoured at TP1
         # and the wider launches, but still overridden by the two-rank 0.94. Only
-        # those cases move, and only the FR-Spec launchers read the selection -- the
-        # plain native-MTP recipe keeps its own 0.981.
+        # those cases move, and only the two FR-Spec entry points read the
+        # selection: any other caller of the helper gets its own launch back.
         self.assertEqual(self._resolve_fraction("1"), "0.97")
         self.assertEqual(self._resolve_fraction("1", profile_fraction=""), "0.97")
         self.assertEqual(self._resolve_fraction("2"), "0.94")
@@ -545,7 +530,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         for tp in ("3", "4", "8"):
             with self.subTest(tp=tp):
                 self.assertEqual(self._resolve_fraction(tp), "0.97")
-        for launcher in FRSPEC_LAUNCHERS:
+        for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('pennyroyal_frspec_mem_fraction "$TP_SIZE"', text)
@@ -694,7 +679,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             with self.subTest(tp=tp):
                 self.assertEqual(self._resolved_capacity(tp), "4 24 tiered")
         # And both FR-Spec entry points make that call ahead of both files.
-        for launcher in FRSPEC_LAUNCHERS:
+        for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertLess(
@@ -763,25 +748,20 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # Both arguments ride the two entry points' launch lines through the one
         # array the helper fills, so no route can carry either one twice, and no
         # route can lose the required filter.
-        for launcher in FRSPEC_LAUNCHERS:
+        for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('"${PENNY_FRSPEC_TESTED_ARGS[@]}"', text)
                 self.assertEqual(text.count("--enable-strict-thinking"), 0, launcher)
 
     def test_the_two_rank_promotion_is_the_frspec_call_site_not_the_helper(self):
-        # The plain NEXTN wrappers share this helper and share the levers, but they
-        # keep their own 0.981 and were in no two-card report, so they must keep the
-        # 3.2 topology policy: call the helper the way it has been called since 3.2
-        # and TP2 gains nothing -- not the runner, not one lever. That call form is
-        # also what an operator's mounted FR-Spec copy from before the promotion
-        # makes, so updating an image cannot move a launch nobody measured; explicit
-        # names still mean what they meant, and an unlisted one is still refused.
-        for launcher in PLAIN_LAUNCHERS:
-            text = self.text(launcher)
-            with self.subTest(launcher=str(launcher)):
-                self.assertIn('pennyroyal_select_wide_verify "$TP_SIZE"\n', text)
-                self.assertNotIn('"$TP_SIZE" frspec', text)
+        # The two-rank promotion is claimed by the call site that measured it, so
+        # a call that names no profile -- the form a startup file kept from before
+        # the promotion makes while the image under it moves -- must keep the 3.2
+        # topology policy: TP2 gains nothing there, not the runner and not one
+        # lever. Updating an image therefore cannot move a launch nobody measured;
+        # explicit names still mean what they meant, and an unlisted one is still
+        # refused.
         absent = {name: "__absent__" for name in self.WIDE_FLAGS}
         self.assertEqual(
             self._resolve_execution("2", {}, profile=""),
@@ -857,12 +837,6 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                     value, refused, "the refusal does not name what it refused"
                 )
 
-    def test_the_non_frspec_alternative_stays_explicit(self):
-        for launcher in PLAIN_LAUNCHERS:
-            text = self.text(launcher)
-            with self.subTest(launcher=str(launcher)):
-                self.assertNotIn("--speculative-token-map", text)
-
 
 class ServedModelAliasTest(unittest.TestCase):
     """Issue #169 (@partizanna): the maintained NEXTN launchers serve an
@@ -871,22 +845,14 @@ class ServedModelAliasTest(unittest.TestCase):
 
     These pin the mechanism at the file level: one --served-model-name per
     launch line, the qualified pennyroyal as the expansion's own default, the
-    quoted one-argument handoff, and the Compose/run.sh plumbing. The legacy
-    DFlash2 and 27B recipes are deliberately untouched and keep their pinned
-    name. This test checks only the source and plumbing; the running behaviour
+    quoted one-argument handoff, and the Compose/run.sh plumbing. This test
+    checks only the source and plumbing; the running behaviour
     (a launch that actually serves the alias and one that keeps the default) is
     verified independently against the prebuilt-image fixture in
     test/registered/unit/pennyroyal/test_prebuilt_container_launch.py.
     """
 
-    LEGACY_LAUNCHERS = (
-        CONFIGS / "serve-flash-next-dflash2.sh",
-        CONFIGS / "serve-qwen38-27b-dflash2.sh",
-        LAUNCH / "config" / "start-flash-next-dflash2.sh",
-        LAUNCH / "config" / "start-27b-dflash2.sh",
-    )
-
-    def test_every_maintained_launcher_expands_the_alias_exactly_once(self):
+    def test_every_shipped_launcher_expands_the_alias_exactly_once(self):
         for launcher in NEXT_LAUNCHERS:
             with self.subTest(launcher=str(launcher)):
                 text = launcher.read_text()
@@ -896,15 +862,6 @@ class ServedModelAliasTest(unittest.TestCase):
                     text,
                     launcher,
                 )
-
-    def test_the_legacy_recipes_keep_their_pinned_name(self):
-        # Out of scope for #169: no alias, and the shared expansion must not
-        # quietly make a retired recipe read a value nothing qualified there.
-        for launcher in self.LEGACY_LAUNCHERS:
-            with self.subTest(launcher=str(launcher)):
-                text = launcher.read_text()
-                self.assertIn("--served-model-name pennyroyal", text)
-                self.assertNotIn("SERVED_MODEL_NAME", text)
 
     def test_the_container_routes_carry_the_alias_to_the_startup(self):
         # Compose has no startup file to carry the setting, so it forwards the
@@ -963,7 +920,7 @@ class ContainerDefaultsTest(unittest.TestCase):
 
 
 class SharedImageCacheLaunchPathTest(unittest.TestCase):
-    """One optional pair of settings, eight public launch paths, one helper.
+    """One optional pair of settings, both shipped launch paths, one helper.
 
     The runtime takes the directory only with a positive budget, and keeps the
     existing per-worker cache when the budget arrives alone, so the launch files
@@ -973,16 +930,7 @@ class SharedImageCacheLaunchPathTest(unittest.TestCase):
     test/registered/unit/pennyroyal/test_prebuilt_container_launch.py.
     """
 
-    LAUNCHERS = (
-        CONFIGS / "serve-flash-next.sh",
-        CONFIGS / "serve-flash-next-frspec.sh",
-        CONFIGS / "serve-flash-next-dflash2.sh",
-        CONFIGS / "serve-qwen38-27b-dflash2.sh",
-        LAUNCH / "config" / "start-flash-next.sh",
-        LAUNCH / "config" / "start-flash-next-frspec.sh",
-        LAUNCH / "config" / "start-flash-next-dflash2.sh",
-        LAUNCH / "config" / "start-27b-dflash2.sh",
-    )
+    LAUNCHERS = NEXT_LAUNCHERS
 
     def test_every_launch_path_builds_the_same_argument_array(self):
         for launcher in self.LAUNCHERS:
@@ -1099,17 +1047,14 @@ class QualifiedTP1PLEIsolationTest(unittest.TestCase):
         self.assertEqual(chosen["SGLANG_PLE_EARLY_READ"], "1")
 
 
-class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
-    """The Flash-Next DFlash2 launch paths carry the qualified routed profile:
-    the FR-Spec map, the fixed width policy, the widest routed launch width, and
-    the graph settings that routing needs. Static text on purpose — the argv-
-    level checks live in test_flash_next_dflash2_profile.py, which really runs
-    the launch blocks."""
-
-    DFLASH2_LAUNCHERS = (
-        CONFIGS / "serve-flash-next-dflash2.sh",
-        LAUNCH / "config" / "start-flash-next-dflash2.sh",
-    )
+class RetiredRoutingProfileAssetTest(unittest.TestCase):
+    """The routed DFlash2 profile is retired in 3.3, and the policy asset it was
+    selected on still ships. The launch paths that named it are gone with their
+    recipes, so what is left to pin is the approved file itself -- the runtime
+    still reads it for a startup file of the operator's own -- and the fact that
+    retiring a profile did not move the launch that survived it. Static text on
+    purpose: the argv-level checks of the retired profile lived in
+    test_flash_next_dflash2_profile.py."""
 
     def text(self, path: Path) -> str:
         self.assertTrue(path.is_file(), f"launch recipe missing: {path}")
@@ -1126,59 +1071,12 @@ class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
         self.assertEqual(tiers["1"]["candidate_steps"], [5])
         self.assertEqual(tiers["2"]["candidate_steps"], [3])
 
-    def test_every_dflash2_launcher_routes_widths_and_carries_the_map(self):
-        for launcher in self.DFLASH2_LAUNCHERS:
-            text = self.text(launcher)
-            with self.subTest(launcher=str(launcher)):
-                # Launch at the widest routed width (block 6 at topk 1) so no
-                # routed width exceeds the captured allocations.
-                self.assertIn("SPEC_STEPS=5", text)
-                self.assertIn("DRAFT_TOKENS=6", text)
-                self.assertIn("--speculative-num-steps", text)
-                self.assertIn("--speculative-adaptive", text)
-                self.assertIn("adaptive-dflash2.json", text)
-                self.assertIn("--speculative-token-map", text)
-                self.assertIn("frspec/flash-next-64k.pt", text)
-                # Prefill graphs are off; the decode bucket list is left to the
-                # runtime, which captures the single-request bucket alongside the
-                # rest of the reachable batches. Forcing a one-bucket list here
-                # would take the graphs away from the C2+ widths.
-                self.assertIn("--disable-prefill-cuda-graph", text)
-                self.assertNotIn("--cuda-graph-bs", text)
-                # The routed width is not an operator knob any more.
-                self.assertNotIn("SPECULATIVE_NUM_DRAFT_TOKENS", text)
-
-    def test_every_dflash2_launcher_names_routing_in_the_namespace(self):
-        for launcher in self.DFLASH2_LAUNCHERS:
-            text = self.text(launcher)
-            with self.subTest(launcher=str(launcher)):
-                # Identity follows the computation: the map and the policy are
-                # hashed in, so neither can be swapped while reusing the cache.
-                self.assertIn('--field "speculative_adaptive=true"', text)
-                self.assertIn(
-                    '--field "speculative_adaptive_policy_sha256=$ADAPTIVE', text
-                )
-                self.assertRegex(text, r'--field "draft_token_map_sha256=\$TOKEN_MAP')
-                self.assertIn('--field "speculative_num_steps=$SPEC_STEPS"', text)
-                self.assertIn('--field "prefill_cuda_graph=disabled"', text)
-                # No checksum gate: the hash is identity, not a boot refusal.
-                self.assertNotIn(f"== {ADAPTIVE_DFLASH2_SHA256}", text)
-                self.assertNotIn(f"== {TOKEN_MAP_SHA256}", text)
-
-    def test_the_routed_recipes_keep_the_runtime_graph_bucket_list(self):
-        # Focused regression check: neither public DFlash2 path may narrow decode
-        # graph capture. A --cuda-graph-bs-decode list here would reduce the
-        # captured buckets to the ones named, and the W4 tier at C2+ would boot
-        # with its graphs disabled by the runtime.
-        for launcher in self.DFLASH2_LAUNCHERS:
-            with self.subTest(launcher=str(launcher)):
-                self.assertNotIn("--cuda-graph-bs-decode", self.text(launcher))
-                self.assertNotIn('--field "decode_graph_bs', self.text(launcher))
-
-    def test_the_maintained_mtp_recipes_are_untouched_by_this_profile(self):
-        # Maintained is not rewritten: the native-MTP launchers keep their own
-        # static NEXTN widths, policy and memory fraction, and none of them
-        # picks up the routed DFlash2 policy file.
+    def test_the_next_recipes_never_pick_up_the_retired_routing_policy(self):
+        # The surviving recipe is not rewritten by the retirement either: it
+        # routes its width through the shared native-MTP selector, names no
+        # DFlash2 policy file, and takes its static fraction from the shared
+        # helper -- the measured 0.97 on the single device and the 0.94 the
+        # two-card report ran at -- rather than hardcoding one of its own.
         for launcher in NEXT_LAUNCHERS:
             text = self.text(launcher)
             with self.subTest(launcher=str(launcher)):
@@ -1189,33 +1087,18 @@ class DFlash2RoutedWidthRecipeTest(unittest.TestCase):
                 )
                 self.assertIn('"$ADAPTIVE_CONFIG"', text)
                 self.assertNotIn("adaptive-dflash2.json", text)
-                # The retained native fractions: 0.981 on the plain recipe, and the
-                # measured 0.97 the retained-MTP configuration update left on FR-Spec
-                # for every topology but the two-rank launch, where the field report
-                # moved it (both selections are the shared helper's, above).
-                if launcher in FRSPEC_LAUNCHERS:
-                    # Both FR-Spec copies take the topology selection, and neither
-                    # may re-hardcode a fraction of its own.
-                    self.assertIn(
-                        '--mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \\', text
-                    )
-                    self.assertNotIn("--mem-fraction-static 0.", text)
-                else:
-                    self.assertIn("--mem-fraction-static 0.981 \\", text)
+                self.assertIn(
+                    '--mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \\', text
+                )
+                self.assertNotIn("--mem-fraction-static 0.", text)
                 self.assertNotIn("--cuda-graph-bs", text)
-        for launcher in self.DFLASH2_LAUNCHERS:
-            self.assertIn("--mem-fraction-static 0.95", self.text(launcher))
-            # The DFlash2 recipes route their own width and never read the
-            # native selector, so its launch line and policy file are unchanged.
-            self.assertNotIn("mtp-policy.sh", self.text(launcher))
-            self.assertIn('--speculative-num-steps "$SPEC_STEPS"', self.text(launcher))
 
 
 class QualifiedRustServingPathTest(unittest.TestCase):
     """The required serving path reaches the process that serves the model.
 
     The five values are the shared helper's, exported when it is read, so these
-    checks run the four real launch files against the same kind of stand-in
+    checks run both real launch files against the same kind of stand-in
     virtualenv the container checks use: a `python` and `sglang` that record the
     environment they were exec'd with. What is pinned is what the server receives,
     under ambient values that would otherwise fall back, on both recipes and on
@@ -1246,12 +1129,6 @@ class QualifiedRustServingPathTest(unittest.TestCase):
         "SGLANG_PENNY_RUST_TOKEN_REUSE": "0",
         "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "1",
     }
-    RETIRED_RECIPES = (
-        CONFIGS / "serve-flash-next-dflash2.sh",
-        CONFIGS / "serve-qwen38-27b-dflash2.sh",
-        LAUNCH / "config" / "start-flash-next-dflash2.sh",
-        LAUNCH / "config" / "start-27b-dflash2.sh",
-    )
     # The qualified FR-Spec tokenizer, which a synthetic checkpoint cannot be.
     TOKENIZER_SHA256 = (
         "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
@@ -1377,12 +1254,12 @@ class QualifiedRustServingPathTest(unittest.TestCase):
             # be read for is the fallback these launches do not offer.
             self.assertEqual(helper.count(f"export {name}={value}\n"), 1, name)
             self.assertNotIn(f"{name}:-", helper, name)
-        for launcher in (*NEXT_LAUNCHERS, *self.RETIRED_RECIPES):
+        for launcher in NEXT_LAUNCHERS:
             text = launcher.read_text()
             with self.subTest(launcher=str(launcher)):
                 for name in self.NAMES:
                     # No launch path repeats the decision, so none can drift from
-                    # it, soften it, or carry it into a deprecated recipe.
+                    # it or soften it.
                     self.assertNotIn(name, text)
 
     def test_every_maintained_launch_route_takes_the_five_values(self):
@@ -1395,20 +1272,24 @@ class QualifiedRustServingPathTest(unittest.TestCase):
                     # The TP selections this decision may not move, read off the
                     # same argv the server was handed.
                     self.assertEqual(self._flag(argv, "--tp"), tp)
-                    fraction = self._flag(argv, "--mem-fraction-static")
-                    if launcher in FRSPEC_LAUNCHERS:
-                        self.assertEqual(fraction, {"1": "0.97", "2": "0.94"}[tp])
-                        self.assertEqual(
-                            self._flag(argv, "--moe-runner-backend"),
-                            (
-                                "flashinfer_sm12x_nvfp4"
-                                if tp == "2"
-                                else "flashinfer_sm12x_nvfp4_penny"
-                            ),
-                        )
-                    else:
-                        self.assertEqual(fraction, "0.981")
-                        self.assertNotIn("--moe-runner-backend", argv)
+                    self.assertEqual(
+                        self._flag(argv, "--mem-fraction-static"),
+                        {"1": "0.97", "2": "0.94"}[tp],
+                    )
+                    self.assertEqual(
+                        self._flag(argv, "--moe-runner-backend"),
+                        (
+                            "flashinfer_sm12x_nvfp4"
+                            if tp == "2"
+                            else "flashinfer_sm12x_nvfp4_penny"
+                        ),
+                    )
+                    # The thinking filter the recipe requires is on the line the
+                    # server was handed, at both topologies and on both routes,
+                    # and no route reaches it twice.
+                    self.assertEqual(
+                        argv.count("--enable-strict-thinking"), 1, (launcher, tp)
+                    )
 
     def test_an_ambient_fallback_choice_does_not_survive_the_launch(self):
         # A saved container environment or a stale -e pair naming the old HTTP

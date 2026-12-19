@@ -85,7 +85,7 @@ PENNY_MTP_POLICY=
 
 export NUMPY_MADVISE_HUGEPAGE=0
 # The launcher may forward the operator's saved choice; unset keeps the
-# qualified default, exactly like configs/pennyroyal/serve-flash-next.sh.
+# qualified default, exactly like the native recipe it is mounted onto.
 export SGLANG_FORWARD_UNKNOWN_TOOLS="${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}"
 case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cpu) IMAGE_PROCESSOR_BACKEND=pil ;;
@@ -109,7 +109,7 @@ esac
 # Startup-only: a packed launch that cannot keep one scratch consistent (TP above 1, a
 # quantized draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is refused
 # rather than left quietly uncompressed, and every hot weight update is refused. The
-# unquantized FR-Spec draft, the DFlash2 profiles and the 27B startup file never select it.
+# unquantized FR-Spec draft never selects it.
 # Unset selects the packed default at TP1; pass -e PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4
 # to keep the model’s default scales there, the FR-Spec TP2 default. The name is the only
 # input this choice has: the private packing flag this selector replaces is retired, read by
@@ -121,7 +121,7 @@ esac
 # kernels run in FP16-accumulate MMA mode, the qualified default of the
 # Flash-Next profiles. Exported before Python imports FlashInfer. Set it to 0
 # here, or pass -e FLASHINFER_GDN_FP16_ACCUM_MMA=0, to opt out; FlashInfer's own
-# default stays off and the 27B startup file never sets it.
+# default stays off and no other shipped startup file sets it.
 export FLASHINFER_GDN_FP16_ACCUM_MMA="${FLASHINFER_GDN_FP16_ACCUM_MMA:-1}"
 
 # The mode changes the GDN computation, so it is cache identity: the resolved
@@ -209,8 +209,9 @@ PAGE_SIZE=64
 # Select the qualified Flash-Next execution paths (TP-aware; see the helper). This
 # call site is the one the two-card report measured, so it names its profile: that
 # is what claims the TP2 SM12x runner, the four wide levers and the 0.94 fraction as
-# one set, and the plain NEXTN startup file beside it passes nothing and keeps the
-# policy it always had. The file itself was read above, where the blank settings
+# one set. A call that names no profile -- the form a startup file kept from
+# before that promotion makes -- passes nothing and keeps the policy it always
+# had. The file itself was read above, where the blank settings
 # needed answering first.
 pennyroyal_select_wide_verify "$TP_SIZE" frspec
 # An image only carries the launch code it was built with, and the helper here is the

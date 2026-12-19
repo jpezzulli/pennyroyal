@@ -2,7 +2,7 @@
 set -euo pipefail
 # REPO_ROOT stays /opt/pennyroyal in the image; honouring a preloaded value is
 # what lets the CPU handoff test exercise this exec path against a stand-in
-# image root instead of a copy of these six lines.
+# image root instead of a copy of these lines.
 export REPO_ROOT="${REPO_ROOT:-/opt/pennyroyal}"
 export SGLANG_EXE="$REPO_ROOT/.venv/bin/sglang"
 export PYTHON="$REPO_ROOT/.venv/bin/python"
@@ -50,27 +50,28 @@ case "$profile" in
   --help|-h)
     printf '%s\n' \
       'Pennyroyal container' \
-      '  next          Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)' \
-      '  next-plain    Flash-Next NVFP4 + native NEXTN MTP without FR-Spec' \
-      '  next-dflash2  Flash-Next NVFP4 + DFlash2 (DFLASH, FR-Spec, routed widths) (deprecated)' \
-      '  27b           Qwen3.8-27B FP8 + DFlash2 (deprecated)' \
-      '  --check       Check installed packages and POSIX plugin without a GPU' \
-      '  exec CMD      Run an explicit utility command inside the image' \
-      'The native-MTP Flash-Next profiles (next, next-plain) are the only ones' \
-      'maintained as of 3.2; next is the default. 27B and both DFlash2 profiles' \
-      'are deprecated but still selectable, and a saved selection keeps working.' \
-      'Set TARGET_MODEL; the DFlash2 profiles also need DRAFT_MODEL. Mount model' \
-      'directories read-only and writable /cache and /nixl directories. See the' \
-      'container guide.'
+      '  next      Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)' \
+      '  --check   Check installed packages and POSIX plugin without a GPU' \
+      '  exec CMD  Run an explicit utility command inside the image' \
+      'As of 3.3 next is the only shipped profile: next-plain, next-dflash2 and' \
+      '27b are retired with their recipes, so naming one says so instead of' \
+      'launching another model or recipe. A startup file you keep still runs by' \
+      'path. Set TARGET_MODEL. Mount model directories read-only and writable' \
+      '/cache and /nixl directories. See the container guide.'
     exit 0 ;;
   --check) exec "$PYTHON" "$REPO_ROOT/docker/pennyroyal/check_install.py" ;;
   exec)
     (( $# )) || { echo 'exec requires a command' >&2; exit 2; }
     exec "$@" ;;
-  next-dflash2) recipe=serve-flash-next-dflash2.sh ;;
   next) recipe=serve-flash-next-frspec.sh ;;
-  next-plain) recipe=serve-flash-next.sh ;;
-  27b) recipe=serve-qwen38-27b-dflash2.sh ;;
+  next-plain|next-dflash2|27b)
+    # A retired selection is never translated into the profile that survived:
+    # the target, the draft and the speculation method all differ, so the launch
+    # an operator asked for is not the launch they would have got.
+    echo "Profile '$profile' is retired as of 3.3: only 'next' ships, and its" >&2
+    echo "recipe is gone from this image rather than redirected to another one." >&2
+    echo "Run 'next', or keep the old startup file and run it by path." >&2
+    exit 2 ;;
   *) echo "Unknown profile: $profile (use --help)" >&2; exit 2 ;;
 esac
 # One argument is not a recipe setting: `--moe-scale-selector` is the marker a launcher
@@ -110,21 +111,11 @@ done
 # The kernels directory is part of the durable mount, so it is prepared once the
 # roots above have been checked writable (a missing mount keeps its own error).
 mkdir -p "$TILELANG_CACHE_DIR"
-# Docker/NVIDIA select the permitted host GPUs. Preserve all of those logical
-# devices so an optional cuda:1 media processor is not hidden by the recipes'
-# native single-GPU default. An explicit CUDA_VISIBLE_DEVICES still wins.
-# The FR-Spec profile is the one route that does not pay a separate interpreter
-# for that answer: its recipe already names every device the launch needs (a
-# logical device per model rank, plus a dedicated media device outside them) and
-# its launcher counts the grant through the same torch view the server gets,
-# before it reads a weight. A container that was granted no GPU at all is
-# reported there.
-if [[ -z ${CUDA_VISIBLE_DEVICES:-} && "$profile" != next ]]; then
-  CUDA_VISIBLE_DEVICES="$("$PYTHON" -c 'import torch; print(",".join(map(str, range(torch.cuda.device_count()))))')"
-  [[ -n "$CUDA_VISIBLE_DEVICES" ]] || {
-    echo 'No NVIDIA GPU is visible. Check the host Container Toolkit and GPU selection.' >&2
-    exit 1
-  }
-  export CUDA_VISIBLE_DEVICES
-fi
+# Docker/NVIDIA select the permitted host GPUs and an explicit
+# CUDA_VISIBLE_DEVICES still wins, but nothing is probed here any more: the one
+# shipped recipe already names every device its launch needs (a logical device
+# per model rank, plus a dedicated media device outside them) and its launcher
+# counts the grant through the same torch view the server gets, in the process
+# that then serves. A container granted no GPU at all is reported there, so this
+# exec path pays no separate interpreter for an answer the launch takes anyway.
 exec bash "$REPO_ROOT/configs/pennyroyal/$recipe"

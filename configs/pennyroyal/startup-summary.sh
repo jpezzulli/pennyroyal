@@ -52,11 +52,9 @@ pennyroyal_startup_summary() {
       profile='Qwen3.8 Flash-Next / native NEXTN MTP'
       ;;
     DFLASH)
-      # Two DFlash2 launches run this same algorithm against different targets,
-      # and the path alone does not say which is which, so the recipe names
-      # itself. Both DFlash2 profiles are deprecated as of 3.2; the default
-      # keeps the 27B report (now labelled deprecated) for the recipe that
-      # predates the label.
+      # A DFLASH launch does not say which target it runs, so the launch names
+      # itself. The default is the label the 27B recipe shipped with, kept for a
+      # startup file that carries no label of its own.
       profile="${PENNYROYAL_PROFILE_LABEL:-Qwen3.8-27B / DFlash2 (DFLASH, no FR-Spec) (deprecated)}"
       ;;
     *) profile="${setting[--speculative-algorithm]:-no speculation}" ;;

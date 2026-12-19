@@ -8,11 +8,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SUMMARY = ROOT / "configs" / "pennyroyal" / "startup-summary.sh"
 BASE = "5d1a31074028a16f3fba468ed144125cc1222e18"
-LAUNCHERS = (
-    "serve-flash-next.sh",
-    "serve-flash-next-frspec.sh",
-    "serve-qwen38-27b-dflash2.sh",
-)
+# The one recipe this release ships. The plain native-MTP and DFlash2/27B
+# recipes this compared are retired with their files, and the summary library
+# they all called is unchanged by that.
+LAUNCHERS = ("serve-flash-next-frspec.sh",)
 
 
 class StartupSummaryTest(unittest.TestCase):
@@ -227,8 +226,9 @@ class StartupSummaryTest(unittest.TestCase):
 
     def test_dflash_labels_come_from_the_launch_not_the_algorithm(self):
         # PLE and the resident rowwise-FP8 head are launch facts, so a DFLASH
-        # launch reports them the same way a NEXTN launch does; the recipe-only
-        # 27B default names its profile instead of claiming FR-Spec.
+        # launch reports them the same way a NEXTN launch does; a DFLASH launch
+        # that names nothing keeps the default label the 27B recipe shipped with
+        # rather than claiming FR-Spec.
         output = self.summary(
             "serve",
             "--model-path=/models/target model",
@@ -393,7 +393,7 @@ class StartupSummaryTest(unittest.TestCase):
     # default). Both are guarded by name in test_penny_recipes.py and
     # test_flashinfer_sm12x_nvfp4_default.py; here they are normalised so the rest
     # of the launch line stays pinned byte-for-byte. The strip is strict: it accepts
-    # no runner (base and the plain/27B recipes) or exactly one carrying the kernel
+    # no runner (the base block) or exactly one carrying the kernel
     # this block's topology selects, so a duplicate, a bare flag or a wrong value
     # still fails rather than passing through the removal.
     @classmethod
@@ -420,7 +420,7 @@ class StartupSummaryTest(unittest.TestCase):
     # v2.3-v3.0.2 records, the measured .97 that the retained-MTP configuration
     # update keeps for it on the topologies booted at it, and the .94 the two-card
     # report ran clean at where .97 died mid-prefill. Any other value still has to
-    # match the base argv literally, and the 27B recipe's .92 is never normalised.
+    # match the base argv literally: no normalisation covers a stray fraction.
     RETAINED_FRSPEC_FRACTIONS = ("0.981", "0.97", "0.94")
 
     @classmethod

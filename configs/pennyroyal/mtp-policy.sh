@@ -3,8 +3,8 @@
 # One public setting, PENNY_MTP_POLICY, picks BOTH the runtime policy file and
 # the launch width that can carry it, because a candidate wider than the launch
 # width is refused, not resized, under captured graphs. Keeping the two halves
-# in this one file is what stops the native recipes and the mounted container
-# startup copies from drifting apart. Unset keeps the qualified default, so an
+# in this one file is what stops the native recipe and its mounted container
+# startup copy from drifting apart. Unset keeps the qualified default, so an
 # existing launch is untouched by the existence of the other choices.
 #
 #   tiered    the current default: W8 (steps 7) at one running request and W4
