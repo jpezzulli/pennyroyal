@@ -25,7 +25,7 @@
 //!
 //! # Coverage
 //!
-//! Text, inline PNG/JPEG (user or tool result), prior thinking, custom tools
+//! Text, inline GIF/PNG/JPEG/WEBP (user or tool result), prior thinking, custom tools
 //! including deferred references, and constrained JSON all use the shared
 //! renderer and sampler. Provider-side tools, redacted thinking and external
 //! media sources are refused before the typed read can discard information.
@@ -917,11 +917,14 @@ fn image_part(source: &AnthropicImageSource) -> Result<Value, Failure> {
         return Ok(json!({"type":"image_url", "image_url":{"url":source.data}}));
     }
     if source.source_type != "base64"
-        || !matches!(source.media_type.as_str(), "image/png" | "image/jpeg")
+        || !matches!(
+            source.media_type.as_str(),
+            "image/gif" | "image/png" | "image/jpeg" | "image/webp"
+        )
         || source.data.is_empty()
     {
         return Err(Failure::invalid(
-            "image requires inline base64 PNG or JPEG data",
+            "image requires inline base64 GIF, PNG, JPEG or WEBP data",
         ));
     }
     Ok(json!({"type":"image_url", "image_url":{

@@ -720,7 +720,8 @@ enum ImageRoles {
 /// Takes the serialized `messages` so the walk is the same one
 /// [`super::contains_media`] already performs, and so a caller can pass either
 /// the parsed request or raw JSON. Only image parts of the permitted roles are
-/// accepted, and only as inline `data:` URLs of PNG/JPEG bytes or `http(s)`
+/// accepted, and only as inline `data:` URLs of GIF/PNG/JPEG/WEBP bytes or
+/// `http(s)`
 /// URLs; file URLs and disk paths are never fetched. A URL source stays a
 /// plain string in the list — the route fetches it once through the prefetch
 /// step, after this walk, before anything is submitted.
@@ -785,8 +786,9 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
                 .ok_or_else(|| "image message content must carry a URL".to_string())?;
             if !is_inline_image_data_url(url) && !is_http_image_url(url) {
                 return Err(
-                    "unsupported image source: only inline data:image/png and data:image/jpeg \
-                     base64 URLs and http(s) URLs are supported; file URLs are never fetched"
+                    "unsupported image source: only inline data:image/gif, data:image/jpeg, \
+                     data:image/png and data:image/webp base64 URLs and http(s) URLs are \
+                     supported; file URLs are never fetched"
                         .to_string(),
                 );
             }
@@ -796,7 +798,7 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
     Ok(images)
 }
 
-/// An in-memory PNG/JPEG `data:` URL — the only image source this endpoint
+/// An in-memory GIF/PNG/JPEG/WEBP `data:` URL — the only image source this endpoint
 /// decodes without I/O (the MM worker decodes the base64 inline).
 pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("data:image/") else {
@@ -805,7 +807,7 @@ pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(mime) = rest.split([';', ',']).next() else {
         return false;
     };
-    matches!(mime, "png" | "jpeg" | "jpg")
+    matches!(mime, "gif" | "png" | "jpeg" | "jpg" | "webp")
         && rest[mime.len()..]
             .strip_prefix(";base64,")
             .is_some_and(|base64| !base64.is_empty())
@@ -3255,12 +3257,12 @@ mod tests {
         .unwrap();
         assert!(err.contains("unsupported image source"), "{err}");
 
-        // Other schemes and mimes are the same rejection; only inline PNG/JPEG
-        // and http(s) survive.
+        // Other schemes and mimes are the same rejection; only inline
+        // GIF/PNG/JPEG/WEBP and http(s) survive.
         for url in [
             "ftp://x/y.png",
             "file:///tmp/y.png",
-            "data:image/gif;base64,R0lGOD",
+            "data:image/tiff;base64,R0lGOD",
             "data:image/png;charset=utf8,R0lGOD",
             "data:image/png;base64,",
             "iVBORw0KGgo",
@@ -3357,6 +3359,22 @@ mod tests {
     const PNG_1X1: &str = concat!(
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8",
         "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    );
+
+    /// The two mimes the allowlist widened to cover, as the same kind of fixture
+    /// rather than a truncated stand-in: bytes the MM worker's decoder takes (it
+    /// is built with the gif/png/jpeg/webp/bmp decoders, and
+    /// `sglang_mm::common::tests::decodes_webp_gif_bmp` pins that), so a test
+    /// that forwards one forwards an image the pipeline can resample. Both
+    /// fixtures are stills; an animated source of either mime resolves to its
+    /// first frame, as the Python `AnthropicServing` path resolves it.
+    const GIF_1X1: &str = concat!(
+        "data:image/gif;base64,R0lGODdhAQABAIEAAH",
+        "goyAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+    );
+    const WEBP_1X1: &str = concat!(
+        "data:image/webp;base64,UklGRjoAAABXRUJQVlA4IC4AAACwAQCdASoBAAEAAUAmJaACdLoABdQAAP",
+        "7xTa/9lY/9Kx/6Vj9kj/cGZ9XX+AAA",
     );
 
     /// How long a route test waits for the submission before calling a hang.
@@ -3689,7 +3707,7 @@ mod tests {
         };
         rejected(&state, with("file:///tmp/never-read.png", 1));
         rejected(&state, with("ftp://example.com/never-fetch.png", 1));
-        rejected(&state, with("data:image/gif;base64,R0lGOD", 1));
+        rejected(&state, with("data:image/tiff;base64,R0lGOD", 1));
         rejected(&state, with(PNG_1X1, MAX_ITEMS_PER_REQUEST + 1));
         state.server_args = server_args();
         rejected(&state, with(PNG_1X1, 1));
@@ -4188,6 +4206,43 @@ mod tests {
             .map(|url| url.as_str().expect("a string source"))
             .collect();
         assert_eq!(urls, vec![jpeg, png], "ordered, unmodified data URLs");
+        assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
+    /// The GIF/WebP widening at the route, not only at the allowlist: real bytes
+    /// of both mimes take the same inline path as PNG/JPEG, one placeholder
+    /// each, and reach the scheduler as unmodified sources.
+    #[tokio::test]
+    async fn chat_route_submits_gif_and_webp_images() {
+        let generated = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "two stills"},
+                {"type": "image_url", "image_url": {"url": GIF_1X1}},
+                {"type": "image_url", "image_url": {"url": WEBP_1X1, "detail": "high"}}
+            ]}]
+        }))
+        .await;
+        let prompt = generated.text.expect("a rendered prompt");
+        assert!(prompt.contains("two stills"), "{prompt}");
+        assert_eq!(
+            prompt.matches(vision_placeholder().as_str()).count(),
+            2,
+            "one placeholder per image: {prompt}"
+        );
+        let mm = generated.mm.expect("images ride the mm path");
+        let image_data = mm.image_data.expect("image_data");
+        let urls: Vec<&str> = image_data
+            .as_array()
+            .expect("a list of sources")
+            .iter()
+            .map(|url| url.as_str().expect("a string source"))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![GIF_1X1, WEBP_1X1],
+            "ordered, unmodified data URLs"
+        );
         assert!(generated.skip_special_tokens, "the template owns specials");
     }
 

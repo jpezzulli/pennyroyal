@@ -141,7 +141,7 @@ controls the pinned HiCache pool in host RAM.
 
 ### Shared image preprocessing cache
 
-The Rust server processes PNG and JPEG images on CPU. Its image cache
+The Rust server processes images on the CPU. Its image cache
 defaults off. Send images inline or by [HTTP or HTTPS URL](#image-urls).
 
 The setup files still accept the Python preprocessing settings
@@ -154,9 +154,13 @@ a positive budget in MiB.
 ### Image URLs
 
 Chat Completions, Responses, Messages and Messages token counting accept
-HTTP and HTTPS image URLs. The server fetches the image, so the address
-must be reachable from the server or container. You can also send the
-image inline.
+inline PNG, JPEG, GIF and WebP images. For animated GIF and WebP files,
+the model sees only the first frame. If you run 3.3.1, send inline images
+as PNG or JPEG.
+
+All four endpoints also accept HTTP and HTTPS image URLs. The server
+fetches the image, so the address must be reachable from the server or
+container.
 
 By default the server allows downloads from any host and limits each
 file to 64 MiB. To restrict downloads, add these server flags inside
@@ -231,7 +235,7 @@ Keep the model name exact. Adding `[1m]` changes the requested model ID.
 See [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
 and [gateway credentials](https://code.claude.com/docs/en/llm-gateway-connect).
 
-Both adapters accept PNG and JPEG images in user messages and tool results.
+Both adapters accept images in user messages and tool results.
 Responses uses `input_image` with a data URL or an [image URL](#image-urls).
 Messages uses an `image` block with a `base64` or `url` source. File
 references are unsupported.
