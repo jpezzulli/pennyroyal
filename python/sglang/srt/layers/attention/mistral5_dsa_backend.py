@@ -31,7 +31,11 @@ lengths -- causal bound, page-rounded scoring width for the *live* tokens, and t
 row groups -- and each request's ``req_to_token`` window is gathered and scored once
 for all of its rows, so an 8K-token prefill prices one window rather than 8K copies
 and a radix-cached prefix, which arrives as rows of the same table, needs no
-re-scoring of tokens already written.
+re-scoring of tokens already written. Outside a graph the plan is page-rounded to the
+live lengths; a captured *decode* plan prices the whole configured request table
+instead, so replay — which updates the runner's stable buffers, not the captured
+Python objects — sees every causal key, with the live lengths clipping the causal
+bound.
 
 What is deliberately NOT here (each raises, no silent degradation):
 
@@ -59,7 +63,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
 from sglang.srt.layers.attention.mistral5_dsa_kernels import (
     MISTRAL5_DSA_INDEX_PAGE,
@@ -485,8 +492,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     """
 
     supports_mistral5_dsa = True
-    # req_to_token is read inside forward, i.e. after the shared batch data has
-    # been consumed by the out-of-graph metadata pass.
+    # The step plan reads the host sequence-length mirror.
     needs_cpu_seq_lens = True
 
     def __init__(
@@ -554,7 +560,20 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         return self._dense_backend.verify_mask
 
     def shared_read_ends(self, fm):
-        return self._dense_backend.shared_read_ends(fm)
+        # The wrapped dense backend consumes the shared batch data in its
+        # metadata prep, but this backend gathers its req_to_token window in
+        # forward -- after the in-graph read-done marker -- so a replayed
+        # graph decode can still be reading a shared request row when the
+        # dense backend's IN_REPLAY bound says the reads are done. Fence the
+        # graph decode no earlier than after the replay: take the LATER of
+        # the inherited bound so a dense backend that still owes an audit
+        # (UNKNOWN's coarse whole-forward wait) keeps it. Every other mode
+        # keeps the dense backend's audited bound (extend hands it the whole
+        # mode).
+        declared = self._dense_backend.shared_read_ends(fm)
+        if fm.is_decode():
+            return SharedReadEnds.max_of([SharedReadEnds.POST_REPLAY, declared])
+        return declared
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         self._dense_backend.init_forward_metadata(forward_batch)
@@ -566,7 +585,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._dense_backend.init_forward_metadata_out_graph(
             forward_batch, in_capture=in_capture
         )
-        self._init_dsa_metadata(forward_batch)
+        self._init_dsa_metadata(forward_batch, in_capture=in_capture)
 
     def init_forward_metadata_in_graph(self, forward_batch: "ForwardBatch") -> None:
         self._dense_backend.init_forward_metadata_in_graph(forward_batch)
@@ -585,7 +604,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
 
     # ------------------------------------------------------------------ planning
 
-    def _init_dsa_metadata(self, forward_batch: "ForwardBatch") -> None:
+    def _init_dsa_metadata(
+        self, forward_batch: "ForwardBatch", in_capture: bool = False
+    ) -> None:
         """Plan the step once: causal bound, scoring width, row groups, sparse flag.
 
         The width is derived from this batch's sequence lengths, not from the model's
@@ -595,6 +616,17 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         inside a captured graph; where it is absent (an eager metadata pass that only
         has the GPU tensor) the sync is outside any capture and costs latency, not
         correctness.
+
+        A capture-time plan (``in_capture``) is the exception for graph
+        *decode*: the static batch it sees carries the runner's dummy
+        ``seq_len_fill_value`` lengths, and replay updates the *buffers*, not
+        the Python objects the captured kernels read, so the captured width
+        is planned for the whole configured request table (page-rounded
+        context length, clamped to the table's width in
+        :meth:`_request_slot_window`). Correctness at replay comes from the
+        live lengths the causal bound reads through the stable buffer, never
+        from this width. Extend-mode capture batches keep this plan's
+        live-length rule.
         """
         mode = forward_batch.forward_mode
         self.rows = None
@@ -607,7 +639,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 "part of the text-only baseline; run without speculation or add "
                 "the verify row mapping from upstream's DSA backend."
             )
-        if forward_batch.seq_lens_cpu is not None:
+        if in_capture and mode.is_decode():
+            # The dummy lengths of a decode-graph capture batch are a
+            # placeholder, not a bound: read no host state (none of it is
+            # live) and price the full configured table. The prefill graph
+            # runner passes the same in_capture flag for EXTEND batches --
+            # there the original live-length plan stands.
+            max_len = self.score_width
+        elif forward_batch.seq_lens_cpu is not None:
             max_len = int(forward_batch.seq_lens_cpu.max())
         elif not torch.cuda.is_current_stream_capturing():
             max_len = int(forward_batch.seq_lens.max().item())
@@ -630,7 +669,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     dtype=torch.int32,
                     device=self.device,
                 ),
-                context_lens=forward_batch.seq_lens.to(torch.int32),
+                # The runner's stable seq_lens buffer itself, not a converted
+                # snapshot: the captured causal bounds must read the int64
+                # lengths replay updates in place (causal_topk and the valid
+                # count widen to long internally). A copy made here would hold
+                # the capture-time dummy forever, and once the next replan
+                # drops its last reference the allocator is free to hand its
+                # storage -- still being read by the recorded kernels -- to
+                # someone else.
+                context_lens=forward_batch.seq_lens,
                 spans=[1] * int(forward_batch.batch_size),
             )
             return

@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention import attention_registry as REG
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention import mistral5_dsa_backend as B
 from sglang.srt.layers.attention import mistral5_dsa_kernels as K
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
@@ -216,7 +217,9 @@ class _FakeDense:
         return 1
 
     def shared_read_ends(self, forward_mode):
-        return "IN_REPLAY"
+        # The real enum, matching the base default the beta's FlashInfer
+        # backend gets audited to on decode.
+        return SharedReadEnds.IN_REPLAY
 
     @property
     def verify_mask(self):
@@ -1101,6 +1104,249 @@ class TestStepPlan(unittest.TestCase):
         self.assertEqual(tuple(seen["slots"].shape), (1, TOPK))
 
 
+class TestDecodeGraphReplay(unittest.TestCase):
+    """The capture/replay contract of the decode CUDA graph, on CPU.
+
+    The graph runner plans once at capture with dummy ``seq_len_fill_value``
+    lengths in the static batch, then updates *those buffers in place* at every
+    replay. Everything a captured kernel must see therefore has to live in the
+    pool or in those stable buffers -- never in a per-plan copy: a converted
+    snapshot keeps the dummy values, and once the next replan drops its last
+    Python reference the allocator can hand its storage to someone else while
+    the recorded kernels keep reading it.
+    """
+
+    CONTEXT = 8192  # the beta's configured capacity, not the dummy length
+
+    def setUp(self):
+        gen = torch.Generator().manual_seed(11)
+        self.head_dim = 8
+        # A radix-cached prefix arrives as a table row, so a request's pages are
+        # not physically contiguous: scramble whole index pages inside its run.
+        self.page_order = torch.randperm(self.CONTEXT // INDEX_PAGE, generator=gen)
+        self.table = torch.empty(3, self.CONTEXT, dtype=torch.int64)
+        for r in range(3):
+            run = torch.arange(self.CONTEXT, dtype=torch.int64) + (
+                FIRST_SLOT + r * self.CONTEXT
+            )
+            self.table[r] = run.view(-1, INDEX_PAGE)[self.page_order].reshape(-1)
+        self.pool = _pool(
+            size=FIRST_SLOT + 3 * self.CONTEXT, layers=[1], head_dim=self.head_dim
+        )
+        self.packed = self.pool.get_index_k_packed_buffer(1)
+        self.runner = _runner(
+            self.pool, self.table, context_len=self.CONTEXT, page_size=INDEX_PAGE
+        )
+        self.backend = B.Mistral5DsaAttnBackend(self.runner, _FakeDense(self.pool))
+        self.layer = _layer(1, heads=1, head_dim=self.head_dim)
+        # Every real key scores strictly positive; request 1's logical position 0
+        # is an all-zero key, the unique minimum it must shed one past top-k.
+        keys = 0.5 + 0.5 * torch.rand(3 * self.CONTEXT, HEAD_DIM, generator=gen)
+        keys = keys.view(3, self.CONTEXT, HEAD_DIM)
+        keys[1, 0] = 0.0
+        for r in range(3):
+            _write_index(self.packed, self.table[r], keys[r])
+        self.q_fp8 = torch.zeros(2, N_HEADS, HEAD_DIM, dtype=torch.float8_e4m3fn)
+        self.q_fp8[:, :, 0] = 1.0
+        self.weights = torch.zeros(2, N_HEADS)
+        self.weights[:, 0] = 1.0
+
+    def _decode_fm(self):
+        return SimpleNamespace(
+            is_target_verify=lambda: False,
+            is_extend=lambda: False,
+            is_decode=lambda: True,
+        )
+
+    def _static_batch(self, bs, seq_lens=None):
+        """The decode graph runner's static batch: int64 buffers of the kind
+        ``fill_from`` updates in place, seeded with the capture fill value."""
+        seq = torch.full((bs,), 1, dtype=torch.int64)
+        if seq_lens is not None:
+            seq = torch.tensor(seq_lens, dtype=torch.int64)
+        return SimpleNamespace(
+            batch_size=bs,
+            req_pool_indices=torch.zeros(bs, dtype=torch.int64),
+            seq_lens=seq,
+            seq_lens_cpu=seq.clone(),
+            extend_seq_lens=None,
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens=None,
+            positions=(seq - 1).clone(),
+            out_cache_loc=torch.zeros(bs, dtype=torch.int64),
+            forward_mode=self._decode_fm(),
+        )
+
+    def _capture(self, bs=2):
+        """Run the runner's capture-side callbacks; freeze what the graph records."""
+        fb = self._static_batch(bs)
+        backend = self.backend
+        backend.init_forward_metadata_out_graph(fb, in_capture=True)
+        backend._request_slot_window(fb, backend.score_width_step)
+        backend.init_forward_metadata_in_graph(fb)
+        return fb, (backend.rows, backend.score_width_step)
+
+    def _replay(self, fb, captured, live_rows):
+        """Replay the captured callbacks against the in-place-updated static buffers.
+
+        ``fill_from`` has just written the live lengths and request rows into the
+        runner's stable buffers; the out-graph replan then runs (the step that
+        used to free the captured snapshot), and the replay re-executes the
+        *captured* tensors -- the replan cannot replace them, so the pinned pair
+        stands in for the graph's recorded pointers.
+        """
+        self.backend.init_forward_metadata_out_graph(fb)
+        rows, width = captured
+        self.backend.rows = rows
+        self.backend.score_width_step = width
+        # The captured in-graph body rebuilt the slot window (warmup's eager
+        # gather must not be what the kernels read), so the replayed gather
+        # recomputes it from the refreshed buffers.
+        self.backend.init_forward_metadata_in_graph(fb)
+        seen = {}
+
+        def fake(q, k_cache, v_cache, slots, sm_scale, *, kv_lens, kernel=None):
+            seen["slots"] = slots
+            seen["kv_lens"] = kv_lens
+            return torch.zeros(q.shape[0], q.shape[1], q.shape[2], dtype=q.dtype)
+
+        with patch.object(K, "sparse_mqa_attention", fake):
+            q = torch.zeros(live_rows, 1, self.head_dim, dtype=torch.bfloat16)
+            out = self.backend.forward_decode(
+                q,
+                q,
+                q,
+                self.layer,
+                fb,
+                False,
+                dsa_index_q_fp8=self.q_fp8[:live_rows],
+                dsa_index_weights=self.weights[:live_rows],
+            )
+        self.assertEqual(tuple(out.shape), (live_rows, self.head_dim))
+        return seen["slots"], seen["kv_lens"]
+
+    def test_capture_plans_the_full_request_table_not_the_dummy_length(self):
+        fb, (rows, width) = self._capture()
+        # The dummy mirror is still 1; a width derived from it would freeze 64.
+        self.assertEqual(fb.seq_lens_cpu.tolist(), [1, 1])
+        self.assertEqual(width, self.CONTEXT)
+        self.assertEqual(width, self.backend.score_width)
+        # A captured eager warmup gather spanned the whole configured table...
+        window = self.backend._request_slot_window(fb, width)
+        self.assertEqual(tuple(window.shape), (2, self.CONTEXT))
+        # ...and capture planning must not leak into the next *eager* step's
+        # short shapes: a 65-token live decode still pays 128, not 8192.
+        eager = self._static_batch(1, seq_lens=[65])
+        self.backend.init_forward_metadata(eager)
+        self.assertEqual(self.backend.score_width_step, 2 * INDEX_PAGE)
+        self.backend._reset_slot_window()
+        window = self.backend._request_slot_window(
+            eager, self.backend.score_width_step
+        )
+        self.assertEqual(tuple(window.shape), (1, 2 * INDEX_PAGE))
+
+    def test_captured_causal_lens_alias_the_stable_length_buffer(self):
+        """The lifetime bug: the graph's causal bound must BE the runner buffer.
+
+        A converted copy is dead storage the moment the next replan drops it --
+        the recorded kernels would read whatever the allocator placed there.
+        """
+        fb, (rows, width) = self._capture()
+        self.assertIs(rows.context_lens.dtype, torch.int64)
+        self.assertEqual(rows.context_lens.data_ptr(), fb.seq_lens.data_ptr())
+        # An eager prefill replan: this is what used to drop the converted
+        # snapshot on the floor. The captured storage outlives it because it is
+        # the pool-side buffer, and its values flow live.
+        self.backend.init_forward_metadata(_forward_batch(self.runner, [0], [10]))
+        self.assertEqual(rows.context_lens.data_ptr(), fb.seq_lens.data_ptr())
+        self.assertEqual(rows.context_lens.tolist(), [1, 1])
+
+    def test_replay_sees_live_lengths_and_live_request_rows(self):
+        fb, captured = self._capture()
+        live_run = set(self.table[1].tolist())
+        row_zero = set(self.table[0].tolist())
+        for live in (2, 65, 2048, 2049):
+            with self.subTest(live=live):
+                # fill_from semantics: in-place int64 updates; the live request
+                # now owns table row 1, the padded tail keeps the ZERO/FILL
+                # policy (req row 0, sentinel length 1).
+                fb.seq_lens.fill_(1)
+                fb.seq_lens[0] = live
+                fb.req_pool_indices[0] = 1
+                slots, valid = self._replay(fb, captured, live_rows=2)
+                self.assertEqual(valid.tolist(), [min(live, TOPK), 1])
+                kept = set(int(v) for v in slots[0, : int(valid[0])])
+                causal = set(self.table[1, :live].tolist())
+                if live <= TOPK:
+                    # Page-rounded capture width covers every causal key, even
+                    # at 65 where the dummy plan would have clipped at 64.
+                    self.assertEqual(kept, causal)
+                else:
+                    self.assertEqual(kept, causal - {int(self.table[1, 0])})
+                self.assertTrue(kept <= live_run)
+                # The padded row is causally clipped to its sentinel length.
+                self.assertEqual(
+                    set(int(v) for v in slots[1, : int(valid[1])]),
+                    {int(self.table[0, 0])},
+                )
+                # Masked/padding columns never fetch a foreign physical slot:
+                # every non-negative entry belongs to one of the two table rows.
+                unmasked = [int(v) for v in slots.reshape(-1).tolist() if v >= 0]
+                self.assertTrue(set(unmasked) <= (live_run | row_zero), unmasked)
+
+    def test_extend_capture_keeps_the_live_length_plan(self):
+        """The prefill graph runner passes the same in_capture flag for EXTEND.
+
+        The full-table width is a decode-graph rule: the captured decode
+        kernels outlive the dummy batch, the prefill plan's dense/sparse
+        choice must not. A 5-token extend stays short and exact at capture...
+        """
+        fb = _forward_batch(self.runner, [0], [5])
+        self.backend.init_forward_metadata_out_graph(fb, in_capture=True)
+        self.assertFalse(self.backend.is_sparse)
+        self.assertEqual(self.backend.score_width_step, INDEX_PAGE)
+        # ...and the continuation that crosses top-k still switches to sparse
+        # at its live, page-rounded width.
+        fb = _forward_batch(self.runner, [TOPK], [5])
+        self.backend.init_forward_metadata_out_graph(fb, in_capture=True)
+        self.assertTrue(self.backend.is_sparse)
+        self.assertEqual(self.backend.score_width_step, TOPK + INDEX_PAGE)
+
+    def test_graph_decode_declares_post_replay_shared_reads(self):
+        """The req_to_token gather sits in forward, after the in-graph read marker.
+
+        Forwarding the dense backend's IN_REPLAY bound would let the overlap
+        scheduler reuse a shared request row while the captured gather can
+        still be reading it, so this backend's fence lands after the replay.
+        """
+        decode_fm = self._decode_fm()
+        extend_fm = SimpleNamespace(
+            is_target_verify=lambda: False,
+            is_extend=lambda: True,
+            is_decode=lambda: False,
+        )
+        verify_fm = SimpleNamespace(
+            is_target_verify=lambda: True,
+            is_extend=lambda: False,
+            is_decode=lambda: False,
+        )
+        # The beta's FlashInfer bound IN_REPLAY is pushed to POST_REPLAY...
+        self.assertIs(
+            self.backend.shared_read_ends(decode_fm), SharedReadEnds.POST_REPLAY
+        )
+        # ...a dense backend still owing an audit keeps its coarse fence: the
+        # LATER of the two bounds wins, UNKNOWN outranks POST_REPLAY.
+        self.backend._dense_backend.shared_read_ends = (
+            lambda fm: SharedReadEnds.UNKNOWN
+        )
+        self.assertIs(
+            self.backend.shared_read_ends(decode_fm), SharedReadEnds.UNKNOWN
+        )
+        # Every other mode keeps the wrapped dense backend's audited bound.
+        self.assertIs(self.backend.shared_read_ends(extend_fm), SharedReadEnds.UNKNOWN)
+        self.assertIs(self.backend.shared_read_ends(verify_fm), SharedReadEnds.UNKNOWN)
+
+
 class TestBackendFactory(unittest.TestCase):
     """What the launcher gets, and what is refused rather than quietly degraded."""
 
@@ -1234,7 +1480,18 @@ class TestBackendFactory(unittest.TestCase):
         self.assertIs(backend.data_type, torch.bfloat16)
         self.assertIsNone(backend.verify_mask)
         self.assertTrue(backend.support_triton())
-        self.assertEqual(backend.shared_read_ends(None), "IN_REPLAY")
+        # Non-decode modes delegate verbatim (decode is the audited deviation:
+        # no earlier than POST_REPLAY, see TestDecodeGraphReplay).
+        self.assertIs(
+            backend.shared_read_ends(
+                SimpleNamespace(
+                    is_target_verify=lambda: False,
+                    is_extend=lambda: True,
+                    is_decode=lambda: False,
+                )
+            ),
+            SharedReadEnds.IN_REPLAY,
+        )
 
 
 class TestSparseForward(unittest.TestCase):
