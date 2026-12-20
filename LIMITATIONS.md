@@ -86,9 +86,11 @@ configurator selector. No measurement in this guide covers it.
 tracks a TP2 report of short or missing disk writes when the host Mamba
 pool filled on 3.1.7 and 3.2.0. On the same host, a
 [3.2.1 follow-up](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7590338593)
-restored 24,064 tokens after a full-pool write. That successful run leaves
-the cause of the earlier failures open. To check your own workload, compare
-`cached_storage_len` with the prefix you expected to reuse after restart.
+restored 24,064 tokens after a full-pool write. The problem recurred on
+[3.3.0 with 16 host slots and 48 GPU slots](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7878831356).
+On 3.3.1 the reporter restored 24,064 tokens after increasing host capacity
+to 87 slots per rank. See [host Mamba sizing and restart checks](MEMORY-AND-PERSISTENCE.md#host-mamba-slots)
+for the workaround. These runs do not establish a minimum slot count.
 
 Filesystem watermarks include other data on the drive. The optional NIXL
 byte budget applies to the active namespace and can be exceeded between

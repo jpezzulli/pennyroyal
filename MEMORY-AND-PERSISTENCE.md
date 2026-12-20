@@ -101,6 +101,27 @@ shorter complete prefix and recompute the rest. Keep the conversation in
 your client and send the history with the next turn. The disk cache is
 disposable and cannot reconstruct a chat transcript for you.
 
+### Host Mamba slots
+
+If a new prompt writes little or nothing to disk after a busy period, check
+the host Mamba pool. Each write needs room in RAM for recurrent state.
+A prompt can hit the GPU cache on an immediate retry even if nothing
+survives a restart.
+
+After [adjusting the host Mamba share](CONFIGURATION.md#adjust-the-host-mamba-pool),
+restart and check each rank. At startup, `Mamba host pool bias` shows the
+old and new allocations when the share increases. Send a request and look
+for `mamba_used` and `mamba_total` in the `mamba match` log. Compare the
+host slot count with the GPU setting `MAX_MAMBA_CACHE_SIZE`.
+
+In [Paulo’s 3.3.1 TP2 report](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506),
+20 GB of HiCache per rank with a 2 GB shift raised the Mamba share from
+0.57 to 2.57 GB. Each rank had **87 host slots and 48 GPU slots**.
+With 87 of 87 host slots in use, a new prompt still wrote 2,318 files.
+After restart, resending it restored 24,064 tokens on both ranks.
+This is one working configuration. The required capacity depends on the
+workload. Check `cached_storage_len` after restart to verify disk reuse.
+
 ### Three independent uses of disk
 
 | Data | Location | When it helps |
