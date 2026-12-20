@@ -598,18 +598,26 @@ def is_mistral_model(name, revision: Optional[str] = None) -> bool:
     lower = str(name).lower()
     if "mistral-large-3" in lower or "mistral-small-4" in lower or "leanstral" in lower:
         return True
-    if "nemochonk" in lower or "mistral5" in lower:
-        # Mistral 5 Nano/Flash ship native-format only (params.json +
-        # consolidated.safetensors, no config.json).
-        return True
     # EAGLE drafts for Mistral targets ship native-format only (params.json +
     # consolidated.safetensors, no config.json), so route them through the
     # custom parser regardless of the base model name.
     if "eagle" in lower and "mistral" in lower:
         return True
+    local_dir = Path(name).is_dir()
+    if "nemochonk" in lower or "mistral5" in lower:
+        # Mistral 5 Nano/Flash ship native-format only (params.json +
+        # consolidated.safetensors, no config.json), so the name is enough for a
+        # remote repo. A local directory only carries the name, not the release,
+        # so there the layout on disk decides: a Mistral5-named checkpoint with a
+        # config.json and no params.json is an HF view and must keep the HF
+        # parser, exactly as _is_mistral_native_format already decides for every
+        # other Mistral name.
+        if local_dir:
+            return _is_mistral_native_format(name, revision)
+        return True
     # Local directories are stat'ed for free; a remote repo is only probed when it
     # carries the Mistral name, so other models don't pay a hub round trip here.
-    if Path(name).is_dir() or "mistral" in lower:
+    if local_dir or "mistral" in lower:
         return _is_mistral_native_format(name, revision)
     return False
 

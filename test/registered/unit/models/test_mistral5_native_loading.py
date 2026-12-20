@@ -1989,6 +1989,84 @@ class TestMistral5NativeLoading(unittest.TestCase):
             (hf_view / "model-00001-of-00002.safetensors").write_text("")
             self.assertFalse(is_mistral_model(hf_view))
 
+    def test_local_layout_beats_the_mistral5_name_hint(self):
+        """The Mistral5/NemoChonk name shortcut must not outrank the layout.
+
+        A checkpoint dir with a ``config.json`` and no ``params.json`` that merely
+        sits under a ``mistral5-*``/``NemoChonk-*`` parent is an HF checkpoint: on
+        the name hint alone both loaders used to go looking for a params.json that
+        is not there (QA W1 regression, CPU only, no hub access).
+        """
+        from sglang.srt.utils.hf_transformers import config as hf_config
+        from sglang.srt.utils.hf_transformers import mistral_utils as mu
+        from sglang.srt.utils.hf_transformers import processor as hf_processor
+
+        def no_mistral_loader(module):
+            # Reaching the params.json parser at all is the failure mode; the
+            # AutoProcessor sentinel below is the other loader boundary, so
+            # whichever message comes back names the route the call site took.
+            return mock.patch.object(
+                module, "load_mistral_config", side_effect=AssertionError("params.json")
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for parent in (
+                "mistral5-comparison",
+                "NemoChonk-comparison",
+                "MISTRAL5-Comparison",
+            ):
+                model = Path(tmp) / parent / "Flash-Next"
+                model.mkdir(parents=True)
+                (model / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "model_type": "llama",
+                            "architectures": ["LlamaForCausalLM"],
+                        }
+                    )
+                )
+                (model / "tokenizer.json").write_text("{}")
+                with self.subTest(parent=parent):
+                    self.assertFalse(is_mistral_model(model))
+                    with no_mistral_loader(hf_config):
+                        self.assertEqual(
+                            hf_config.get_config(str(model), False).model_type, "llama"
+                        )
+                    with no_mistral_loader(hf_processor), mock.patch.object(
+                        hf_processor, "AutoProcessor"
+                    ) as auto_processor:
+                        auto_processor.from_pretrained.side_effect = AssertionError(
+                            "hf-processor"
+                        )
+                        with self.assertRaises(AssertionError) as ctx:
+                            hf_processor.get_processor(str(model))
+                        self.assertEqual(str(ctx.exception), "hf-processor")
+
+                # Native (params.json + tekken.json, no config.json) still selects
+                # the Mistral parser, under a Mistral5-named *and* a neutral parent.
+                native = Path(tmp) / parent / "Heretic"
+                native.mkdir()
+                (native / "params.json").write_text("{}")
+                (native / "tekken.json").write_text("{}")
+                with self.subTest(native=parent):
+                    self.assertTrue(is_mistral_model(native))
+            neutral = Path(tmp) / "some-checkpoint" / "Heretic"
+            neutral.mkdir(parents=True)
+            (neutral / "params.json").write_text("{}")
+            (neutral / "tekken.json").write_text("{}")
+            self.assertTrue(is_mistral_model(neutral))
+
+            # A name-only remote id is decided by the name, with no hub probe.
+            with mock.patch.object(
+                mu, "_cached_file_exists", side_effect=AssertionError("hub")
+            ), mock.patch.object(
+                mu, "_remote_file_exists", side_effect=AssertionError("hub")
+            ):
+                self.assertTrue(
+                    is_mistral_model("mistralai/NemoChonk-Nano-95B-A7B-Preview")
+                )
+                self.assertTrue(is_mistral_model("mistralai/Mistral5-Flash-Preview"))
+
     def test_wide_residual_read_write_matches_reference_math(self):
         """Y_k = gamma_k * X_k + 2 * sigmoid(w_k) * U, read = sum_k sigmoid(r_k) * X_k."""
         cfg = _tiny_config(hidden_size=8)
