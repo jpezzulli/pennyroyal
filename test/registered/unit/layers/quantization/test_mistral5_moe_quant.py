@@ -17,6 +17,7 @@ a naive fp32 reference.
 
 import types
 import unittest
+from unittest import mock
 
 import torch
 
@@ -32,6 +33,7 @@ from sglang.srt.layers.quantization.mistral5_quant import (
     Mistral5Mxfp8LinearMethod,
     Mistral5QuantConfig,
     _m5_align_block_size,
+    _m5_grouped_moe_forward,
     clamped_relu2_from_fp32,
     clamped_relu2_torch,
     dequant_mxfp4_tensor,
@@ -589,6 +591,197 @@ class TestMistral5Align(CustomTestCase):
         # invalid (-1) routes must be covered by sentinel-bucket blocks so
         # the grouped kernels can zero their contribution
         self.assertGreaterEqual(counts[e], 0)
+
+
+@unittest.skipUnless(
+    __import__("importlib").util.find_spec("triton") is not None,
+    "triton required to launch the grouped MoE forward",
+)
+class TestMistral5GroupedGrid(CustomTestCase):
+    """FC1/FC2 launch bound of the grouped forward, with the kernels stubbed
+    so this pins the grid handed to both projections (not their arithmetic).
+
+    The aligner reserves a partial tile per bucket -- ``(E + 1) * (block_m -
+    1)`` padding slots -- so a capacity-sized launch is ~(E + 1) tiles however
+    small the batch: at top-10 / E=512 / block_m=32 / M=1 that is 498 tiles
+    per projection while at most 10 can hold a route. A bucket of ``c`` routes
+    occupies ``ceil(c / block_m) <= c`` tiles, the padded invalid-route bucket
+    included (out-of-range ids all land there, and ``ceil(c / block_m) <= c``
+    holds for every ``c >= 1``), and the aligner packs the buckets with no
+    gaps, so the tiles that can do work are exactly ``num_post / block_m`` of
+    them -- at most the token/expert pair count, all below it. Clamping the
+    launch to ``min(capacity, m * top_k)`` therefore drops only tiles that
+    would exit on the padded-count check, and both bounds come from shapes
+    (``num_post`` is never read back), so cuda-graph capture still sees a grid
+    that does not depend on where the router put its routes.
+    """
+
+    class _StubKernel:
+        """Stand-in for a triton kernel: records ``fc1[(grid)](...)``."""
+
+        def __init__(self, name, launches):
+            self.name = name
+            self.launches = launches
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.launches.append((self.name, tuple(grid)))
+
+            return launch
+
+    def _launch_bounds(self, ids, e, k=64, n=128):
+        """Grid of each projection launch, plus the aligner's tile counts."""
+        m, top_k = ids.shape
+        layer = _FakeLayer()
+        layer.w13_weight = torch.zeros(e, n, k // 2, dtype=torch.uint8)
+        layer.w13_weight_scale = torch.zeros(e, n, k // 32, dtype=torch.uint8)
+        layer.w2_weight = torch.zeros(e, k, n // 2, dtype=torch.uint8)
+        layer.w2_weight_scale = torch.zeros(e, k, n // 32, dtype=torch.uint8)
+        launches = []
+        stubs = (
+            self._StubKernel("fc1", launches),
+            self._StubKernel("fc2", launches),
+            None,
+            None,
+        )
+        with mock.patch(
+            "sglang.srt.layers.quantization.mistral5_quant"
+            "._get_triton_kernels",
+            return_value=stubs,
+        ):
+            _m5_grouped_moe_forward(
+                layer,
+                torch.zeros(m, k, dtype=torch.bfloat16),
+                ids,
+                torch.full((m, top_k), 0.1),
+                16.0,
+                1.0,
+            )
+        # same rule the forward uses to pick the tile height
+        block_m = 32 if m <= 256 else 64
+        sorted_ids, _, num_post = _m5_align_block_size(ids, block_m, e)
+        self.assertEqual([name for name, _ in launches], ["fc1", "fc2"])
+        return {
+            "fc1_m": launches[0][1][0],
+            "fc2_m": launches[1][1][0],
+            "fc1_n": launches[0][1][1],
+            "fc2_k": launches[1][1][1],
+            "capacity": sorted_ids.numel() // block_m,
+            "populated": int(num_post.item()) // block_m,
+            "pairs": m * top_k,
+        }
+
+    def _check(self, ids, e):
+        b = self._launch_bounds(ids, e)
+        self.assertEqual(b["fc1_m"], b["fc2_m"], "projections disagree")
+        self.assertEqual((b["fc1_n"], b["fc2_k"]), (2, 1))
+        self.assertEqual(
+            b["fc1_m"],
+            min(b["capacity"], b["pairs"]) if b["pairs"] else b["capacity"],
+        )
+        self.assertGreaterEqual(
+            b["fc1_m"], b["populated"], "populated tile lost"
+        )
+        return b
+
+    def _sentinels(self, ids, e):
+        """In-place mix of -1, ==E and >E invalid ids plus repeated ids."""
+        flat = ids.reshape(-1)
+        self.assertGreaterEqual(flat.numel(), 6)
+        flat[0] = -1
+        flat[1] = e
+        flat[2] = e + 7
+        flat[3] = flat[0]  # repeated invalid id
+        flat[4] = flat[5]  # repeated valid id
+        return ids
+
+    def test_one_token_decode_grid(self):
+        rows = (
+            (3, 3, 7, -1, 512, 3, 100, -5, 511, 511),  # repeats + 3 sentinels
+            (-1,) * 10,  # nothing valid: only the padded bucket is populated
+            (4,) * 10,  # every route to one expert
+            tuple(range(10)),  # ten distinct experts -> bound is exactly tight
+        )
+        for row in rows:
+            ids = torch.tensor([row], dtype=torch.int32)
+            with self.subTest(ids=row):
+                b = self._check(ids, 512)
+                self.assertEqual(b["capacity"], 498)  # the original launch
+                self.assertEqual(b["fc1_m"], 10)  # 50x fewer, no tile lost
+                self.assertLessEqual(b["populated"], 10)
+
+    def test_two_token_decode_grid(self):
+        ids = torch.tensor(
+            (
+                (0, 0, 0, 511, -1, 2, 2, -3, 512, 3),
+                (1, 1, 5, -1, 5, 5, 7, 7, 9, 9),
+            ),
+            dtype=torch.int32,
+        )
+        b = self._check(ids, 512)
+        self.assertEqual(b["capacity"], 498)
+        self.assertEqual(b["fc1_m"], 20)
+        # 8 distinct valid experts + the invalid bucket, each its own tile
+        self.assertEqual(b["populated"], 9)
+
+    def test_decode_and_prefill_grids_are_unchanged_or_tighter(self):
+        g = torch.Generator().manual_seed(5)
+        for m, topk, e in (
+            (1, 10, 512),
+            (2, 10, 512),
+            (24, 10, 512),
+            (28, 10, 512),
+            (52, 10, 512),  # first top-10 batch limited by capacity (514 < 520)
+            (53, 10, 512),
+            (256, 10, 512),  # last shape on block_m=32
+            (257, 10, 512),  # first shape on block_m=64
+            (2048, 4, 512),
+            (2048, 10, 512),
+        ):
+            ids = torch.randint(
+                0, e, (m, topk), generator=g, dtype=torch.int32
+            )
+            self._sentinels(ids, e)
+            with self.subTest(m=m, topk=topk):
+                b = self._check(ids, e)
+                self.assertLessEqual(b["populated"], b["pairs"])
+                if m * topk >= b["capacity"]:
+                    # large prefill keeps the exact old capacity-sized grid
+                    self.assertEqual(b["fc1_m"], b["capacity"])
+
+    def test_populated_tiles_never_reach_the_pair_count(self):
+        """Exhaustive over every split of ``pairs`` routes between the two
+        real experts and the reserved invalid bucket, at both tile heights:
+        the buckets are packed with no gaps and cost ``ceil(c / block_m) <= c``
+        tiles each, so no distribution -- however skewed, however many
+        invalid ids -- can push a populated tile to or past the pair count.
+        If this ever fails, the pair-count launch bound loses a tile."""
+        for block_m in (32, 64):
+            for pairs in range(1, 10):
+                for first in range(pairs + 1):
+                    for second in range(pairs + 1 - first):
+                        row = (
+                            [0] * first
+                            + [1] * second
+                            + [-1] * (pairs - first - second)
+                        )
+                        ids = torch.tensor([row], dtype=torch.int32)
+                        sorted_ids, _, num_post = _m5_align_block_size(
+                            ids, block_m, 2
+                        )
+                        populated = int(num_post.item()) // block_m
+                        capacity = sorted_ids.numel() // block_m
+                        self.assertLessEqual(
+                            populated,
+                            min(capacity, pairs),
+                            f"bm={block_m} split={first}/{second}"
+                            f"/{pairs - first - second}",
+                        )
+
+    def test_empty_batch_keeps_the_capacity_grid(self):
+        b = self._check(torch.zeros(0, 10, dtype=torch.int32), 512)
+        self.assertEqual(b["fc1_m"], b["capacity"])
+        self.assertEqual(b["populated"], 0)
 
 
 class TestMistral5MoEBlock(CustomTestCase):
@@ -1164,6 +1357,51 @@ assert ex[1].item() == 2.0**-126 and ex[2].item() == 2.0**-66
 assert ex[3].item() == 2.0**-2 and ex[4].item() == 2.0**127
 assert ex[5] != ex[5]  # NaN at byte 255 for packed experts
 assert dn[5].item() == float("inf")  # dense decode keeps the raw bitcast
+
+# ---- launch bound: the real forward on the pair-count-bounded grid ----
+# E=16 / BLOCK_M=32 / M=1 / top-6 leaves capacity 17 tiles but only 6 can
+# hold a route, so this drives the reduced launch through the kernels.
+EB = 16
+wB = torch.randint(0, 256, (EB, N, K // 2), dtype=torch.uint8)
+sB = torch.randint(120, 132, (EB, N, K // 32), dtype=torch.uint8)
+w2B = torch.randint(0, 256, (EB, K, N // 2), dtype=torch.uint8)
+s2B = torch.randint(120, 132, (EB, K, N // 32), dtype=torch.uint8)
+
+
+class _Layer:
+    pass
+
+
+_empty = torch.empty
+
+
+def _poison(*shape, **kw):
+    # inter/part arrive as torch.empty: poison them so a pair row the bounded
+    # grid failed to cover surfaces as NaN instead of a lucky zero.
+    t = _empty(*shape, **kw)
+    return t.fill_(float("nan")) if t.dtype.is_floating_point else t
+
+
+for idsB in (
+    torch.tensor([[3, 3, EB, -1, 7, -1]], dtype=torch.int32),
+    torch.tensor([[0, 1], [1, EB], [-1, 2]], dtype=torch.int32),
+):
+    mB, topk_B = idsB.shape
+    xB = torch.randn(mB, K, dtype=torch.bfloat16)
+    wtsB = torch.rand(mB, topk_B)
+    lay = _Layer()
+    lay.w13_weight, lay.w13_weight_scale = wB, sB
+    lay.w2_weight, lay.w2_weight_scale = w2B, s2B
+    torch.empty = _poison
+    try:
+        gotB = mq._m5_grouped_moe_forward(lay, xB, idsB, wtsB, 16.0, 3.16)
+    finally:
+        torch.empty = _empty
+    assert not torch.isnan(gotB.float()).any(), "bounded grid unset a pair row"
+    refB = mq.mxfp4_moe_reference(xB, wB, sB, w2B, s2B, idsB, wtsB, 16.0, 3.16)
+    dB = (gotB.float() - refB.float()).abs().max().item()
+    # interpreter bf16 truncation slop, as in the grouped check above
+    assert torch.allclose(gotB.float(), refB.float(), rtol=0.1, atol=4096.0), dB
 print("KERNEL_CHECK_OK")
 
 """

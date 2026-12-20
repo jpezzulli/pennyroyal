@@ -739,11 +739,23 @@ def _m5_grouped_moe_forward(
     sorted_ids, expert_ids, num_post = _moe_align(topk_ids, block_m, e)
     inter = torch.empty((m * top_k, n), dtype=x.dtype, device=x.device)
     part = torch.empty((m, top_k, k), dtype=torch.float32, device=x.device)
-    # Host-side grid over the alignment buffers' capacity; blocks past the
-    # device-side padded count exit on the num_tokens_post_padded check, and
-    # invalid-route buckets write zeros, so no host sync is needed (keeps
-    # this cuda-graph capturable later).
+    # Host-side launch bound; tiles past the device-side padded count exit on
+    # the num_tokens_post_padded check and the reserved invalid-route bucket
+    # zero-stores, so no host sync is needed (keeps this cuda-graph
+    # capturable later). Capacity alone is ~E tiles for any decode batch, as
+    # the aligner reserves a partial tile per bucket ((E + 1) * (block_m - 1)
+    # slots): top-10 / E=512 / block_m=32 / M=1 asks for 498 tiles per
+    # projection while at most 10 can hold a route. A bucket of c routes
+    # occupies ceil(c / block_m) <= c tiles -- the padded invalid-route
+    # bucket is a bucket too -- and buckets are packed without gaps, so every
+    # tile that can do work sits below num_post / block_m <= m * top_k, which
+    # is why the tighter bound loses no populated tile. Both bounds are shape
+    # derived (num_post is never read back), so the grid stays capturable and
+    # independent of how the router spreads routes; empty batches keep the
+    # full capacity grid, where every tile exits on the padded-count check.
     grid_m = triton.cdiv(sorted_ids.numel(), block_m)
+    if m * top_k:
+        grid_m = min(grid_m, m * top_k)
     assert n % 64 == 0 and k % 64 == 0, (
         "Mistral 5 packed experts need 64-aligned intermediate/hidden sizes"
     )
