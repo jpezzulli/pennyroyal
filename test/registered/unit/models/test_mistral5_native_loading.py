@@ -654,9 +654,7 @@ def _shortcut_block(layer_type, log, *, alt_stream=None):
         **{
             LANE_MODULES[0]: {"Mistral5MoE": _overlap_moe(log)},
             LANE_MODULES[1]: {"Mistral5GDPMixer": _overlap_mixer(_FakeGDPMixer, log)},
-            LANE_MODULES[2]: {
-                "Mistral5Attention": _overlap_mixer(_FakeAttention, log)
-            },
+            LANE_MODULES[2]: {"Mistral5Attention": _overlap_mixer(_FakeAttention, log)},
         }
     ), mock.patch.object(mistral5, "RMSNorm", _native_norm):
         block = mistral5.Mistral5ShortcutMoELayer(
@@ -1146,7 +1144,7 @@ class TestMistral5NativeLoading(unittest.TestCase):
                 shape,
                 f"{subkey}: GDP config-derived shape disagrees with the header",
             )
-        # The GDP block really does re-use the names, so the block type matters.
+        # The GDP block really does reuse the names, so the block type matters.
         for subkey in ("attention.wq.weight", "attention.wk.weight"):
             self.assertIsNotNone(_expected_native_shape(text, subkey))
 

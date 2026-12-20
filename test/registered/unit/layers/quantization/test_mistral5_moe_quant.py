@@ -38,11 +38,11 @@ from sglang.srt.layers.mistral5_moe import (
 )
 from sglang.srt.layers.quantization import mistral5_quant
 from sglang.srt.layers.quantization.mistral5_quant import (
+    _NANO_GEMV_GEOMETRY,
     FP8_E4M3_MAX,
     Mistral5Mxfp4MoEMethod,
     Mistral5Mxfp8LinearMethod,
     Mistral5QuantConfig,
-    _NANO_GEMV_GEOMETRY,
     _m5_align_block_size,
     _m5_grouped_moe_forward,
     _nano_gemv_bank_facts,
@@ -72,9 +72,7 @@ def _pow2_u8(exps):
 
 
 def _pow2_f32(exps):
-    return (
-        (torch.tensor(exps, dtype=torch.int32) + 127) << 23
-    ).view(torch.float32)
+    return ((torch.tensor(exps, dtype=torch.int32) + 127) << 23).view(torch.float32)
 
 
 class TestMistral5QuantMath(CustomTestCase):
@@ -139,9 +137,15 @@ class TestMistral5QuantMath(CustomTestCase):
         self.assertTrue(torch.equal(out, torch.full((32, 64), 6.0 * 2.0**-127)))
         x = torch.ones(1, 64, dtype=torch.bfloat16)
         ref = mxfp4_moe_reference(
-            x, w13, s13, torch.ones(1, 64, 16, dtype=torch.uint8) * 0x22,
+            x,
+            w13,
+            s13,
+            torch.ones(1, 64, 16, dtype=torch.uint8) * 0x22,
             torch.full((1, 64, 1), 127, dtype=torch.uint8),
-            torch.tensor([[0]], dtype=torch.int32), torch.ones(1, 1), 16.0, 1.0,
+            torch.tensor([[0]], dtype=torch.int32),
+            torch.ones(1, 1),
+            16.0,
+            1.0,
         )
         self.assertTrue(torch.isfinite(ref.float()).all())
 
@@ -149,7 +153,7 @@ class TestMistral5QuantMath(CustomTestCase):
         """FP32 tanh must not cancel tiny positives (review R3 item 2):
         acc=2^-22 must produce (2^-22)^2 = 2^-44 after the clamp/square,
         while the naive exp quotient collapsed it to exactly 0."""
-        acc = torch.tensor([2.0**-22, -2.0**-22, 0.49609375])
+        acc = torch.tensor([2.0**-22, -(2.0**-22), 0.49609375])
         got = clamped_relu2_from_fp32(acc, 16.0, torch.bfloat16)
         self.assertEqual(got[0].item(), 2.0**-44)
         self.assertEqual(got[1].item(), 0.0)  # negative clamps to zero
@@ -159,13 +163,14 @@ class TestMistral5QuantMath(CustomTestCase):
         ref = (16.0 * torch.tanh(acc.double() / 16.0)).float()
         self.assertTrue(
             torch.allclose(
-                got[2:].float(), torch.square(ref[2:]).to(torch.bfloat16).float(),
+                got[2:].float(),
+                torch.square(ref[2:]).to(torch.bfloat16).float(),
                 rtol=0.02,
             )
         )
-        naive_quot = (lambda u: 16.0 * (torch.exp(2.0 * u) - 1.0) / (torch.exp(2.0 * u) + 1.0))(
-            acc / 16.0
-        )
+        naive_quot = (
+            lambda u: 16.0 * (torch.exp(2.0 * u) - 1.0) / (torch.exp(2.0 * u) + 1.0)
+        )(acc / 16.0)
         self.assertEqual(naive_quot[0].item(), 0.0)  # the R3-corrected bug
 
     def test_mxfp8_group_quantize_pow2_ceil(self):
@@ -185,9 +190,7 @@ class TestMistral5QuantMath(CustomTestCase):
         self.assertTrue(torch.equal(deq[3], torch.zeros(32)))
 
     def test_clamped_relu2_non_gated(self):
-        x = torch.tensor(
-            [-1e3, -16.0, -1.0, 0.0, 0.5, 16.0, 1e3], dtype=torch.bfloat16
-        )
+        x = torch.tensor([-1e3, -16.0, -1.0, 0.0, 0.5, 16.0, 1e3], dtype=torch.bfloat16)
         y = clamped_relu2_torch(x, 16.0)
         self.assertEqual(y[0].item(), 0.0)
         self.assertEqual(y[2].item(), 0.0)
@@ -212,10 +215,9 @@ class TestMistral5QuantMath(CustomTestCase):
         right = clamped_relu2_from_fp32(pre, 16.0, torch.bfloat16)
         wrong = torch.square(
             torch.relu(
-                (
-                    16.0
-                    * torch.tanh(pre.to(torch.bfloat16).float() / 16.0)
-                ).to(torch.bfloat16)
+                (16.0 * torch.tanh(pre.to(torch.bfloat16).float() / 16.0)).to(
+                    torch.bfloat16
+                )
             )
         )
         self.assertEqual(right.item(), 0.25)
@@ -287,9 +289,7 @@ class TestMistral5QuantMath(CustomTestCase):
         sig_full = logits.sigmoid()
         sig = sig_full.gather(1, ids.long())
         self.assertTrue(
-            torch.allclose(
-                weights.float(), sig / sig.sum(-1, keepdim=True), atol=1e-5
-            )
+            torch.allclose(weights.float(), sig / sig.sum(-1, keepdim=True), atol=1e-5)
         )
 
 
@@ -342,9 +342,7 @@ class TestMistral5QuantMethods(CustomTestCase):
         # dequant(pack(w)) reproduces w within e4m3 rounding (7-bit payload
         # mantissa -> <= ~6% relative), never a requantized scale.
         deq = dequant_mxfp8_weight(layer.weight.data, layer.weight_scale_inv.data)
-        self.assertTrue(
-            torch.allclose(deq, w.float(), rtol=0.13, atol=0.02)
-        )
+        self.assertTrue(torch.allclose(deq, w.float(), rtol=0.13, atol=0.02))
 
         x = torch.randn(6, k, dtype=torch.bfloat16)
         out = method.apply(layer, x)
@@ -428,9 +426,7 @@ class TestMistral5QuantMethods(CustomTestCase):
         cfg = self._cfg()
         e, k, n = 4, 64, 128
         method = Mistral5Mxfp4MoEMethod(cfg, prefix="x.experts")
-        layer = _FakeLayer(
-            moe_runner_config=types.SimpleNamespace(is_gated=False)
-        )
+        layer = _FakeLayer(moe_runner_config=types.SimpleNamespace(is_gated=False))
         loader = object()
         method.create_weights(
             layer,
@@ -461,16 +457,12 @@ class TestMistral5QuantMethods(CustomTestCase):
     def _grouped_fixture(self, e, k, n, m, topk, seed):
         g = torch.Generator().manual_seed(seed)
         w13 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, generator=g)
-        s13 = torch.randint(
-            120, 132, (e, n, k // 32), dtype=torch.uint8, generator=g
-        )
+        s13 = torch.randint(120, 132, (e, n, k // 32), dtype=torch.uint8, generator=g)
         w2 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, generator=g)
-        s2 = torch.randint(
-            120, 132, (e, k, n // 32), dtype=torch.uint8, generator=g
+        s2 = torch.randint(120, 132, (e, k, n // 32), dtype=torch.uint8, generator=g)
+        ids = torch.stack([torch.randperm(e, generator=g)[:topk] for _ in range(m)]).to(
+            torch.int32
         )
-        ids = torch.stack(
-            [torch.randperm(e, generator=g)[:topk] for _ in range(m)]
-        ).to(torch.int32)
         weights = torch.rand(m, topk, generator=g)
         x = torch.randn(m, k, generator=g, dtype=torch.float32).to(torch.bfloat16)
         return w13, s13, w2, s2, ids, weights, x
@@ -481,9 +473,7 @@ class TestMistral5QuantMethods(CustomTestCase):
         w13, s13, w2, s2, ids, weights, x = self._grouped_fixture(
             e, k, n, m, topk, seed=11
         )
-        got = mxfp4_moe_reference(
-            x, w13, s13, w2, s2, ids, weights, 16.0, 3.16
-        )
+        got = mxfp4_moe_reference(x, w13, s13, w2, s2, ids, weights, 16.0, 3.16)
         deq1 = dequant_mxfp4_tensor(w13, s13)
         deq2 = dequant_mxfp4_tensor(w2, s2)
         ref = torch.zeros(m, k, dtype=torch.float32)
@@ -507,8 +497,15 @@ class TestMistral5QuantMethods(CustomTestCase):
         ids = torch.tensor([[0, -1], [1, -1]], dtype=torch.int32)
         weights = torch.tensor([[0.5, 9.0], [0.5, 9.0]])  # fat weight on -1
         base = mxfp4_moe_reference(
-            x[:2, :], w13, s13, w2, s2, ids[:, :1].contiguous(),
-            weights[:, :1].contiguous(), 16.0, 3.16,
+            x[:2, :],
+            w13,
+            s13,
+            w2,
+            s2,
+            ids[:, :1].contiguous(),
+            weights[:, :1].contiguous(),
+            16.0,
+            3.16,
         )
         with_invalid = mxfp4_moe_reference(
             x[:2, :], w13, s13, w2, s2, ids, weights, 16.0, 3.16
@@ -526,8 +523,15 @@ class TestMistral5QuantMethods(CustomTestCase):
             torch.equal(
                 with_oor,
                 mxfp4_moe_reference(
-                    x[:2, :], w13, s13, w2, s2, ids2[:, :1].contiguous(),
-                    weights[:, :1].contiguous(), 16.0, 3.16,
+                    x[:2, :],
+                    w13,
+                    s13,
+                    w2,
+                    s2,
+                    ids2[:, :1].contiguous(),
+                    weights[:, :1].contiguous(),
+                    16.0,
+                    3.16,
                 ),
             )
         )
@@ -589,8 +593,9 @@ class TestMistral5B12xSelection(CustomTestCase):
     def test_probes_match_flashinfer_own_checks(self):
         """The gate must decline what FlashInfer would refuse at call time, and
         a probe that cannot answer must decline rather than raise."""
-        import flashinfer.jit.cpp_ext as cpp_ext
         import importlib.metadata as md
+
+        import flashinfer.jit.cpp_ext as cpp_ext
 
         probe = mistral5_quant._b12x_host_versions
         # FlashInfer's own backend table: b12x is claimed for SM12x, not SM100.
@@ -891,8 +896,8 @@ class TestMistral5Align(CustomTestCase):
             (1, 2, 32, 8),
             (6, 2, 32, 8),
             (6, 3, 64, 8),
-            (24, 10, 32, 512),   # decode M=24 with real expert count (240 pairs)
-            (28, 10, 64, 512),   # decode M=28 (280 pairs)
+            (24, 10, 32, 512),  # decode M=24 with real expert count (240 pairs)
+            (28, 10, 64, 512),  # decode M=28 (280 pairs)
             (2048, 4, 64, 512),  # full prefill (8192 pairs)
             (2048, 10, 32, 512),
         ):
@@ -1006,8 +1011,7 @@ class TestMistral5GroupedGrid(CustomTestCase):
             None,
         )
         with mock.patch(
-            "sglang.srt.layers.quantization.mistral5_quant"
-            "._get_triton_kernels",
+            "sglang.srt.layers.quantization.mistral5_quant" "._get_triton_kernels",
             return_value=stubs,
         ):
             _m5_grouped_moe_forward(
@@ -1040,9 +1044,7 @@ class TestMistral5GroupedGrid(CustomTestCase):
             b["fc1_m"],
             min(b["capacity"], b["pairs"]) if b["pairs"] else b["capacity"],
         )
-        self.assertGreaterEqual(
-            b["fc1_m"], b["populated"], "populated tile lost"
-        )
+        self.assertGreaterEqual(b["fc1_m"], b["populated"], "populated tile lost")
         return b
 
     def _sentinels(self, ids, e):
@@ -1099,9 +1101,7 @@ class TestMistral5GroupedGrid(CustomTestCase):
             (2048, 4, 512),
             (2048, 10, 512),
         ):
-            ids = torch.randint(
-                0, e, (m, topk), generator=g, dtype=torch.int32
-            )
+            ids = torch.randint(0, e, (m, topk), generator=g, dtype=torch.int32)
             self._sentinels(ids, e)
             with self.subTest(m=m, topk=topk):
                 b = self._check(ids, e)
@@ -1122,14 +1122,10 @@ class TestMistral5GroupedGrid(CustomTestCase):
                 for first in range(pairs + 1):
                     for second in range(pairs + 1 - first):
                         row = (
-                            [0] * first
-                            + [1] * second
-                            + [-1] * (pairs - first - second)
+                            [0] * first + [1] * second + [-1] * (pairs - first - second)
                         )
                         ids = torch.tensor([row], dtype=torch.int32)
-                        sorted_ids, _, num_post = _m5_align_block_size(
-                            ids, block_m, 2
-                        )
+                        sorted_ids, _, num_post = _m5_align_block_size(ids, block_m, 2)
                         populated = int(num_post.item()) // block_m
                         capacity = sorted_ids.numel() // block_m
                         self.assertLessEqual(
@@ -1195,21 +1191,17 @@ class TestMistral5MoEBlock(CustomTestCase):
                 quant_config=quant_config,
                 prefix="model.layers.0.mlp",
             )
-        self.assertIsInstance(
-            mlp.up_proj.quant_method, Mistral5Mxfp8LinearMethod
-        )
-        self.assertIsInstance(
-            mlp.down_proj.quant_method, Mistral5Mxfp8LinearMethod
-        )
+        self.assertIsInstance(mlp.up_proj.quant_method, Mistral5Mxfp8LinearMethod)
+        self.assertIsInstance(mlp.down_proj.quant_method, Mistral5Mxfp8LinearMethod)
         torch.manual_seed(4)
         with torch.no_grad():
             mlp.up_proj.weight.copy_(
-                torch.randn(cfg.moe_shared_expert_intermediate_size,
-                            cfg.hidden_size) * 0.12
+                torch.randn(cfg.moe_shared_expert_intermediate_size, cfg.hidden_size)
+                * 0.12
             )
             mlp.down_proj.weight.copy_(
-                torch.randn(cfg.hidden_size,
-                            cfg.moe_shared_expert_intermediate_size) * 0.12
+                torch.randn(cfg.hidden_size, cfg.moe_shared_expert_intermediate_size)
+                * 0.12
             )
             mlp.up_proj.weight_scale_inv.data.fill_(2.0**-10)
             mlp.down_proj.weight_scale_inv.data.fill_(2.0**-10)
@@ -1247,9 +1239,10 @@ class TestMistral5MoEBlock(CustomTestCase):
             mlp.up_proj.weight.data, mlp.up_proj.weight_scale_inv.data
         ).t()
         act_fp32 = torch.square(
-            F.relu(cfg.activation_clamp_value * torch.tanh(
-                up_fp32 / cfg.activation_clamp_value
-            ))
+            F.relu(
+                cfg.activation_clamp_value
+                * torch.tanh(up_fp32 / cfg.activation_clamp_value)
+            )
         )
         q1, xs1 = mxfp8_group_quantize_torch(act_fp32)
         naive = (
@@ -1370,9 +1363,7 @@ class TestMistral5MoEBlock(CustomTestCase):
 
                 x = torch.randn(4, cfg.hidden_size, dtype=torch.bfloat16)
                 routed_local = moe.forward_routed_local(x)
-                self.assertEqual(
-                    tuple(routed_local.shape), (4, cfg.moe_latent_size)
-                )
+                self.assertEqual(tuple(routed_local.shape), (4, cfg.moe_latent_size))
                 out = moe.finish_routed(routed_local) + moe.shared_experts(x)
 
                 # --- naive reference in fp32 (score-space biased top-k) ---
@@ -1384,9 +1375,9 @@ class TestMistral5MoEBlock(CustomTestCase):
                 )[1]
                 weights = scores.gather(1, ids.long())
                 weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
-                latent = (
-                    x.float() @ moe.fc1_latent_proj.weight.float().t()
-                ).to(torch.bfloat16)
+                latent = (x.float() @ moe.fc1_latent_proj.weight.float().t()).to(
+                    torch.bfloat16
+                )
                 routed = mxfp4_moe_reference(
                     latent,
                     w13,
@@ -1416,16 +1407,12 @@ class TestMistral5MoEBlock(CustomTestCase):
                 topk_out = moe.topk(x, logits)
                 self.assertIsInstance(topk_out, StandardTopKOutput)
                 self.assertTrue(
-                    torch.allclose(
-                        topk_out.topk_weights.float(), weights, atol=1e-4
-                    )
+                    torch.allclose(topk_out.topk_weights.float(), weights, atol=1e-4)
                 )
                 # full-layer entry point agrees too
                 full = moe.forward(x, x, forward_batch=None)
                 self.assertTrue(
-                    torch.allclose(
-                        full.float(), out.float(), rtol=5e-2, atol=0.5
-                    )
+                    torch.allclose(full.float(), out.float(), rtol=5e-2, atol=0.5)
                 )
 
     def test_standalone_mlp_activation(self):
@@ -1688,11 +1675,11 @@ x4 = torch.randn(4, K, dtype=torch.bfloat16)
 idsM = torch.tensor([[0, 1], [1, 0], [0, 0], [1, 1]], dtype=torch.int32)
 wtsM = torch.rand(4, 2)
 srt, exp_tab, npadM = mq._m5_align_block_size(idsM, BM, E)
-interM = torch.full((8, N), 7.0, dtype=torch.bfloat16)
+intermediate = torch.full((8, N), 7.0, dtype=torch.bfloat16)
 fc1[(srt.numel() // BM, N // 64)](
-    x4, w13, s13, interM, srt, exp_tab, npadM, 8, E,
+    x4, w13, s13, intermediate, srt, exp_tab, npadM, 8, E,
     x4.stride(0), w13.stride(0), w13.stride(1),
-    s13.stride(0), s13.stride(1), interM.stride(0),
+    s13.stride(0), s13.stride(1), intermediate.stride(0),
     K=K, TOP_K=2, CLAMP=16.0, BLOCK_M=BM, BLOCK_N=64, BLOCK_K=64, num_warps=1,
 )
 deq1b = mq.dequant_mxfp4_tensor(w13, s13)
@@ -1702,12 +1689,12 @@ for t in range(4):
         ref = mq.clamped_relu2_from_fp32(
             x4[t].float() @ deq1b[eid].t(), 16.0, x4.dtype
         )
-        d = (interM[t * 2 + j].float() - ref.float()).abs().max().item()
+        d = (intermediate[t * 2 + j].float() - ref.float()).abs().max().item()
         assert d <= 0.04 * ref.abs().max().item() + 2.0, f"aligned fc1 diff {d}"
 partM = torch.full((4, 2, K), 7.0, dtype=torch.float32)
 fc2[(srt.numel() // BM, K // 64)](
-    interM, w2, s2, wtsM, partM, srt, exp_tab, npadM, 8, E,
-    interM.stride(0), w2.stride(0), w2.stride(1),
+    intermediate, w2, s2, wtsM, partM, srt, exp_tab, npadM, 8, E,
+    intermediate.stride(0), w2.stride(0), w2.stride(1),
     s2.stride(0), s2.stride(1), K,
     K=N, SCALE_MUL=3.16, BLOCK_M=BM, BLOCK_N=64, BLOCK_K=64, num_warps=1,
 )
@@ -1815,9 +1802,7 @@ class TestTritonKernelsInterpreted(CustomTestCase):
             text=True,
             timeout=600,
         )
-        self.assertIn(
-            "KERNEL_CHECK_OK", proc.stdout, msg=proc.stderr[-2000:]
-        )
+        self.assertIn("KERNEL_CHECK_OK", proc.stdout, msg=proc.stderr[-2000:])
 
 
 class TestRegistration(CustomTestCase):
@@ -1898,8 +1883,9 @@ class TestRegistration(CustomTestCase):
         m = cfg.get_quant_method(_FM(), "model.layers.6.moe.experts")
         self.assertIsInstance(m, Mistral5Mxfp4MoEMethod)
 
-        plain = ReplicatedLinear(64, 64, bias=False, quant_config=None,
-                                 prefix="model.layers.0.moe.gate")
+        plain = ReplicatedLinear(
+            64, 64, bias=False, quant_config=None, prefix="model.layers.0.moe.gate"
+        )
         self.assertIsNone(cfg.get_quant_method(object(), "whatever"))
         bf16_cfg = Mistral5QuantConfig(has_mxfp8_linears=False)
         self.assertIsInstance(
@@ -1986,7 +1972,9 @@ class TestMistral5NanoGemvGate(CustomTestCase):
     _SM120 = (12, 0)
 
     @staticmethod
-    def _banks(e=512, latent=768, inter=4096, blocks=32, dtype=torch.uint8, gated=False):
+    def _banks(
+        e=512, latent=768, inter=4096, blocks=32, dtype=torch.uint8, gated=False
+    ):
         """``(shapes, dtypes)`` of the four resident banks (non-gated: one
         matrix per expert, so w13 has ``inter`` rows, not ``2 * inter``)."""
         rows = 2 * inter if gated else inter
@@ -2022,9 +2010,13 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             (self._banks(dtype=torch.bfloat16), "BF16 bank"),
         ):
             self.assertFalse(ok(self._SM120, bad[0], bad[1], True, True), why)
-        self.assertFalse(ok(self._SM120, shapes, (torch.int8,) * 4, True, True), "int8 payload")
+        self.assertFalse(
+            ok(self._SM120, shapes, (torch.int8,) * 4, True, True), "int8 payload"
+        )
         self.assertFalse(ok(self._SM120, shapes, dtypes, False, True), "strided bank")
-        self.assertFalse(ok(self._SM120, shapes, dtypes, True, False), "misaligned bank")
+        self.assertFalse(
+            ok(self._SM120, shapes, dtypes, True, False), "misaligned bank"
+        )
 
     def test_call_gate(self):
         ok = mistral5_quant.nano_gemv_call_ok
@@ -2074,7 +2066,9 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         self.assertEqual(kwargs["cuda_files"], [gemv.CUDA_HEADER])
         export, target = kwargs["cuda_wrappers"][0]
         self.assertEqual(export, "run")
-        self.assertEqual(target, "sglang::NanoMxfp4DecodeKernel<512, 768, 4096, 10>::run")
+        self.assertEqual(
+            target, "sglang::NanoMxfp4DecodeKernel<512, 768, 4096, 10>::run"
+        )
         src = _gemv_header_source()
         self.assertIn("struct NanoMxfp4DecodeKernel", src)
         # ... in this order, or the geometry lands on the wrong dimensions.
@@ -2191,7 +2185,10 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                     ),
                     "strided activation",
                 ),
-                (dict(wts=torch.ones(1, 10, dtype=torch.bfloat16)), "BF16 route weights"),
+                (
+                    dict(wts=torch.ones(1, 10, dtype=torch.bfloat16)),
+                    "BF16 route weights",
+                ),
             ):
                 t = dict(x=x, ids=ids, wts=wts)
                 t.update(bad)
@@ -2248,8 +2245,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             self.assertEqual(len(attempts), 1, "one build attempt for 28 layers")
             self.assertEqual(
                 sum(
-                    "Mistral 5 Nano MXFP4 decode fast path" in m
-                    for m in logged.output
+                    "Mistral 5 Nano MXFP4 decode fast path" in m for m in logged.output
                 ),
                 1,
                 "warned once, not per layer",
@@ -2395,9 +2391,9 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         # Selection is decided by weight preparation on this device, not by the
         # test setting a flag.
         cls.method.process_weights_after_loading(cls.layer)
-        assert bool(cls.layer._mistral5_nano_gemv), (
-            "an SM120 layer at Nano's exact geometry must select the fast path"
-        )
+        assert bool(
+            cls.layer._mistral5_nano_gemv
+        ), "an SM120 layer at Nano's exact geometry must select the fast path"
 
     def _reference(self, x, ids, wts):
         return mxfp4_moe_reference(
@@ -2441,9 +2437,7 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         # square and store boundaries are shared, so this is order slop, not an
         # approximation of the checkpoint math.
         self.assertTrue(
-            torch.allclose(
-                got.float(), ref.float(), rtol=2e-2, atol=2e-2 * span
-            ),
+            torch.allclose(got.float(), ref.float(), rtol=2e-2, atol=2e-2 * span),
             f"max diff {(got.float() - ref.float()).abs().max().item()} on {span}: {msg}",
         )
 
@@ -2462,7 +2456,9 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                 ids, wts = self._routing(m, seed=m)
                 fast = self._apply(x, ids, wts)
                 self.assertEqual(seen, [], f"M={m} must not reach the grouped kernels")
-                self._assert_close(fast, self._reference(x, ids, wts), f"M={m} vs reference")
+                self._assert_close(
+                    fast, self._reference(x, ids, wts), f"M={m} vs reference"
+                )
                 # the same tensors through the real grouped forward: this is the
                 # fast-path-vs-grouped comparison, not a fallback check
                 self._assert_close(
@@ -2483,7 +2479,9 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         # distinct within a token, overlapping across tokens
         x = torch.randn(2, self.L, dtype=torch.bfloat16, device="cuda")
         ids, wts = self._routing(2, seed=31, pool=12)
-        self._assert_close(self._fast(x, ids, wts), self._reference(x, ids, wts), "overlap")
+        self._assert_close(
+            self._fast(x, ids, wts), self._reference(x, ids, wts), "overlap"
+        )
         # -1 and out-of-range slots against a fat router weight: only a hard
         # zero stays out of the sum, and the invalid slots must not fold onto
         # expert 0 (the last assert proves they were really dropped).

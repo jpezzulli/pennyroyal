@@ -180,16 +180,16 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         (bin_dir / "python").write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            f'CAP={shlex.quote(str(capture))}\n'
+            f"CAP={shlex.quote(str(capture))}\n"
             'if [[ "${1:-}" == "-" ]]; then exec '
-            f"{shlex.quote(sys.executable)} \"$@\"; fi\n"
+            f'{shlex.quote(sys.executable)} "$@"; fi\n'
             'printf "python\\0%s\\0" "$*" >> "$CAP"\n'
             "exit 7\n"
         )
         (bin_dir / "sglang").write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            f'CAP={shlex.quote(str(capture))}\n'
+            f"CAP={shlex.quote(str(capture))}\n"
             "for name in " + " ".join(REPORTED_ENV) + "; do\n"
             '  printf "env\\0%s\\0%s\\0" "$name" "${!name-__absent__}" >> "$CAP"\n'
             "done\n"
@@ -286,9 +286,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         # than sourced, so a new selection there has to be answered here.
         cleared = re.search(r"qfn_profile_exports=\(([^)]*)\)", text, re.S)
         self.assertIsNotNone(cleared, "the recipe lost its QFN clear list")
-        self.assertEqual(
-            sorted(set(cleared.group(1).split())), list(QFN_EXPORTS)
-        )
+        self.assertEqual(sorted(set(cleared.group(1).split())), list(QFN_EXPORTS))
 
     def test_a_default_boot_hands_the_cli_the_text_only_launch_line(self):
         with tempfile.TemporaryDirectory() as raw:

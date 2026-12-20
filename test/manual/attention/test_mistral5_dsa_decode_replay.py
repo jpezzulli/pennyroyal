@@ -70,7 +70,9 @@ from sglang.srt.layers.attention import mistral5_dsa_kernels as K
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     MISTRAL5_DSA_INDEX_PAGE as INDEX_PAGE,
 )
-from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
+    Mistral5DsaTokenToKVPool,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     build_replay_fb_view,
@@ -324,9 +326,7 @@ def _preset_slots(packed, k_cache, v_cache, locs, payload_v):
     every one of K, V, key bytes and key scale has to change for the write to land.
     """
     locs = locs.to(packed.device)
-    _store_keys(
-        packed, locs, *_craft(torch.arange(locs.numel(), dtype=torch.long))
-    )
+    _store_keys(packed, locs, *_craft(torch.arange(locs.numel(), dtype=torch.long)))
     k_cache[locs] = 1
     v_cache[locs] = -payload_v.to(v_cache.device)
 
@@ -391,10 +391,9 @@ class TestFixture(unittest.TestCase):
         block of physical pages, so one request cannot hold a tie at all."""
         slots = torch.arange(FIRST_SLOT, POOL_SLOTS + INDEX_PAGE)
         codes, scales = _craft(slots)
-        scores = (
-            codes.view(torch.float8_e4m3fn).float().to(torch.int32).sum(-1)
-            * scales.to(torch.int64)
-        )
+        scores = codes.view(torch.float8_e4m3fn).float().to(torch.int32).sum(
+            -1
+        ) * scales.to(torch.int64)
         self.assertTrue(bool((scales.log2() % 1 == 0).all()))  # UE8M0: exact powers
         self.assertEqual(int(scores.max()), 2031 * 2**13)  # exact in FP32 (< 2**24)
         for row in _req_to_token():
@@ -842,9 +841,7 @@ class TestRecordedDecodeGraph(unittest.TestCase):
             _values(BATCH, seed).to(self.device),
         )
         if preset:
-            _preset_slots(
-                self.packed, self.k_cache, self.v_cache, locs, self.mirror.v
-            )
+            _preset_slots(self.packed, self.k_cache, self.v_cache, locs, self.mirror.v)
         return locs
 
     def _assert_matches_reference(self, lengths, rows=(0, 1)):

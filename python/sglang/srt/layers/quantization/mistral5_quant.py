@@ -234,7 +234,9 @@ def unpack_mxfp4(packed: torch.Tensor) -> torch.Tensor:
     )
 
 
-def dequant_mxfp4_tensor(packed_u8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+def dequant_mxfp4_tensor(
+    packed_u8: torch.Tensor, scale_u8: torch.Tensor
+) -> torch.Tensor:
     """Dequantize packed MXFP4 ``[..., N, K//2]`` + UE8M0 ``[..., N, K//32]``
     (OCP expert endpoints: byte 0 = 2^-127, byte 255 = NaN)."""
     vals = unpack_mxfp4(packed_u8)
@@ -283,7 +285,9 @@ def dequant_mxfp8_weight(weight: torch.Tensor, scale_u8: torch.Tensor) -> torch.
     """Dequantize ``[..., N, K]`` e4m3 + UE8M0 ``[..., N, K//32]`` to float32."""
     k = weight.shape[-1]
     sc = ue8m0_to_f32(scale_u8)
-    w = weight.to(torch.float32).view(*weight.shape[:-1], k // MXFP8_BLOCK_K, MXFP8_BLOCK_K)
+    w = weight.to(torch.float32).view(
+        *weight.shape[:-1], k // MXFP8_BLOCK_K, MXFP8_BLOCK_K
+    )
     return (w * sc.unsqueeze(-1)).view(*weight.shape[:-1], k)
 
 
@@ -475,9 +479,7 @@ def _m5_align_block_size(
     actual_num_blocks = real_block_counts.sum()
 
     block_offsets = torch.cumsum(real_block_counts, dim=0)
-    all_block_positions = torch.arange(
-        max_num_blocks, device=device, dtype=torch.int64
-    )
+    all_block_positions = torch.arange(max_num_blocks, device=device, dtype=torch.int64)
     assigned_experts = torch.searchsorted(
         block_offsets, all_block_positions, right=True
     ).to(torch.int32)
@@ -516,9 +518,7 @@ def mistral5_mxfp8_linear(
         # Round at the same boundary as the CUDA store (acc -> BF16 -> bias),
         # so a paired Mistral5MLP sees the identical BF16 -> FP32 clamp ->
         # BF16 -> squared-ReLU chain on CPU as on the SM120 device.
-        out = (a @ dequant_mxfp8_weight(weight, weight_scale_inv).t()).to(
-            x_2d.dtype
-        )
+        out = (a @ dequant_mxfp8_weight(weight, weight_scale_inv).t()).to(x_2d.dtype)
     else:
         import triton
 
@@ -843,9 +843,13 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
         major = torch.cuda.get_device_capability()[0] if _cuda_available() else -1
         # SM100/SM103/SM110 keep the native FlashInfer/DeepGEMM MXFP8 path;
         # SM12x and everything else use the bundled exact Triton kernel.
-        self._native = major != -1 and major < 12 and not (
-            self.mxfp8_dense_backend is not None
-            and self.mxfp8_dense_backend.is_unsupported()
+        self._native = (
+            major != -1
+            and major < 12
+            and not (
+                self.mxfp8_dense_backend is not None
+                and self.mxfp8_dense_backend.is_unsupported()
+            )
         )
 
     def create_weights(
@@ -860,10 +864,7 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
         **extra_weight_attrs,
     ):
         output_size_per_partition = sum(output_partition_sizes)
-        if (
-            not skip_block_quant_check
-            and input_size_per_partition % MXFP8_BLOCK_K != 0
-        ):
+        if not skip_block_quant_check and input_size_per_partition % MXFP8_BLOCK_K != 0:
             raise ValueError(
                 f"Mistral 5 MXFP8 linear requires input_size_per_partition "
                 f"({input_size_per_partition}) divisible by {MXFP8_BLOCK_K}."
@@ -1023,9 +1024,9 @@ def _m5_grouped_moe_forward(
     grid_m = triton.cdiv(sorted_ids.numel(), block_m)
     if m * top_k:
         grid_m = min(grid_m, m * top_k)
-    assert n % 64 == 0 and k % 64 == 0, (
-        "Mistral 5 packed experts need 64-aligned intermediate/hidden sizes"
-    )
+    assert (
+        n % 64 == 0 and k % 64 == 0
+    ), "Mistral 5 packed experts need 64-aligned intermediate/hidden sizes"
     block_k = 128 if k % 128 == 0 else 64
     fc1[(grid_m, n // 64)](
         x,
@@ -1290,16 +1291,14 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     extension at all.
     """
 
-    def __init__(self, quant_config: "Mistral5QuantConfig", prefix: str = ""):
+    def __init__(self, quant_config: Mistral5QuantConfig, prefix: str = ""):
         self.quant_config = quant_config
         self.prefix = prefix
         self.moe_runner_config = None
         self.runner = None
         self.topk_indices_dtype = None
 
-    def create_moe_runner(
-        self, layer: torch.nn.Module, moe_runner_config
-    ) -> None:
+    def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         self.moe_runner_config = moe_runner_config
         # The Mistral 5 grouped kernels are self-contained; the generic
         # MoeRunner fused-op dispatch (plain SwiGLU epilogues) is bypassed.
@@ -1334,9 +1333,7 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
             w13_rows = 2 * intermediate_size_per_partition
         weight_dtype = torch.uint8
         w13_weight = torch.nn.Parameter(
-            torch.zeros(
-                num_experts, w13_rows, hidden_size // 2, dtype=weight_dtype
-            ),
+            torch.zeros(num_experts, w13_rows, hidden_size // 2, dtype=weight_dtype),
             requires_grad=False,
         )
         layer.register_parameter("w13_weight", w13_weight)

@@ -566,11 +566,7 @@ class TestNativeNanoMXFP8Projections(unittest.TestCase):
             bool(live.any()), f"{_keys(proj)}: the checkpoint weight is all zero"
         )
         self.assertTrue(
-            bool(
-                (
-                    ((s_full.view(torch.int32) & 0x7FFFFF) == 0) | (s_full == 0)
-                ).all()
-            ),
+            bool((((s_full.view(torch.int32) & 0x7FFFFF) == 0) | (s_full == 0)).all()),
             f"{_keys(proj)}: qscale_weight is not a power of two",
         )
         self.assertTrue(

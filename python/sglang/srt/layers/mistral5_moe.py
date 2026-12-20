@@ -167,7 +167,7 @@ def _check_clamped_relu2_backend() -> None:
         "PRO 6000 is SM120), flashinfer_mxfp4 (its SM120 cutlass path is the "
         "GPT-OSS swiglu shape), marlin (plain square-of-relu epilogue, no "
         "tanh clamp) and triton_kernels (expands the packed bank to BF16 at "
-        "load)."+f" (got {backend})"
+        "load)." + f" (got {backend})"
     )
 
 
@@ -369,9 +369,7 @@ class Mistral5MoE(nn.Module):
                 routed_input, self.gate.weight.t(), out_dtype=torch.float32
             )
         else:
-            router_logits = torch.mm(
-                routed_input.float(), self.gate.weight.float().t()
-            )
+            router_logits = torch.mm(routed_input.float(), self.gate.weight.float().t())
         topk_output = self.topk(routed_input, router_logits)
         latent, _ = self.fc1_latent_proj(routed_input)
         return self.experts(latent, topk_output)

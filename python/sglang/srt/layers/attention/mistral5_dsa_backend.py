@@ -63,11 +63,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
-from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
 from sglang.srt.layers.attention.mistral5_dsa_kernels import (
     MISTRAL5_DSA_INDEX_PAGE,
     causal_topk,
@@ -107,7 +107,7 @@ MTP_ARCH = "Mistral5ForCausalLMMTP"
 _SM120_DENSE_BACKENDS = ("flashinfer", "fa4", "triton", "torch_native")
 
 
-def launch_defaults(text_config: "PretrainedConfig") -> dict:
+def launch_defaults(text_config: PretrainedConfig) -> dict:
     """The explicit launcher flags the Nano DSA path needs.
 
     The launch recipe (``arg_groups/mistral5_hook.py``) declares these; they are
@@ -133,7 +133,7 @@ def launch_defaults(text_config: "PretrainedConfig") -> dict:
     }
 
 
-def _text_config_of(hf_config) -> "PretrainedConfig":
+def _text_config_of(hf_config) -> PretrainedConfig:
     return (
         hf_config.get_text_config()
         if hasattr(hf_config, "get_text_config")
@@ -141,7 +141,7 @@ def _text_config_of(hf_config) -> "PretrainedConfig":
     )
 
 
-def _require_bf16_kv_cache(runner: "ModelRunner") -> None:
+def _require_bf16_kv_cache(runner: ModelRunner) -> None:
     """Refuse any MQA KV cache dtype but the model dtype, by flag name.
 
     The FP8 index *keys* are unaffected; only the attention K/V cache is pinned,
@@ -163,7 +163,7 @@ def _require_bf16_kv_cache(runner: "ModelRunner") -> None:
     )
 
 
-def create_mistral5_dsa_backend(runner: "ModelRunner", full_attn_backend):
+def create_mistral5_dsa_backend(runner: ModelRunner, full_attn_backend):
     """Full-attention backend factory for the Mistral 5 hybrid model.
 
     Wired from ``configs/mistral5.py``'s linear-attention registration (see
@@ -226,7 +226,7 @@ class Mistral5DSAIndexer(nn.Module):
 
     def __init__(
         self,
-        config: "PretrainedConfig",
+        config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
     ):
@@ -359,7 +359,7 @@ class Mistral5Attention(nn.Module):
 
     def __init__(
         self,
-        config: "PretrainedConfig",
+        config: PretrainedConfig,
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
@@ -420,7 +420,7 @@ class Mistral5Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         qkv: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None or not self._backend_supports_dsa():
@@ -444,7 +444,7 @@ class Mistral5Attention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         *,
         skip_all_reduce: bool = False,
     ) -> torch.Tensor:
@@ -456,7 +456,7 @@ class Mistral5Attention(nn.Module):
     def forward_sp(
         self,
         local_hidden_states: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         *,
         num_tokens: int,
         padded_tokens: int,
@@ -495,9 +495,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     # The step plan reads the host sequence-length mirror.
     needs_cpu_seq_lens = True
 
-    def __init__(
-        self, model_runner: "ModelRunner", dense_backend: AttentionBackend
-    ):
+    def __init__(self, model_runner: ModelRunner, dense_backend: AttentionBackend):
         self._dense_backend = dense_backend
         self.device = model_runner.device
         text_config = model_runner.model_config.hf_text_config
@@ -540,7 +538,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self.score_width_step = self.score_width
         self._slot_window: Optional[torch.Tensor] = None
         self._slot_window_width: int = 0
-        self._slot_window_batch: Optional["ForwardBatch"] = None
+        self._slot_window_batch: Optional[ForwardBatch] = None
 
     # ---------------------------------------------------------------- delegation
 
@@ -575,19 +573,19 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             return SharedReadEnds.max_of([SharedReadEnds.POST_REPLAY, declared])
         return declared
 
-    def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
+    def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         self._dense_backend.init_forward_metadata(forward_batch)
         self._init_dsa_metadata(forward_batch)
 
     def init_forward_metadata_out_graph(
-        self, forward_batch: "ForwardBatch", in_capture: bool = False
+        self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
         self._dense_backend.init_forward_metadata_out_graph(
             forward_batch, in_capture=in_capture
         )
         self._init_dsa_metadata(forward_batch, in_capture=in_capture)
 
-    def init_forward_metadata_in_graph(self, forward_batch: "ForwardBatch") -> None:
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         self._dense_backend.init_forward_metadata_in_graph(forward_batch)
         # A captured graph must gather live req_to_token rows, not the window the
         # warmup forward left behind.
@@ -605,7 +603,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     # ------------------------------------------------------------------ planning
 
     def _init_dsa_metadata(
-        self, forward_batch: "ForwardBatch", in_capture: bool = False
+        self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
         """Plan the step once: causal bound, scoring width, row groups, sparse flag.
 
@@ -696,7 +694,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         )
 
     def _request_slot_window(
-        self, forward_batch: "ForwardBatch", width: int
+        self, forward_batch: ForwardBatch, width: int
     ) -> torch.Tensor:
         """``[batch, width]`` physical KV slots — one row per *request*.
 
@@ -763,7 +761,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     def _dense_fallback(
         self,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -794,7 +792,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     def _store_kv(
         self,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
@@ -805,10 +803,10 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     def _select_slots(
         self,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         index_q_fp8: torch.Tensor,
         index_weights: torch.Tensor,
-        rows: "_Mistral5DsaRows",
+        rows: _Mistral5DsaRows,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Score the paged index cache and return ``(slots, valid_counts)``.
@@ -857,8 +855,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 # Causal at the boundary: a row whose sequence is shorter than top-k
                 # kept every causal key, so it contributes exactly that many rather
                 # than the -1 padding of a longer row's list.
-                valid[start:end] = (
-                    context_lens.clamp(max=self.index_topk).to(torch.int32)
+                valid[start:end] = context_lens.clamp(max=self.index_topk).to(
+                    torch.int32
                 )
             offset = group_end
         if offset != num_rows:
@@ -871,10 +869,10 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self,
         q: torch.Tensor,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         index_q_fp8: torch.Tensor,
         index_weights: torch.Tensor,
-        rows: "_Mistral5DsaRows",
+        rows: _Mistral5DsaRows,
         width: int,
     ) -> torch.Tensor:
         num_heads, head_dim = layer.tp_q_head_num, layer.head_dim
@@ -903,7 +901,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         k: torch.Tensor,
         v: torch.Tensor,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         *,
         dsa_index_q_fp8: Optional[torch.Tensor] = None,
@@ -959,7 +957,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         k: torch.Tensor,
         v: torch.Tensor,
         layer: RadixAttention,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         *,
         dsa_index_q_fp8: Optional[torch.Tensor] = None,

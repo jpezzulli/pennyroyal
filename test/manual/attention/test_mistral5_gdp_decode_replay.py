@@ -627,9 +627,7 @@ class TestRecordedGdpDecodeGraph(unittest.TestCase):
             for pool, snapshot in quiet.items():
                 for i, what in enumerate(("conv window", "recurrent state")):
                     self.assertTrue(
-                        torch.equal(
-                            snapshot[i], _rows(_states(pool)[i], rows_frozen)
-                        ),
+                        torch.equal(snapshot[i], _rows(_states(pool)[i], rows_frozen)),
                         f"{label}: {what} of a slot this step does not own moved in "
                         f"the {'eager' if pool is self.eager_pool else 'graph'} pool",
                     )
@@ -1288,11 +1286,19 @@ class TestFusedSm120Decode(unittest.TestCase):
         )
         state[0] = state[1]  # slot 0 and slot 1 start identical, and non-zero
         before = state.clone()
-        self.assertTrue(self.fused.covered(query, key, value, a, beta_logits,
-                                          self.layer.A_log, self.layer.dt_bias, state,
-                                          torch.tensor([0, -1, slots + 7],
-                                                       dtype=torch.int32,
-                                                       device=self.device)))
+        self.assertTrue(
+            self.fused.covered(
+                query,
+                key,
+                value,
+                a,
+                beta_logits,
+                self.layer.A_log,
+                self.layer.dt_bias,
+                state,
+                torch.tensor([0, -1, slots + 7], dtype=torch.int32, device=self.device),
+            )
+        )
 
         def run(indices, where):
             out = self.fused.fused_decode(
@@ -1370,8 +1376,6 @@ class TestFusedSm120Decode(unittest.TestCase):
                 _nonzero(zeroed[slot]),
                 f"slot {slot} was never advanced, so the comparison above is vacuous",
             )
-
-
 
 
 class TestFixture(unittest.TestCase):
@@ -1501,9 +1505,7 @@ class TestFixture(unittest.TestCase):
         not touch the bs=2 graph's storage, or the two graphs share state."""
         _, backend, mirror = self._cpu_mirror()
         self.assertEqual(len(backend.state_indices_list), MAX_BS)
-        self.assertIsNot(
-            backend.state_indices_list[0], backend.state_indices_list[1]
-        )
+        self.assertIsNot(backend.state_indices_list[0], backend.state_indices_list[1])
         mirror.load(2, [REQ_A, REQ_B], LENGTHS[0], _projected(2, 2, self.device))
         mirror._prep(1, forward_batch=mirror.runtime_batch(1, [REQ_A], LENGTHS[0]))
         one = backend.forward_metadata.mamba_cache_indices

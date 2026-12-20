@@ -72,15 +72,15 @@
 namespace sglang {
 namespace gdp_sm120 {
 
-constexpr int kHeads = 24;  // Mistral 5 Nano GDP heads at TP1: this kernel's shape
-constexpr int kK = 128;     // key / query head dim
-constexpr int kV = 64;      // value head dim
-constexpr int kRank = 3;    // Householder rewrites per token
-constexpr int kRowsPerCta = 4;  // one warp per V row
+constexpr int kHeads = 24;                 // Mistral 5 Nano GDP heads at TP1: this kernel's shape
+constexpr int kK = 128;                    // key / query head dim
+constexpr int kV = 64;                     // value head dim
+constexpr int kRank = 3;                   // Householder rewrites per token
+constexpr int kRowsPerCta = 4;             // one warp per V row
 constexpr int kChunks = kV / kRowsPerCta;  // CTAs per (sequence, head)
 constexpr int kThreads = kRowsPerCta * 32;
-constexpr float kDecayFloor = 1e-38f;  // gdp_expand_to_gdn's alpha floor
-constexpr float kL2NormEps = 1e-6f;    // the FLA kernels' l2norm eps
+constexpr float kDecayFloor = 1e-38f;   // gdp_expand_to_gdn's alpha floor
+constexpr float kL2NormEps = 1e-6f;     // the FLA kernels' l2norm eps
 constexpr float kSoftplusKnee = 20.0f;  // torch F.softplus default threshold
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -231,10 +231,10 @@ __global__ void __launch_bounds__(kThreads) gdp_sm120_decode_kernel(
 // loads need, then launches one CTA per (sequence, head, 4 V rows).
 struct GdpSm120DecodeKernel {
   static void
-  run(const tvm::ffi::TensorView q,  // [B, 24, 128] bf16, q-block slice of the conv output
-      const tvm::ffi::TensorView k,  // [B, 3, 24, 128] bf16, Householder-major k block
-      const tvm::ffi::TensorView v,  // [B, 3, 24, 64] bf16, Householder-major v block
-      const tvm::ffi::TensorView a,  // [B, 24] bf16 decay input (already clamped)
+  run(const tvm::ffi::TensorView q,            // [B, 24, 128] bf16, q-block slice of the conv output
+      const tvm::ffi::TensorView k,            // [B, 3, 24, 128] bf16, Householder-major k block
+      const tvm::ffi::TensorView v,            // [B, 3, 24, 64] bf16, Householder-major v block
+      const tvm::ffi::TensorView a,            // [B, 24] bf16 decay input (already clamped)
       const tvm::ffi::TensorView beta_logits,  // [B, 3 * 24] bf16, (householder, head)
       const tvm::ffi::TensorView a_log,        // [24] fp32
       const tvm::ffi::TensorView dt_bias,      // [24] fp32
@@ -292,25 +292,26 @@ struct GdpSm120DecodeKernel {
     // Vector loads: one uint2 (8 B) per lane for the bf16 q/k rows, one float4
     // (16 B) per lane for the state row. A base pointer is torch-aligned, but a
     // view's offsets have to keep it that way.
-    auto aligned = [](const void* ptr, size_t bytes) {
-      return (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0;
-    };
+    auto aligned = [](const void* ptr, size_t bytes) { return (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0; };
     auto elements_keep_alignment = [](int64_t stride, int64_t bytes_per_element, size_t bytes) {
       return (stride * bytes_per_element) % static_cast<int64_t>(bytes) == 0;
     };
-    RuntimeCheck(aligned(q.data_ptr(), 8) && elements_keep_alignment(q.stride(0), 2, 8) &&
-                     elements_keep_alignment(q.stride(1), 2, 8),
-                 "gdp_sm120_decode: q block is not 8-byte aligned at every row");
-    RuntimeCheck(aligned(k.data_ptr(), 8) && elements_keep_alignment(k.stride(0), 2, 8) &&
-                     elements_keep_alignment(k.stride(1), 2, 8) &&
-                     elements_keep_alignment(k.stride(2), 2, 8),
-                 "gdp_sm120_decode: k block is not 8-byte aligned at every row");
-    RuntimeCheck(aligned(state.data_ptr(), 16) && elements_keep_alignment(state.stride(0), 4, 16),
-                 "gdp_sm120_decode: recurrent state is not 16-byte aligned at every slot");
-    RuntimeCheck(aligned(a_log.data_ptr(), 4) && aligned(dt_bias.data_ptr(), 4) &&
-                     aligned(a.data_ptr(), 2) && aligned(beta_logits.data_ptr(), 2) && aligned(v.data_ptr(), 2) &&
-                     aligned(indices.data_ptr(), 4) && aligned(out.data_ptr(), 2),
-                 "gdp_sm120_decode: misaligned input");
+    RuntimeCheck(
+        aligned(q.data_ptr(), 8) && elements_keep_alignment(q.stride(0), 2, 8) &&
+            elements_keep_alignment(q.stride(1), 2, 8),
+        "gdp_sm120_decode: q block is not 8-byte aligned at every row");
+    RuntimeCheck(
+        aligned(k.data_ptr(), 8) && elements_keep_alignment(k.stride(0), 2, 8) &&
+            elements_keep_alignment(k.stride(1), 2, 8) && elements_keep_alignment(k.stride(2), 2, 8),
+        "gdp_sm120_decode: k block is not 8-byte aligned at every row");
+    RuntimeCheck(
+        aligned(state.data_ptr(), 16) && elements_keep_alignment(state.stride(0), 4, 16),
+        "gdp_sm120_decode: recurrent state is not 16-byte aligned at every slot");
+    RuntimeCheck(
+        aligned(a_log.data_ptr(), 4) && aligned(dt_bias.data_ptr(), 4) && aligned(a.data_ptr(), 2) &&
+            aligned(beta_logits.data_ptr(), 2) && aligned(v.data_ptr(), 2) && aligned(indices.data_ptr(), 4) &&
+            aligned(out.data_ptr(), 2),
+        "gdp_sm120_decode: misaligned input");
 
     const float scale = 1.0f / sqrtf(static_cast<float>(kK));
     LaunchKernel(dim3(static_cast<uint32_t>(B * kHeads * kChunks)), dim3(kThreads), device.unwrap())(
@@ -335,7 +336,7 @@ struct GdpSm120DecodeKernel {
         static_cast<float*>(state.data_ptr()),
         // int64 slot pitch: the pool offset of a late slot overflows int32.
         state.stride(0),
-        Slots_.unwrap(),   // upper bound, so a bad slot cannot reach past the pool
+        Slots_.unwrap(),  // upper bound, so a bad slot cannot reach past the pool
         static_cast<const int32_t*>(indices.data_ptr()),
         static_cast<__nv_bfloat16*>(out.data_ptr()),
         out.stride(0),

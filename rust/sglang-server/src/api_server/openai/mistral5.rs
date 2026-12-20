@@ -1714,8 +1714,12 @@ mod tests {
         }
         // A primitive argument ends at the next control marker or at stream
         // end — and still never executes.
-        let (content, calls) =
-            parse_output(&format!("{ESC}Ta{ESC}Anull{ESC}Tb{ESC}A{{}}"), true, None);
+        let primitive = "null";
+        let (content, calls) = parse_output(
+            &format!("{ESC}Ta{ESC}A{primitive}{ESC}Tb{ESC}A{{}}"),
+            true,
+            None,
+        );
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "b");
         assert_eq!(content, "[TOOL_CALLS]a[ARGS]null");

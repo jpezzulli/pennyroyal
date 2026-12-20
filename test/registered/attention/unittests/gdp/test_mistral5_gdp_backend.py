@@ -2316,9 +2316,7 @@ class TestSM120FusedDecode(unittest.TestCase):
         cls.fused = load_fused_wrapper()
 
     def setUp(self):
-        self.addCleanup(
-            setattr, self.fused, "_kernel_run", self.fused._kernel_run
-        )
+        self.addCleanup(setattr, self.fused, "_kernel_run", self.fused._kernel_run)
         self.addCleanup(
             setattr,
             self.fused,
@@ -2363,7 +2361,7 @@ class TestSM120FusedDecode(unittest.TestCase):
             # Slots that are not 16 bytes apart break the float4 state loads.
             "misaligned_pool": {**data, "ssm_states": misaligned},
             # The n=1 (plain gated-delta-rule) beta block.
-            "rank_1": {**data, "beta_logits": data["beta_logits"][:, : F_HEADS]},
+            "rank_1": {**data, "beta_logits": data["beta_logits"][:, :F_HEADS]},
             # --mamba-ssm-dtype=bf16 is not the FP32 pool the kernel updates.
             "bf16_pool": {**data, "ssm_states": state.to(torch.bfloat16)},
             # A slot table with no entry for a row.
@@ -2415,9 +2413,7 @@ class TestSM120FusedDecode(unittest.TestCase):
         gdp._fused_decode_module = None
         self.addCleanup(setattr, gdp, "_fused_decode_module", None)
         calls = []
-        install_fused_kernel_fake(
-            self, lambda *args: calls.append(args), sm120=False
-        )
+        install_fused_kernel_fake(self, lambda *args: calls.append(args), sm120=False)
         self.assertIsNone(gdp._fused_gdp_decode(3, True, *tuple(torch.zeros(9))))
         self.assertIs(gdp._fused_decode_module, False)  # cached, per process
         self.assertEqual(calls, [])

@@ -95,12 +95,8 @@ def nano_mxfp4_moe_gemv(
     changed ids over reused buffers.
     """
     m, top_k = topk_ids.shape
-    inter = torch.empty(
-        (m * top_k, NANO_INTER), dtype=torch.bfloat16, device=x.device
-    )
-    part = torch.empty(
-        (m * top_k, NANO_LATENT), dtype=torch.float32, device=x.device
-    )
+    inter = torch.empty((m * top_k, NANO_INTER), dtype=torch.bfloat16, device=x.device)
+    part = torch.empty((m * top_k, NANO_LATENT), dtype=torch.float32, device=x.device)
     out = torch.empty((m, NANO_LATENT), dtype=torch.bfloat16, device=x.device)
     _jit_mistral5_nano_gemv_module().run(
         x,

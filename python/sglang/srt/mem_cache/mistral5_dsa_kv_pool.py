@@ -48,13 +48,14 @@ from typing import List, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+
 # NOTE: the paged-layout helpers (mistral5_dsa_kernels) are imported *inside* the
 # methods that move index bytes, not here. This module is on the path every hybrid
 # model's memory planning takes -- KVCacheConfigurator asks it whether a config is
 # Mistral 5, and DefaultPoolConfigurator prices the sidecar -- and neither question
 # may cost a QFN run an import of the Nano kernels.
 
-from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 
 # The pool owns the packed layout: one 64-token page of ``index_head_dim`` FP8 bytes
 # plus a 4-byte FP32 UE8M0 scale per token, one page row per token, in the KV pool's
@@ -305,9 +306,7 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
     # ------------------------------------------------------- retraction offload
 
     def get_cpu_copy(self, indices, mamba_indices=None):
-        kv_cpu, mamba_cpu = super().get_cpu_copy(
-            indices, mamba_indices=mamba_indices
-        )
+        kv_cpu, mamba_cpu = super().get_cpu_copy(indices, mamba_indices=mamba_indices)
         if len(indices) == 0 or (
             not self.index_k_buffer_pool and self.kv_scales is None
         ):
@@ -331,24 +330,20 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
 
     def load_cpu_copy(self, cache_cpu, indices, mamba_indices=None):
         kv_cpu, mamba_cpu, index_cpu, scales_cpu = cache_cpu
-        super().load_cpu_copy(
-            (kv_cpu, mamba_cpu), indices, mamba_indices=mamba_indices
-        )
+        super().load_cpu_copy((kv_cpu, mamba_cpu), indices, mamba_indices=mamba_indices)
         if len(indices) == 0:
             return
         if index_cpu is not None and self.index_k_buffer_pool:
-            for buf, cpu_buf in zip(
-                self.index_k_buffer_pool, index_cpu, strict=True
-            ):
+            for buf, cpu_buf in zip(self.index_k_buffer_pool, index_cpu, strict=True):
                 self._store_index_bytes_at(
                     self._packed_view(buf),
                     self._copy_slots(indices),
                     cpu_buf.to(buf.device),
                 )
         if scales_cpu is not None and self.kv_scales is not None:
-            self.kv_scales[
-                :, self._copy_slots(indices).to(self.kv_scales.device)
-            ] = scales_cpu.to(self.kv_scales.device)
+            self.kv_scales[:, self._copy_slots(indices).to(self.kv_scales.device)] = (
+                scales_cpu.to(self.kv_scales.device)
+            )
 
     # ------------------------------------------------------------------ helpers
 

@@ -91,11 +91,7 @@ def covered(
     rows = query.shape[0]
 
     def as_expected(t: torch.Tensor, shape, dtype, contiguous: bool) -> bool:
-        if (
-            t.dtype is not dtype
-            or t.device != query.device
-            or tuple(t.shape) != shape
-        ):
+        if t.dtype is not dtype or t.device != query.device or tuple(t.shape) != shape:
             return False
         # ``contiguous=False`` allows any row-major layout (the blocks are slices
         # of the conv output / in_proj); the kernel indexes them by stride.

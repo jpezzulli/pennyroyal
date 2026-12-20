@@ -193,11 +193,11 @@ __device__ __forceinline__ float clamped_relu2(float pre, float clamp_value) {
 /// indexing and the tail branches folded away by the fixed geometry.
 template <uint32_t kExperts, uint32_t kLatent, uint32_t kInter, uint32_t kTopK>
 __global__ void __launch_bounds__(kThreads) w1_act_kernel(
-    const bf16_t* __restrict__ x,      // [M, kLatent] BF16 activations
-    const uint8_t* __restrict__ w13,   // [kExperts, kInter, kLatent/2]
-    const uint8_t* __restrict__ s13,   // [kExperts, kInter, kLatent/32]
-    const int32_t* __restrict__ ids,   // [M, kTopK]
-    bf16_t* __restrict__ inter,        // [M * kTopK, kInter]
+    const bf16_t* __restrict__ x,     // [M, kLatent] BF16 activations
+    const uint8_t* __restrict__ w13,  // [kExperts, kInter, kLatent/2]
+    const uint8_t* __restrict__ s13,  // [kExperts, kInter, kLatent/32]
+    const int32_t* __restrict__ ids,  // [M, kTopK]
+    bf16_t* __restrict__ inter,       // [M * kTopK, kInter]
     float clamp_value) {
   static_assert(kLatent % 32 == 0, "UE8M0 block-32 scales");
   static_assert((kLatent / 32) % kLanesPerRowW1 == 0, "W1 needs an exact lane tiling of the scale blocks");
@@ -220,8 +220,7 @@ __global__ void __launch_bounds__(kThreads) w1_act_kernel(
   float acc = 0.0f;
   if (live) {  // an invalid id must never address the bank at all
     const uint4* wp = reinterpret_cast<const uint4*>(
-        w13 + static_cast<size_t>(eid) * (kInter * (kLatent / 2)) +
-        static_cast<size_t>(row) * (kLatent / 2));
+        w13 + static_cast<size_t>(eid) * (kInter * (kLatent / 2)) + static_cast<size_t>(row) * (kLatent / 2));
     const uint8_t* sp =
         s13 + static_cast<size_t>(eid) * (kInter * kBlocksPerRow) + static_cast<size_t>(row) * kBlocksPerRow;
     const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<size_t>(pair / kTopK) * kLatent);
@@ -274,8 +273,7 @@ __global__ void __launch_bounds__(kThreads) w2_slot_kernel(
   float acc = 0.0f;
   if (live) {
     const uint4* wp = reinterpret_cast<const uint4*>(
-        w2 + static_cast<size_t>(eid) * (kLatent * (kInter / 2)) +
-        static_cast<size_t>(row) * (kInter / 2));
+        w2 + static_cast<size_t>(eid) * (kLatent * (kInter / 2)) + static_cast<size_t>(row) * (kInter / 2));
     const uint8_t* sp =
         s2 + static_cast<size_t>(eid) * (kLatent * kBlocksPerRow) + static_cast<size_t>(row) * kBlocksPerRow;
     const uint4* ap = reinterpret_cast<const uint4*>(inter + static_cast<size_t>(pair) * kInter);
@@ -294,8 +292,7 @@ __global__ void __launch_bounds__(kThreads) w2_slot_kernel(
     // Exactly the grouped kernel's epilogue: acc * (route_weight *
     // routed_scaling_factor), the configured scale applied once. An invalid
     // pair is a hard zero even against a NaN/Inf router weight.
-    part[static_cast<size_t>(pair) * kLatent + row] =
-        live ? fmul_rn(acc, fmul_rn(wts[pair], scaling)) : 0.0f;
+    part[static_cast<size_t>(pair) * kLatent + row] = live ? fmul_rn(acc, fmul_rn(wts[pair], scaling)) : 0.0f;
   }
 }
 
@@ -329,8 +326,8 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(
 /// a programming error, not an unsupported batch.
 template <uint32_t kExperts, uint32_t kLatent, uint32_t kInter, uint32_t kTopK>
 struct NanoMxfp4DecodeKernel {
-  static void run(
-      const tvm::ffi::TensorView x,
+  static void
+  run(const tvm::ffi::TensorView x,
       const tvm::ffi::TensorView w13,
       const tvm::ffi::TensorView s13,
       const tvm::ffi::TensorView w2,
@@ -371,9 +368,7 @@ struct NanoMxfp4DecodeKernel {
     // packed row; all intra-tensor offsets are multiples of 16B by the shapes
     // above, so only the base pointers can be misaligned. The UE8M0 scale
     // banks are read byte-wise and need nothing.
-    auto vec16 = [](const tvm::ffi::TensorView& t) {
-      return (reinterpret_cast<uintptr_t>(t.data_ptr()) & 0xFu) == 0u;
-    };
+    auto vec16 = [](const tvm::ffi::TensorView& t) { return (reinterpret_cast<uintptr_t>(t.data_ptr()) & 0xFu) == 0u; };
     RuntimeCheck(
         vec16(x) && vec16(w13) && vec16(w2) && vec16(inter) && vec16(part) && vec16(out),
         "the Nano MXFP4 decode fast path needs 16B-aligned expert/activation buffers");
@@ -383,9 +378,7 @@ struct NanoMxfp4DecodeKernel {
     const auto scaling = static_cast<float>(routed_scaling_factor);
 
     LaunchKernel(
-        dim3(static_cast<uint32_t>(N / m5nano::kRowsPerBlockW1), static_cast<uint32_t>(pairs)),
-        m5nano::kThreads,
-        dev)(
+        dim3(static_cast<uint32_t>(N / m5nano::kRowsPerBlockW1), static_cast<uint32_t>(pairs)), m5nano::kThreads, dev)(
         m5nano::w1_act_kernel<kExperts, kLatent, kInter, kTopK>,
         static_cast<const bf16_t*>(x.data_ptr()),
         static_cast<const uint8_t*>(w13.data_ptr()),
@@ -395,9 +388,7 @@ struct NanoMxfp4DecodeKernel {
         clamp);
 
     LaunchKernel(
-        dim3(static_cast<uint32_t>(L / m5nano::kRowsPerBlockW2), static_cast<uint32_t>(pairs)),
-        m5nano::kThreads,
-        dev)(
+        dim3(static_cast<uint32_t>(L / m5nano::kRowsPerBlockW2), static_cast<uint32_t>(pairs)), m5nano::kThreads, dev)(
         m5nano::w2_slot_kernel<kExperts, kLatent, kInter, kTopK>,
         static_cast<const bf16_t*>(inter.data_ptr()),
         static_cast<const uint8_t*>(w2.data_ptr()),

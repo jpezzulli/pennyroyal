@@ -85,7 +85,10 @@ def _m5_dequant_fp4_tile(
     (low nibble = even element, OCP layout), scale by the exact UE8M0
     block-32 multiplier and return FP32 values exact to the last bit."""
     wb = tl.load(
-        W_ptr + expert * stride_we + offs_n[:, None] * stride_wn + (offs_k[None, :] >> 1)
+        W_ptr
+        + expert * stride_we
+        + offs_n[:, None] * stride_wn
+        + (offs_k[None, :] >> 1)
     )
     nib = tl.where((offs_k & 1)[None, :] == 0, wb & 0x0F, (wb >> 4) & 0x0F)
     return _e2m1_f32(nib.to(tl.int32)) * _ue8m0_expert_f32(
@@ -138,9 +141,7 @@ def _m5_fc1_kernel(
     expert_ok = (raw_expert >= 0) & (raw_expert < num_experts)
     if not expert_ok:
         tl.store(
-            OUT_ptr
-            + offs_token[:, None].to(tl.int64) * stride_om
-            + offs_n[None, :],
+            OUT_ptr + offs_token[:, None].to(tl.int64) * stride_om + offs_n[None, :],
             tl.zeros((BLOCK_M, BLOCK_N), dtype=OUT_ptr.dtype.element_ty),
             mask=row_ok[:, None],
         )
@@ -157,8 +158,15 @@ def _m5_fc1_kernel(
             other=0.0,
         ).to(tl.float32)
         w = _m5_dequant_fp4_tile(
-            W_ptr, S_ptr, expert, offs_n, offs_k,
-            stride_we, stride_wn, stride_se, stride_sn,
+            W_ptr,
+            S_ptr,
+            expert,
+            offs_n,
+            offs_k,
+            stride_we,
+            stride_wn,
+            stride_se,
+            stride_sn,
         )
         acc = tl.dot(x, w.T, acc)
     if CLAMP > 0.0:
@@ -247,8 +255,15 @@ def _m5_fc2_kernel(
             other=0.0,
         ).to(tl.float32)
         w = _m5_dequant_fp4_tile(
-            W_ptr, S_ptr, expert, offs_n, offs_k,
-            stride_we, stride_wn, stride_se, stride_sn,
+            W_ptr,
+            S_ptr,
+            expert,
+            offs_n,
+            offs_k,
+            stride_we,
+            stride_wn,
+            stride_se,
+            stride_sn,
         )
         acc = tl.dot(a, w.T, acc)
     rw = tl.load(WTS_ptr + offs_token, mask=row_ok, other=0.0).to(tl.float32)

@@ -1003,7 +1003,7 @@ class _Conv1dWeight(nn.Module):
         self.weight = nn.Parameter(torch.empty(conv_dim, 1, kernel))
 
 
-def _gdp_dims(config: "PretrainedConfig") -> tuple[int, int, int]:
+def _gdp_dims(config: PretrainedConfig) -> tuple[int, int, int]:
     """(value_dim, key_dim, conv_dim) at full (unsharded) width. The helpers live
     in the Mistral 5 config module (W1); imported lazily so this module can be
     loaded without the model/config graph."""
@@ -1020,7 +1020,7 @@ def _gdp_dims(config: "PretrainedConfig") -> tuple[int, int, int]:
     )
 
 
-def gdp_in_proj_blocks(config: "PretrainedConfig") -> list[tuple[int, int]]:
+def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
     """Packed in_proj full-size row blocks as (rows, num_householder)."""
     n = config.gdp_num_householder
     heads = config.gdp_num_heads
@@ -1047,7 +1047,7 @@ class Mistral5GDPMixer(nn.Module):
 
     def __init__(
         self,
-        config: "PretrainedConfig",
+        config: PretrainedConfig,
         layer_id: int,
         quant_config: Optional[object],
         prefix: str,
@@ -1206,7 +1206,7 @@ class Mistral5GDPMixer(nn.Module):
     def _forward_projected(
         self,
         projected: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         *,
         skip_all_reduce: bool = False,
     ) -> torch.Tensor:
@@ -1250,7 +1250,7 @@ class Mistral5GDPMixer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         *,
         skip_all_reduce: bool = False,
     ) -> torch.Tensor:
@@ -1262,7 +1262,7 @@ class Mistral5GDPMixer(nn.Module):
     def forward_sp(
         self,
         local_hidden_states: torch.Tensor,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         *,
         num_tokens: int,
         padded_tokens: int,

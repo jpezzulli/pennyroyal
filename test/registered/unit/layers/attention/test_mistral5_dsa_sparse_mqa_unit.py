@@ -24,24 +24,26 @@ Nano's real shape is used throughout: 16 Q heads / 1 KV head / head_dim 256, a
 4 x 128 learned FP8 indexer, and top-2048.
 """
 
-import unittest
-from unittest.mock import patch
 import ast
 import sys
-from pathlib import Path
 import types
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.attention import attention_registry as REG
-from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention import mistral5_dsa_backend as B
 from sglang.srt.layers.attention import mistral5_dsa_kernels as K
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     MISTRAL5_DSA_INDEX_PAGE as INDEX_PAGE,
 )
-from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
+    Mistral5DsaTokenToKVPool,
+)
 from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -55,7 +57,7 @@ TOPK = 2048
 HEAD_DIM = 128
 N_HEADS = 4
 DSA_LAYERS = [1, 3, 5, 7, 9, 11, 13, 15]
-MISTRAL5_ROW_BYTES = (HEAD_DIM + 4)  # one token of packed index cache
+MISTRAL5_ROW_BYTES = HEAD_DIM + 4  # one token of packed index cache
 # One request owns one contiguous slot run, so a row's slots are separable from
 # every other row's by construction.
 TABLE_ROWS = 3
@@ -344,9 +346,6 @@ class TestSelectionBoundary(unittest.TestCase):
             self.assertTrue(torch.equal(whole, torch.cat(pieces)))
 
 
-
-
-
 class TestIndexScoreContract(unittest.TestCase):
     """The score identity deep_gemm.fp8_mqa_logits / fp8_paged_mqa_logits compute."""
 
@@ -414,9 +413,9 @@ class TestIndexScoreContract(unittest.TestCase):
             keep = selected[row][selected[row] >= 0].tolist()
             self.assertEqual(len(keep), min(length, 32))
             self.assertTrue(all(p < length for p in keep), "causal bound")
-            threshold = scores[row, :length].sort(descending=True).values[
-                min(length, 32) - 1
-            ]
+            threshold = (
+                scores[row, :length].sort(descending=True).values[min(length, 32) - 1]
+            )
             self.assertTrue(
                 bool((scores[row, keep] >= threshold).all()), "not the top scores"
             )
@@ -521,9 +520,7 @@ class TestIndexCacheLayout(unittest.TestCase):
             torch.randn(5, HEAD_DIM),
         )
         window = torch.tensor([[64, 65, 127], [128, 447, -1]], dtype=torch.int64)
-        keys, scales = K.gather_index_k(
-            self.packed, window, index_head_dim=HEAD_DIM
-        )
+        keys, scales = K.gather_index_k(self.packed, window, index_head_dim=HEAD_DIM)
         self.assertEqual(tuple(keys.shape), (2, 3, HEAD_DIM))
         self.assertEqual(tuple(scales.shape), (2, 3))
         self.assertTrue(bool((keys[1, 2] == 0).all()), "padding read a live key")
@@ -552,9 +549,7 @@ class TestIndexCacheLayout(unittest.TestCase):
             scales[1].unsqueeze(0).expand(2, -1),
         )
         self.assertEqual(float(scores[1, 2]), 0.0)
-        self.assertAlmostEqual(
-            float(scores[1, 0]), float(per_row[1, 0]), places=5
-        )
+        self.assertAlmostEqual(float(scores[1, 0]), float(per_row[1, 0]), places=5)
 
     def test_the_reserved_page_holds_no_token_keys(self):
         """Slots inside the allocator's reserved page read empty, move empty."""
@@ -574,9 +569,7 @@ class TestIndexCacheLayout(unittest.TestCase):
         self.assertEqual(float(got_scales[2]), 8.0)
         # A move out of the reserved page hands over nothing, not the residue.
         live = torch.tensor(self.packed.shape[0] * INDEX_PAGE - 1)
-        K.move_index_k(
-            self.packed, live, torch.tensor([0]), index_head_dim=HEAD_DIM
-        )
+        K.move_index_k(self.packed, live, torch.tensor([0]), index_head_dim=HEAD_DIM)
         moved, moved_scales = K.gather_index_k(
             self.packed, live, index_head_dim=HEAD_DIM
         )
@@ -592,9 +585,7 @@ class TestIndexCacheLayout(unittest.TestCase):
         """
         packed = self.packed.to("meta")
         host_slots = torch.tensor([[64, 65], [127, -1]], dtype=torch.int64)
-        keys, scales = K.gather_index_k(
-            packed, host_slots, index_head_dim=HEAD_DIM
-        )
+        keys, scales = K.gather_index_k(packed, host_slots, index_head_dim=HEAD_DIM)
         self.assertEqual(keys.device.type, "meta")
         self.assertEqual(tuple(keys.shape), (2, 2, HEAD_DIM))
         self.assertEqual(tuple(scales.shape), (2, 2))
@@ -713,6 +704,7 @@ class TestIndexCacheLayout(unittest.TestCase):
         mha.use_native_move_kv_cache = True  # the base pool's own CPU move
         src = torch.tensor([64, 128, 192])
         dst = torch.tensor([256, 320, 384])
+
         def write(buf, slots, values):
             buf[slots.long(), 0] = values.to(buf.dtype).view(len(slots), 1)
 
@@ -771,6 +763,7 @@ class TestIndexCacheLayout(unittest.TestCase):
         got, scales = K.gather_index_k(packed, indices, index_head_dim=HEAD_DIM)
         self.assertTrue(bool((scales > 0).all()), "a 64-token block was skipped")
         self.assertTrue(bool((got.abs().sum(dim=-1) > 0).all()))
+
 
 class TestRequestIsolation(unittest.TestCase):
     def setUp(self):
@@ -997,9 +990,7 @@ class TestStepPlan(unittest.TestCase):
         batch = self._decode_batch([2049])
         batch.seq_lens_cpu = None
         batch.seq_lens = _Hostless()
-        with patch.object(
-            torch.cuda, "is_current_stream_capturing", lambda: True
-        ):
+        with patch.object(torch.cuda, "is_current_stream_capturing", lambda: True):
             self.backend._init_dsa_metadata(batch)
         # No host copy and in-graph: the static bound is the honest fallback.
         self.assertEqual(self.backend.score_width_step, self.backend.score_width)
@@ -1054,9 +1045,7 @@ class TestStepPlan(unittest.TestCase):
         keys_fp8, key_scales = K.gather_index_k(
             self.packed, window, index_head_dim=HEAD_DIM
         )
-        scores = K.index_key_scores(
-            q_fp8, weights, keys_fp8, key_scales
-        )[0]
+        scores = K.index_key_scores(q_fp8, weights, keys_fp8, key_scales)[0]
         worst = int(scores.argmin())
         self.assertEqual(worst, 0, "the fixture lost its unique minimum")
         self.assertEqual(shed[TOPK + 1], {int(window[worst])})
@@ -1240,9 +1229,7 @@ class TestDecodeGraphReplay(unittest.TestCase):
         self.backend.init_forward_metadata(eager)
         self.assertEqual(self.backend.score_width_step, 2 * INDEX_PAGE)
         self.backend._reset_slot_window()
-        window = self.backend._request_slot_window(
-            eager, self.backend.score_width_step
-        )
+        window = self.backend._request_slot_window(eager, self.backend.score_width_step)
         self.assertEqual(tuple(window.shape), (1, 2 * INDEX_PAGE))
 
     def test_captured_causal_lens_alias_the_stable_length_buffer(self):
@@ -1336,12 +1323,8 @@ class TestDecodeGraphReplay(unittest.TestCase):
         )
         # ...a dense backend still owing an audit keeps its coarse fence: the
         # LATER of the two bounds wins, UNKNOWN outranks POST_REPLAY.
-        self.backend._dense_backend.shared_read_ends = (
-            lambda fm: SharedReadEnds.UNKNOWN
-        )
-        self.assertIs(
-            self.backend.shared_read_ends(decode_fm), SharedReadEnds.UNKNOWN
-        )
+        self.backend._dense_backend.shared_read_ends = lambda fm: SharedReadEnds.UNKNOWN
+        self.assertIs(self.backend.shared_read_ends(decode_fm), SharedReadEnds.UNKNOWN)
         # Every other mode keeps the wrapped dense backend's audited bound.
         self.assertIs(self.backend.shared_read_ends(extend_fm), SharedReadEnds.UNKNOWN)
         self.assertIs(self.backend.shared_read_ends(verify_fm), SharedReadEnds.UNKNOWN)
@@ -1552,9 +1535,7 @@ class TestSparseForward(unittest.TestCase):
         self.assertTrue(self.backend.is_sparse)
         q_fp8, weights = self._index_query()
         new_key = self.attn_keys[-1:]
-        k_fp8, k_scale = K.quantize_fp8_pow2(
-            torch.full((1, HEAD_DIM), 0.75)
-        )
+        k_fp8, k_scale = K.quantize_fp8_pow2(torch.full((1, HEAD_DIM), 0.75))
         out = self.backend.forward_extend(
             torch.tensor([[[1.0] + [0.0] * (self.head_dim - 1)]]).to(torch.bfloat16),
             new_key.to(torch.bfloat16).unsqueeze(1),
@@ -1588,9 +1569,7 @@ class TestSparseForward(unittest.TestCase):
         batch = _forward_batch(self.runner, [self.n - 1], [1], table=self.table)
         self.backend._init_dsa_metadata(batch)
         q_fp8, weights = self._index_query()
-        k_fp8, k_scale = K.quantize_fp8_pow2(
-            torch.full((1, HEAD_DIM), 0.75)
-        )
+        k_fp8, k_scale = K.quantize_fp8_pow2(torch.full((1, HEAD_DIM), 0.75))
         out = self.backend.forward_extend(
             torch.tensor([[[1.0] + [0.0] * (self.head_dim - 1)]]).to(torch.bfloat16),
             self.attn_keys[-1:].to(torch.bfloat16).unsqueeze(1),
@@ -1731,6 +1710,7 @@ class TestSparseForward(unittest.TestCase):
         )
         with self.assertRaises(NotImplementedError):
             self.backend.init_forward_metadata(batch)
+
 
 class TestModelIndexerContract(unittest.TestCase):
     """The names and shapes W1's models/mistral5.py imports from this module."""
@@ -1960,9 +1940,7 @@ class TestPoolSizing(unittest.TestCase):
                 [2.0] * INDEX_PAGE + [1.0] * INDEX_PAGE,
                 "the sidecar was restored in page order, not the caller's order",
             )
-            restored_kv = (
-                mha.k_buffer[i][dst.long(), 0].reshape(-1).float().tolist()
-            )
+            restored_kv = mha.k_buffer[i][dst.long(), 0].reshape(-1).float().tolist()
             self.assertEqual(
                 restored_kv,
                 dequantized.tolist(),
@@ -1971,9 +1949,7 @@ class TestPoolSizing(unittest.TestCase):
 
     def test_a_partial_backup_touches_only_the_slots_it_covered(self):
         """Whole-page copies would write rows the caller never asked about."""
-        pool = _pool(
-            layers=[DSA_LAYERS[0], DSA_LAYERS[1]], size=POOL_SIZE, head_dim=1
-        )
+        pool = _pool(layers=[DSA_LAYERS[0], DSA_LAYERS[1]], size=POOL_SIZE, head_dim=1)
         mha = pool.full_kv_pool
         src = torch.arange(64, 192)
         for layer in (DSA_LAYERS[0], DSA_LAYERS[1]):
@@ -2005,9 +1981,7 @@ class TestPoolSizing(unittest.TestCase):
                 index_head_dim=HEAD_DIM,
             )
             self.assertTrue(
-                bool(
-                    ((untouched * untouched_scales.unsqueeze(-1)) == 7.0).all()
-                ),
+                bool(((untouched * untouched_scales.unsqueeze(-1)) == 7.0).all()),
                 "a one-slot restore overwrote its neighbour's index key",
             )
         self.assertTrue(bool((mha.k_buffer[0][320].float().abs().sum() > 0)))

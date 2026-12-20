@@ -28,6 +28,8 @@ Reference sources (kept together because the two must round the same way):
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -40,6 +42,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (  # noqa: E402
     MISTRAL5_DSA_INDEX_PAGE,
     MISTRAL5_DSA_INDEX_SCALE_BYTES,
 )
+
 _FP8_E4M3_MAX = 448.0
 # Reference amax floor of the indexer (vLLM DEFAULT_DSA_FP8_INDEXER_*_AMAX_FLOOR).
 _FP8_AMAX_FLOOR = 1e-10
@@ -285,9 +288,7 @@ def gather_index_k(
     flat_keys = torch.where(
         valid.unsqueeze(-1).expand_as(flat_keys), flat_keys, flat_keys.new_zeros(())
     )
-    flat_scales = torch.where(
-        valid, flat_scales, flat_scales.new_zeros(())
-    )
+    flat_scales = torch.where(valid, flat_scales, flat_scales.new_zeros(()))
     # The tuple form (not *args) so a 0-dimensional slot tensor is still a shape.
     gathered_keys = flat_keys.view(slots.shape + (index_head_dim,))
     gathered_scales = flat_scales.view(slots.shape)
@@ -332,8 +333,10 @@ def index_key_scores(
             f"expected weights {tuple((rows, heads))}, got {tuple(weights.shape)}"
         )
     shared = k_fp8.ndim == 2
-    if k_fp8.ndim not in (2, 3) or k_fp8.shape[-1] != head_dim or (
-        not shared and k_fp8.shape[0] != rows
+    if (
+        k_fp8.ndim not in (2, 3)
+        or k_fp8.shape[-1] != head_dim
+        or (not shared and k_fp8.shape[0] != rows)
     ):
         raise ValueError(
             f"expected index keys [keys, {head_dim}] or [rows, keys, {head_dim}] "
@@ -543,9 +546,9 @@ def sparse_mqa_attention_torch(
         )
         scores = scores.masked_fill(~valid[:, None, :], -float("inf"))
         probabilities = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
-        out[start:end] = torch.einsum(
-            "rhk,rkd->rhd", probabilities, values.float()
-        ).to(q.dtype)
+        out[start:end] = torch.einsum("rhk,rkd->rhd", probabilities, values.float()).to(
+            q.dtype
+        )
     return out
 
 
