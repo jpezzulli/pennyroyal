@@ -14,12 +14,20 @@ they never leak into other test modules, and ``TestMistral5KernelIsolation`` pro
 the module still imports for a non-Nano launch with no lane present.
 ``TestMistral5LaneContract`` imports the real lane modules whenever they exist in
 the checkout and asserts they export what the loader writes into.
+
+``TestMistral5RoutedExpertOverlap`` covers the shortcut-MoE block's overlapped
+routed branch: the eligibility gate, the serial fallback, and the order and inputs
+the fork produces -- on CPU, where the two CUDA helpers themselves run against
+stream/tensor stand-ins. ``TestMistral5RoutedOverlapCuda`` skips unless a CUDA
+device exists, and there runs the same block with the real stream waits, against
+the serial path, over changing inputs and through a graph replay.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=45, suite="base-a-test-cpu")
 
+import contextlib
 import copy
 import json
 import re
@@ -27,7 +35,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import torch
@@ -42,6 +50,9 @@ from sglang.srt.configs.mistral5 import (
     mistral5_gdp_key_dim,
     mistral5_gdp_value_dim,
 )
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.models import mistral5
 from sglang.srt.models.mistral5 import (
     MISTRAL5_DRAFT_PREFIXES,
     MISTRAL5_VISION_PREFIXES,
@@ -546,6 +557,174 @@ def _lane_fakes(**overrides):
             setattr(module, attr, value)
         modules[name] = module
     return mock.patch.dict(sys.modules, modules)
+
+
+# -- doubles for the overlapped routed branch -------------------------------
+
+_CUDA0 = torch.device("cuda", 0)
+
+
+class _FakeStream:
+    """No-CUDA stand-in for ``torch.cuda.Stream``: it knows its device and writes
+    every fence it is asked to place into *log*, so a CPU test can read the
+    producer/consumer/allocator order the block has to produce."""
+
+    def __init__(self, name, log, device=_CUDA0):
+        self.name, self.log, self.device = name, log, device
+
+    def wait_stream(self, other):
+        self.log.append(f"{self.name}.wait({other.name})")
+
+
+class _FakeCrossing:
+    """Tensor stand-in for the fork/join test: a device, a row count and a
+    ``record_stream`` that logs instead of talking to the caching allocator."""
+
+    def __init__(self, name, log, device=_CUDA0):
+        self.name, self.log, self.device = name, log, device
+        self.shape = (1, 32)
+
+    def record_stream(self, stream):
+        self.log.append(f"{self.name}.record_stream({stream.name})")
+
+
+@contextlib.contextmanager
+def _logging_context(log, name):
+    log.append(f"enter {name}")
+    yield
+    log.append(f"exit {name}")
+
+
+def _overlap_moe(log):
+    """A ``Mistral5MoE`` double whose two halves really compute, and compute
+    differently, each recording the tensor it was handed: the only way to tell a
+    pre-mixer read from a post-mixer one is that they differ."""
+
+    class OverlapMoE(nn.Module):
+        def __init__(self, config, layer_id, quant_config, prefix):
+            super().__init__()
+            hidden = config.hidden_size
+            wide = torch.linspace(-1.0, 1.0, hidden * hidden).reshape(hidden, hidden)
+            self.routed_w = nn.Parameter(wide, requires_grad=False)
+            self.shared_w = nn.Parameter(wide.t().contiguous(), requires_grad=False)
+            self.log = log
+            self.seen = {}
+
+        def forward_routed_local(self, routed_input):
+            self.log.append("routed")
+            self.seen["routed"] = routed_input.detach().clone()
+            return torch.tanh(routed_input @ self.routed_w)
+
+        def finish_routed(self, routed_local):
+            self.log.append("finish")
+            return routed_local * 3
+
+        def shared_experts(self, shared_input):
+            self.log.append("shared")
+            self.seen["shared"] = shared_input.detach().clone()
+            return shared_input @ self.shared_w
+
+    return OverlapMoE
+
+
+def _overlap_mixer(base, log):
+    """A mixer double that records that it ran and moves the residual along, so the
+    shared expert's post-mixer read cannot be mistaken for the routed pre-mixer one."""
+
+    class OverlapMixer(base):
+        def forward(self, hidden_states, forward_batch, *, skip_all_reduce=False):
+            log.append("mixer")
+            return super().forward(hidden_states, forward_batch) + 1.0
+
+    return OverlapMixer
+
+
+def _shortcut_block(layer_type, log, *, alt_stream=None):
+    """One real ``Mistral5ShortcutMoELayer`` over the tiny config and the doubles
+    above; ``log`` collects the block's branch calls, mixers included.
+
+    Two fixture-only jobs, both because the block is real: its norms are built with
+    ``force_native`` so a CUDA host cannot dispatch these CPU tensors into the fused
+    kernel, and its wide-residual logits -- ``torch.empty`` until a weight load
+    fills them -- are filled and the derived caches refreshed before anything can
+    cache an uninitialized (NaN under ``fill_uninitialized_memory``) logit.
+    """
+    layer_id = 3 if layer_type == "shortcut_moe_attn" else 4
+    with _lane_fakes(
+        **{
+            LANE_MODULES[0]: {"Mistral5MoE": _overlap_moe(log)},
+            LANE_MODULES[1]: {"Mistral5GDPMixer": _overlap_mixer(_FakeGDPMixer, log)},
+            LANE_MODULES[2]: {
+                "Mistral5Attention": _overlap_mixer(_FakeAttention, log)
+            },
+        }
+    ), mock.patch.object(mistral5, "RMSNorm", _native_norm):
+        block = mistral5.Mistral5ShortcutMoELayer(
+            _tiny_config(),
+            layer_type,
+            layer_id,
+            None,
+            prefix="",
+            alt_stream=alt_stream,
+        )
+    _load_residual_logits(block)
+    return block
+
+
+def _native_norm(hidden_size, eps=1e-6, **kwargs):
+    """``RMSNorm`` on the pure-torch path, so the fixture's norms are the same
+    kernels whatever host the suite runs on."""
+    return RMSNorm(hidden_size, eps=eps, force_native=True, **kwargs)
+
+
+_RESIDUAL_LOGIT_NAMES = (
+    "logit",
+    "read_logit",
+    "write_logit",
+    "retention_logit",
+)
+
+
+def _load_residual_logits(block):
+    """Fill every wide-residual logit the way ``load_weights`` would, and refresh
+    the cached weights, before a forward can freeze a NaN into them."""
+    filled = 0
+    for name, param in block.named_parameters():
+        if name.rpartition(".")[2] in _RESIDUAL_LOGIT_NAMES:
+            param.data.copy_(torch.linspace(-0.5, 0.5, param.numel()))
+            filled += 1
+    assert filled, "no wide-residual logits to fill"
+    for module in block.modules():
+        if hasattr(module, "refresh_cached_weights"):
+            module.refresh_cached_weights()
+
+
+def _install_launch(test):
+    """Publish a one-process-per-device launch context for one test and undo it on
+    ``addCleanup``, so a failing assertion cannot leak the override into the next
+    test (both overlap classes share this, and the CUDA class's ``tearDown`` is
+    ``unittest.TestCase``'s)."""
+    context = get_context().override_server_args(
+        model_path="/tmp", tp_size=1, dp_size=1
+    )
+    context.install()
+    test.addCleanup(context.restore)
+    parallel = get_parallel().override(
+        tp_size=1,
+        tp_rank=0,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        attn_dp_size=1,
+        attn_cp_size=1,
+        attn_dcp_size=1,
+        moe_dp_size=1,
+        moe_ep_size=1,
+        world_size=1,
+        world_rank=0,
+    )
+    parallel.__enter__()
+    test.addCleanup(parallel.__exit__, None, None, None)
+    return context
 
 
 # 8 slots -> 6 blocks: gdp, mlp, gdp, attn+shortcut-moe, gdp+shortcut-moe, mlp.
@@ -1984,6 +2163,329 @@ class TestMistral5NativeLoading(unittest.TestCase):
         self.assertFalse([n for n in draft if "connection" in n])
         self.assertTrue(vision)
         self.assertTrue(text)
+
+
+class TestMistral5RoutedExpertOverlap(unittest.TestCase):
+    """The LeChonk decode fork: who may take it, what keeps a block serial, and in
+    what order the overlapped block runs, checked here with no GPU (the two CUDA
+    helpers are stand-ins; ``TestMistral5RoutedOverlapCuda`` below runs them for
+    real where a device exists).
+    """
+
+    def setUp(self):
+        _install_launch(self)
+
+    # -- eligibility -------------------------------------------------------
+
+    def test_serial_is_the_default_everywhere_but_the_lechonk_launch(self):
+        built = []
+        nano = _tiny_config()
+        flash = _tiny_config(moe_router_bias_space="logit")
+        with mock.patch.object(
+            mistral5,
+            "get_stream",
+            lambda name: built.append(name) or "stream",
+        ):
+            # A host that is not SM120 declines on the device fact alone -- and
+            # without touching the lease. Stated as a mock, not as an assumption
+            # about the check host, because this suite also runs on SM120.
+            with mock.patch.object(mistral5, "is_sm120", lambda: False):
+                self.assertIsNone(mistral5._routed_side_stream(nano))
+            self.assertEqual(built, [])
+
+            with mock.patch.object(mistral5, "is_sm120", lambda: True):
+                self.assertEqual(mistral5._routed_side_stream(nano), "stream")
+                self.assertEqual(built, ["alt"])  # the house stream, leased once
+                # Mistral Flash: the config alone declines, before any device read.
+                self.assertIsNone(mistral5._routed_side_stream(flash))
+                # TP x PP: a multi-process world is not one device.
+                with get_parallel().override(world_size=2):
+                    self.assertIsNone(mistral5._routed_side_stream(nano))
+                # And the live world size is exactly what an attention-DP launch
+                # cannot be judged by: each replica is its own world, so a TP1/DP2
+                # launch reports world_size 1 here while the controller runs two of
+                # them. Only the published config sees that.
+                dp = get_context().override_server_args(
+                    model_path="/tmp", tp_size=1, dp_size=2
+                )
+                dp.install()
+                self.addCleanup(dp.restore)
+                self.assertIsNone(mistral5._routed_side_stream(nano))
+                self.assertEqual(built, ["alt"])
+
+    def test_the_config_check_comes_before_the_device_and_the_lease(self):
+        """Mistral Flash declines on the config alone: the capability read and the
+        lease are both never reached, so a Flash launch cannot pay for this path --
+        and this holds on a check host whatever its device is."""
+
+        def no_device():
+            raise AssertionError("read the device capability for a Flash config")
+
+        with mock.patch.object(mistral5, "is_sm120", no_device), mock.patch.object(
+            mistral5, "get_stream", lambda name: self.fail("leased a stream")
+        ):
+            self.assertIsNone(
+                mistral5._routed_side_stream(
+                    _tiny_config(moe_router_bias_space="logit")
+                )
+            )
+
+    def test_one_model_side_stream_for_every_shortcut_moe_block(self):
+        with _lane_fakes(), mock.patch.object(
+            mistral5, "_routed_side_stream", lambda config: "stream"
+        ):
+            model = Mistral5ForCausalLM(config=_tiny_config(), quant_config=object())
+        blocks = model.model.language_model.layers
+        shortcut = [
+            b for b in blocks if isinstance(b, mistral5.Mistral5ShortcutMoELayer)
+        ]
+        single = [b for b in blocks if b not in shortcut]
+        self.assertEqual(
+            [b.layer_type for b in shortcut],
+            ["shortcut_moe_attn", "shortcut_moe_gdp"],
+        )
+        # One stream, made once, shared by every block that can use it -- and no
+        # stream on the blocks that cannot.
+        self.assertEqual([b.alt_stream for b in shortcut], ["stream", "stream"])
+        self.assertFalse([b for b in single if hasattr(b, "alt_stream")])
+
+    def test_per_call_gate(self):
+        log = []
+        stream = _FakeStream("alt", log, device=torch.device("cuda", 0))
+        layer = _shortcut_block("shortcut_moe_gdp", log, alt_stream=stream)
+        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+        def rows(count, device=torch.device("cuda", 0)):
+            return SimpleNamespace(device=device, shape=(count, 32))
+
+        self.assertIs(layer._routed_overlap_stream(rows(1), decode), stream)
+        self.assertIs(layer._routed_overlap_stream(rows(2), decode), stream)
+        declined = {
+            "three rows": (rows(3), decode),
+            "empty batch": (rows(0), decode),
+            "prefill": (rows(1), SimpleNamespace(forward_mode=ForwardMode.EXTEND)),
+            "verify": (
+                rows(2),
+                SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
+            ),
+            "idle": (rows(1), SimpleNamespace(forward_mode=ForwardMode.IDLE)),
+            "cpu batch": (rows(1, torch.device("cpu")), decode),
+            "other device": (rows(1, torch.device("cuda", 1)), decode),
+        }
+        for what, (routed_input, batch) in declined.items():
+            with self.subTest(what):
+                self.assertIsNone(layer._routed_overlap_stream(routed_input, batch))
+        layer.alt_stream = None
+        self.assertIsNone(layer._routed_overlap_stream(rows(1), decode))
+
+    # -- scheduling --------------------------------------------------------
+
+    def test_fork_and_join_fence_order(self):
+        log = []
+        main, side = _FakeStream("main", log), _FakeStream("side", log)
+        routed_input, partial = _FakeCrossing("routed_input", log), _FakeCrossing(
+            "partial", log
+        )
+        moe = SimpleNamespace(
+            forward_routed_local=lambda x: log.append("routed_body") or partial
+        )
+        with mock.patch.object(
+            torch.cuda, "current_stream", lambda dev: main
+        ), mock.patch.object(
+            torch.cuda, "stream", lambda s: _logging_context(log, s.name)
+        ):
+            got, main_stream = mistral5._fork_routed(moe, routed_input, side)
+            self.assertIs(got, partial)
+            self.assertIs(main_stream, main)
+            # Producer fence before the body, allocator fence on the crossing input,
+            # and nothing but the routed subset inside the side-stream context.
+            self.assertEqual(
+                log,
+                [
+                    "side.wait(main)",
+                    "routed_input.record_stream(side)",
+                    "enter side",
+                    "routed_body",
+                    "exit side",
+                ],
+            )
+        log.clear()
+        mistral5._join_routed(partial, main, side)
+        # The partial is claimed for the main stream before the main stream waits,
+        # so its memory cannot be recycled under the consumer.
+        self.assertEqual(log, ["partial.record_stream(main)", "main.wait(side)"])
+
+    def _overlap_runs_the_same_block(self, layer_type):
+        log = []
+        stream = _FakeStream("alt", log)
+        layer = _shortcut_block(layer_type, log, alt_stream=None)
+        streams = torch.randn(2, 3 * 32)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+        serial = layer(streams.clone(), batch)
+        serial_log, serial_seen = list(log), dict(layer.moe.seen)
+        self.assertEqual(serial_log, ["mixer", "routed", "finish", "shared"])
+        for name, seen in serial_seen.items():
+            self.assertTrue(torch.isfinite(seen).all(), name)
+
+        # The overlapped run: the per-call gate is what the CUDA device exercises;
+        # here it is asked to say yes, and the two helpers are stand-ins that keep
+        # the routed subset identical and only report when they ran.
+        log.clear()
+        layer.moe.seen.clear()
+        writes = []
+        connection = layer.moe_residual_connection
+        serial_write = connection.write
+
+        def counted_write(streams_, update, extra_update=None):
+            writes.append(update.clone())
+            return serial_write(streams_, update, extra_update)
+
+        with mock.patch.object(
+            mistral5.Mistral5ShortcutMoELayer,
+            "_routed_overlap_stream",
+            lambda self, routed_input, forward_batch: self.alt_stream,
+        ), mock.patch.object(
+            mistral5,
+            "_fork_routed",
+            lambda moe, routed_input, side: log.append("fork")
+            or (moe.forward_routed_local(routed_input), None),
+        ), mock.patch.object(
+            mistral5, "_join_routed", lambda *a: log.append("join")
+        ), mock.patch.object(
+            connection, "write", counted_write
+        ):
+            layer.alt_stream = stream
+            overlapped = layer(streams.clone(), batch)
+        self.assertEqual(len(writes), 1, "the block writes the residual once")
+        # Routed first (on the side stream), then the mixer and the shared MLP that
+        # it overlaps, then the join, then finish_routed -- and so one write.
+        self.assertEqual(log, ["fork", "routed", "mixer", "shared", "join", "finish"])
+        self.assertTrue(torch.equal(overlapped, serial))
+        self.assertTrue(torch.isfinite(overlapped).all())
+        # Same inputs to both halves: routed from the pre-mixer read, shared from
+        # the post-mixer residual -- different tensors, both finite.
+        for name in ("routed", "shared"):
+            self.assertTrue(torch.equal(layer.moe.seen[name], serial_seen[name]), name)
+            self.assertTrue(torch.isfinite(layer.moe.seen[name]).all(), name)
+        self.assertFalse(torch.equal(serial_seen["routed"], serial_seen["shared"]))
+
+    def test_both_shortcut_types_overlap_the_same_block(self):
+        for layer_type in ("shortcut_moe_gdp", "shortcut_moe_attn"):
+            with self.subTest(layer_type):
+                self._overlap_runs_the_same_block(layer_type)
+
+    def test_serial_path_when_the_gate_declines(self):
+        log = []
+        layer = _shortcut_block(
+            "shortcut_moe_gdp", log, alt_stream=_FakeStream("alt", log)
+        )
+        # A CPU batch: the real gate declines, and with no fork the block is exactly
+        # what it was before the overlap existed.
+        out = layer(
+            torch.randn(2, 3 * 32), SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        )
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertEqual(log, ["mixer", "routed", "finish", "shared"])
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestMistral5RoutedOverlapCuda(unittest.TestCase):
+    """The opt-in device half: the same block, the real ``_fork_routed``/
+    ``_join_routed`` (so real stream waits and allocator fences), against the serial
+    path over changing inputs, and through a captured graph's replay. Nothing here
+    needs the SM120 kernels -- the point is the cross-stream bookkeeping; the SM120
+    launch's own equivalence check is the service-side run."""
+
+    def setUp(self):
+        _install_launch(self)
+        self.device = torch.device("cuda", torch.cuda.current_device())
+
+    def _block(self, routed_on):
+        """The GDP shortcut block on the device, with its routed half wrapped to
+        report the stream it ran on, so path selection is observed separately from
+        numerical agreement. ``routed_on`` is the caller's, cleared at every phase
+        boundary: a stale id from the previous round or from a warmup would otherwise
+        be read as this round's evidence."""
+        log = []
+        block = _shortcut_block("shortcut_moe_gdp", log, alt_stream=None).to(
+            self.device
+        )
+        routed_local = block.moe.forward_routed_local
+
+        def where_ran(routed_input):
+            routed_on.append(torch.cuda.current_stream(self.device).cuda_stream)
+            return routed_local(routed_input)
+
+        block.moe.forward_routed_local = where_ran
+        return log, block
+
+    def _streams(self, rows):
+        return torch.randn(rows, 3 * 32, device=self.device)
+
+    def test_real_fork_matches_serial_over_changing_inputs(self):
+        routed_on = []
+        log, block = self._block(routed_on)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        side = torch.cuda.Stream()
+        block.alt_stream = side
+        for _ in range(3):  # a different batch every round, not one frozen input
+            inputs = self._streams(2)
+            log.clear()
+            block.moe.seen.clear()
+            routed_on.clear()
+            main_stream = torch.cuda.current_stream(self.device).cuda_stream
+            block.alt_stream = None
+            serial = block(inputs.clone(), batch)
+            serial_log = list(log)
+            serial_seen = dict(block.moe.seen)
+            serial_routed_on = list(routed_on)
+            log.clear()
+            block.moe.seen.clear()
+            routed_on.clear()
+            block.alt_stream = side
+            overlapped = block(inputs.clone(), batch)
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(overlapped, serial))
+            self.assertTrue(torch.isfinite(overlapped).all())
+            # The routed half ran on the stream it is on, and the overlapped block
+            # moved it ahead of the mixer and the shared MLP it overlaps.
+            self.assertEqual(serial_routed_on, [main_stream])
+            self.assertEqual(routed_on, [side.cuda_stream])
+            self.assertEqual(serial_log, ["mixer", "routed", "finish", "shared"])
+            self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
+            for name in ("routed", "shared"):
+                self.assertTrue(
+                    torch.equal(block.moe.seen[name], serial_seen[name]), name
+                )
+
+    def test_graph_replay_over_changing_inputs(self):
+        routed_on = []
+        log, block = self._block(routed_on)
+        side = torch.cuda.Stream()
+        block.alt_stream = side
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        static_in = self._streams(2)
+        for _ in range(3):  # the side stream must exist, and be warmed, pre-capture
+            block(static_in, batch)
+        torch.cuda.synchronize()
+        log.clear()
+        routed_on.clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = block(static_in, batch)
+            captured_on = list(routed_on)
+        # What went into the graph, and on which stream -- not what the warmups did.
+        self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
+        self.assertEqual(captured_on, [side.cuda_stream])
+        log.clear()
+        routed_on.clear()
+        block.alt_stream = None
+        for _ in range(3):
+            static_in.copy_(self._streams(2))
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(static_out, block(static_in, batch)))
 
 
 class TestMistral5KernelIsolation(unittest.TestCase):

@@ -67,8 +67,8 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix
+from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.utils import add_prefix, is_sm120
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mistral5_gdp_backend import Mistral5GDPMixer
@@ -302,6 +302,101 @@ class Mistral5SingleBranchLayer(nn.Module):
         return self.residual_connection.write(streams, update)
 
 
+# ---------------------------------------------------------------------------
+# Overlapped routed experts
+# ---------------------------------------------------------------------------
+#
+# The fork/join below is the PyTorch form of NInfer-all's ``fork_experts``,
+# ``join_experts`` and ``forks`` (iamwavecut/ninfer-all @
+# b26ce83f2e76a72fb63f945f216838cb67e92064, src/models/mistral5/executor.cpp
+# lines 1671-1693): for a narrow call the routed branch runs on a side stream
+# beside the block's mixer and shared MLP -- both read the block input, neither
+# reads the other -- and the main stream joins before the residual write. The
+# donor's narrow call is its decode batch; here it is this block's routed rows,
+# and the eligibility gate is ``_routed_side_stream`` plus the per-call check in
+# ``Mistral5ShortcutMoELayer._routed_overlap_stream``.
+
+_ROUTED_OVERLAP_MAX_TOKENS = 2
+
+
+def _routed_side_stream(config: PretrainedConfig) -> Optional[torch.cuda.Stream]:
+    """The side stream this model's shortcut-MoE blocks share, or ``None`` to keep
+    them serial.
+
+    Asked once, at construction, never at import: registry discovery imports this
+    module for every launch, and the lease is a driver call that must stay outside
+    graph capture (what a named-stream lease requires of its caller). Blocks just
+    reuse the stream they were handed.
+
+    The ``and`` chain is ordered so a Mistral Flash checkpoint -- or any launch on a
+    host without CUDA -- declines on the config alone, before the (cached) device
+    capability read and the parallel context. The three facts, in policy order:
+    ``moe_router_bias_space == "score"`` is NemoChonk **Nano**, ``"logit"`` is
+    NemoChonk **Flash** (Flash-Next / QFN is a different model and never reaches this
+    file), ``is_sm120()`` is the RTX Blackwell target, and one process per device
+    means ``world_size == 1`` (which covers TP x PP) *and* ``dp_size == 1`` -- with
+    attention DP each replica is its own world, so the live world size alone cannot
+    tell a TP1/DP1 launch from one replica of many. Together those make the split
+    collective-free. "alt" is the house side stream, and on this launch nothing
+    but this model leases it: no SBO/TBO, no offloader, and no stream use at all in
+    the Nano lanes.
+    """
+    if not (
+        config.moe_router_bias_space == "score"
+        and is_sm120()
+        and get_parallel().world_size == 1
+        and get_parallel().config.dp_size == 1
+    ):
+        return None
+    return get_stream("alt")
+
+
+def _fork_routed(
+    moe: nn.Module, routed_input: torch.Tensor, side_stream: torch.cuda.Stream
+) -> tuple[torch.Tensor, torch.cuda.Stream]:
+    """This block's routed branch on *side_stream*; returns ``(local partial, main
+    stream)`` for :func:`_join_routed`.
+
+    Only ``forward_routed_local`` crosses, the narrow safe subset: it reduces
+    nothing (no TP all-reduce, no attn-DP gather -- ``reduce_routed`` and
+    ``gather_tokens`` are both off under the one-process-per-device gate) and
+    allocates every buffer it touches inside the call, including the cuBLAS(Lt)
+    workspace, which PyTorch keys per stream. So no private workspace is shared
+    unfenced with the main stream, unlike the donor's single cuBLAS handle, which is
+    why it bars cuBLAS from this branch (``executor.cpp:1692``).
+
+    Fences: the side stream waits on the main one, so it sees the pre-mixer read and
+    norm; ``routed_input`` is marked as used on the side stream, or the allocator
+    would hand that memory to the next main-stream allocation while the side work
+    still reads it; the partial's mark for the main stream is in
+    :func:`_join_routed`. Nothing here syncs the host, reads the device or compiles a
+    kernel -- once warm, that is what makes this capturable.
+    """
+    main_stream = torch.cuda.current_stream(routed_input.device)
+    side_stream.wait_stream(main_stream)
+    routed_input.record_stream(side_stream)
+    with torch.cuda.stream(side_stream):
+        routed_local = moe.forward_routed_local(routed_input)
+    return routed_local, main_stream
+
+
+def _join_routed(
+    routed_local: torch.Tensor,
+    main_stream: torch.cuda.Stream,
+    side_stream: torch.cuda.Stream,
+) -> None:
+    """Wait for the routed branch on the main stream, and tell the allocator the
+    partial (allocated on the side stream) is consumed here. Everything after this
+    point -- ``finish_routed``, the shared-expert add, the single residual write --
+    runs on the main stream with the serial path's order.
+
+    Reuse across calls needs no extra fence: the next block's fork makes the side
+    stream wait on this one, so it cannot re-allocate -- and so cannot rewrite --
+    this partial while the main stream still reads it."""
+    routed_local.record_stream(main_stream)
+    main_stream.wait_stream(side_stream)
+
+
 class Mistral5ShortcutMoELayer(nn.Module):
     """Fused mixer (GDP or DSA-MQA) + Latent Shortcut MoE block.
 
@@ -309,6 +404,13 @@ class Mistral5ShortcutMoELayer(nn.Module):
     ``shortcut_read`` + ``shortcut_input_layernorm``; the shared expert reads the
     post-mixer wide residual streams via ``moe_residual_connection.read`` +
     ``pre_moe_layernorm``.
+
+    Because the routed input comes from before the mixer, that branch is independent
+    of it and of the shared expert, and on an eligible launch runs on the model's
+    side stream beside both (:func:`_routed_side_stream`,
+    :meth:`Mistral5ShortcutMoELayer.forward`). Anywhere else, and for any batch the
+    block does not consider narrow, the block stays serial and computes the same
+    expressions in the same order.
     """
 
     def __init__(
@@ -322,8 +424,8 @@ class Mistral5ShortcutMoELayer(nn.Module):
     ):
         super().__init__()
         self.layer_type = layer_type
-        # Reserved for the overlapped routed/shared split (upstream
-        # ``forward_fused``); the serial path below is used on TP1.
+        # The model's side stream for the overlapped routed branch, or None to
+        # keep this block serial. See ``_routed_side_stream``.
         self.alt_stream = alt_stream
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
         self.shortcut_read = Mistral5WideResidualRead(config)
@@ -367,6 +469,12 @@ class Mistral5ShortcutMoELayer(nn.Module):
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
         mixer = self.mixer if self.uses_gdp else self.self_attn
+        side_stream = self._routed_overlap_stream(routed_input, forward_batch)
+        overlapped = side_stream is not None
+        if overlapped:
+            routed_local, main_stream = _fork_routed(
+                self.moe, routed_input, side_stream
+            )
         if not forward_batch.forward_mode.is_idle():
             streams = self.mixer_residual_connection.write(
                 streams, mixer(mixer_input, forward_batch)
@@ -374,10 +482,38 @@ class Mistral5ShortcutMoELayer(nn.Module):
         shared_input = self.pre_moe_layernorm(
             self.moe_residual_connection.read(streams)
         )
-        update = self.moe.finish_routed(
-            self.moe.forward_routed_local(routed_input)
-        ) + self.moe.shared_experts(shared_input)
+        if not overlapped:
+            update = self.moe.finish_routed(
+                self.moe.forward_routed_local(routed_input)
+            ) + self.moe.shared_experts(shared_input)
+        else:
+            # Launch the shared MLP before joining, so it runs while the routed
+            # experts do; the two are independent by construction.
+            shared_partial = self.moe.shared_experts(shared_input)
+            _join_routed(routed_local, main_stream, side_stream)
+            update = self.moe.finish_routed(routed_local) + shared_partial
         return self.moe_residual_connection.write(streams, update)
+
+    def _routed_overlap_stream(
+        self, routed_input: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.cuda.Stream]:
+        """The stream to run this call's routed branch on, or ``None`` to run it
+        serially.
+
+        The model already decided the launch is eligible by handing this block a
+        stream; what is left is per-call: ordinary decode (not prefill, verify or
+        idle) of at most ``_ROUTED_OVERLAP_MAX_TOKENS`` rows, on the stream's own
+        device. Everything else keeps the serial path, which is also the control
+        for the overlapped one.
+        """
+        if self.alt_stream is None or not forward_batch.forward_mode.is_decode():
+            return None
+        if not 0 < routed_input.shape[0] <= _ROUTED_OVERLAP_MAX_TOKENS:
+            return None
+        device = routed_input.device
+        if device.type != "cuda" or device.index != self.alt_stream.device.index:
+            return None
+        return self.alt_stream
 
 
 class Mistral5MTPDecoderLayer(nn.Module):
@@ -460,6 +596,10 @@ class Mistral5TextModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         layers = []
+        # One side stream for the whole model, shared by every shortcut-MoE block:
+        # the eligible launch is single-device, and creating it here keeps stream
+        # creation out of graph capture and out of the decode loop.
+        alt_stream = _routed_side_stream(config)
         for layer_id, layer_type in enumerate(config.layer_types):
             if layer_type in MOE_LAYER_TYPES:
                 layers.append(
@@ -469,6 +609,7 @@ class Mistral5TextModel(nn.Module):
                         layer_id,
                         quant_config,
                         prefix=add_prefix(f"layers.{layer_id}", prefix),
+                        alt_stream=alt_stream,
                     )
                 )
             else:
