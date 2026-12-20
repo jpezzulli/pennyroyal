@@ -819,6 +819,7 @@ fn bare_state(senders: Senders) -> Arc<AppState> {
     });
     Arc::new(AppState {
         chat_formatter: openai::load_chat_support(&server_args),
+        mistral5: false,
         tokenizer: None,
         response_buf: 8,
         server_args,
@@ -868,6 +869,7 @@ fn state_with(
     });
     let state = Arc::new(AppState {
         chat_formatter: openai::load_chat_support(&server_args),
+        mistral5: false,
         tokenizer,
         response_buf: 8,
         server_args,

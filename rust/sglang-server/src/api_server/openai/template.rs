@@ -58,6 +58,9 @@ const SUPPORTED_STYLES: &[&str] = &[
 pub enum ChatFormatter {
     HuggingFace(PromptFormatter),
     Legacy(Box<LegacyFormatter>),
+    /// Mistral5 (tekken v15): renders the model-native prompt with its own
+    /// special tokens inline; the tekken tokenizer maps them to exact ids.
+    Mistral5,
 }
 
 impl ChatFormatter {
@@ -77,6 +80,13 @@ impl ChatFormatter {
                     })
             }
             ChatFormatter::Legacy(formatter) => formatter.render(request),
+            // Mistral5 builds its prompt as a token-id **sequence** in the chat
+            // route (raw text runs + structural specials by construction), so the
+            // string render is unused there — and multimodal v15 is not served on
+            // the first boot.
+            ChatFormatter::Mistral5 => Err(TemplateError::Renderer {
+                message: "Mistral5 renders to token ids in the chat route".into(),
+            }),
         }
     }
 
@@ -86,7 +96,7 @@ impl ChatFormatter {
     /// Python's jinja path, which keeps only the request's own stops.
     pub(super) fn stop_strs(&self) -> Option<OneOrMany<String>> {
         match self {
-            ChatFormatter::HuggingFace(_) => None,
+            ChatFormatter::HuggingFace(_) | ChatFormatter::Mistral5 => None,
             ChatFormatter::Legacy(formatter) => formatter.spec.stop_str.clone(),
         }
     }
@@ -767,6 +777,11 @@ pub(super) fn load_chat_formatter(
     // Python resolves registry names before looking at the filesystem — and
     // before touching the tokenizer config, so a built-in name works even when
     // `tokenizer_config.json` is absent.
+    if let Some(argument) = chat_template_arg
+        && matches!(argument, "mistral5" | "mistral-v15" | "tekken")
+    {
+        return Ok(ChatFormatter::Mistral5);
+    }
     if let Some(argument) = chat_template_arg
         && let Some(spec) = builtin_template(argument)
     {

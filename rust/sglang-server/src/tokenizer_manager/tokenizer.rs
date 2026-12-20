@@ -52,12 +52,15 @@ pub trait TextTokenizer: Send + Sync {
 /// Load the tokenizer shared (Arc-backed) by the encode pool and detok shards.
 /// `None` under `skip_tokenizer_init`, else required (missing/failed load → `Err`).
 /// `tokenizer_path` is a tokenizer file, a model dir, or an HF Hub repo id
-/// (resolved from the local cache — no network).
+/// (resolved from the local cache — no network). A bare-tekken source (a
+/// Mistral `tekken.json` with no sibling `tokenizer.json`) loads the native
+/// [`Tekkenizer`](crate::tokenizer_manager::tekken::Tekkenizer) so the id space
+/// is not re-ranked by an HF conversion.
 pub fn load_tokenizer(
     tokenizer_path: Option<&str>,
     revision: Option<&str>,
     skip_tokenizer_init: bool,
-) -> Result<Option<dynamo_tokenizers::Tokenizer>, String> {
+) -> Result<Option<Loaded>, String> {
     if skip_tokenizer_init {
         tracing::info!("skip_tokenizer_init: token ids in and out; no tokenizer/detokenizer");
         return Ok(None);
@@ -65,6 +68,15 @@ pub fn load_tokenizer(
     let path = tokenizer_path.ok_or_else(|| {
         "no tokenizer configured: set tokenizer_path or enable skip_tokenizer_init".to_string()
     })?;
+    // Bare tekken wins before the HF `tokenizer.json` lookup: a `tekken.json`
+    // dir has no `tokenizer.json` to find, and any conversion would shift ids.
+    if crate::tokenizer_manager::tekken::is_bare_tekken(path) {
+        let file = crate::tokenizer_manager::tekken::tekken_file_for(path, revision)
+            .ok_or_else(|| format!("tekken.json not found for '{path}'"))?;
+        let tekken = crate::tokenizer_manager::tekken::Tekkenizer::from_file(&file)?;
+        tracing::info!(%path, "loaded tekken tokenizer");
+        return Ok(Some(Loaded::Tekken(Arc::new(tekken))));
+    }
     let file = resolve_model_file(path, revision, "tokenizer.json")
         .ok_or_else(|| format!("tokenizer.json not found for '{path}'"))?;
     let tokenizer = dynamo_tokenizers::Tokenizer::from_file_with_options(
@@ -75,7 +87,56 @@ pub fn load_tokenizer(
     )
     .map_err(|e| format!("tokenizer load failed ({file}): {e}"))?;
     tracing::info!(%path, "loaded tokenizer");
-    Ok(Some(tokenizer))
+    Ok(Some(Loaded::Dynamo(tokenizer)))
+}
+
+/// A loaded tokenizer, either a HuggingFace/dynamo tokenizer or a Mistral
+/// tekkenizer. Both serve the encode pool and the detok shards.
+pub enum Loaded {
+    Dynamo(dynamo_tokenizers::Tokenizer),
+    Tekken(Arc<crate::tokenizer_manager::tekken::Tekkenizer>),
+}
+
+impl Loaded {
+    /// The pool/MM-facing view. The Dynamo variant gets the opt-in rendered
+    /// prompt token cache; tekken uses its own (a prefix cache over HF ids does
+    /// not apply to the BPE offset math and would add a second budget).
+    pub fn text_tokenizer(
+        &self,
+        tokenizer_path: Option<&str>,
+        revision: Option<&str>,
+    ) -> Arc<dyn TextTokenizer> {
+        match self {
+            Loaded::Dynamo(t) => crate::tokenizer_manager::tokenizer::prefix_cache::text_backend(
+                t,
+                tokenizer_path,
+                revision,
+            ),
+            Loaded::Tekken(t) => t.clone(),
+        }
+    }
+
+    /// The detok-shard-facing view.
+    pub fn detok_backend(&self) -> crate::tokenizer_manager::detokenizer::DetokenizerBackend {
+        match self {
+            Loaded::Dynamo(t) => {
+                crate::tokenizer_manager::detokenizer::DetokenizerBackend::Dynamo(t.clone())
+            }
+            Loaded::Tekken(t) => {
+                crate::tokenizer_manager::detokenizer::DetokenizerBackend::Tekken(t.clone())
+            }
+        }
+    }
+
+    /// The inner dynamo tokenizer, for the prefix-cache tests and any caller
+    /// that needs the concrete HF tokenizer.
+    #[allow(dead_code)]
+    pub fn into_dynamo(self) -> Option<dynamo_tokenizers::Tokenizer> {
+        match self {
+            Loaded::Dynamo(t) => Some(t),
+            Loaded::Tekken(_) => None,
+        }
+    }
 }
 
 /// Resolve a model file from the tokenizer source: a dir → `dir/<file>`, a file →

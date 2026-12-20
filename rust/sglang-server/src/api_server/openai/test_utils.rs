@@ -120,6 +120,7 @@ pub(super) fn app_state(senders: Senders) -> Arc<super::AppState> {
         response_buf: 8,
         server_args: server_args(),
         chat_formatter: None,
+        mistral5: false,
         tokenizer: None,
         response_activity: Default::default(),
     })
@@ -157,8 +158,15 @@ pub(crate) fn mock_scheduler() -> (Senders, MockScheduler) {
 /// The next request the route handed to the scheduler, as the generate it must
 /// be: its rid, the sink to answer on, and the request as submitted.
 pub(crate) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, GenerateRequest) {
-    let TmEvent::Intake(request) = mock.intake.recv_async().await.unwrap() else {
-        unreachable!("intake carries only Intake events");
+    let intake = mock.intake.recv_async().await.unwrap();
+    let TmEvent::Intake(request) = intake else {
+        let name = match intake {
+            TmEvent::Tokenized(_) => "Tokenized",
+            TmEvent::MmEncoded { .. } => "MmEncoded",
+            TmEvent::MmFailed { .. } => "MmFailed",
+            TmEvent::Intake(_) => "Intake(behind let-else)",
+        };
+        unreachable!("intake carries only Intake events, got {name}");
     };
     let RequestKind::Generate(generate) = request.kind else {
         panic!("expected a generate request");

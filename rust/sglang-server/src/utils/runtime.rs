@@ -169,7 +169,7 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
 
     // The same instance is shared by the tokenizer pool (encode) and the detok
     // shards (decode); `None` only under `skip_tokenizer_init`.
-    let dyn_tokenizer = tokenizer::load_tokenizer(
+    let loaded = tokenizer::load_tokenizer(
         // Empty only in standalone (test) configs (the Python handoff always
         // resolves it); empty → no tokenizer, allowed only under
         // `skip_tokenizer_init`.
@@ -181,16 +181,14 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
     // worker path (which encodes the placeholder-expanded prompt itself). The
     // pool additionally gets the opt-in rendered-prompt token reuse (see
     // `tokenizer::prefix_cache`); one backend — one token budget — per server.
-    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> =
-        dyn_tokenizer.as_ref().map(|t| {
-            tokenizer::prefix_cache::text_backend(
-                t,
-                // The same source `load_tokenizer` used; empty is skip-only.
-                (!cfg.server_args.tokenizer_path.is_empty())
-                    .then_some(&*cfg.server_args.tokenizer_path),
-                cfg.server_args.revision.as_deref(),
-            )
-        });
+    let text_tokenizer: Option<Arc<dyn tokenizer::TextTokenizer>> = loaded.as_ref().map(|l| {
+        l.text_tokenizer(
+            // The same source `load_tokenizer` used; empty is skip-only.
+            (!cfg.server_args.tokenizer_path.is_empty())
+                .then_some(&*cfg.server_args.tokenizer_path),
+            cfg.server_args.revision.as_deref(),
+        )
+    });
 
     // Shared: MM workers park, the Python drain pops.
     let mm_sidecar: crate::multi_modality::sidecar::Sidecar = Default::default();
@@ -200,8 +198,8 @@ pub fn start(cfg: RuntimeConfig, scrape: Option<metrics::Provider>) -> Result<Ru
         // Default: a real tokenizer decodes to text. `None` (→ `Skip`, raw
         // `output_ids`) only happens under `skip_tokenizer_init` —
         // `load_tokenizer` rejects a non-skip server with no tokenizer.
-        let backend = match &dyn_tokenizer {
-            Some(t) => detokenizer::DetokenizerBackend::Dynamo(t.clone()),
+        let backend = match &loaded {
+            Some(l) => l.detok_backend(),
             None => detokenizer::DetokenizerBackend::Skip,
         };
         let detok_cores = plan.as_ref().map(|p| p.detok.clone());

@@ -128,7 +128,11 @@ fn bypass_strips_the_auto_prepended_prefix() {
     let file = dir.join("tokenizer.json");
     std::fs::write(&file, TOKENIZER_JSON).unwrap();
     let path = file.to_str().unwrap();
-    let tokenizer = load_tokenizer(Some(path), None, false).unwrap().unwrap();
+    let tokenizer = load_tokenizer(Some(path), None, false)
+        .unwrap()
+        .unwrap()
+        .into_dynamo()
+        .unwrap();
     let reference = DynamoTokenizer::new(tokenizer.clone());
     assert_eq!(
         reference.auto_specials(),
@@ -228,7 +232,11 @@ fn token_reuse_produces_the_production_prompt_tokens() {
         "tokenizer.json",
         "supply the local Flash-Next tokenizer.json"
     );
-    let tokenizer = load_tokenizer(Some(&file), None, false).unwrap().unwrap();
+    let tokenizer = load_tokenizer(Some(&file), None, false)
+        .unwrap()
+        .unwrap()
+        .into_dynamo()
+        .unwrap();
     let reference = DynamoTokenizer::new(tokenizer.clone());
     let expect = |text: &str| {
         strip_auto_specials(

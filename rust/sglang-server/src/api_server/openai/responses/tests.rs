@@ -74,6 +74,7 @@ fn app(senders: Senders, parser: Option<&str>) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(chatml_formatter()),
+        mistral5: false,
         tokenizer: None,
         response_activity: Default::default(),
     });
@@ -303,6 +304,7 @@ fn cache_reporting_app(senders: Senders) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(chatml_formatter()),
+        mistral5: false,
         tokenizer: None,
         response_activity: Default::default(),
     });
@@ -985,6 +987,7 @@ fn tool_turn_app(senders: Senders, parser: Option<&str>) -> Router<()> {
             ..Default::default()
         }),
         chat_formatter: Some(formatter),
+        mistral5: false,
         tokenizer: None,
         response_activity: Default::default(),
     });

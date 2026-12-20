@@ -27,6 +27,11 @@ pub(super) struct AppState {
     pub(super) response_buf: usize,
     pub(super) server_args: Arc<ServerArgs>,
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
+    /// True when this server is a Mistral5 / NemoChonk (a bare-tekken v15
+    /// checkpoint served by the native `ChatFormatter::Mistral5`). Gates the v15
+    /// tool/reasoning logic so the shared `mistral` parser names do not hijack
+    /// older (v7/v11/v13) Mistrals, which keep their Dynamo behaviour.
+    pub(super) mistral5: bool,
     /// The tokenizer pool's own instance, shared (not a second one): the only
     /// route that needs to encode without generating is
     /// `/v1/messages/count_tokens`. `None` under `skip_tokenizer_init`, where
@@ -89,7 +94,8 @@ pub async fn serve(
         senders,
         response_buf,
         server_args: server_args.clone(),
-        chat_formatter,
+        chat_formatter: chat_formatter.clone(),
+        mistral5: matches!(chat_formatter, Some(openai::ChatFormatter::Mistral5)),
         tokenizer,
         response_activity,
     });
