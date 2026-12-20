@@ -87,6 +87,7 @@ def expected_argv(checkpoint: str) -> list[str]:
         "0.0.0.0",
         "--port",
         "8001",
+        "--enable-metrics",
         "--tp-size",
         "1",
         "--dtype",

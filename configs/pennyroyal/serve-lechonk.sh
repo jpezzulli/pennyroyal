@@ -260,6 +260,7 @@ launch_args=(serve
   --json-model-override-args "$MODEL_OVERRIDES" \
   --served-model-name "$SERVED_MODEL" \
   --host "$HOST" --port "$PORT" \
+  --enable-metrics \
   --tp-size 1 \
   --dtype bfloat16 --enable-fp32-lm-head \
   --quantization mistral5_mxfp4 \
