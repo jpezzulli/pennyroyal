@@ -1676,7 +1676,24 @@ class KVCacheConfigurator:
             compressed_qsa=qsa_profile is not None
             and qsa_profile.variant == QSA_VARIANT_COMPRESSED,
         )
-        if qsa_profile is None:
+        from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+
+        mistral5_index_head_dim = Mistral5DsaTokenToKVPool.index_head_dim_of(
+            self.model_config.hf_config
+        )
+        if mistral5_index_head_dim is not None:
+            # Mistral 5 Nano: the paged FP8 index-key cache rides the hybrid pool
+            # itself, so it is allocated, moved and priced with the full-attention
+            # KV it indexes (see mistral5_dsa_kv_pool). QFN and the Qwen QSA
+            # variants below are untouched by this branch.
+            pool_class = Mistral5DsaTokenToKVPool
+            extra_args["mistral5_index_head_dim"] = mistral5_index_head_dim
+            # The pool owns the refusal: it is the one that knows the sidecar has
+            # no host-tier path (see Mistral5DsaTokenToKVPool.__init__).
+            extra_args["enable_hierarchical_cache"] = bool(
+                get_memory().enable_hierarchical_cache
+            )
+        elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
         elif qsa_profile.variant == QSA_VARIANT_TOKENWISE:

@@ -46,8 +46,13 @@ impl FlashNext {
             Path::new(path).is_file() && Path::new(path).file_name().unwrap() == "tokenizer.json",
             "supply the local Flash-Next tokenizer.json"
         );
-        let reference =
-            DynamoTokenizer::new(load_tokenizer(Some(path), None, false).unwrap().unwrap());
+        let reference = DynamoTokenizer::new(
+            load_tokenizer(Some(path), None, false)
+                .unwrap()
+                .unwrap()
+                .into_dynamo()
+                .unwrap(),
+        );
         let auto_specials = reference.auto_specials();
         let inner = create_tokenizer_from_file_with_options(
             path,

@@ -76,6 +76,14 @@ impl ReasoningMode {
         mode
     }
 
+    /// The Mistral5 v15 reasoning split: an OPTIONAL `[THINK]` opener (the model
+    /// may answer with no reasoning block at all). Selected by the chat route for
+    /// a Nano-v15 server in place of the Dynamo `mistral` parser, which forces
+    /// reasoning from the first token (wrong for v15's optional block).
+    pub(super) fn mistral5() -> Self {
+        Self::from(Some(MISTRAL5_OPTIONAL.to_owned()))
+    }
+
     pub(super) fn enabled(&self) -> bool {
         self.name.is_some()
     }
@@ -154,6 +162,17 @@ fn split_unary(
         normal.push_str(&tail_normal);
         return (reasoning, normal);
     }
+    if name == MISTRAL5_OPTIONAL {
+        // v15 optional-[THINK] split, fed in one frame + terminal flush. A
+        // content-delivery split keeps the think block's literal delimiters in
+        // the content (streaming parity; review #2).
+        let mut m = Mistral5Splitter::new(preserve_markers);
+        let (mut reasoning, mut normal) = m.push(text);
+        let (tr, tn) = m.finish();
+        reasoning.push_str(&tr);
+        normal.push_str(&tn);
+        return (reasoning, normal);
+    }
     let mut parser = build_reasoning_parser(name);
     let token_ids = token_ids
         .iter()
@@ -186,6 +205,7 @@ pub(super) struct ReasoningStreamSplitter {
     name: Option<String>,
     parser: Option<ReasoningParserWrapper>,
     opened: Option<Qwen3PromptOpened>,
+    mistral5: Option<Mistral5Splitter>,
     delivery: ReasoningDelivery,
     pending: String,
     close_prefix: usize,
@@ -207,6 +227,8 @@ impl ReasoningStreamSplitter {
             opened: (name == Some(QWEN3_PROMPT_OPENED)).then(|| {
                 Qwen3PromptOpened::with_quotes(quotes, delivery == ReasoningDelivery::Content)
             }),
+            mistral5: (name == Some(MISTRAL5_OPTIONAL))
+                .then(|| Mistral5Splitter::new(delivery == ReasoningDelivery::Content)),
             delivery,
             ..Self::default()
         }
@@ -217,9 +239,10 @@ impl ReasoningStreamSplitter {
         let (reasoning, normal) = self.split_live(text, token_ids);
         match self.delivery {
             ReasoningDelivery::Buffered => {
-                let closed = match self.opened.as_ref() {
-                    Some(opened) => !opened.in_reasoning,
-                    None => self.conventional_think_closed(text, &reasoning),
+                let closed = match (self.opened.as_ref(), self.mistral5.as_ref()) {
+                    (Some(opened), _) => !opened.in_reasoning,
+                    (_, Some(m)) => !m.in_reasoning,
+                    _ => self.conventional_think_closed(text, &reasoning),
                 };
                 self.pending.push_str(&reasoning);
                 if closed || !normal.is_empty() {
@@ -228,7 +251,9 @@ impl ReasoningStreamSplitter {
                     (String::new(), normal)
                 }
             }
-            ReasoningDelivery::Content if self.opened.is_none() && self.parser.is_some() => {
+            ReasoningDelivery::Content
+                if self.opened.is_none() && self.mistral5.is_none() && self.parser.is_some() =>
+            {
                 self.pending.push_str(text);
                 let protected = restore_raw_reasoning(&mut self.pending, reasoning, &normal, false);
                 (protected, normal)
@@ -240,6 +265,9 @@ impl ReasoningStreamSplitter {
     fn split_live(&mut self, text: &str, token_ids: &[i32]) -> (String, String) {
         if let Some(opened) = self.opened.as_mut() {
             return opened.push(text);
+        }
+        if let Some(m) = self.mistral5.as_mut() {
+            return m.push(text);
         }
         let Some(name) = self.name.as_deref() else {
             return (String::new(), text.to_owned());
@@ -259,6 +287,10 @@ impl ReasoningStreamSplitter {
     pub(super) fn finish(&mut self) -> (String, String) {
         if let Some(opened) = self.opened.take() {
             let (reasoning, normal) = opened.finish();
+            return (self.finish_reasoning(reasoning, &normal), normal);
+        }
+        if let Some(m) = self.mistral5.take() {
+            let (reasoning, normal) = m.finish();
             return (self.finish_reasoning(reasoning, &normal), normal);
         }
         let tail = self
@@ -352,6 +384,8 @@ fn restore_raw_reasoning(
 /// close. Chosen by the chat route's `reasoning_for_prompt`; the
 /// existing named parsers and this module's public behavior are unchanged.
 pub(super) const QWEN3_PROMPT_OPENED: &str = "qwen3-prompt-opened";
+/// Selector for the Mistral5 v15 optional-`[THINK]` reasoning split.
+pub(super) const MISTRAL5_OPTIONAL: &str = "mistral5-optional";
 
 pub(super) const THINK_OPEN: &str = "\x3cthink\x3e";
 pub(super) const THINK_CLOSE: &str = "\x3c/think\x3e";
@@ -469,7 +503,7 @@ impl Qwen3PromptOpened {
         (reasoning, normal)
     }
 
-    pub(super) fn finish(self) -> (String, String) {
+    pub(crate) fn finish(self) -> (String, String) {
         if self.in_reasoning {
             (self.buffer, String::new())
         } else {
@@ -784,11 +818,135 @@ impl QuoteTracker {
     }
 }
 
+/// Mistral5 v15 optional-`[THINK]…[/THINK]` reasoning split, streamed over the
+/// detokenizer's control-marked output (`tekken::ctrl`).
+///
+/// The delimiters are **control events** (ESC+`H` / ESC+`h`, emitted only for
+/// the structural token ids), not string matches: a model-produced literal
+/// `[THINK]` — in prose or inside a JSON tool argument, which the BPE encodes
+/// as plain text — can neither open nor close a reasoning span (review #1).
+/// Unlike the Dynamo `mistral` parser (forced reasoning from the first token)
+/// or the prompt-opened Qwen machine, v15 starts OUTSIDE reasoning and enters
+/// only on an explicit opener. It leaves on a closer, or implicitly on a
+/// `[TOOL_CALLS]` control marker, which is passed through to the tool stage.
+/// A split marker can only ever be the two-char introducer, held across
+/// frames; escaped introducers in text (`ESC ESC`) unfold to one literal ESC
+/// in both columns.
+pub(crate) struct Mistral5Splitter {
+    /// A trailing introducer held for the next frame's marker byte.
+    esc: bool,
+    in_reasoning: bool,
+    /// `separate_reasoning=false`: the think block is delivered *inside* the
+    /// content as literal `[THINK]`/`[/THINK]` text (what a non-splitting
+    /// client reads from every other parser's raw text), so the delimiters are
+    /// not consumed here — they flow to the tool stage, which releases them as
+    /// the model's own literal spellings (review #2).
+    preserve_markers: bool,
+}
+
+impl Mistral5Splitter {
+    pub(crate) fn new(preserve_markers: bool) -> Self {
+        Self {
+            esc: false,
+            in_reasoning: false,
+            preserve_markers,
+        }
+    }
+
+    /// Consume one control-marked delta.
+    ///
+    /// **The content lane keeps the escaped encoding verbatim.** This stage is
+    /// not its final consumer — the tool jail is — and the jail unfolds
+    /// `ESC`-pairs exactly once. Collapsing `ESC ESC` here (the first cut did)
+    /// re-exposed `ESC T` to the jail and let model *text* merely containing
+    /// U+E000 + "Techo..." forge a structured call (review #1). The reasoning
+    /// lane is terminal here, so only its escapes unfold.
+    pub(crate) fn push(&mut self, chunk: &str) -> (String, String) {
+        use super::mistral5::ARGS_OPEN;
+        use crate::tokenizer_manager::tekken::ctrl;
+        let mut reasoning = String::new();
+        let mut normal = String::new();
+        for c in chunk.chars() {
+            if self.esc {
+                self.esc = false;
+                let open = !self.preserve_markers;
+                match (self.in_reasoning, c) {
+                    // Explicit delimiters: consumed only when the reasoning
+                    // column is separate (an unmatched closer, preserved-mode
+                    // opener and all other sequences reach the tool stage).
+                    (false, ctrl::THINK) if open => self.in_reasoning = true,
+                    (true, ctrl::END_THINK) => self.in_reasoning = false,
+                    // A call marker closes reasoning implicitly and must reach
+                    // the tool stage either way.
+                    (_, ctrl::TOOL_CALLS) => {
+                        self.in_reasoning = false;
+                        normal.push(ctrl::ESC);
+                        normal.push(ctrl::TOOL_CALLS);
+                    }
+                    // Stray ARGS: content for the tool stage, literal text
+                    // inside a think body. A nested opener inside a body is a
+                    // no-op (mistral-common: first closer wins).
+                    (false, ctrl::ARGS) => {
+                        normal.push(ctrl::ESC);
+                        normal.push(ctrl::ARGS);
+                    }
+                    (true, ctrl::ARGS) => reasoning.push_str(ARGS_OPEN),
+                    (true, ctrl::THINK) if open => {}
+                    // An escaped introducer unfolds only in the terminal
+                    // reasoning lane; the content lane keeps the pair for the
+                    // single unfolding in the tool stage. Any other pair is
+                    // released verbatim (defensive — the encoder emits neither).
+                    (true, ctrl::ESC) => reasoning.push(ctrl::ESC),
+                    (false, ctrl::ESC) => {
+                        normal.push(ctrl::ESC);
+                        normal.push(ctrl::ESC);
+                    }
+                    (true, other) => {
+                        reasoning.push(ctrl::ESC);
+                        reasoning.push(other);
+                    }
+                    (false, other) => {
+                        normal.push(ctrl::ESC);
+                        normal.push(other);
+                    }
+                }
+                continue;
+            }
+            if c == ctrl::ESC {
+                self.esc = true;
+                continue;
+            }
+            if self.in_reasoning {
+                reasoning.push(c);
+            } else {
+                normal.push(c);
+            }
+        }
+        (reasoning, normal)
+    }
+
+    pub(super) fn finish(self) -> (String, String) {
+        // The body of an unclosed think has already streamed as reasoning; only
+        // a dangling introducer (defensive — the encoder completes every one)
+        // needs releasing into the current column.
+        let tail = if self.esc {
+            String::from(crate::tokenizer_manager::tekken::ctrl::ESC)
+        } else {
+            String::new()
+        };
+        if self.in_reasoning {
+            (tail, String::new())
+        } else {
+            (String::new(), tail)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        QWEN3_PROMPT_OPENED, Qwen3PromptOpened, ReasoningDelivery, ReasoningStreamSplitter,
-        build_reasoning_parser, split_reasoning_unary,
+        QWEN3_PROMPT_OPENED, Qwen3PromptOpened, ReasoningDelivery, ReasoningMode,
+        ReasoningStreamSplitter, build_reasoning_parser, split_reasoning_unary,
     };
     use dynamo_parsers::reasoning::ReasoningParser;
 
@@ -1092,5 +1250,55 @@ mod tests {
         let (reasoning, normal) = splitter.finish();
         assert_eq!(reasoning, "");
         assert_eq!(normal, "");
+    }
+
+    /// The Mistral5 v15 split does NOT force reasoning: a plain reply stays
+    /// content (the Dynamo `mistral` parser wrongly put it all in reasoning).
+    #[test]
+    fn mistral5_reasoning_is_optional() {
+        let mode = ReasoningMode::mistral5();
+        let (r, n) = mode.split_unary("Hello, world", &[]);
+        assert_eq!((r.as_str(), n.as_str()), ("", "Hello, world"));
+    }
+
+    /// Streaming v15: the control delimiters (ESC+H / ESC+h) split across
+    /// frames must not leak into either column, and the reasoning→content
+    /// transition is real.
+    #[test]
+    fn mistral5_reasoning_stream_splits_delimiters() {
+        let mut s = ReasoningMode::mistral5().splitter();
+        // opener introducer/closer split across frames (the only way a v15
+        // marker can divide: between the introducer and its byte).
+        assert_eq!(s.split("\u{E000}", &[]), (String::new(), String::new()));
+        assert_eq!(
+            s.split("Hbecause\u{E000}", &[]),
+            ("because".to_string(), String::new())
+        );
+        assert_eq!(s.split("hBye", &[]), (String::new(), "Bye".to_string()));
+        let (r, n) = s.finish();
+        assert_eq!((r.as_str(), n.as_str()), ("", ""));
+    }
+
+    /// A tool marker closes an open think implicitly, and reaches the content
+    /// channel (with its control pair intact) for the tool stage. Literal
+    /// `[THINK]` *text* — no introducer — never opens a reasoning span.
+    #[test]
+    fn mistral5_reasoning_implicit_tool_close() {
+        let mut s = ReasoningMode::mistral5().splitter();
+        assert_eq!(
+            s.split("\u{E000}Hwhy", &[]),
+            ("why".to_string(), String::new())
+        );
+        assert_eq!(
+            s.split("\u{E000}Tf\u{E000}A{}", &[]),
+            (String::new(), "\u{E000}Tf\u{E000}A{}".to_string())
+        );
+        // Prose that merely mentions the literal delimiters stays content.
+        let mut s = ReasoningMode::mistral5().splitter();
+        let (r, n) = s.split("docs say use [THINK]...[/THINK] blocks", &[]);
+        assert_eq!(
+            (r.as_str(), n.as_str()),
+            ("", "docs say use [THINK]...[/THINK] blocks")
+        );
     }
 }

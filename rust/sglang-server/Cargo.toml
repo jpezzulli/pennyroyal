@@ -43,6 +43,14 @@ core_affinity = "0.8"
 constant_time_eq = "0.4.2"
 # the dynamo-tokenizers is deps on hf-hub, should bump version together.
 dynamo-tokenizers = "1.7.0"
+# Mistral tekken.json tokenization (Mistral5 / NemoChonk). Not a new fetch: this
+# exact crate is already in `Cargo.lock`, pulled in transitively by
+# `dynamo-tokenizers` for its Kimi tiktoken backend, so the lockfile only gains
+# an edge. The native Rust chat path must tokenize tekken checkpoints itself
+# (no per-request Python fallback); HF `tokenizer.json` cannot reproduce tekken's
+# byte-level BPE (its regex pre-tokenizer and byte space diverge, shifting ids),
+# so we drive the same tiktoken `CoreBPE` algorithm the Python tokenizer uses.
+tiktoken-rs = "0.9.1"
 # Keep the HTTP adapter on Dynamo's public OpenAI types, renderer, and parsers.
 # `dynamo-llm` stays excluded because it pulls the full runtime just to reuse
 # small service helpers.
@@ -57,6 +65,9 @@ itertools = "0.14"
 # nameable. Not an upgrade: this is the crate version `dynamo-renderer`
 # already pulls into the tree (see Cargo.lock).
 minijinja = "2"
+# `tiktoken-rs::CoreBPE::new` speaks `rustc_hash::FxHashMap`; the same version
+# (1.1.0) is already locked via `tiktoken-rs`. Not a new fetch.
+rustc-hash = "1.1"
 # POSIX shm for the MM feature fan-out (`mm::ShmSegment`).
 libc = "0.2"
 # Same major as the workspace pyo3: the zero-copy MM drain (`take_mm`) moves

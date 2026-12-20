@@ -461,6 +461,18 @@ async fn chat_completions(
     }
 
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
+    // The v15 baseline has no tool grammar, so `required`/named (MUST-call)
+    // choices cannot be guaranteed: reject them before scheduling instead of
+    // silently executing a different tool (review #3). `auto`/`none` are
+    // fully supported.
+    if state.mistral5
+        && let Some(message) = mistral5_tool_choice_rejection(&tool_choice)
+    {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
+    // `tool_choice: none` on v15 must omit the declarations from the prompt and
+    // leave nothing executable (a hallucinated call re-enters as content text).
+    let v15_no_tools = state.mistral5 && tool_choice == DynamoToolChoice::None;
     let tools_enabled = request
         .tools
         .as_ref()
@@ -482,6 +494,7 @@ async fn chat_completions(
     let RenderedChat {
         request,
         mut prompt,
+        mut input_ids,
         mut assistant_prefix,
         image_data,
         mut image_slots,
@@ -489,21 +502,38 @@ async fn chat_completions(
         &state,
         request,
         request_template_kwargs,
-        raw_tools,
+        if v15_no_tools { None } else { raw_tools },
         ImageRoles::User,
         continue_final_message,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    let mistral5 = state.mistral5;
+    // For a Nano-v15 server, swap the operator's `--tool-call-parser mistral` for
+    // the internal `mistral5` sentinel so the Rust v15 parse/reasoning paths run
+    // (the sampling constraint short-circuits, and the jail/unary parse key off
+    // it). Unconditional: the v15 parser also *normalizes* the control-marked
+    // stream, which every v15 response needs even when nothing is executable.
+    let parser = if mistral5 {
+        Some(super::tools::MISTRAL5_PARSER.to_string())
+    } else {
+        parser
+    };
 
     // Rendering decides the parser's initial state and scheduler requirement.
     // The request switches affect only delivery, after that choice is made.
-    let (reasoning_parser, require_reasoning) = reasoning_for_chat_continuation(
-        state.server_args.reasoning_parser.as_deref(),
-        &prompt,
-        assistant_prefix.as_deref(),
-    );
+    let (reasoning_parser, require_reasoning) = if input_ids.is_some() {
+        // v15: reasoning is an OPTIONAL `[THINK]` block (handled natively, not by
+        // the Dynamo `mistral` parser which forces reasoning from the first token).
+        (ReasoningMode::mistral5(), false)
+    } else {
+        reasoning_for_chat_continuation(
+            state.server_args.reasoning_parser.as_deref(),
+            &prompt,
+            assistant_prefix.as_deref(),
+        )
+    };
     let reasoning_parser =
         reasoning_parser.with_chat_delivery(separate_reasoning, stream_reasoning, tools_enabled);
 
@@ -627,7 +657,18 @@ async fn chat_completions(
         let cell = (return_token_ids || return_prompt_token_ids).then(|| Arc::new(OnceLock::new()));
         let native = GenerateRequest {
             rid: rid.clone(),
-            text: Some(choice_prompt),
+            // v15 arrives already tokenized (input_ids) and skips the pool; every
+            // other template is submitted as text and encoded by the pool.
+            text: if input_ids.is_some() {
+                None
+            } else {
+                Some(choice_prompt)
+            },
+            input_ids: if index + 1 == n {
+                input_ids.take()
+            } else {
+                input_ids.clone()
+            },
             assistant_prefix: if index + 1 == n {
                 assistant_prefix.take()
             } else {
@@ -694,7 +735,9 @@ async fn chat_completions(
             want_logprobs,
             parser,
             reasoning_parser,
-            tools,
+            // v15 `none` executes nothing: no advertised names (the jail's
+            // streaming counterpart enforces the same through `choice`).
+            if v15_no_tools { None } else { tools },
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
@@ -884,6 +927,11 @@ pub(in crate::api_server) fn prepare_chat_with_media(
 struct RenderedChat {
     request: CreateChatCompletionRequest,
     prompt: String,
+    /// Present for the native Mistral5 path: the prompt is built directly as a
+    /// token-id sequence (raw text runs + structural specials), so the request
+    /// skips the tokenizer pool (which would re-tokenize the prompt *string* and
+    /// could re-split a `[/INST]` that occurs inside caller text).
+    input_ids: Option<Vec<i32>>,
     assistant_prefix: Option<String>,
     image_data: Option<rmpv::Value>,
     image_slots: Option<Vec<bool>>,
@@ -916,6 +964,13 @@ fn render_chat_request(
             false,
         ));
     };
+    // Native Mistral5 v15: build the prompt as a token-id sequence (raw text runs
+    // + structural specials by construction) and hand it to the request already
+    // tokenized, so the tokenizer pool never re-tokenizes (and re-splits) caller
+    // text. First boot is text prefill/decode: no media, no continue_final_message.
+    if matches!(formatter, ChatFormatter::Mistral5) {
+        return render_mistral5_request(state, &request, request_template_kwargs, raw_tools);
+    }
     let template_kwargs = resolve_chat_template_kwargs(
         &request,
         request_template_kwargs,
@@ -929,7 +984,7 @@ fn render_chat_request(
     // Python `_apply_jinja_template` runs `normalize_assistant_tool_call_arguments`
     // over the history before rendering; malformed assistant tool-call arguments
     // 400 rather than reaching the template raw.
-    let mut history_messages = normalized_chat_messages(&request)
+    let mut history_messages = normalized_chat_messages(&request, true)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     let assistant_prefix =
         if continue_final_message && matches!(formatter, ChatFormatter::HuggingFace(_)) {
@@ -999,10 +1054,110 @@ fn render_chat_request(
     Ok(RenderedChat {
         request,
         prompt,
+        input_ids: None,
         assistant_prefix,
         image_data: chat_image_payload(images),
         image_slots,
     })
+}
+
+/// Build the native Mistral5 v15 token-id prompt for a chat request.
+fn render_mistral5_request(
+    state: &AppState,
+    request: &CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
+) -> Result<RenderedChat, Response> {
+    let messages = normalized_chat_messages(request, false)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let msgs = super::mistral5::parse_messages(&messages)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let enc = state
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "tokenizer unavailable", false))?;
+    // Reasoning effort follows the SAME precedence as every other template
+    // kwarg (`resolve_chat_template_kwargs`, mirroring Python 3.3.1's
+    // `resolve_chat_template_kwargs`): explicit non-null
+    // `chat_template_kwargs.reasoning_effort` > the request field >
+    // `default_chat_template_kwargs` > the native default (high). A JSON null
+    // counts as absent (Python pops it) and cannot mask an explicit field
+    // (review #4). Outside the v15 tiers the request is rejected — a silent
+    // default hid the numeric-effort bug (review #5).
+    let kwargs = resolve_chat_template_kwargs(
+        request,
+        request_template_kwargs,
+        state
+            .server_args
+            .default_chat_template_kwargs
+            .as_ref()
+            .map(|kwargs| &kwargs.0),
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let effort = kwargs
+        .get("reasoning_effort")
+        .cloned()
+        .map(mistral5_effort)
+        .transpose()
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?
+        .unwrap_or(super::mistral5::Effort::High);
+    let ids = super::mistral5::render_prompt_ids(&msgs, raw_tools.as_ref(), effort, enc.as_ref())
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    Ok(RenderedChat {
+        request: request.clone(),
+        prompt: String::new(),
+        input_ids: Some(ids),
+        assistant_prefix: None,
+        image_data: None,
+        image_slots: None,
+    })
+}
+
+/// Map a request effort value onto the v15 tiers. `low|high|max` (plus the
+/// OpenAI alias spellings) map directly; the normalized numeric effort the
+/// shared pipeline accepts (`[0.0, 0.99]`) maps through monotone thirds;
+/// anything else is a 400, never a silent default (the old `as_i64` on floats
+/// turned every numeric effort into `max`). **`none` is rejected**: this
+/// checkpoint's v15 settings accept only the three tiers (mistral-common's
+/// `V15Effort`), so reasoning cannot be switched off — omitting the settings
+/// block must not be sold as "off" (review #4).
+fn mistral5_effort(value: Value) -> Result<super::mistral5::Effort, String> {
+    use super::mistral5::Effort;
+    match &value {
+        Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "none" | "false") => {
+            Err(
+                "reasoning_effort 'none' is not supported by Mistral5 (NemoChonk): reasoning is                  always on, valid tiers are low|high|max"
+                    .to_string(),
+            )
+        }
+        Value::String(s) => Effort::from_request(s).ok_or_else(|| {
+            format!("unsupported reasoning_effort {s:?} for Mistral5: use low|high|max")
+        }),
+        Value::Number(n) => n.as_f64().and_then(Effort::from_normalized).ok_or_else(|| {
+            "numeric reasoning_effort for Mistral5 must be a float in [0.0, 0.99]".to_string()
+        }),
+        Value::Null => Ok(Effort::None),
+        other => Err(format!("invalid reasoning_effort {other}")),
+    }
+}
+
+/// The v15 baseline cannot honor MUST-call tool choices (no grammar constraint
+/// yet); `auto`/`none` are supported. Returns the 400 message when the choice
+/// must be refused before scheduling.
+fn mistral5_tool_choice_rejection(choice: &DynamoToolChoice) -> Option<&'static str> {
+    match choice {
+        DynamoToolChoice::Required => Some(
+            "tool_choice 'required' is not supported by the Mistral5 v15 baseline \
+             (no constrained decoding; refusing to silently run a different tool); \
+             use 'auto' or 'none'",
+        ),
+        DynamoToolChoice::Named(_) => Some(
+            "a named tool_choice is not supported by the Mistral5 v15 baseline \
+             (no constrained decoding; refusing to silently run a different tool); \
+             use 'auto' or 'none'",
+        ),
+        _ => None,
+    }
 }
 
 fn take_final_assistant_text(messages: &mut Value) -> Option<String> {
@@ -1165,7 +1320,10 @@ fn flatten_tool_content(message: &mut Value) {
 /// deliberately keeps the unnormalized typed view — only the Jinja context
 /// carries the corrected history (legacy templates render no tool history).
 /// Tool results carry [`flatten_tool_content`] on the way through.
-fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Value, String> {
+fn normalized_chat_messages(
+    request: &CreateChatCompletionRequest,
+    flatten_tool_parts: bool,
+) -> Result<Value, String> {
     let mut messages = serde_json::to_value(&request.messages)
         .map_err(|error| format!("failed to serialize request messages: {error}"))?;
     let Value::Array(rows) = &mut messages else {
@@ -1174,7 +1332,14 @@ fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Val
     for message in rows {
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("tool") {
-            flatten_tool_content(message);
+            // The space-join is the JINJA layer's rendering of tool parts.
+            // Mistral5 encodes them at the token layer, where mistral-common
+            // concatenates verbatim (`abcd`, not `ab cd`) — the v15 route
+            // passes false and `parse_messages`'s own content fold applies
+            // (which also rejects non-text parts, as v15 text boot does).
+            if flatten_tool_parts {
+                flatten_tool_content(message);
+            }
             continue;
         }
         if role != Some("assistant") {
@@ -2035,7 +2200,14 @@ pub(in crate::api_server) async fn unary_chat(
         )
         .await;
         if reasoning_parser.deliver_as_content() {
-            content = if tool_calls.is_some() {
+            content = if parser.as_deref() == Some(super::tools::MISTRAL5_PARSER) {
+                // v15: the split + jail chain re-literalizes the think block and
+                // unfolds the control encoding exactly once; the raw-text
+                // override below would leak the internal U+E000 markers to the
+                // client (review #2). Non-splitting clients get the model's own
+                // `[THINK]…[/THINK]` spelling, as on the stream path.
+                content
+            } else if tool_calls.is_some() {
                 std::mem::take(&mut reasoning_text) + &content
             } else {
                 reasoning_text.clear();
@@ -2219,6 +2391,12 @@ pub(in crate::api_server) fn chat_event_stream(
     let reasoning_parser = reasoning_parser.into();
     let deliver_reasoning_as_content = reasoning_parser.deliver_as_content();
     let suppress_empty_deltas = reasoning_parser.suppress_empty_deltas();
+    // v15 only: the tool-call finish promotion must see the scheduler's NATIVE
+    // kind (the mapped wire reason collapses bare abort and the unknown
+    // fallback onto `stop`), so the raw loop tags the terminal frame's
+    // annotation and the wire loop promotes on `"stop"` — matching the unary
+    // check (`chat.rs` native-kind == "stop") exactly.
+    let v15_promotion = parser.as_deref() == Some(super::tools::MISTRAL5_PARSER);
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut rids = Vec::with_capacity(count);
@@ -2362,6 +2540,11 @@ pub(in crate::api_server) fn chat_event_stream(
             }
 
             let finish_reason = chat_finish_reason(&output);
+            let native_stop = output
+                .finish_reason
+                .as_ref()
+                .and_then(|reason| reason.kind_name())
+                == Some("stop");
             // Split the step's text into (reasoning, normal) deltas when
             // `--reasoning-parser` is set. Mirrors Python's per-step emission:
             // reasoning chunk first (logprobs ride it), then the content chunk.
@@ -2515,6 +2698,8 @@ pub(in crate::api_server) fn chat_event_stream(
                             .as_ref()
                             .is_some_and(|tokens| !tokens.is_empty())
                     });
+                let finish_marker = (v15_promotion && choice.finish_reason.is_some())
+                    .then(|| if native_stop { "stop" } else { "other" }.to_string());
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -2527,7 +2712,7 @@ pub(in crate::api_server) fn chat_event_stream(
                         usage: snapshot.clone().filter(|_| carries_payload),
                     }),
                     id: None,
-                    event: None,
+                    event: finish_marker,
                     comment: None,
                     error: None,
                 };
@@ -2576,6 +2761,7 @@ pub(in crate::api_server) fn chat_event_stream(
             tools,
             uses_tool_call_structural_tag,
             raw,
+            parallel_tool_calls,
         ))
     } else {
         Box::pin(raw)
@@ -2632,6 +2818,29 @@ pub(in crate::api_server) fn chat_event_stream(
                             if calls.is_empty() {
                                 choice.delta.tool_calls = None;
                             }
+                        }
+                    }
+                } else {
+                    for choice in &mut response.choices {
+                        let index = choice.index as usize;
+                        if choice.delta.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+                            && let Some(seen) = tool_calls_seen.get_mut(index)
+                        {
+                            *seen = true;
+                        }
+                    }
+                }
+                // Promote AFTER the frame's actual calls were filtered and
+                // recorded (review #1): a complete call can ride the terminal
+                // frame itself, and `parallel_tool_calls: false` records its
+                // first call in the block above — same frame, same promotion.
+                if v15_promotion && item.event.as_deref() == Some("stop") {
+                    for choice in &mut response.choices {
+                        let index = choice.index as usize;
+                        if matches!(choice.finish_reason, Some(OpenAIFinishReason::Stop))
+                            && tool_calls_seen.get(index).copied().unwrap_or(false)
+                        {
+                            choice.finish_reason = Some(OpenAIFinishReason::ToolCalls);
                         }
                     }
                 }
@@ -2758,8 +2967,8 @@ mod tests {
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chatml_formatter, chunk, chunk_counted, mock_scheduler,
-        post_json, senders, server_args, take_generate,
+        body_json, chat_submitted, chatml_formatter, chunk, chunk_counted, chunk_finishing,
+        mock_scheduler, post_json, senders, server_args, take_generate,
     };
     use super::{
         ImageRoles, SamplingDefaults, apply_reasoning_overrides, chat_event_stream,
@@ -2900,6 +3109,7 @@ mod tests {
             response_buf: 8,
             server_args: args,
             chat_formatter: Some(chatml_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         }));
@@ -3561,6 +3771,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -3656,6 +3867,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         }
@@ -3775,6 +3987,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         })
@@ -3814,6 +4027,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4297,6 +4511,7 @@ mod tests {
             response_buf: 8,
             server_args: server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4334,6 +4549,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4397,6 +4613,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4748,10 +4965,10 @@ mod tests {
     #[test]
     fn assistant_history_folds_one_reasoning_spelling_into_the_canonical_field() {
         let history = |turn: Value| {
-            normalized_chat_messages(&repaired(json!({
-                "model": "test",
-                "messages": [turn]
-            })))
+            normalized_chat_messages(
+                &repaired(json!({"model": "test", "messages": [turn]})),
+                true,
+            )
             .unwrap()[0]
                 .clone()
         };
@@ -5151,6 +5368,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -6033,7 +6251,7 @@ mod tests {
         let request: CreateChatCompletionRequest = serde_json::from_value(body).unwrap();
         let template_kwargs =
             resolve_chat_template_kwargs(&request, request_kwargs, defaults).unwrap();
-        let messages = normalized_chat_messages(&request).unwrap();
+        let messages = normalized_chat_messages(&request, true).unwrap();
         let formatter = froggeric_formatter();
         formatter
             .render(&TemplatedChatRequest {
@@ -6215,7 +6433,7 @@ thanks<|im_end|>
     /// An explicit top-level `reasoning_effort: "none"` normalizes to the
     /// false thinking toggles, which the pinned `enable_thinking: true`
     /// default must not undo; the trailer carries an empty think block.
-
+    ///
     /// Two advertised tools and a named `tool_choice`: `_process_messages`
     /// passes the template ONLY the named tool's dump (the full list still
     /// drives sampling/validation). Same expected prompt as the single-tool
@@ -6710,7 +6928,7 @@ Hello.<|im_end|>
                 ]
             }))
             .unwrap();
-            normalized_chat_messages(&request)
+            normalized_chat_messages(&request, true)
         };
         let arguments_of =
             |normalized: Value| normalized[1]["tool_calls"][0]["function"]["arguments"].clone();
@@ -6783,7 +7001,7 @@ Hello.<|im_end|>
                 "messages": [{"role": role, "content": content, "tool_call_id": "call_1"}]
             }))
             .unwrap();
-            normalized_chat_messages(&request).unwrap()[0].clone()
+            normalized_chat_messages(&request, true).unwrap()[0].clone()
         };
         let parts = serde_json::json!([
             {"type": "text", "text": "a"},
@@ -6832,5 +7050,761 @@ Hello.<|im_end|>
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[1]["type"], serde_json::json!("image_url"));
         assert_eq!(tool["tool_call_id"], serde_json::json!("call_1"));
+    }
+
+    #[test]
+    fn v15_effort_maps_tiers_and_refuses_the_rest() {
+        use super::super::mistral5::Effort;
+        use super::mistral5_effort;
+        // Default tiers map; the normalized numeric field maps through thirds
+        // (the pre-fix code sent every float to `max`).
+        assert_eq!(mistral5_effort(Value::from(0.1)).unwrap(), Effort::Low);
+        assert_eq!(mistral5_effort(Value::from(0.5)).unwrap(), Effort::High);
+        assert_eq!(mistral5_effort(Value::from(0.9)).unwrap(), Effort::Max);
+        assert_eq!(
+            mistral5_effort(Value::String("max".into())).unwrap(),
+            Effort::Max
+        );
+        assert_eq!(mistral5_effort(Value::Null).unwrap(), Effort::None);
+        // Unknown strings, out-of-range numbers and non-scalars are 400s.
+        assert!(mistral5_effort(Value::String("ultra".into())).is_err());
+        assert!(mistral5_effort(Value::from(3)).is_err());
+        assert!(mistral5_effort(Value::Bool(true)).is_err());
+    }
+
+    #[test]
+    fn v15_must_call_choices_are_rejected_before_scheduling() {
+        use super::mistral5_tool_choice_rejection;
+        use dynamo_parsers::ToolChoice as DynamoToolChoice;
+        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Auto).is_none());
+        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::None).is_none());
+        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Required).is_some());
+        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Named("f".into())).is_some());
+    }
+
+    // ---- Mistral5 v15 route probes (review round 4) ------------------------------------
+
+    fn v15_tekken() -> crate::tokenizer_manager::tekken::Tekkenizer {
+        crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+            crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+        )
+        .unwrap()
+    }
+
+    /// Decode id frames EXACTLY as the tekken detokenizer would (the shared
+    /// `TekkenStream` engine), one response delta per id frame, minus the
+    /// terminal flush which folds into the last frame.
+    fn v15_detok(chunks: &[Vec<i32>]) -> Vec<String> {
+        use crate::tokenizer_manager::tekken::TekkenStream;
+        let mut stream = TekkenStream::new(Arc::new(v15_tekken()));
+        let mut frames: Vec<String> = Vec::new();
+        for ids in chunks {
+            frames.push(stream.push(ids));
+        }
+        let tail = stream.finish();
+        if !tail.is_empty() {
+            frames.last_mut().expect("frames").push_str(&tail);
+        }
+        let one = frames.len() == 1;
+        frames.retain(|f| !f.is_empty() || one);
+        frames
+    }
+
+    async fn v15_response(
+        extra: Value,
+        parts: &[String],
+        default_kwargs: Option<Value>,
+    ) -> (Vec<Value>, Vec<i32>, StatusCode) {
+        v15_response_finishing(extra, parts, default_kwargs, None).await
+    }
+
+    async fn v15_response_finishing(
+        extra: Value,
+        parts: &[String],
+        default_kwargs: Option<Value>,
+        finish: Option<Value>,
+    ) -> (Vec<Value>, Vec<i32>, StatusCode) {
+        let (senders, mock) = mock_scheduler();
+        let state = Arc::new(AppState {
+            senders,
+            response_buf: 16,
+            server_args: Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                reasoning_parser: Some("mistral".into()),
+                tool_call_parser: Some("mistral".into()),
+                default_chat_template_kwargs: default_kwargs.and_then(|v| {
+                    serde_json::from_value(v)
+                        .ok()
+                        .map(crate::message::config::DefaultChatTemplateKwargs)
+                }),
+                ..Default::default()
+            }),
+            chat_formatter: Some(ChatFormatter::Mistral5),
+            mistral5: true,
+            tokenizer: Some(Arc::new(v15_tekken())
+                as Arc<dyn crate::tokenizer_manager::tokenizer::TextTokenizer>),
+            response_activity: Default::default(),
+        });
+        let mut body = json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let streaming = body["stream"] == true;
+        let task = tokio::spawn(post_json(
+            routes().with_state(state),
+            "/v1/chat/completions",
+            body,
+        ));
+        let intake = tokio::time::timeout(RECV_TIMEOUT, mock.intake.recv_async()).await;
+        let Ok(Ok(TmEvent::Intake(request))) = intake else {
+            // The route rejected the request before scheduling: hand back the
+            // error body and the status (review #4: `none` must 400, not
+            // schedule).
+            let response = task.await.unwrap();
+            let status = response.status();
+            return (vec![body_json(response).await], Vec::new(), status);
+        };
+        let rid = request.rid.clone();
+        let sink = request.sink.clone();
+        let generation = match request.kind {
+            RequestKind::Generate(g) => *g,
+            other => panic!("expected a generate request, got {other:?}"),
+        };
+        assert!(!generation.require_reasoning, "v15 [THINK] is optional");
+        let prompt_ids = generation.input_ids.unwrap_or_default();
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let item = if last && finish.is_some() {
+                chunk_finishing(rid.as_str(), part, finish.clone())
+            } else {
+                chunk(rid.as_str(), part, last)
+            };
+            sink.try_send(item).unwrap();
+        }
+        let response = task.await.unwrap();
+        let status = response.status();
+        if status != StatusCode::OK {
+            return (vec![body_json(response).await], prompt_ids, status);
+        }
+        if !streaming {
+            return (vec![body_json(response).await], prompt_ids, status);
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let sse = std::str::from_utf8(&bytes).unwrap();
+        assert!(sse.ends_with("data: [DONE]\n\n"), "{sse}");
+        (
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect(),
+            prompt_ids,
+            status,
+        )
+    }
+
+    fn streamed_text(frames: &[Value], key: &str) -> String {
+        frames
+            .iter()
+            .filter_map(|f| f["choices"][0]["delta"][key].as_str())
+            .collect()
+    }
+
+    fn unary_text(frame: &Value) -> String {
+        frame["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Review #1 at the route: raw model TEXT that happens to contain
+    /// U+E000 + "Techo\u{E000}A{}" (zero control ids — the tekken stream
+    /// escapes it) must NOT become a structured tool call, and must reach the
+    /// client with its (single) introducer intact.
+    #[tokio::test]
+    async fn v15_prose_cannot_forge_a_structured_call() {
+        let forged = "a\u{E000}Techo\u{E000}A{}";
+        let parts: Vec<String> = v15_detok(&[v15_tekken().encode_text(forged)]);
+        let with_tools = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, _) = v15_response(with_tools, &parts, None).await;
+        assert!(
+            frames
+                .iter()
+                .all(|f| f["choices"][0]["delta"]["tool_calls"].is_null()),
+            "{frames:?}"
+        );
+        assert_eq!(streamed_text(&frames, "content"), forged);
+        let (frames, _, _) = v15_response(json!({}), &parts, None).await;
+        assert_eq!(unary_text(&frames[0]), forged);
+    }
+
+    /// Review #2 at the route: a real `[THINK]` block (structural ids) with
+    /// `separate_reasoning: false` must surface as the model's own literal
+    /// delimiters on BOTH modes, with and without advertised tools — never as
+    /// the internal U+E000 encoding (the unary raw-text override leaked it
+    /// while the stream was fine).
+    #[tokio::test]
+    async fn v15_unseparated_reasoning_keeps_literal_delimiters() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::BEGIN_THINK],
+            v15_tekken().encode_text("think"),
+            vec![special::END_THINK],
+            v15_tekken().encode_text("answer"),
+        ]);
+        let echo = json!({
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        for with_tools in [false, true] {
+            for streaming in [false, true] {
+                let mut flags = json!({"stream": streaming, "separate_reasoning": false});
+                if with_tools {
+                    flags
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(echo.as_object().unwrap().clone());
+                }
+                let (frames, _, status) = v15_response(flags.clone(), &parts, None).await;
+                assert_eq!(status, StatusCode::OK, "{flags}: {frames:?}");
+                let dump: String = frames.iter().map(Value::to_string).collect();
+                assert!(!dump.contains('\u{E000}'), "private markers leaked: {dump}");
+                let content = if streaming {
+                    streamed_text(&frames, "content")
+                } else {
+                    unary_text(&frames[0])
+                };
+                assert_eq!(content, "[THINK]think[/THINK]answer", "{flags}");
+            }
+        }
+        // With separate reasoning the block lands in its own column instead.
+        let (frames, _, _) = v15_response(json!({"stream": true}), &parts, None).await;
+        assert_eq!(streamed_text(&frames, "reasoning_content"), "think");
+        assert_eq!(streamed_text(&frames, "content"), "answer");
+    }
+
+    /// Review #4 at the route: effort precedence is the shared
+    /// `resolve_chat_template_kwargs` order — explicit non-null kwargs >
+    /// request field > `default_chat_template_kwargs` > native high; a null
+    /// kwargs entry is absent, not a mask. `none` is refused outright (this
+    /// checkpoint has no reasoning-off mode).
+    #[tokio::test]
+    async fn v15_effort_precedence_and_none_rejected() {
+        let settings =
+            |tier: &str| v15_tekken().encode_text(&format!("{{\"reasoning_effort\": \"{tier}\"}}"));
+        let has = |ids: &Vec<i32>, tier: &str| {
+            let needle = settings(tier);
+            ids.windows(needle.len()).any(|w| w == needle)
+        };
+        // Field low over a server default of max; a null kwargs entry must not
+        // mask the field.
+        let (_, ids, status) = v15_response(
+            json!({"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": null}}),
+            &["ok".to_string()],
+            Some(json!({"reasoning_effort": "max"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(has(&ids, "low") && !has(&ids, "max"), "{ids:?}");
+        // Explicit kwargs beats the field.
+        let (_, ids, _) = v15_response(
+            json!({"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "max"}}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert!(has(&ids, "max") && !has(&ids, "low"), "{ids:?}");
+        // Server default applies when the request says nothing.
+        let (_, ids, _) = v15_response(
+            json!({}),
+            &["ok".to_string()],
+            Some(json!({"reasoning_effort": "max"})),
+        )
+        .await;
+        assert!(has(&ids, "max") && !has(&ids, "high"), "{ids:?}");
+        // Nothing anywhere: the native default is high.
+        let (_, ids, _) = v15_response(json!({}), &["ok".to_string()], None).await;
+        assert!(has(&ids, "high"), "{ids:?}");
+        // `none` is a 400 with a clear reason, not an omitted settings block.
+        let (frames, ids, status) = v15_response(
+            json!({"reasoning_effort": "none"}),
+            &["x".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        let message = frames[0]["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("always on"), "{message}");
+        assert!(ids.is_empty(), "rejected before scheduling");
+    }
+
+    /// Review #3 at the route: promotion to `tool_calls` follows the NATIVE
+    /// finish kind — a complete call plus `stop` promotes, `length` stays
+    /// `length`, and a graceful (status-less) abort stays `stop` (the wire
+    /// mapping collapses it; the jail must not promote on that coincidence).
+    /// Unary parity: an aborted complete call reports `stop` + tool_calls.
+    #[tokio::test]
+    async fn v15_finish_promotion_follows_the_native_kind() {
+        let parts = v15_detok(&[
+            vec![crate::tokenizer_manager::tekken::special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![crate::tokenizer_manager::tekken::special::ARGS],
+            v15_tekken().encode_text("{}"),
+        ]);
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let call_frame = |frames: &[Value]| {
+            frames
+                .iter()
+                .any(|f| !f["choices"][0]["delta"]["tool_calls"].is_null())
+        };
+        for (finish, want) in [
+            (json!({"type": "stop"}), "tool_calls"),
+            (json!({"type": "length"}), "length"),
+            (json!({"type": "abort"}), "stop"),
+        ] {
+            let (frames, _, status) =
+                v15_response_finishing(body.clone(), &parts, None, Some(finish.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{finish}");
+            assert!(call_frame(&frames), "{finish}: the call must stream");
+            let terminal = frames
+                .iter()
+                .rev()
+                .find(|f| !f["choices"][0]["finish_reason"].is_null())
+                .unwrap_or_else(|| panic!("{finish}: terminal frame"));
+            assert_eq!(terminal["choices"][0]["finish_reason"], want, "{finish}");
+        }
+        // Unary parity (no stream): abort + complete call -> stop + tool_calls.
+        let unary = json!({
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) =
+            v15_response_finishing(unary, &parts, None, Some(json!({"type": "abort"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(frames[0]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            frames[0]["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "echo"
+        );
+    }
+
+    /// Review #1: an assistant history carrying `reasoning_content` replays as
+    /// the model's own `[THINK]…[/THINK]` block (structural 34/35, the body a
+    /// plain BPE run) BEFORE the call, and the tool result still pairs by call
+    /// order. Exact token-id match against the reference tail.
+    #[tokio::test]
+    async fn v15_assistant_reasoning_replays_as_think_block() {
+        use crate::tokenizer_manager::tekken::special;
+        let body = json!({
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+            "messages": [
+                {"role": "user", "content": "do both"},
+                {"role": "assistant", "content": null, "reasoning_content": "I need to look this up",
+                 "tool_calls": [{"id": "call_0", "type": "function",
+                                 "function": {"name": "alpha", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "result for alpha"}
+            ],
+        });
+        let (_, ids, status) = v15_response(body, &["done".to_string()], None).await;
+        assert_eq!(status, StatusCode::OK, "{ids:?}");
+        let t = v15_tekken();
+        let mut want = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        want.extend(t.encode_text("{\"reasoning_effort\": \"low\"}"));
+        want.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        want.extend(t.encode_text("do both"));
+        want.push(special::END_INST);
+        want.push(special::BEGIN_THINK);
+        want.extend(t.encode_text("I need to look this up"));
+        want.extend([special::END_THINK, special::TOOL_CALLS]);
+        want.extend(t.encode_text("alpha"));
+        want.extend([special::ARGS]);
+        want.extend(t.encode_text("{}"));
+        want.extend([special::EOS, special::BEGIN_TOOL_RESULTS]);
+        want.extend(t.encode_text("result for alpha"));
+        want.push(special::END_TOOL_RESULTS);
+        assert_eq!(ids, want, "reference tail");
+    }
+
+    /// Review #2: adjacent same-role text turns are normalized (joined with a
+    /// blank line into ONE turn, one delimiter pair, one EOS) before
+    /// tokenizing; systems and tool results keep their own blocks.
+    #[tokio::test]
+    async fn v15_adjacent_same_role_turns_merge() {
+        use crate::tokenizer_manager::tekken::special;
+        let t = v15_tekken();
+        let low = json!({"reasoning_effort": "low"});
+        // Two users -> one [INST]a\n\nb[/INST].
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low.clone(), "messages": [
+                {"role": "user", "content": "do both"},
+                {"role": "user", "content": "more"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        let mut want = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        want.extend(t.encode_text("{\"reasoning_effort\": \"low\"}"));
+        want.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        want.extend(t.encode_text("do both\n\nmore"));
+        want.push(special::END_INST);
+        assert_eq!(ids, want, "adjacent users merge");
+        // Two assistants -> one text turn, ONE EOS; a following assistant call
+        // joins the same turn (still a single trailing EOS).
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low.clone(), "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "assistant", "content": "b"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c0", "function": {"name": "alpha", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "content": "r"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(
+            ids.iter().filter(|id| **id == special::EOS).count(),
+            1,
+            "one EOS for the merged assistant turn: {ids:?}"
+        );
+        let mut merged = vec![special::END_INST];
+        merged.extend(t.encode_text("a\n\nb"));
+        let start = ids
+            .windows(merged.len())
+            .position(|w| w == merged)
+            .expect("merged assistant text after the user's [/INST]");
+        assert_eq!(
+            &ids[start..],
+            {
+                let mut tail = merged.clone();
+                tail.extend([special::TOOL_CALLS]);
+                tail.extend(t.encode_text("alpha"));
+                tail.extend([special::ARGS]);
+                tail.extend(t.encode_text("{}"));
+                tail.extend([special::EOS, special::BEGIN_TOOL_RESULTS]);
+                tail.extend(t.encode_text("r"));
+                tail.push(special::END_TOOL_RESULTS);
+                tail
+            },
+            "merged assistant turn layout"
+        );
+        // Systems do NOT merge: two system messages keep two blocks.
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low, "messages": [
+                {"role": "system", "content": "s1"},
+                {"role": "system", "content": "s2"},
+                {"role": "user", "content": "q"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(
+            ids.iter().filter(|id| **id == special::END_SYSTEM).count(),
+            2
+        );
+    }
+
+    /// Review #1: the full promotion matrix on the route — parallel × stream ×
+    /// native kind × an extra (call-free) terminal frame. Promotion must land
+    /// whenever a call was ACTUALLY delivered for the choice (including a call
+    /// riding the terminal frame under `parallel_tool_calls: false`), on
+    /// native stop only.
+    #[tokio::test]
+    async fn v15_promotion_matrix_all_frame_layouts() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            v15_tekken().encode_text("{}"),
+        ]);
+        for parallel in [true, false] {
+            for stream in [true, false] {
+                for (kind, want) in [
+                    ("stop", serde_json::json!("tool_calls")),
+                    ("length", serde_json::json!("length")),
+                    ("abort", serde_json::json!("stop")),
+                ] {
+                    for extra_frame in [false, true] {
+                        let mut body = json!({
+                            "stream": stream,
+                            "parallel_tool_calls": parallel,
+                            "tools": [{"type": "function",
+                                       "function": {"name": "echo", "parameters": {}}}],
+                        });
+                        let mut frames_in = parts.clone();
+                        if extra_frame {
+                            frames_in.push(String::new());
+                        }
+                        let (frames, _, status) = v15_response_finishing(
+                            body.clone(),
+                            &frames_in,
+                            None,
+                            Some(json!({"type": kind})),
+                        )
+                        .await;
+                        body["x"].take();
+                        assert_eq!(status, StatusCode::OK, "{kind} {frames:?}");
+                        let delivered = frames.iter().any(|f| {
+                            f["choices"][0]["delta"]["tool_calls"]
+                                .as_array()
+                                .is_some_and(|a| !a.is_empty())
+                                || f["choices"][0]["message"]["tool_calls"]
+                                    .as_array()
+                                    .is_some_and(|a| !a.is_empty())
+                        });
+                        assert!(delivered, "call must be delivered: {kind} {frames:?}");
+                        let terminal = frames
+                            .iter()
+                            .rev()
+                            .find(|f| {
+                                f["choices"]
+                                    .get(0)
+                                    .is_some_and(|c| !c["finish_reason"].is_null())
+                            })
+                            .expect("terminal frame");
+                        assert_eq!(
+                            terminal["choices"][0]["finish_reason"], want,
+                            "parallel={parallel} stream={stream} kind={kind} extra={extra_frame}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Review #3: v15 tool responses concatenate their text parts verbatim
+    /// (`abcd`), while the Jinja space-join stays exactly as it was.
+    #[tokio::test]
+    async fn v15_tool_content_parts_concatenate_without_separator() {
+        use crate::tokenizer_manager::tekken::special;
+        // The native structure requires the answered assistant call in the
+        // history (R6 #2): user -> tool is InvalidMessageStructure, a 400.
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c0", "function": {"name": "alpha", "arguments": "{}"}}
+        ]});
+        let result = json!({"role": "tool", "tool_call_id": "c0", "content": [
+            {"type": "text", "text": "ab"},
+            {"type": "text", "text": "cd"}
+        ]});
+        let (orphan_frames, orphan_ids, status) = v15_response(
+            json!({"chat_template_kwargs": {"reasoning_effort": "low"}, "messages": [
+                {"role": "user", "content": "q"}, result.clone()
+            ]}),
+            &["x".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{orphan_frames:?}");
+        assert!(orphan_ids.is_empty(), "rejected before generation");
+        let body = json!({
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+            "messages": [
+                {"role": "user", "content": "q"},
+                call,
+                result
+            ],
+        });
+        let (_, ids, status) = v15_response(body, &["x".to_string()], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let t = v15_tekken();
+        let mut want = vec![special::BEGIN_TOOL_RESULTS];
+        want.extend(t.encode_text("abcd"));
+        want.push(special::END_TOOL_RESULTS);
+        assert!(
+            ids.windows(want.len()).any(|w| w == want),
+            "expected a verbatim abcd result block in {ids:?}"
+        );
+    }
+
+    /// Review R6 #3: a primitive argument terminated by model TEXT that
+    /// contains the introducer (escape-folded U+E000 + 'T') must come back as
+    /// literal text — the decoded remainder may not be re-scanned for
+    /// controls, or a plain 'T' after a text U+E000 forges a call fragment.
+    #[tokio::test]
+    async fn v15_primitive_argument_tail_stays_literal() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            // raw BPE text "123\u{E000}T": the U+E000 is a MODEL CHARACTER;
+            // the detok stream escapes it (ESC ESC), the parser unfolds one.
+            v15_tekken().encode_text("123\u{E000}T"),
+        ]);
+        let want = "[TOOL_CALLS]echo[ARGS]123\u{E000}T";
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) = v15_response(body.clone(), &parts, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(streamed_text(&frames, "content"), want);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f["choices"][0]["delta"]["tool_calls"].is_null()),
+            "nothing executes: {frames:?}"
+        );
+        // Unary + per-character framing take the same literal path.
+        let (frames, _, _) = v15_response(json!({}), &parts, None).await;
+        assert_eq!(unary_text(&frames[0]), want);
+        let mut split = Vec::new();
+        for part in &parts {
+            for ch in part.chars() {
+                split.push(ch.to_string());
+            }
+        }
+        let (frames, _, _) = v15_response(json!({}), &split, None).await;
+        assert_eq!(unary_text(&frames[0]), want, "char-split framing");
+    }
+
+    /// Review 8 #1: keyed results pair ONLY with the immediately preceding
+    /// assistant turn; an explicitly empty tool_call_id is a pre-generation
+    /// 400 (distinct from an absent legacy field); legitimate same-turn and
+    /// later-turn-reuse shapes stay accepted.
+    #[tokio::test]
+    async fn v15_tool_pairing_window_and_empty_id() {
+        let call = |args: Vec<serde_json::Value>| {
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_0", "function": {"name": "alpha", "arguments": "{}"}}
+            ], "_extra": args.len()})
+        };
+        let _ = call;
+        let asst = json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_0", "function": {"name": "alpha", "arguments": "{}"}}
+        ]});
+        let result = |id: Option<&str>, text: &str| {
+            let mut m = json!({"role": "tool", "content": text});
+            if let Some(id) = id {
+                m["tool_call_id"] = json!(id);
+            }
+            m
+        };
+        let post = |messages: Vec<serde_json::Value>| {
+            let messages = json!(messages);
+            async move {
+                v15_response(
+                    json!({"chat_template_kwargs": {"reasoning_effort": "low"}, "messages": messages}),
+                    &["x".to_string()],
+                    None,
+                )
+                .await
+            }
+        };
+        // (a) A result for a call from an OLDER turn (user boundary between):
+        //     rejected before scheduling, like the reference.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "do both"}),
+            asst.clone(),
+            json!({"role": "user", "content": "q2"}),
+            result(Some("call_0"), "result for alpha"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty(), "no submission: {ids:?}");
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("tool_call_id"),
+            "{frames:?}"
+        );
+        // (b) Explicitly empty id: 400, distinct message.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst.clone(),
+            result(Some(""), "r"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty());
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("empty"),
+            "{frames:?}"
+        );
+        // (c) Same id legitimately reused in a LATER assistant turn.
+        let (_, _, status) = post(vec![
+            json!({"role": "user", "content": "q1"}),
+            asst.clone(),
+            result(Some("call_0"), "r1"),
+            json!({"role": "user", "content": "q2"}),
+            asst.clone(),
+            result(Some("call_0"), "r2"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::OK, "later-turn reuse is legitimate");
+        // (d) A call answered by no result at all is fine (user follows).
+        let (_, _, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst.clone(),
+            json!({"role": "user", "content": "next"}),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // (e) On this wire model an absent id never reaches the template at
+        //     all (serde requires `tool_call_id` on a tool message); the
+        //     unkeyed path stays for internally normalized histories (unit
+        //     tests below), while the EXPLICIT empty id is the new, distinct
+        //     pre-generation rejection.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst,
+            result(None, "r"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty());
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("tool_call_id"),
+            "{frames:?}"
+        );
+    }
+
+    /// Review 8 #2 at the route: the spaced function name comes back with its
+    /// bytes intact in the streamed literal fallback, every framing.
+    #[tokio::test]
+    async fn v15_spaced_name_literal_fallback_route() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text(" echo "),
+            vec![special::ARGS],
+            v15_tekken().encode_text("123\u{E000}T"),
+        ]);
+        let want = "[TOOL_CALLS] echo [ARGS]123\u{E000}T";
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) = v15_response(body, &parts, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(streamed_text(&frames, "content"), want);
+        let mut split = Vec::new();
+        for part in &parts {
+            for ch in part.chars() {
+                split.push(ch.to_string());
+            }
+        }
+        let (frames, _, _) = v15_response(json!({}), &split, None).await;
+        assert_eq!(unary_text(&frames[0]), want, "1-token framing");
     }
 }

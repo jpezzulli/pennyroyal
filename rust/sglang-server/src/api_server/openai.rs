@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 mod chat;
 mod completions;
+mod mistral5;
 mod models;
 mod reasoning;
 mod responses;
@@ -58,6 +59,22 @@ pub(super) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
     // there is none (text cannot be submitted), so chat is disabled.
     if server_args.skip_tokenizer_init || server_args.tokenizer_path.is_empty() {
         return None;
+    }
+    // A bare-tekken Mistral5 checkpoint (tekken.json, no tokenizer.json, v15) has
+    // no HF `chat_template`; select the native v15 renderer so chat is never
+    // silently served with a Qwen-style (or absent) template. An explicit
+    // `--chat-template` still wins (handled in `load_chat_formatter`).
+    if server_args.chat_template.is_none() {
+        let source = [
+            server_args.tokenizer_path.as_str(),
+            server_args.model_path.as_str(),
+        ]
+        .into_iter()
+        .find(|p| !p.is_empty());
+        if source.is_some_and(crate::tokenizer_manager::tekken::is_mistral5_checkpoint) {
+            tracing::info!("Mistral5 tekken v15: using the native chat renderer");
+            return Some(template::ChatFormatter::Mistral5);
+        }
     }
     let config_file = tokenizer::resolve_model_file(
         &server_args.tokenizer_path,

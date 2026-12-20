@@ -48,6 +48,12 @@ const SKIP_SPECIAL_TOKENS: bool = true;
 /// partial/incomplete multi-byte sequence that needs more tokens).
 pub trait StreamDecoder: Send {
     fn step(&mut self, token_ids: &[i32]) -> Result<String, Error>;
+
+    /// Terminal flush at the last frame (the bytes/markers an incremental
+    /// decoder still holds). Default: nothing pending.
+    fn finish(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Real decoder wrapping a dynamo-tokenizers `DecodeStream`.
@@ -71,11 +77,32 @@ impl StreamDecoder for DynamoDecoder {
     }
 }
 
+/// Per-request tekken decoder: an incremental [`TekkenStream`] (see that type —
+/// split multi-byte characters, invalid-byte replacement, and the id-keyed
+/// control markers the v15 output parsers require).
+struct TekkenDecoder {
+    stream: crate::tokenizer_manager::tekken::TekkenStream,
+}
+
+impl StreamDecoder for TekkenDecoder {
+    fn step(&mut self, token_ids: &[i32]) -> Result<String, Error> {
+        Ok(self.stream.push(token_ids))
+    }
+
+    fn finish(&mut self) -> String {
+        self.stream.finish()
+    }
+}
+
 /// Shard-wide detok backend. Cloned per shard; mints a fresh per-request decoder
 /// on each `Register`.
 #[derive(Clone)]
 pub enum DetokenizerBackend {
     Dynamo(dynamo_tokenizers::Tokenizer),
+    /// Mistral tekken (Mistral5 / NemoChonk). Decodes keep the named special
+    /// tokens (`[TOOL_CALLS]`, `[THINK]`, …) as text, because the v15 reasoning
+    /// and tool parsers match on those literals.
+    Tekken(Arc<crate::tokenizer_manager::tekken::Tekkenizer>),
     /// No decoding at all — the shard emits each chunk's raw output token ids as
     /// `output_ids` (no `DecodeStream`, no accumulation). Used for
     /// `skip_tokenizer_init` and when no tokenizer is configured.
@@ -94,6 +121,9 @@ impl DetokenizerBackend {
             DetokenizerBackend::Dynamo(t) => Some(Box::new(DynamoDecoder {
                 stream: t.decode_stream(&[], SKIP_SPECIAL_TOKENS),
             })),
+            DetokenizerBackend::Tekken(t) => Some(Box::new(TekkenDecoder {
+                stream: crate::tokenizer_manager::tekken::TekkenStream::new(t.clone()),
+            })),
             DetokenizerBackend::Skip => None,
         }
     }
@@ -107,6 +137,14 @@ impl DetokenizerBackend {
                 .decode(token_ids, true)
                 .map(String::from)
                 .map_err(|error| Error::Detokenize(error.to_string())),
+            DetokenizerBackend::Tekken(tekken) => {
+                let mut stream =
+                    crate::tokenizer_manager::tekken::TekkenStream::new(tekken.clone());
+                let ids: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
+                let mut text = stream.push(&ids);
+                text.push_str(&stream.finish());
+                Ok(text)
+            }
             DetokenizerBackend::Skip => Err(Error::Validation(
                 "echo for token-ID prompts is unavailable when skip_tokenizer_init=True".into(),
             )),
@@ -127,6 +165,9 @@ impl DetokenizerBackend {
                         .unwrap_or_default()
                 })
                 .collect(),
+            DetokenizerBackend::Tekken(t) => {
+                idxs.iter().map(|&id| t.decode(&[id], false)).collect()
+            }
             DetokenizerBackend::Skip => Vec::new(),
         }
     }
@@ -375,6 +416,12 @@ fn handle_chunk(
         // skip_tokenizer_init: no decode; the token ids pass through in `ev`.
         None => String::new(),
     };
+    // Terminal frame: flush whatever the incremental decoder still holds (an
+    // incomplete UTF-8 tail cut by max-length or a trimmed EOS must surface as
+    // replacements, not vanish; see TekkenStream::finish).
+    if finished && let Some(decoder) = &mut st.decoder {
+        delta_text.push_str(&decoder.finish());
+    }
     // Stop STRING: trim it (and anything after) from the decoded delta's tail.
     if let Some(Matched::Str(stop)) = &matched {
         trim_stop_str(&mut delta_text, stop, no_stop_trim);
@@ -529,6 +576,86 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    /// The tekken detok stream must decode token-by-token without panicking when
+    /// a multi-byte character (e.g. a flag emoji) is split across output ids, and
+    /// must not drop or re-decode the whole prefix. A🇯🇵 exercises the incomplete-
+    /// UTF-8 buffer path the Dynamo `DecodeStream` handled and the first tekken
+    /// draft did not.
+    #[test]
+    fn tekken_decoder_streams_split_multibyte_without_panic() {
+        let tekken = crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+            crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+        )
+        .unwrap();
+        let text = "a🇯🇵b";
+        let ids: Vec<i32> = tekken
+            .encode_text(text)
+            .into_iter()
+            .chain([crate::tokenizer_manager::tekken::special::EOS])
+            .collect();
+        let backend = DetokenizerBackend::Tekken(std::sync::Arc::new(tekken));
+        let mut dec = backend.new_decoder().unwrap();
+        let mut streamed = String::new();
+        for id in &ids {
+            // one id per frame — the worst case for a split character
+            streamed.push_str(&dec.step(&[*id]).unwrap());
+        }
+        // specials kept → </s> present; the split emoji must reassemble exactly.
+        assert_eq!(streamed, format!("{text}</s>"));
+    }
+
+    /// Review #4: invalid bytes are replaced *where they sit*, a trailing
+    /// incomplete sequence is kept even after an invalid byte in the same
+    /// frame (frame-boundary regrouping must not change the output), and a
+    /// still-incomplete tail at `finish` is flushed as U+FFFD instead of lost
+    /// when a stop trims the EOS or the length cap cuts the stream.
+    #[test]
+    fn tekken_stream_groups_invalid_and_incomplete_bytes() {
+        use crate::tokenizer_manager::tekken::TekkenStream;
+        let tekken = std::sync::Arc::new(
+            crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+                crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+            )
+            .unwrap(),
+        );
+        // Tekken's first 256 vocab ranks are the single bytes; ids carry the
+        // `num_special_tokens` offset (1000 on the real checkpoint).
+        let byte = |b: i32| b + tekken.num_special_tokens() as i32;
+        let (c3, af, b1, c0) = (byte(195), byte(131), byte(177), byte(192));
+        let run = |frames: &[&[i32]]| {
+            let mut s = TekkenStream::new(tekken.clone());
+            let mut out = String::new();
+            for f in frames {
+                out.push_str(&s.push(f));
+            }
+            out.push_str(&s.finish());
+            out
+        };
+        // "Ãñ": (0xC3,0x83) is valid; the following 0xC3 is an incomplete
+        // prefix — held, then completed by the next frame. One frame vs three.
+        assert_eq!(run(&[&[c3, af, c3][..], &[b1][..]]), "Ãñ");
+        assert_eq!(run(&[&[c3][..], &[af][..], &[c3][..], &[b1][..]]), "Ãñ");
+        // Invalid byte first, then an incomplete-valid tail in the SAME frame:
+        // exactly one replacement, the tail survives (not "three replacements").
+        assert_eq!(run(&[&[c0, c3, b1][..]]), "\u{FFFD}ñ");
+        assert_eq!(run(&[&[c0][..], &[c3, b1][..]]), "\u{FFFD}ñ");
+        // A truncated stream (EOS cut by length): flush releases replacements,
+        // bytes are never silently dropped.
+        assert_eq!(run(&[&[c3][..]]), "\u{FFFD}");
+        // A structural marker ends the byte segment: the incomplete 0xC3 is
+        // flushed as a replacement *at the boundary* (review #2: the first cut
+        // buffered it and released the marker after "echo"), the marker comes
+        // before the text the boundary separates, and the byte that would have
+        // completed the cut sequence does not merge across the control.
+        let e = byte(101);
+        let cho = [byte(99), byte(104), byte(111)];
+        assert_eq!(
+            run(&[&[c3][..], &[9][..], &[e, cho[0], cho[1], cho[2]][..]]),
+            "\u{FFFD}\u{E000}Techo"
+        );
+        assert_eq!(run(&[&[c3][..], &[b1, 9][..]]), "ñ\u{E000}T");
+    }
 
     /// A non-terminal chunk that can't be delivered (sink full → client
     /// backpressure) drops the request AND aborts scheduler work — it does not

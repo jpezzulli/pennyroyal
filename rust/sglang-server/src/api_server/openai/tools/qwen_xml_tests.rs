@@ -109,6 +109,7 @@ async fn jail_preserves_literal_and_structured_arguments_across_chunk_boundaries
             Some(vec![write_stdin()]),
             false,
             stream::iter(chunks),
+            true,
         )
         .collect()
         .await;
@@ -228,6 +229,7 @@ async fn jail_keeps_choice_boundaries_and_reasoning() {
         Some(vec![write_stdin()]),
         true,
         stream::iter(chunks),
+        true,
     )
     .collect()
     .await;
@@ -267,6 +269,7 @@ async fn forced_json_does_not_reinterpret_literal_markup() {
         Some(vec![write_stdin()]),
         false,
         stream::iter([stream_item(&json, Some(Finish::Stop))]),
+        true,
     )
     .collect()
     .await;
@@ -296,6 +299,7 @@ async fn named_jail_filters_before_indexing_and_drops_truncated_values() {
         Some(vec![write_stdin()]),
         true,
         stream::iter(chunks),
+        true,
     )
     .collect()
     .await;
@@ -407,6 +411,7 @@ async fn bare_function_is_prose_in_the_jail_even_when_split_or_unfinished() {
             Some(vec![write_stdin()]),
             false,
             stream::iter(items),
+            true,
         )
         .collect::<Vec<_>>()
         .await;
@@ -466,6 +471,7 @@ async fn assert_fence_routes(chunks: &[&str], expected_text: &str, expected_char
             Some(vec![write_stdin()]),
             false,
             stream::iter(items),
+            true,
         )
         .boxed();
         let mut text = String::new();

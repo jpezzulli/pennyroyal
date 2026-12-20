@@ -41,6 +41,7 @@ from sglang.srt.layers.quantization.gptq import (
     GPTQXPUConfig,
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
+from sglang.srt.layers.quantization.mistral5_quant import Mistral5QuantConfig
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -105,6 +106,10 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "quark_int4fp8_moe": QuarkInt4Fp8Config,
     "humming": HummingConfig,
     "mxfp_w4a8": Mxfp4W4A8Config,
+    # Mistral 5 "NemoChonk": packed MXFP4 routed experts + paired MXFP8
+    # dense linears (Nano).  Registered here so --quantization mistral5_mxfp4
+    # resolves for the model loader; the QFN (Flash-Next) stack is unaffected.
+    "mistral5_mxfp4": Mistral5QuantConfig,
 }
 
 

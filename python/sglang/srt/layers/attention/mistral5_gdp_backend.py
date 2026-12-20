@@ -1,0 +1,1346 @@
+# Copyright 2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Mistral 5 Gated Delta Product (GDP) mixer + linear-attention backend.
+
+GDP is delta-rule attention with ``n`` Householder rewrites of the recurrent
+state per token (Mistral 5 uses ``n = 3``): a token applies ONE per-head decay
+and then ``n`` beta-gated Householder updates to an FP32 ``[H, V, K]`` state,
+and its query reads the state AFTER the last update. Upstream sglang runs it on
+FlashInfer's Cake/cuDNN GDP kernels (PR 59465); those are SM90/SM100-only, so
+this module is self-contained for SM120 (RTX PRO 6000) and reduces GDP to the
+repo's own Triton FLA gated-delta-rule kernels with an exact ``n*T`` step
+expansion (see :func:`gdp_expand_to_gdn`). On eligible SM120 decode steps the
+backend automatically selects the fused CUDA recurrence described under MODES.
+
+STATE / PACKING CONTRACT (identical to upstream PR 59465; the pool is allocated
+by ``Mistral5TextConfig.mamba2_cache_params``, which W1 owns):
+
+* conv input row, Householder-major, ``conv_dim`` wide::
+
+      [V_0..V_{n-1}, K_0..K_{n-1}, Q]        n*V_dim + n*K_dim + K_dim
+
+  Each block is laid out head-major inside itself, so
+  :func:`gdp_split_conv_output` views it as ``v [T, n, H, V]``,
+  ``k [T, n, H, K]``, ``q [T, H, K]`` with ``b`` (``[T, n, H]``, flattened to
+  ``[T*n, H]``) carrying the ``n`` per-update gates in the same order.
+* conv state ``[slots, conv_dim, gdp_conv_kernel - 1]`` (same window as GDN),
+  written by the causal conv on prefill and rolled forward on decode.
+* recurrent state ``temporal``: ``[slots, H, head_v_dim, head_k_dim]``, FP32
+  under the default ``--mamba-ssm-dtype``; read and written IN PLACE at
+  ``mamba_cache_indices[slot]`` by both kernels, so a chunked prefill or a
+  decode step continues exactly where the previous one stopped.
+* gates are FP32: ``g = -exp(A_log) * softplus(a + dt_bias)`` (unbounded softplus
+  decay in Nano: ``gdp_decay_lower_bound is None``) and ``beta = sigmoid(b)``.
+* the delta-rule kernels take varlen offsets of the EXPANDED sequence
+  (``query_start_loc * n``); those are built once per extend batch (and once per
+  split pass, carried by the track plan) and shared by every GDP layer, because
+  FLA's index helper caches by tensor identity and syncs on a miss. The causal
+  conv keeps the unexpanded ``ForwardBatch`` offsets.
+
+TP1 sizes for the Nano/Flash GDP geometry (24 heads, K=128, V=64, n=3, conv 4)
+are ``conv_dim = 3*1536 + 4*3072 = 16896`` (33792 B of bf16 per token, 101376 B
+of conv state per slot), one ``24 x 64 x 128`` FP32 recurrent state
+(786432 B per slot per GDP layer) and an ``in_proj`` of
+``1536 + 16896 + 72 + 24 = 18528`` local rows -- already a multiple of 32, so the
+block padding :meth:`Mistral5GDPMixer.__init__` applies is a no-op at this
+geometry). ``gdp_num_heads`` must be divisible by
+``attn_tp_size``; every block above shards head-wise with it.
+
+MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
+
+* prefill / chunked continuation / decode on the default contiguous state pool:
+  implemented, exact.
+* target verify (MTP): implemented for **chain** drafts (``topk == 1``) and a
+  uniform draft count only. It steps the recurrent update once per draft token
+  into the pool's existing per-token ``intermediate_ssm`` scratch, keyed by
+  BATCH POSITION (the shared commit reads ``src_idx = pid_req``, see
+  ``scatter_mamba_states_after_mtp_verify``), and leaves BOTH live state rows
+  untouched -- the recurrent state is walked on a gathered copy and the conv
+  windows are rolled in a private gathered batch with the kernels' own
+  ``PAD_SLOT_ID`` skip -- so rejecting a suffix costs nothing and an inactive
+  row keeps both halves of its state. Tree drafts, a ragged verify layout, and
+  pools without the per-draft snapshots (``gdn_mtp_cache_mode=none`` / ReplaySSM)
+  raise
+  (``self.topk > 1`` or the parent-link buffer, because the base leaves that
+  buffer None on a dummy warmup) raise :class:`NotImplementedError` before
+  anything is mutated; the loop is a
+  correctness-first path, not a fast one (see the ``ponytail`` note there).
+* a strided (page-major / unified-memory envelope) conv or recurrent pool is
+  rejected up front by prefill and decode: both FLA entry points used here are
+  ``@input_guard``-wrapped, which ``.contiguous()``-es its tensor arguments, so
+  the kernels' in-place state write would land in a copy and be silently lost.
+  Target verify is unaffected (it works on a gathered copy by construction).
+  Upgrade path: call the kernels' ``*_fwd`` entry points, which take the real
+  per-slot pitch (``stride_h0_source``), or gather/scatter like
+  ``GDNAttnBackend``'s ``needs_state_gather`` does.
+* the fused PDL decode/verify prep of upstream (``forward_decode_fused`` /
+  ``forward_verify_fused`` + ``fused_gdp_decode_prep``) is NOT implemented:
+  ``supports_mistral5_fused_gdp`` stays False, so :class:`Mistral5GDPMixer`
+  takes the unfused path. A fused SM120 prep kernel can opt in later by
+  advertising that flag; no model-side change is needed.
+* the decode *recurrence* does have an SM120 fused kernel
+  (``kernels/ops/attention/gdp_sm120_decode``, adapted with credit from the
+  published vLLM-Moet SM120 GDP decode kernel): one launch replaces
+  ``gdp_gates`` + ``gdp_expand_to_gdn`` + the FLA update on an eligible step --
+  TP1 (24 local heads == the model's 24 GDP heads), K=128, V=64, rank 3, one
+  token per sequence, FP32 pool it can update in place -- and nothing else about
+  decode changes: the conv, the radix-track hook and the output shape are the
+  same. Availability is resolved lazily on the first decode step and refused
+  (once, cached) for a machine or a batch it was not compiled for, so every other
+  configuration, and a box without the JIT toolchain, keeps the FLA path above.
+  Prefill, chunked continuation and target verify always use FLA.
+* :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
+  wide-residual collectives module, which is not part of this serial TP1 scope;
+  it raises rather than half-working.
+* EAGLE/draft-worker GDP layers and HiCache/HiCSM state transfer are outside
+  this module's scope (the track plan below covers the extra-buffer radix path).
+
+IMPORT LAZINESS: nothing but torch, the stdlib and the hybrid-linear base is
+imported at module scope -- the FLA kernels, causal conv, layer modules and the
+Mistral 5 config helpers are resolved where they are used. Importing this file
+(a model file imports it) therefore cannot pull a kernel graph or a vendor
+library into a process that never runs a GDP layer, and it stays importable on
+a CPU-only box for static/unit inspection.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Optional
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
+    from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+# ==============================================================================
+# GDP math (conv-output packing, gates, n*T reduction to the GDN kernels)
+# ==============================================================================
+
+
+def gdp_split_conv_output(
+    mixed: torch.Tensor,
+    *,
+    num_householder: int,
+    num_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Views of a ``[T, conv_dim]`` conv output as q ``[T, H, K]``,
+    k ``[T, n, H, K]`` and v ``[T, n, H, V]``. Ported from upstream PR 59465."""
+    num_tokens = mixed.shape[0]
+    value_dim = num_householder * num_heads * head_v_dim
+    key_dim = num_householder * num_heads * head_k_dim
+    value = mixed[:, :value_dim].view(
+        num_tokens, num_householder, num_heads, head_v_dim
+    )
+    key = mixed[:, value_dim : value_dim + key_dim].view(
+        num_tokens, num_householder, num_heads, head_k_dim
+    )
+    query = mixed[:, value_dim + key_dim :].view(num_tokens, num_heads, head_k_dim)
+    return query, key, value
+
+
+def gdp_gates(
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    num_householder: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Linear-space decay alpha ``[T, H]`` and post-sigmoid beta ``[T * n, H]``,
+    both FP32, matching the HF reference's FP32 gate math. Ported from upstream
+    PR 59465 (``linear/gdp_backend.py``)."""
+    log_alpha = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    beta = b.float().sigmoid().reshape(-1, A_log.shape[0])
+    assert beta.shape[0] == a.shape[0] * num_householder
+    return log_alpha.exp(), beta
+
+
+def gdp_expand_to_gdn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reduce ``n`` Householder updates per token to ``n`` delta-rule STEPS.
+
+    The gated delta rule is the ``n = 1`` special case of GDP, so a GDP token is
+    exactly ``n`` delta-rule steps with the decay attached to the first one::
+
+        step j == 0 : g = log(alpha_t)   q = 0 for j < n-1   read at j == n-1
+        step j > 0  : g = 0   (no decay)
+
+    i.e. decay once before the first update, every Householder vector used in
+    order, and the query reads the state after the last one. Zero queries make
+    the kernel's output for the intermediate steps vanish without touching the
+    state recurrence, so the token's answer is step ``n-1``.
+
+    Returns ``(q, k, v, g, beta)`` in the flat ``[1, T*n, H, D]`` varlen layout
+    the FLA kernels consume; ``cu_seqlens`` must be scaled by ``n`` to match. A
+    ``[B, n, H, D]`` (one token per row) decode batch is the same memory: view
+    it as ``[B, n, ...]`` and pass no ``cu_seqlens``.
+    """
+    num_tokens, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    query_exp = query.new_zeros((1, num_tokens, n, num_heads, head_k_dim))
+    query_exp[0, :, n - 1] = query
+    # Log-space decay: alpha is linear-space FP32; clamped at the FP32 denormal
+    # floor so an already-underflowed alpha stays a (large negative) finite g.
+    log_alpha = alpha.float().clamp_min(1e-38).log()
+    gate_exp = torch.zeros(
+        (1, num_tokens, n, num_heads), dtype=torch.float32, device=query.device
+    )
+    gate_exp[0, :, 0] = log_alpha
+    return (
+        query_exp.view(1, num_tokens * n, num_heads, head_k_dim),
+        key.reshape(1, num_tokens * n, num_heads, head_k_dim),
+        value.reshape(1, num_tokens * n, num_heads, head_v_dim),
+        gate_exp.view(1, num_tokens * n, num_heads),
+        beta.float().reshape(1, num_tokens * n, num_heads),
+    )
+
+
+def _fla_kernels() -> tuple[Callable, Callable, Callable]:
+    """The FLA gated-delta-rule kernels GDP runs on, resolved lazily: the chunk
+    prefill kernel, the in-place recurrent update, and the recurrent variant that
+    returns the final state instead of writing it back.
+
+    Lazy so importing this module (which the model file does) does not pull the
+    GPU kernel graph, and so the CPU checks can substitute their own.
+    """
+    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        fused_recurrent_gated_delta_rule,
+        fused_recurrent_gated_delta_rule_update,
+    )
+
+    return (
+        chunk_gated_delta_rule,
+        fused_recurrent_gated_delta_rule_update,
+        fused_recurrent_gated_delta_rule,
+    )
+
+
+def _conv_kernels() -> tuple[Callable, Callable]:
+    """Triton causal conv1d (prefill + decode roll), resolved lazily."""
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    )
+
+    return causal_conv1d_fn, causal_conv1d_update
+
+
+def gdp_expand_cu_seqlens(
+    cu_seqlens: torch.Tensor, num_householder: int
+) -> torch.Tensor:
+    """Contiguous int64 varlen offsets of the ``n*T`` reduction.
+
+    Build this ONCE per extend batch (and once per split pass) and hand the same
+    tensor to every GDP layer: FLA's ``prepare_chunk_indices`` is
+    ``@tensor_cache``-wrapped (identity comparison) and ``.tolist()``s its
+    argument, so re-deriving ``query_start_loc * n`` inside the prefill of each
+    of the model's GDP layers costs a device sync per layer. The conv keeps the
+    unexpanded ``ForwardBatch`` offsets; only the delta-rule kernels see this.
+    Recomputed (never reused) from the metadata on every forward, so a
+    cuda-graph replay -- whose ``query_start_loc`` is a refreshed static buffer --
+    cannot be served a stale batch's offsets.
+    """
+    # Out of place: ``Tensor.to`` returns the SAME tensor when the dtype already
+    # matches (a caller holding int64 offsets, e.g. from cumsum), and an in-place
+    # ``mul_`` would then scale the caller's storage -- and scale it again on the
+    # next call, silently corrupting the first result.
+    return (cu_seqlens.to(torch.int64) * num_householder).contiguous()
+
+
+def gdp_prefill_fla_3t(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Exact ``n``-Householder GDP prefill of a varlen extend batch.
+
+    Runs the ``n*T`` reduction through Triton FLA ``chunk_gated_delta_rule``,
+    which updates ``ssm_states[cache_indices]`` in place (the repo kernel always
+    writes the final state back into ``initial_state``; see the
+    ``INPLACE_UPDATE`` in ``kernels/ops/attention/fla/chunk_delta_h.py``).
+    ``cu_seqlens`` are the expanded offsets of :func:`gdp_expand_cu_seqlens`
+    (already scaled by ``n``), shared by every layer of the batch.
+    Returns ``[T, H, V]``.
+    """
+    num_tokens, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    if num_tokens == 0:
+        return value.new_empty((0, num_heads, head_v_dim))
+    assert cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous(), (
+        "pass gdp_expand_cu_seqlens(cu, n): the expanded offsets are built once"
+        " per batch so every layer can share one tensor"
+    )
+    chunk_gated_delta_rule, _, _ = _fla_kernels()
+    q_exp, k_exp, v_exp, g_exp, b_exp = gdp_expand_to_gdn(
+        query, key, value, alpha, beta
+    )
+    o_exp, _, _ = chunk_gated_delta_rule(
+        q=q_exp,
+        k=k_exp,
+        v=v_exp,
+        g=g_exp,
+        beta=b_exp,
+        scale=head_k_dim**-0.5,
+        initial_state=ssm_states,
+        initial_state_indices=cache_indices.to(torch.int32).contiguous(),
+        cu_seqlens=cu_seqlens,
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+    )
+    return o_exp[0, n - 1 :: n].contiguous()
+
+
+def gdp_recurrent_step(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """One recurrent GDP pass over ``[rows, n, H, D]`` inputs (one token per row:
+    decode, or one draft token at a time during verify) through Triton FLA's
+    fused recurrent update, which writes the new state back into the pool slot
+    and skips rows whose ``cache_indices`` entry is negative (graph padding).
+
+    Returns ``[rows, H, V]`` -- the state read after the last Householder update.
+    """
+    rows, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    _, fused_recurrent_update, _ = _fla_kernels()
+    q_exp, k_exp, v_exp, g_exp, b_exp = gdp_expand_to_gdn(
+        query, key, value, alpha, beta
+    )
+    o = fused_recurrent_update(
+        q=q_exp.view(rows, n, num_heads, head_k_dim),
+        k=k_exp.view(rows, n, num_heads, head_k_dim),
+        v=v_exp.view(rows, n, num_heads, head_v_dim),
+        g=g_exp.view(rows, n, num_heads),
+        beta=b_exp.view(rows, n, num_heads),
+        scale=head_k_dim**-0.5,
+        initial_state_source=ssm_states,
+        initial_state_indices=cache_indices.to(torch.int32).contiguous(),
+        use_qk_l2norm_in_kernel=True,
+    )
+    return o[:, n - 1].contiguous()
+
+
+# ==============================================================================
+# SM120 fused decode step (automatic dispatch to kernels/ops/attention/gdp_sm120_decode)
+# ==============================================================================
+
+# Heads the fused kernel is compiled for == the model's GDP head count is what
+# makes the step TP1: heads shard head-wise across attn ranks, so 24 local heads
+# at 24 global heads means one rank.
+_FUSED_DECODE_HEADS = 24
+# Tri-state availability cache: None = not resolved yet, False = unavailable
+# (wrong arch, no kernel module, no JIT toolchain), module = usable. Resolved on
+# the first decode step, so a process that never runs one pays nothing, and a
+# refusal is remembered rather than retried every layer of every step.
+_fused_decode_module: object = None
+
+
+def _fused_gdp_decode(
+    num_householder: int,
+    heads_are_local: bool,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """One rank-3 GDP decode step on the SM120 fused kernel, or ``None`` to run
+    the FLA ``n*T`` reduction instead.
+
+    Only the gates and the recurrence move into the kernel; the caller has run
+    the conv and runs the radix-track hook either way. ``None`` is returned by
+    decisions taken *before* anything is mutated -- wrong geometry, wrong arch,
+    an unbuilt kernel, or a first compile that would be recorded inside a CUDA
+    graph capture -- so the FLA path is still exact. An error from the launch
+    itself propagates: the kernel may already have advanced the state pool, and
+    re-running the step on FLA would apply the recurrence twice.
+    """
+    global _fused_decode_module
+    if _fused_decode_module is False or num_householder != 3 or not heads_are_local:
+        return None
+    if _fused_decode_module is None:
+        _fused_decode_module = False
+        try:
+            from sglang.kernels.ops.attention import gdp_sm120_decode
+            from sglang.srt.utils.common import is_sm120
+
+            if is_sm120():
+                _fused_decode_module = gdp_sm120_decode
+        except Exception:  # no CUDA / no kernel module / no build toolchain
+            logger.warning(
+                "Mistral 5 GDP: SM120 fused decode step unavailable; decode runs "
+                "on the FLA n*T reduction.",
+                exc_info=True,
+            )
+    if _fused_decode_module is False:
+        return None
+    return _fused_decode_module.fused_decode(
+        query,
+        key,
+        value,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+    )
+
+
+# ==============================================================================
+# Extra-buffer radix-cache state snapshots
+# ==============================================================================
+
+
+def gdp_track_aligned_len(track_seqlen: int, prefix_len: int, chunk_size: int) -> int:
+    """Extend tokens covered by a tracked snapshot. Same expression as
+    ``ForwardBatch.mamba_track_aligned_lens`` (kept as a scalar helper because
+    the plan below is built from host-side lists)."""
+    return ((track_seqlen - prefix_len) // chunk_size) * chunk_size
+
+
+@dataclass(frozen=True)
+class GDPTrackPlan:
+    """Extend-time state snapshots for the extra_buffer radix cache. Each tracked
+    row snapshots its state after ``T`` extend tokens; a row with 0 < T < len
+    runs as two prefill passes split at T, with the snapshot copied in between.
+    Slot tensors are pool indices; token tensors index the flattened extend.
+
+    Upstream PR 59465 keeps this in ``linear/gdp_backend.py`` as a msgspec
+    struct; the layout is unchanged (the conv destination is not carried here --
+    ``ForwardMetadata.conv_states_mask_indices`` already holds it).
+    """
+
+    pre_src: Optional[torch.Tensor]  # T == 0: snapshot is the incoming state
+    pre_dst: Optional[torch.Tensor]
+    post_src: Optional[torch.Tensor]  # T == len: snapshot is the final state
+    post_dst: Optional[torch.Tensor]
+    first_tokens: Optional[torch.Tensor]  # None: no split row, one pass
+    first_cu_seqlens: Optional[torch.Tensor]  # expanded, see gdp_expand_cu_seqlens
+    split_src: Optional[torch.Tensor]
+    split_dst: Optional[torch.Tensor]
+    second_tokens: Optional[torch.Tensor]
+    second_cu_seqlens: Optional[torch.Tensor]
+
+
+def build_gdp_track_plan(
+    *,
+    track_rows: list[int],
+    track_seqlens: list[int],
+    extend_lens: list[int],
+    prefix_lens: list[int],
+    chunk_size: int,
+    num_householder: int,
+    cache_indices: torch.Tensor,
+    track_dst: torch.Tensor,
+) -> GDPTrackPlan:
+    """Ported from upstream PR 59465 ``build_gdp_track_plan``; the two split-pass
+    ``cu_seqlens`` tables carry the expanded (``* n``) offsets the prefill needs,
+    so a split extend still builds one tensor per pass instead of one per layer."""
+    device = cache_indices.device
+
+    def rows_tensor(rows: list[int]) -> Optional[torch.Tensor]:
+        return torch.tensor(rows, dtype=torch.int64).to(device) if rows else None
+
+    def slots(rows):
+        idx = rows_tensor(rows)
+        if idx is None:
+            return None, None
+        return cache_indices.index_select(0, idx), track_dst.index_select(0, idx)
+
+    starts = [0]
+    for length in extend_lens:
+        starts.append(starts[-1] + length)
+    pre, post, split = [], [], {}
+    for row in track_rows:
+        cut = gdp_track_aligned_len(track_seqlens[row], prefix_lens[row], chunk_size)
+        if cut <= 0:
+            pre.append(row)
+        elif cut >= extend_lens[row]:
+            post.append(row)
+        else:
+            split[row] = cut
+
+    first_tokens = first_cu = second_tokens = second_cu = None
+    if split:
+        first, first_lens, second, second_lens = [], [], [], []
+        for row, length in enumerate(extend_lens):
+            cut = split.get(row, length)
+            first.append(torch.arange(starts[row], starts[row] + cut))
+            first_lens.append(cut)
+            if row in split:
+                second.append(torch.arange(starts[row] + cut, starts[row + 1]))
+                second_lens.append(length - cut)
+
+        def cu(lens):
+            return torch.tensor([0] + lens, dtype=torch.int32).cumsum(0).to(device)
+
+        first_tokens = torch.cat(first).to(device)
+        # Kernel-ready: one expanded tensor per split pass, reused by every layer.
+        first_cu = gdp_expand_cu_seqlens(cu(first_lens), num_householder)
+        second_tokens = torch.cat(second).to(device)
+        second_cu = gdp_expand_cu_seqlens(cu(second_lens), num_householder)
+    split_rows = list(split)
+    pre_src, pre_dst = slots(pre)
+    post_src, post_dst = slots(post)
+    split_src, split_dst = slots(split_rows)
+    return GDPTrackPlan(
+        pre_src=pre_src,
+        pre_dst=pre_dst,
+        post_src=post_src,
+        post_dst=post_dst,
+        first_tokens=first_tokens,
+        first_cu_seqlens=first_cu,
+        split_src=split_src,
+        split_dst=split_dst,
+        second_tokens=second_tokens,
+        second_cu_seqlens=second_cu,
+    )
+
+
+# ==============================================================================
+# Backend
+# ==============================================================================
+
+
+class Mistral5GDPAttnBackend(MambaAttnBackendBase):
+    """Attention backend for Mistral 5's Gated Delta Product layers.
+
+    Constructor, attribute names and the ``forward_decode`` / ``forward_extend``
+    shapes follow upstream PR 59465's ``GDPAttnBackend`` so the model file and
+    the registry see one contract; only the kernels underneath differ (FLA
+    ``n*T`` reduction instead of FlashInfer Cake / cuDNN, which are SM90/SM100
+    parts). Upstream's ``forward_extend(linear_attn_output=...)`` out-param is
+    not part of this base's API -- ``unified_linear_attention_with_output``
+    copies the returned tensor -- so it is dropped here.
+    """
+
+    needs_cpu_seq_lens: bool = False
+    # No fused PDL decode-prep kernel in this module; see the module docstring.
+    supports_mistral5_fused_gdp: bool = False
+    # The mixer clamps `a` for bounded decay (Mistral5GDPMixer._clamp_decay_input)
+    # because no prefill kernel here fuses the clamp.
+    handles_extend_decay_clamp: bool = False
+
+    def __init__(self, model_runner: ModelRunner):
+        super().__init__(model_runner)
+        text_config = model_runner.model_config.hf_text_config
+        self.num_householder = int(text_config.gdp_num_householder)
+        # The fused SM120 decode kernel takes the heads unsharded, so it applies
+        # only where the local head count is the whole head count (TP1).
+        self.fused_decode_heads_are_local = (
+            int(text_config.gdp_num_heads) == _FUSED_DECODE_HEADS
+        )
+        self.conv_states_shape = (
+            model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
+        )
+        # Scratch row of each verify batch row (request slot i owns row i).
+        from sglang.srt.layers.attention.linear.utils import (
+            build_verify_intermediate_state_indices,
+        )
+
+        self.verify_intermediate_state_indices = (
+            build_verify_intermediate_state_indices(
+                self.req_to_token_pool.size, model_runner.device
+            )
+        )
+        self.track_plan: Optional[GDPTrackPlan] = None
+        # Per-forward expanded varlen offsets (see gdp_expand_cu_seqlens).
+        self.prefill_cu: Optional[torch.Tensor] = None
+
+    # -- metadata -------------------------------------------------------------
+
+    def _layer_dims(self, layer: RadixLinearAttention) -> dict:
+        return dict(
+            num_householder=self.num_householder,
+            num_heads=layer.num_v_heads,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
+        )
+
+    def _state_rows(
+        self, layer: RadixLinearAttention
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This layer's conv / recurrent pool rows, in the layout prefill and
+        decode can update in place (see the module docstring). Checked before the
+        conv runs, so an unsupported layout never mutates half of the state."""
+        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
+        if not conv_states.is_contiguous() or not ssm_states.is_contiguous():
+            raise NotImplementedError(
+                "Mistral5GDPAttnBackend prefill/decode need a contiguous mamba state "
+                "pool: chunk_gated_delta_rule and fused_recurrent_gated_delta_rule_"
+                "update are @input_guard-wrapped and .contiguous() their arguments, "
+                "so a page-major / unified-memory envelope would take the in-place "
+                "state update into a copy. Call the kernels' *_fwd entry points "
+                "(they take stride_h0_source), or gather/scatter as GDNAttnBackend "
+                "does. Target verify is unaffected."
+            )
+        return conv_states, ssm_states
+
+    def _refresh_prefill_state(self, forward_batch: ForwardBatch) -> bool:
+        """Drop last forward's per-forward state and, for an extend batch, rebuild
+        the expanded offsets from THIS forward's metadata (a replay refreshes the
+        static ``query_start_loc`` in place, so the value is re-read every time).
+        Returns whether an extend track plan may be built."""
+        self.track_plan = None
+        self.prefill_cu = None
+        mode = forward_batch.forward_mode
+        extend = mode.is_extend() and not mode.is_target_verify()
+        if extend:
+            self.prefill_cu = gdp_expand_cu_seqlens(
+                self.forward_metadata.query_start_loc, self.num_householder
+            )
+        return extend
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ):
+        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        self._refresh_prefill_state(forward_batch)
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata(forward_batch)
+        if not self._refresh_prefill_state(forward_batch):
+            return
+        metadata = self.forward_metadata
+        if metadata.has_mamba_track_mask:
+            # Same destination table the GDN backend builds (the physical track
+            # slots of the tracked rows) -- the conv window snapshot writes it.
+            metadata.mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                as_tuple=True
+            )[0]
+            metadata.conv_states_mask_indices = forward_batch.mamba_track_indices[
+                metadata.mamba_track_mask_indices
+            ]
+        if self.is_draft_worker or not metadata.has_mamba_track_mask:
+            return
+        # The base's chunk-boundary tracking (track_ssm_h_*) indexes the FLA
+        # chunk grid of an *unexpanded* sequence and so cannot be used here;
+        # the plan below snapshots at any aligned offset instead.
+        mask = forward_batch.mamba_track_mask.tolist()
+        self.track_plan = build_gdp_track_plan(
+            track_rows=[i for i, tracked in enumerate(mask) if tracked],
+            track_seqlens=forward_batch.mamba_track_seqlens.tolist(),
+            extend_lens=forward_batch.extend_seq_lens_cpu,
+            prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            chunk_size=_mamba_cache_chunk_size(),
+            num_householder=self.num_householder,
+            cache_indices=metadata.mamba_cache_indices,
+            track_dst=forward_batch.mamba_track_indices,
+        )
+
+    # -- decode ---------------------------------------------------------------
+
+    def forward_decode(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        _, causal_conv1d_update = _conv_kernels()
+        conv_states, ssm_states = self._state_rows(layer)
+        cache_indices = self.forward_metadata.mamba_cache_indices
+
+        mixed = causal_conv1d_update(
+            mixed_qkv,
+            conv_states,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            conv_state_indices=cache_indices,
+        )
+        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        out = _fused_gdp_decode(
+            self.num_householder,
+            self.fused_decode_heads_are_local,
+            query,
+            key,
+            value,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            ssm_states,
+            cache_indices,
+        )
+        if out is None:
+            alpha, beta = gdp_gates(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+            )
+            out = gdp_recurrent_step(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+        self._track_mamba_state_decode(
+            forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+        )
+        return out.unsqueeze(0)
+
+    # -- prefill / chunked continuation ---------------------------------------
+
+    def forward_extend(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        if forward_batch.forward_mode.is_target_verify():
+            return self._forward_target_verify(
+                layer, forward_batch, mixed_qkv, a, b
+            ).unsqueeze(0)
+        if mixed_qkv.shape[0] == 0:
+            return mixed_qkv.new_empty((1, 0, layer.num_v_heads, layer.head_v_dim))
+        causal_conv1d_fn, _ = _conv_kernels()
+        metadata = self.forward_metadata
+        plan = self.track_plan
+        conv_states, ssm_states = self._state_rows(layer)
+        cache_indices = metadata.mamba_cache_indices
+        query_start_loc = metadata.query_start_loc
+
+        if plan is not None:
+            # The conv window ending at each snapshot point, from raw inputs,
+            # taken BEFORE causal_conv1d_fn rolls the live windows forward.
+            conv_states[metadata.conv_states_mask_indices] = mixed_qkv[
+                metadata.track_conv_indices
+            ].transpose(1, 2)
+            if plan.pre_src is not None:
+                # T == 0: no extend token precedes the snapshot, so the window is
+                # the incoming one, read before causal_conv1d_fn updates it.
+                conv_states[plan.pre_dst] = conv_states[plan.pre_src]
+        mixed = causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            layer.conv_weights,
+            layer.bias,
+            activation=layer.activation,
+            conv_states=conv_states,
+            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        ).transpose(0, 1)[: mixed_qkv.shape[0]]
+        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        alpha, beta = gdp_gates(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            a=a,
+            b=b,
+            num_householder=self.num_householder,
+        )
+        if plan is not None and plan.pre_src is not None:
+            # T == 0: the snapshot is the incoming state.
+            ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
+        if plan is None or plan.first_tokens is None:
+            out = self._prefill(
+                query,
+                key,
+                value,
+                alpha,
+                beta,
+                ssm_states,
+                cache_indices,
+                # One tensor for every GDP layer of this batch; fall back to
+                # building it here if the metadata hook did not run.
+                (
+                    self.prefill_cu
+                    if self.prefill_cu is not None
+                    else gdp_expand_cu_seqlens(query_start_loc, self.num_householder)
+                ),
+            )
+        else:
+            out = self._prefill_split(
+                query, key, value, alpha, beta, ssm_states, cache_indices, plan
+            )
+        if plan is not None and plan.post_src is not None:
+            # T == len: the snapshot is the final state.
+            ssm_states[plan.post_dst] = ssm_states[plan.post_src]
+        return out.unsqueeze(0)
+
+    def _prefill(
+        self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+    ) -> torch.Tensor:
+        return gdp_prefill_fla_3t(
+            query=query,
+            key=key,
+            value=value,
+            alpha=alpha,
+            beta=beta,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            cu_seqlens=cu_seqlens,
+        )
+
+    def _prefill_split(
+        self, query, key, value, alpha, beta, ssm_states, cache_indices, plan
+    ) -> torch.Tensor:
+        """Two prefill passes so the state at an unaligned track boundary is the
+        live slot's state at the end of pass 1 (upstream PR 59465 layout, with
+        its single-request slice fast path folded into the general one)."""
+        beta = beta.view(query.shape[0], self.num_householder, -1)
+
+        def run(tokens, slots, cu_seqlens):
+            return self._prefill(
+                query.index_select(0, tokens),
+                key.index_select(0, tokens),
+                value.index_select(0, tokens),
+                alpha.index_select(0, tokens),
+                beta.index_select(0, tokens).flatten(0, 1),
+                ssm_states,
+                slots,
+                cu_seqlens,
+            )
+
+        out = query.new_empty(query.shape[0], value.shape[2], value.shape[3])
+        out[plan.first_tokens] = run(
+            plan.first_tokens, cache_indices, plan.first_cu_seqlens
+        )
+        ssm_states[plan.split_dst] = ssm_states[plan.split_src]
+        out[plan.second_tokens] = run(
+            plan.second_tokens, plan.split_src, plan.second_cu_seqlens
+        )
+        return out
+
+    # -- target verify (MTP, chain drafts only) --------------------------------
+
+    def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        _, _, fused_recurrent = _fla_kernels()
+        _, causal_conv1d_update = _conv_kernels()
+        metadata = self.forward_metadata
+        spec = forward_batch.spec_info
+        if self.topk > 1 or metadata.retrieve_parent_token is not None:
+            # The parent-link buffer is the tree signal once verify runs, but the
+            # base leaves it None on a dummy warmup with topk > 1
+            # (hybrid_linear_attn_backend.py:214-221), so trust the config too.
+            raise NotImplementedError(
+                "Mistral5GDPAttnBackend verify supports chain drafts (topk=1) only."
+            )
+        if getattr(spec, "ragged_verify_layout", None) is not None:
+            raise NotImplementedError(
+                "Mistral5GDPAttnBackend verify needs a uniform draft_token_num; the "
+                "ragged verify layout gives each request its own verify length."
+            )
+        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        intermediate = layer_cache.intermediate_ssm
+        if intermediate is None:
+            raise NotImplementedError(
+                "GDP target verify needs the pool's per-draft-token intermediate_ssm "
+                "cache (gdn_mtp_cache_mode=full); ReplaySSM and none-mode protocols "
+                "allocate no per-token snapshots for GDP to write."
+            )
+        num_draft_tokens = spec.draft_token_num
+        batch = mixed_qkv.shape[0] // num_draft_tokens
+        slots = metadata.mamba_cache_indices[:batch]
+        # Scratch row == batch position: the shared commit
+        # (scatter_mamba_states_after_mtp_verify -> _fused_mamba_state_scatter_
+        # with_mask_kernel) reads src_idx = pid_req. The positional table is the
+        # identity up to the pool and clamps rows past it onto the pool's extra
+        # discard row, so cuda-graph padding past the pool cannot collide with a
+        # live request's scratch row. Fixed-shape indexing only: no nonzero, so
+        # this stays capturable.
+        rows = self.verify_intermediate_state_indices[:batch].to(torch.int64)
+        # Same for the conv history: _causal_conv1d_update_kernel stores the
+        # rolled window unconditionally once it is past its PAD_SLOT_ID early
+        # return (causal_conv1d_triton STEP 2), so handing it the live pool row
+        # would advance every request's window by the whole draft -- and the
+        # shared commit skips rows whose accepted step is < 0, which would leave
+        # that request with a rolled window on top of an old recurrent state.
+        # Gather the batch's windows into compact local rows instead; rows with
+        # no live slot keep the kernel's own PAD_SLOT_ID skip, so neither the
+        # window nor its snapshot is written. Fixed shapes throughout, and the
+        # sentinel comes from the base (``self.pad_slot_id``).
+        conv_windows = layer_cache.conv[0][slots.to(torch.long).clamp(min=0)]
+        conv_local = torch.where(
+            slots >= 0,
+            torch.arange(batch, device=slots.device, dtype=slots.dtype),
+            torch.full_like(slots, self.pad_slot_id),
+        )
+
+        mixed = causal_conv1d_update(
+            mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+            conv_windows,
+            layer.conv_weights,
+            layer.bias,
+            layer.activation,
+            conv_state_indices=conv_local,
+            intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+            intermediate_state_indices=rows.to(torch.int32),
+        ).transpose(1, 2)
+        dims = self._layer_dims(layer)
+        num_heads, head_v_dim = dims["num_heads"], dims["head_v_dim"]
+        n = self.num_householder
+        query, key, value = gdp_split_conv_output(
+            mixed.reshape(mixed_qkv.shape[0], -1), **dims
+        )
+        alpha, beta = gdp_gates(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            a=a,
+            b=b,
+            num_householder=n,
+        )
+        # (batch-major, draft-minor) token order, same as mixed_qkv's rows.
+        query = query.view(batch, num_draft_tokens, num_heads, -1)
+        key = key.view(batch, num_draft_tokens, *key.shape[1:])
+        value = value.view(batch, num_draft_tokens, *value.shape[1:])
+        alpha = alpha.view(batch, num_draft_tokens, num_heads)
+        beta = beta.view(batch, num_draft_tokens, n, num_heads)
+        out = torch.empty(
+            (batch, num_draft_tokens, num_heads, head_v_dim),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        # Verify walks a gathered copy and snapshots every draft token instead of
+        # updating the live pool row: whatever the commit does not accept simply
+        # never happens, an inactive row (negative slot) keeps its own state, and
+        # a strided envelope pool is fine because nothing is written in place.
+        state = layer_cache.temporal[slots.to(torch.long).clamp(min=0)].float()
+        # ponytail: one recurrent launch + one snapshot copy per draft token.
+        # Upgrade path: a GDP-aware verify kernel that caches a snapshot every
+        # n steps (n = num_householder) of the n*T expansion, one launch.
+        for step in range(num_draft_tokens):
+            q_exp, k_exp, v_exp, g_exp, b_exp = gdp_expand_to_gdn(
+                query[:, step],
+                key[:, step],
+                value[:, step],
+                alpha[:, step],
+                beta[:, step].reshape(batch * n, num_heads),
+            )
+            o, state = fused_recurrent(
+                q=q_exp.view(batch, n, num_heads, -1),
+                k=k_exp.view(batch, n, num_heads, -1),
+                v=v_exp.view(batch, n, num_heads, head_v_dim),
+                g=g_exp.view(batch, n, num_heads),
+                beta=b_exp.view(batch, n, num_heads),
+                scale=dims["head_k_dim"] ** -0.5,
+                initial_state=state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            out[:, step] = o[:, n - 1]
+            intermediate[rows, step] = state.to(intermediate.dtype)
+        return out.reshape(mixed_qkv.shape[0], num_heads, head_v_dim)
+
+
+# ==============================================================================
+# Mixer (model side): imported by sglang.srt.models.mistral5
+# ==============================================================================
+
+
+def _mamba_cache_chunk_size() -> int:
+    from sglang.srt.runtime_context import mamba_cache_chunk_size
+
+    return mamba_cache_chunk_size()
+
+
+class _Conv1dWeight(nn.Module):
+    """Holds the packed depthwise conv weight [V_0..V_{n-1}, K_0..K_{n-1}, Q]."""
+
+    def __init__(self, conv_dim: int, kernel: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(conv_dim, 1, kernel))
+
+
+def _gdp_dims(config: PretrainedConfig) -> tuple[int, int, int]:
+    """(value_dim, key_dim, conv_dim) at full (unsharded) width. The helpers live
+    in the Mistral 5 config module (W1); imported lazily so this module can be
+    loaded without the model/config graph."""
+    from sglang.srt.configs.mistral5 import (
+        mistral5_gdp_conv_dim,
+        mistral5_gdp_key_dim,
+        mistral5_gdp_value_dim,
+    )
+
+    return (
+        mistral5_gdp_value_dim(config),
+        mistral5_gdp_key_dim(config),
+        mistral5_gdp_conv_dim(config),
+    )
+
+
+def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
+    """Packed in_proj full-size row blocks as (rows, num_householder)."""
+    n = config.gdp_num_householder
+    heads = config.gdp_num_heads
+    value_dim, key_dim, _ = _gdp_dims(config)
+    return [
+        (value_dim, 1),  # wo_gate (z)
+        (n * value_dim, n),  # wv (V_0..V_{n-1})
+        (n * key_dim, n),  # wk (K_0..K_{n-1})
+        (key_dim, 1),  # wq (Q)
+        (n * heads, n),  # w_beta (b_0..b_{n-1})
+        (heads, 1),  # w_decay (a)
+    ]
+
+
+class Mistral5GDPMixer(nn.Module):
+    """Gated Delta Product (num_householder=3) mixer for Mistral5GDPAttnBackend.
+
+    Attribute names, the packed ``in_proj`` layout and the weight-loading slice
+    tables are upstream PR 59465's; the differences are the ones the 3.3.1 layer
+    API forces (explicit ``tp_rank``/``tp_size`` instead of ``parallel_group``,
+    ``lower_bound`` set on the attention module after construction) plus lazy
+    kernel imports.
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_id: int,
+        quant_config: Optional[object],
+        prefix: str,
+    ):
+        super().__init__()
+        # Lazy: keeps this module importable (and the mixer constructible)
+        # without pulling the kernel graph at import time.
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.linear import (
+            ColumnParallelLinear,
+            RowParallelLinear,
+        )
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.utils import add_prefix
+
+        del quant_config  # All GDP projections are pure BF16 in Nano and Flash.
+        n = config.gdp_num_householder
+        tp_size = get_parallel().attn_tp_size
+        tp_rank = get_parallel().attn_tp_rank
+        if config.gdp_num_heads % tp_size != 0:
+            raise ValueError(
+                f"Mistral 5 GDP heads ({config.gdp_num_heads}) must be divisible by "
+                f"attn_tp_size ({tp_size})."
+            )
+        value_dim, key_dim, conv_dim = _gdp_dims(config)
+        self.num_householder = n
+        self.global_num_heads = config.gdp_num_heads
+        self.num_heads = config.gdp_num_heads // tp_size
+        self.key_head_dim = config.gdp_key_head_dim
+        self.value_head_dim = config.gdp_head_dim
+        self.key_dim = key_dim // tp_size
+        self.value_dim = value_dim // tp_size
+        self.conv_dim = conv_dim // tp_size
+        self.decay_lower_bound: Optional[float] = config.gdp_decay_lower_bound
+
+        # in_proj local rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
+        self.split_sizes = [
+            self.value_dim,
+            self.conv_dim,
+            n * self.num_heads,
+            self.num_heads,
+        ]
+        self._in_proj_local_size = sum(self.split_sizes)
+        # Pad local rows to a multiple of 32 so FlashInfer's CuTe-DSL
+        # WarpSplitK BF16 GEMM (output tiles 16/32) activates on SM103 decode.
+        in_proj_padded_local = ((self._in_proj_local_size + 31) // 32) * 32
+        self.in_proj = ColumnParallelLinear(
+            input_size=config.hidden_size,
+            output_size=in_proj_padded_local * tp_size,
+            bias=False,
+            quant_config=None,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            prefix=add_prefix("in_proj", prefix),
+        )
+        self.conv1d = _Conv1dWeight(self.conv_dim, config.gdp_conv_kernel)
+        # FP32 so the decode kernel reads them in place.
+        self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
+        self.dt_bias = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
+        from sglang.kernels.ops.attention.fla.layernorm_gated import (
+            RMSNorm as RMSNormGated,
+        )
+
+        self.norm = RMSNormGated(
+            self.value_dim,
+            eps=config.gdp_norm_eps,
+            group_size=config.gdp_head_dim,
+            norm_before_gate=False,
+            activation="swish",
+        )
+        self.out_proj = RowParallelLinear(
+            input_size=value_dim,
+            output_size=config.hidden_size,
+            bias=False,
+            quant_config=None,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            use_dp_attention_reduce=is_dp_attention_enabled(),
+            prefix=add_prefix("out_proj", prefix),
+        )
+        self.attn = RadixLinearAttention(
+            layer_id=layer_id,
+            num_q_heads=self.num_heads,
+            num_k_heads=self.num_heads,
+            num_v_heads=self.num_heads,
+            head_q_dim=config.gdp_key_head_dim,
+            head_k_dim=config.gdp_key_head_dim,
+            head_v_dim=config.gdp_head_dim,
+            conv_weights=self.conv1d.weight.view(self.conv_dim, -1),
+            bias=None,
+            activation="silu",
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+        )
+        # This base's RadixLinearAttention has no lower_bound argument (it
+        # defaults the attribute to None); set it so the backend and the mixer
+        # see upstream's contract either way.
+        self.attn.lower_bound = self.decay_lower_bound
+
+        # Local row slices inside in_proj.weight and conv1d.weight for loading
+        # Mistral 5's separate GDP checkpoint projections.
+        v_all = n * self.value_dim
+        k_all = n * self.key_dim
+        b_all = n * self.num_heads
+        o0 = 0
+        o1 = o0 + self.value_dim
+        o2 = o1 + v_all
+        o3 = o2 + k_all
+        o4 = o3 + self.key_dim
+        o5 = o4 + b_all
+        o6 = o5 + self.num_heads
+        self._in_proj_slices: dict[str, tuple[int, int, int]] = {
+            "wo_gate": (o0, o1, 1),
+            "wv": (o1, o2, n),
+            "wk": (o2, o3, n),
+            "wq": (o3, o4, 1),
+            "w_beta": (o4, o5, n),
+            "w_decay": (o5, o6, 1),
+        }
+        self._conv_slices: dict[str, tuple[int, int, int]] = {
+            "v_conv1d": (0, v_all, n),
+            "k_conv1d": (v_all, v_all + k_all, n),
+            "q_conv1d": (v_all + k_all, v_all + k_all + self.key_dim, 1),
+        }
+        self.register_buffer("_a_upper", None, persistent=False)
+
+    def refresh_cached_weights(self) -> None:
+        if (
+            not self.in_proj.weight.is_meta
+            and self.in_proj.weight.shape[0] > self._in_proj_local_size
+        ):
+            self.in_proj.weight.data[self._in_proj_local_size :].zero_()
+        if self.decay_lower_bound is None:
+            self._a_upper = None
+            return
+        clamp_c = -self.decay_lower_bound
+        bound = torch.expm1(clamp_c * torch.exp(-self.A_log.detach()))
+        upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
+        self._a_upper = (upper - self.dt_bias.detach()).to(torch.float32)
+
+    def _get_fused_gdp_backend(self):
+        backend = _current_attn_backend()
+        linear_backend = getattr(backend, "linear_attn_backend", backend)
+        if getattr(linear_backend, "supports_mistral5_fused_gdp", False):
+            return linear_backend
+        return None
+
+    def _get_a_upper(self) -> Optional[torch.Tensor]:
+        if self.decay_lower_bound is None:
+            return None
+        if self._a_upper is None:
+            self.refresh_cached_weights()
+        return self._a_upper
+
+    def _forward_projected(
+        self,
+        projected: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
+    ) -> torch.Tensor:
+        if projected.shape[-1] != self._in_proj_local_size:
+            projected = projected[..., : self._in_proj_local_size]
+        fused_backend = self._get_fused_gdp_backend() if projected.is_cuda else None
+        if fused_backend is not None and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):  # pragma: no cover - no fused kernel on this backend yet
+            a_upper = self._get_a_upper()
+            if forward_batch.forward_mode.is_decode():
+                core, z = fused_backend.forward_decode_fused(
+                    self.attn, forward_batch, projected, a_upper
+                )
+            else:  # pragma: no cover
+                core, z = fused_backend.forward_verify_fused(
+                    self.attn, forward_batch, projected, a_upper
+                )
+            core = self.norm(core.reshape(-1, self.value_dim), z)
+            out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
+            return out
+        z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+        if self.decay_lower_bound is not None and not (
+            fused_backend is not None and fused_backend.handles_extend_decay_clamp
+        ):
+            a = self._clamp_decay_input(a)
+        core = self.attn(
+            forward_batch,
+            mixed_qkv=(
+                mixed_vkq if fused_backend is not None else mixed_vkq.contiguous()
+            ),
+            a=a,
+            b=b,
+        )
+        core = core.reshape(-1, self.value_dim)
+        core = self.norm(core, z if projected.is_cuda else z.contiguous())
+        out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
+        return out
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
+    ) -> torch.Tensor:
+        projected, _ = self.in_proj(hidden_states)
+        return self._forward_projected(
+            projected, forward_batch, skip_all_reduce=skip_all_reduce
+        )
+
+    def forward_sp(
+        self,
+        local_hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        num_tokens: int,
+        padded_tokens: int,
+        tp_group,
+        return_partial: bool = False,
+    ) -> torch.Tensor:
+        """Sequence-parallel entry point, kept for the wide-residual stack.
+
+        First boot is TP1 serial and calls :meth:`forward`; if the Mistral 5
+        collectives are not in the build this raises instead of half-working.
+        """
+        try:
+            from sglang.srt.layers.mistral5_sp_collectives import (
+                sp_fused_all_gather_linear,
+            )
+            from sglang.srt.models.mistral5 import _sp_reduce_scatter
+        except ImportError as exc:
+            raise NotImplementedError(
+                "Mistral5GDPMixer.forward_sp needs the Mistral 5 sequence-parallel "
+                "collectives (layers/mistral5_sp_collectives and models/mistral5's "
+                "_sp_reduce_scatter); this scope is TP1 serial and uses forward()."
+            ) from exc
+
+        _, projected = sp_fused_all_gather_linear(
+            local_hidden_states, self.in_proj, num_tokens, tp_group
+        )
+        partial = self._forward_projected(
+            projected, forward_batch, skip_all_reduce=True
+        )
+        if return_partial:
+            return partial
+        return _sp_reduce_scatter(partial, padded_tokens, tp_group)
+
+    def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
+        """Apply g >= lower_bound (< 0) through a: g = -exp(A_log) * softplus(a + dt_bias),
+        so g >= -c iff a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+        return torch.minimum(a.float(), self._get_a_upper()).to(a.dtype)
+
+
+def _slice_gdp_head_major(
+    loaded_weight: torch.Tensor,
+    *,
+    global_heads: int,
+    num_householder: int,
+    tp_rank: int,
+    tp_size: int,
+    checkpoint_is_head_major: bool = True,
+) -> torch.Tensor:
+    """Shard a GDP weight along heads and convert to Householder-major (n, h, d, ...).
+
+    Mistral 5 checkpoints store multi-householder GDP tensors (wv, wk, w_beta,
+    v_conv1d, k_conv1d) in head-major (H, n, d, ...) layout, whereas the GDP
+    conv/pack layout is Householder-major. Ported from upstream PR 59465.
+    """
+    local_heads = global_heads // tp_size
+    start_h = tp_rank * local_heads
+    end_h = start_h + local_heads
+    tail = loaded_weight.shape[1:]
+    if num_householder == 1:
+        per_head = loaded_weight.shape[0] // global_heads
+        return loaded_weight[start_h * per_head : end_h * per_head].contiguous()
+    per_slot_head = loaded_weight.shape[0] // (global_heads * num_householder)
+    if checkpoint_is_head_major:
+        # [H, n, d, *tail] -> slice H -> transpose to [n, h, d, *tail]
+        reshaped = loaded_weight.view(
+            global_heads, num_householder, per_slot_head, *tail
+        )
+        sliced = reshaped[start_h:end_h].transpose(0, 1).contiguous()
+    else:
+        # [n, H, d, *tail] -> slice H -> [n, h, d, *tail]
+        reshaped = loaded_weight.view(
+            num_householder, global_heads, per_slot_head, *tail
+        )
+        sliced = reshaped[:, start_h:end_h].contiguous()
+    return sliced.view(num_householder * local_heads * per_slot_head, *tail)
+
+
+def _current_attn_backend():
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    return get_attn_backend()

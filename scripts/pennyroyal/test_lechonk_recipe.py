@@ -1,0 +1,650 @@
+"""CPU-only checks for the opt-in LeChonk native launch recipe.
+
+configs/pennyroyal/serve-lechonk.sh boots one Mistral-format text checkpoint on
+one GPU through the ordinary SGLang CLI and the prebuilt embedded Rust server.
+These checks pin the launch line the recipe hands the CLI, the two Rust-server
+exports it must carry, every Flash-Next (QFN) profile export it must not carry
+even when the calling environment preaches them, and the refusals that must
+happen before the CLI is reached at all.
+
+Every check runs the real recipe in a throwaway workspace against a stand-in
+install: a `sglang` that records the environment it was exec'd with and the argv
+it was handed, and a `python` that answers only the consolidated-index probe, so
+an extra interpreter step anywhere else in the launch is a failure. The
+environment is built rather than inherited, so nothing a developer's shell
+exports can decide what a check sees, and every success-path fixture path carries
+a space to prove the quoting.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CONFIGS = ROOT / "configs" / "pennyroyal"
+RECIPE = CONFIGS / "serve-lechonk.sh"
+QFN_HELPER = CONFIGS / "qfn-execution.sh"
+SERVER_ARGS = ROOT / "python" / "sglang" / "srt" / "server_args.py"
+ENVIRON = ROOT / "python" / "sglang" / "srt" / "environ.py"
+VERSION = (CONFIGS / "pennyroyal.version").read_text().strip()
+
+# The released consolidated layout this baseline is measured on: four shards, and
+# the index has to name exactly these. The checks that break the index speak for
+# the real release files.
+LECHONK_SHARDS = tuple(
+    f"consolidated-{index:05d}-of-00004.safetensors" for index in range(1, 5)
+)
+CHECKPOINT_NAME = "lechonk checkpoint (baseline)"
+# The QFN profile's own export surface, read from the helper rather than a copy of
+# its list, so a name added there has to be answered here.
+QFN_EXPORTS = tuple(
+    sorted(set(re.findall(r"export ([A-Z0-9_]+)", QFN_HELPER.read_text())))
+)
+PINNED_RUST = {"SGLANG_RUST_SERVER": "1", "SGLANG_RUST_BUILD_MODE": "never"}
+CACHE_DIRS = (
+    ("HF_HOME", "huggingface"),
+    ("TORCH_HOME", "torch"),
+    ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+    ("TRITON_CACHE_DIR", "triton"),
+    ("CUDA_CACHE_PATH", "cuda"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+    ("SGLANG_CACHE_DIR", "sglang"),
+    ("SGLANG_JIT_CACHE_DIR", "sglang/jit"),
+)
+REPORTED_ENV = tuple(
+    sorted(
+        set(QFN_EXPORTS)
+        | {"SGLANG_MAMBA_CONV_DTYPE", "CUDA_VISIBLE_DEVICES", "TORCH_CUDA_ARCH_LIST"}
+        | {"MAX_JOBS"}
+        | {name for name, _ in CACHE_DIRS}
+    )
+)
+
+
+def expected_argv(checkpoint: str) -> list[str]:
+    """The one launch line this recipe is allowed to produce, in order."""
+    return [
+        "serve",
+        "--model-path",
+        checkpoint,
+        "--tokenizer-path",
+        checkpoint,
+        "--model-config-parser",
+        "mistral",
+        "--load-format",
+        "mistral",
+        "--json-model-override-args",
+        '{"language_model_only":true}',
+        "--served-model-name",
+        "pennyroyal",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8001",
+        "--enable-metrics",
+        "--tp-size",
+        "1",
+        "--dtype",
+        "bfloat16",
+        "--enable-fp32-lm-head",
+        "--quantization",
+        "mistral5_mxfp4",
+        "--moe-runner-backend",
+        "triton",
+        "--attention-backend",
+        "flashinfer",
+        "--page-size",
+        "64",
+        "--kv-cache-dtype",
+        "auto",
+        "--mamba-ssm-dtype",
+        "float32",
+        "--reasoning-parser",
+        "mistral",
+        "--tool-call-parser",
+        "mistral",
+        "--context-length",
+        "8192",
+        "--max-running-requests",
+        "2",
+        "--max-total-tokens",
+        "16384",
+        "--chunked-prefill-size",
+        "2048",
+        "--disable-radix-cache",
+        "--disable-overlap-schedule",
+        "--disable-prefill-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--watchdog-timeout",
+        "1800",
+    ]
+
+
+class LechonkRecipeLaunchTest(unittest.TestCase):
+    def _fixture(self, temp: Path, name: str = CHECKPOINT_NAME) -> Path:
+        """One Mistral-format release directory, path with a space included."""
+        model = temp / name
+        model.mkdir(exist_ok=True)
+        (model / "params.json").write_text('{"max_position_embeddings": 8192}')
+        (model / "tekken.json").write_text('{"version": 1}')
+        self._write_index(model)
+        # A side-car file the index does not name is not part of this launch.
+        (model / "consolidated.00.00.pt").write_text("side-car")
+        return model
+
+    def _write_index(
+        self, model: Path, weight_map: dict | None = None, text: str | None = None
+    ) -> None:
+        mapping = (
+            {
+                f"layers.{index}.w": LECHONK_SHARDS[index % len(LECHONK_SHARDS)]
+                for index in range(12)
+            }
+            if weight_map is None
+            else weight_map
+        )
+        index_path = model / "consolidated.safetensors.index.json"
+        index_path.write_text(
+            text
+            if text is not None
+            else json.dumps({"metadata": {"total_size": 4}, "weight_map": mapping})
+        )
+        for shard in {v for v in mapping.values() if isinstance(v, str)}:
+            (model / shard).write_text("weight bytes")
+
+    def _launch(
+        self,
+        temp: Path,
+        presets: dict[str, str] = {},
+        unset: tuple[str, ...] = (),
+        model: Path | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[str], list[str]]:
+        """Run the recipe in one workspace, and report what the server was given.
+
+        The interpreter answers the index probe by handing the script to the
+        interpreter running this check, and refuses every other call; the CLI
+        records the environment it was exec'd with and each argument it got, and
+        tells an unset name from an empty one. An empty argv therefore means the
+        launch was refused before the CLI.
+        """
+        bin_dir = temp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        capture = temp / "capture"
+        capture.unlink(missing_ok=True)
+        (bin_dir / "python").write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"CAP={shlex.quote(str(capture))}\n"
+            'if [[ "${1:-}" == "-" ]]; then exec '
+            f'{shlex.quote(sys.executable)} "$@"; fi\n'
+            'printf "python\\0%s\\0" "$*" >> "$CAP"\n'
+            "exit 7\n"
+        )
+        (bin_dir / "sglang").write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"CAP={shlex.quote(str(capture))}\n"
+            "for name in " + " ".join(REPORTED_ENV) + "; do\n"
+            '  printf "env\\0%s\\0%s\\0" "$name" "${!name-__absent__}" >> "$CAP"\n'
+            "done\n"
+            'for argument in "$@"; do\n'
+            '  printf "argv\\0%s\\0" "$argument" >> "$CAP"\n'
+            "done\n"
+        )
+        for tool in ("python", "sglang"):
+            (bin_dir / tool).chmod(0o755)
+        checkpoint = model if model is not None else self._fixture(temp)
+        cache = temp / "cache root"
+        cache.mkdir(exist_ok=True)
+        (temp / "home").mkdir(exist_ok=True)
+        environment = {
+            "PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+            "HOME": str(temp / "home"),
+            "REPO_ROOT": str(ROOT),
+            "PYTHON": str(bin_dir / "python"),
+            "SGLANG_EXE": str(bin_dir / "sglang"),
+            "TARGET_MODEL": str(checkpoint),
+            "CACHE_BASE": str(cache),
+            **presets,
+        }
+        for name in unset:
+            environment.pop(name, None)
+        run = subprocess.run(
+            ["bash", str(RECIPE)],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        served: dict[str, str] = {}
+        argv: list[str] = []
+        probes: list[str] = []
+        if capture.exists():
+            recorded = capture.read_bytes().split(b"\0")
+            index = 0
+            while index + 1 < len(recorded):
+                kind = recorded[index].decode()
+                if kind == "env":
+                    served[recorded[index + 1].decode()] = recorded[index + 2].decode()
+                    index += 3
+                    continue
+                value = recorded[index + 1].decode()
+                (probes if kind == "python" else argv).append(value)
+                index += 2
+        return run, served, argv, probes
+
+    @staticmethod
+    def _flag(argv: list[str], flag: str) -> str:
+        assert flag in argv, argv
+        return argv[argv.index(flag) + 1]
+
+    def _refused(
+        self,
+        temp: Path,
+        label: str,
+        presets: dict[str, str] = {},
+        unset: tuple[str, ...] = (),
+        model: Path | None = None,
+    ) -> str:
+        run, _, argv, _ = self._launch(temp, presets, unset, model)
+        self.assertNotEqual(run.returncode, 0, label)
+        self.assertEqual(argv, [], f"{label} reached the CLI anyway")
+        self.assertTrue(run.stderr.strip(), run.stdout)
+        return run.stderr
+
+    def test_the_recipe_is_an_executable_bash_recipe_and_stands_alone(self):
+        self.assertTrue(RECIPE.is_file(), f"launch recipe missing: {RECIPE}")
+        self.assertTrue(os.access(RECIPE, os.X_OK), "the recipe lost its exec bit")
+        syntax = subprocess.run(
+            ["bash", "-n", str(RECIPE)], capture_output=True, text=True
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        # It may read the shared release identity, and nothing else: no QFN
+        # execution helper, no width selector, no FR-Spec launcher, no disk tier.
+        text = RECIPE.read_text()
+        self.assertEqual(
+            re.findall(r'source "([^"]+)"', text), ["$SCRIPT_DIR/startup-summary.sh"]
+        )
+        self.assertIn("pennyroyal_version_banner", text)
+        for foreign in (
+            "frspec_launch.py",
+            "NIXL_STORAGE_BASE",
+            "--hicache",
+            "--speculative",
+            "--enable-strict-thinking",
+            "PENNY_MTP",
+        ):
+            self.assertNotIn(foreign, text, foreign)
+        # The QFN opt-outs are exactly the helper's export surface, listed rather
+        # than sourced, so a new selection there has to be answered here.
+        cleared = re.search(r"qfn_profile_exports=\(([^)]*)\)", text, re.S)
+        self.assertIsNotNone(cleared, "the recipe lost its QFN clear list")
+        self.assertEqual(sorted(set(cleared.group(1).split())), list(QFN_EXPORTS))
+
+    def test_a_default_boot_hands_the_cli_the_text_only_launch_line(self):
+        with tempfile.TemporaryDirectory() as raw:
+            run, served, argv, probes = self._launch(Path(raw))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(probes, [], "the launch ran an extra interpreter step")
+            checkpoint = self._flag(argv, "--model-path")
+            self.assertEqual(Path(checkpoint).name, CHECKPOINT_NAME)
+            self.assertEqual(
+                argv,
+                expected_argv(checkpoint),
+                "\n".join(shlex.quote(argument) for argument in argv),
+            )
+            # One selected model, local, text-only, one device.
+            self.assertEqual(self._flag(argv, "--tokenizer-path"), checkpoint)
+            self.assertNotIn("--language-model-only", argv, argv)
+            self.assertNotIn("--trust-remote-code", argv, argv)
+            self.assertEqual(served["SGLANG_MAMBA_CONV_DTYPE"], "bfloat16")
+            self.assertEqual(served["CUDA_VISIBLE_DEVICES"], "0")
+            self.assertEqual(served["TORCH_CUDA_ARCH_LIST"], "12.0+PTX")
+            # The conv-state name is spelled as this source declares it, and the
+            # release identity is printed before any preflight step can fail.
+            self.assertIn("SGLANG_MAMBA_CONV_DTYPE", ENVIRON.read_text())
+            self.assertIn(f"Penny Royal {VERSION} |", run.stdout)
+            # The side-car the index does not name did not reach the launch.
+            self.assertNotIn("consolidated.00.00.pt", run.stdout)
+
+    def test_a_preached_qfn_environment_stays_out_and_the_rust_choice_stays_pinned(
+        self,
+    ):
+        # A startup file or service unit carried over from the Flash-Next launch
+        # exports its whole qualified stack, and the fallback spellings of the
+        # server choice too: none of them may reach the process that serves, while
+        # the generic launcher names still have to pass through untouched.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            presets = {name: "1" for name in QFN_EXPORTS}
+            presets |= {
+                "SGLANG_RUST_SERVER": "0",
+                "SGLANG_RUST_BUILD_MODE": "auto",
+                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+                "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "1",
+                "SGLANG_MOE_BULK_LOAD": "1",
+                "CUDA_VISIBLE_DEVICES": "3",
+                "MAX_JOBS": "9",
+            }
+            run, served, argv, _ = self._launch(temp, presets)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(argv, "the launch never reached the CLI")
+            for name in QFN_EXPORTS:
+                if name in PINNED_RUST:
+                    self.assertEqual(served[name], PINNED_RUST[name], name)
+                else:
+                    self.assertEqual(served[name], "__absent__", name)
+            self.assertEqual(served["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertEqual(served["MAX_JOBS"], "9")
+
+    def test_the_durable_caches_all_live_under_the_one_cache_root(self):
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            run, served, argv, _ = self._launch(temp)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(argv, "the launch never reached the CLI")
+            cache_base = temp / "cache root"
+            for name, suffix in CACHE_DIRS:
+                self.assertEqual(served[name], str(cache_base / suffix), name)
+                self.assertTrue((cache_base / suffix).is_dir(), suffix)
+
+    def test_an_operator_may_move_the_limits_without_editing_the_recipe(self):
+        with tempfile.TemporaryDirectory() as raw:
+            run, _, argv, _ = self._launch(
+                Path(raw),
+                {
+                    "CONTEXT_LENGTH": "32768",
+                    "MAX_TOTAL_TOKENS": "65536",
+                    "MAX_RUNNING_REQUESTS": "4",
+                    "PREFILL_CHUNK_SIZE": "4096",
+                    "WATCHDOG_TIMEOUT": "3600",
+                    "SERVED_MODEL_NAME": "lechonk test",
+                    "SGLANG_MAMBA_CONV_DTYPE": "float16",
+                },
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for flag, value in (
+                ("--context-length", "32768"),
+                ("--max-total-tokens", "65536"),
+                ("--max-running-requests", "4"),
+                ("--chunked-prefill-size", "4096"),
+                ("--watchdog-timeout", "3600"),
+                ("--served-model-name", "lechonk test"),
+                ("--mamba-ssm-dtype", "float32"),
+            ):
+                self.assertEqual(self._flag(argv, flag), value, flag)
+            self.assertIn("mamba conv float16", run.stdout)
+            # The baseline itself does not move with them.
+            for flag, value in (
+                ("--tp-size", "1"),
+                ("--page-size", "64"),
+                ("--model-config-parser", "mistral"),
+                ("--load-format", "mistral"),
+                ("--reasoning-parser", "mistral"),
+                ("--tool-call-parser", "mistral"),
+                ("--moe-runner-backend", "triton"),
+                ("--attention-backend", "flashinfer"),
+                ("--kv-cache-dtype", "auto"),
+                ("--dtype", "bfloat16"),
+            ):
+                self.assertEqual(self._flag(argv, flag), value, flag)
+
+    def test_every_flag_the_recipe_passes_is_a_server_argument_of_this_source(self):
+        # Every long option is the dashed form of a ServerArgs field, so the launch
+        # line cannot name a flag this source has never heard of.
+        source = SERVER_ARGS.read_text()
+        with tempfile.TemporaryDirectory() as raw:
+            run, _, argv, _ = self._launch(Path(raw))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for argument in argv:
+            if not argument.startswith("--"):
+                continue
+            self.assertIn(f"\n    {argument[2:].replace('-', '_')}: ", source, argument)
+        # And the flag the recipe deliberately does not pass exists, so the JSON
+        # override is a choice rather than a workaround for a missing name.
+        self.assertIn("\n    language_model_only: ", source)
+
+    def test_a_missing_native_asset_is_refused_before_the_cli(self):
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp)
+            for asset in (
+                "params.json",
+                "tekken.json",
+                "consolidated.safetensors.index.json",
+                LECHONK_SHARDS[1],
+            ):
+                with self.subTest(asset=asset):
+                    victim = model / asset
+                    saved = victim.read_text()
+                    victim.unlink()
+                    stderr = self._refused(temp, asset, model=model)
+                    victim.write_text(saved)
+                    self.assertIn(Path(asset).name, stderr)
+
+    def test_a_conflicting_tokenizer_is_refused_before_the_cli(self):
+        # The runtime treats a directory holding both files as a non-bare
+        # checkpoint and loads the converted tokenizer.json, whose ids do not line
+        # up with tekken's; the boot would run on shifted tokens silently.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp)
+            (model / "tokenizer.json").write_text('{"added_tokens": []}')
+            stderr = self._refused(temp, "tokenizer.json", model=model)
+            self.assertIn("tokenizer.json", stderr)
+            self.assertIn("tekken.json", stderr)
+
+    def test_an_index_that_is_not_the_released_layout_is_refused_before_the_cli(self):
+        # The released layout is four shards and the index maps every weight to
+        # exactly those names: nothing missing, nothing extra, nothing unnamed.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp)
+            released = {
+                f"layers.{index}.w": LECHONK_SHARDS[index % len(LECHONK_SHARDS)]
+                for index in range(12)
+            }
+            for label, weight_map, text, phrase in (
+                ("an index naming no weight", {}, None, "maps no weight"),
+                ("an index with no weight map", None, "{}", "cannot read"),
+                ("an index that is not json", None, '{"weight_map": ', "cannot read"),
+                (
+                    "a shard mapped by nothing",
+                    {k: v for k, v in released.items() if v != LECHONK_SHARDS[3]},
+                    None,
+                    "maps only",
+                ),
+                (
+                    "a shard replaced by an extra file",
+                    {
+                        k: ("extra.safetensors" if v == LECHONK_SHARDS[3] else v)
+                        for k, v in released.items()
+                    },
+                    None,
+                    "unexpected shard",
+                ),
+                (
+                    "a null entry beside the released four",
+                    dict(released, extra_w=None),
+                    None,
+                    "unexpected shard",
+                ),
+                (
+                    "a fifth shard name",
+                    dict(
+                        released,
+                        layers_9="consolidated-00005-of-00005.safetensors",
+                    ),
+                    None,
+                    "unexpected shard",
+                ),
+            ):
+                with self.subTest(refusal=label):
+                    self._write_index(model, weight_map, text)
+                    stderr = self._refused(temp, label, model=model)
+                    self.assertIn(CHECKPOINT_NAME, stderr)
+                    self.assertIn(phrase, stderr)
+                    for stray in (
+                        *LECHONK_SHARDS,
+                        "extra.safetensors",
+                        "consolidated-00005-of-00005.safetensors",
+                    ):
+                        (model / stray).unlink(missing_ok=True)
+                    self._write_index(model)
+
+    def test_a_checkpoint_path_the_loader_cannot_glob_is_refused(self):
+        # The mistral load format globs the checkpoint path unescaped, so the glob
+        # characters find no weights at all. Only the path the loader globs is
+        # refused: a space and parentheses are fine, and every other check here runs
+        # on a path that carries one.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            for name in (
+                "lechonk checkpoint [baseline]",
+                "lechonk checkpoint *baseline",
+                "lechonk checkpoint ?baseline",
+            ):
+                with self.subTest(path=name):
+                    stderr = self._refused(
+                        temp,
+                        name,
+                        model=self._fixture(temp, name),
+                    )
+                    self.assertIn("TARGET_MODEL", stderr)
+                    self.assertIn("glob", stderr)
+
+    def test_the_checkpoint_root_keeps_its_own_spelling_without_a_trailing_slash(
+        self,
+    ):
+        # The loader joins the index's shard names onto the path it is handed, and a
+        # doubled separator there loses every weight even with the full release on
+        # disk, so the launch carries the plain spelling of the directory it was
+        # given. Nothing is resolved: the symlink below stays a symlink, the name
+        # stays the name, and the root stays the root.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp)
+            linked = temp / "heretic mount (nvme)"
+            linked.symlink_to(model, target_is_directory=True)
+            for suffix in ("", "/", "//", "///", "////"):
+                with self.subTest(suffix=suffix):
+                    run, _, argv, _ = self._launch(
+                        temp, {"TARGET_MODEL": str(linked) + suffix}, model=linked
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    for flag in ("--model-path", "--tokenizer-path"):
+                        self.assertEqual(self._flag(argv, flag), str(linked), flag)
+                    self.assertIn(f"{linked} (4 shards)", run.stdout)
+                    self.assertNotIn(f"{linked}/ ", run.stdout)
+            # The one path whose only separator has to survive: the refusal names
+            # the root, not an empty string it trimmed past it.
+            stderr = self._refused(
+                temp, "the root", {"TARGET_MODEL": "/"}, model=linked
+            )
+            self.assertIn("under /", stderr)
+
+    def test_a_literal_cache_root_holding_glob_characters_is_not_a_problem(self):
+        # The cache root is quoted into mkdir and into the cache environment, and the
+        # weight loader never sees it, so a directory named like the operator's host
+        # calls it is a choice, not an error.
+        for cache_name in (
+            "cache [nvme]",
+            "cache root (tiered)",
+            "cache root * 1",
+            "cache root // nested",
+        ):
+            with self.subTest(cache=cache_name):
+                with tempfile.TemporaryDirectory() as raw:
+                    temp = Path(raw)
+                    cache_base = temp / cache_name
+                    run, served, argv, _ = self._launch(
+                        temp, {"CACHE_BASE": str(cache_base)}
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(argv, "the launch never reached the CLI")
+                    for name, suffix in CACHE_DIRS:
+                        self.assertEqual(served[name], f"{cache_base}/{suffix}", name)
+                        self.assertTrue((cache_base / suffix).is_dir(), suffix)
+                    self.assertIn(str(cache_base), run.stdout)
+
+    def test_a_bad_path_or_missing_setting_is_refused_before_the_cli(self):
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp)
+            for label, presets, missing in (
+                (
+                    "a checkpoint that is not there",
+                    {"TARGET_MODEL": str(temp / "no such checkpoint")},
+                    (),
+                ),
+                ("no checkpoint named at all", {}, ("TARGET_MODEL",)),
+                ("no cache root named at all", {}, ("CACHE_BASE",)),
+                ("no interpreter", {"PYTHON": str(temp / "gone-python")}, ()),
+                ("no CLI", {"SGLANG_EXE": str(temp / "gone-sglang")}, ()),
+            ):
+                with self.subTest(refusal=label):
+                    self._refused(temp, label, presets, missing, model=model)
+
+    def test_an_impossible_capacity_choice_is_refused_before_the_cli(self):
+        refusals = {
+            "MAX_TOTAL_TOKENS": ("16032", "page size"),
+            "PREFILL_CHUNK_SIZE": ("2049", "page size"),
+            "CONTEXT_LENGTH": ("abc", "CONTEXT_LENGTH"),
+            "MAX_RUNNING_REQUESTS": ("0", "MAX_RUNNING_REQUESTS"),
+            "WATCHDOG_TIMEOUT": ("soon", "WATCHDOG_TIMEOUT"),
+            "SGLANG_MAMBA_CONV_DTYPE": ("float8", "SGLANG_MAMBA_CONV_DTYPE"),
+        }
+        for name, (value, phrase) in refusals.items():
+            with self.subTest(setting=name):
+                with tempfile.TemporaryDirectory() as raw:
+                    stderr = self._refused(Path(raw), name, {name: value})
+                self.assertIn(phrase, stderr)
+        # One request has to fit the pool the launch asks for, and a wider
+        # topology belongs to the Flash-Next launch, not this one.
+        with tempfile.TemporaryDirectory() as raw:
+            stderr = self._refused(
+                Path(raw),
+                "pool",
+                {"CONTEXT_LENGTH": "32768", "MAX_TOTAL_TOKENS": "16384"},
+            )
+        self.assertIn("MAX_TOTAL_TOKENS", stderr)
+        for tp_size in ("2", "eight"):
+            with self.subTest(tp_size=tp_size):
+                with tempfile.TemporaryDirectory() as raw:
+                    self._refused(Path(raw), f"TP_SIZE={tp_size}", {"TP_SIZE": tp_size})
+        with tempfile.TemporaryDirectory() as raw:
+            run, _, argv, _ = self._launch(Path(raw), {"TP_SIZE": "1"})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(self._flag(argv, "--tp-size"), "1")
+
+    def test_the_startup_report_is_compact_and_names_nothing_it_did_not_pass(self):
+        with tempfile.TemporaryDirectory() as raw:
+            run, _, _, _ = self._launch(Path(raw))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = run.stdout
+        self.assertLessEqual(len(report.splitlines()), 20, report)
+        for phrase in (
+            "mistral5_mxfp4",
+            "flashinfer",
+            "(4 shards)",
+            "context 8192",
+            "requests 2",
+            "http://0.0.0.0:8001",
+            CHECKPOINT_NAME,
+        ):
+            self.assertIn(phrase, report, report)
+        # Nothing the Flash-Next launch has an answer for is claimed here, and no
+        # environment dump can hide a credential in the service journal.
+        for phrase in ("FR-Spec", "HiCache", "NIXL", "draft", "HF_HOME", "TOKEN"):
+            self.assertNotIn(phrase, report, report)
+
+
+if __name__ == "__main__":
+    unittest.main()

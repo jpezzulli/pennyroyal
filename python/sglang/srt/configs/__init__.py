@@ -39,6 +39,7 @@ from sglang.srt.configs.longcat_flash import LongcatFlashConfig
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
+from sglang.srt.configs.mistral5 import Mistral5Config, Mistral5TextConfig
 from sglang.srt.configs.muse_glimmer import (
     MuseGlimmerAssistantConfig,
     MuseGlimmerConfig,
@@ -121,6 +122,8 @@ __all__ = [
     "MiniCPMHybridConfig",
     "Step3p5Config",
     "MiniMaxM3VLConfig",
+    "Mistral5Config",
+    "Mistral5TextConfig",
     "Spark2_5Config",
     "Step3p7Config",
     "Qwen3ASRConfig",
