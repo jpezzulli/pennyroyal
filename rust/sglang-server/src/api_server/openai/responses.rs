@@ -47,7 +47,8 @@
 //! outputs, and unary or streamed text / reasoning / function-call /
 //! custom-tool-input output with usage — with the scheduler's own termination as
 //! `completed` / `incomplete` / `failed`. User and tool turns can carry inline
-//! PNG/JPEG images and http(s) image URLs, which the route fetches once it is
+//! GIF/PNG/JPEG/WEBP images and http(s) image URLs, which the route fetches once
+//! it is
 //! certain the request will run. The route refuses other media,
 //! other `include` values, logprobs, hosted tools and multiple outputs.
 
@@ -1105,7 +1106,7 @@ fn chat_content(content: Option<&Value>, images_allowed: bool) -> Result<Value, 
                             })
                             .ok_or_else(|| {
                                 Failure::bad(
-                                    "images require inline PNG or JPEG data URLs or http(s) URLs",
+                                    "images require inline GIF, PNG, JPEG or WEBP data URLs or http(s) URLs",
                                     Some("input"),
                                 )
                             })?;
