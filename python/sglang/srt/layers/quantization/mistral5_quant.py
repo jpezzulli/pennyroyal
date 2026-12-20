@@ -1,0 +1,1088 @@
+# Copyright 2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Quantization config, linear method and packed-MXFP4 expert method for
+Mistral 5 Nano & Flash ("NemoChonk").
+
+Ported from sglang PR 59465 (JustinTong0323/sglang@3ea0f99,
+``layers/quantization/mistral5_quant.py``), with the routed-expert and
+SM120 execution paths ported from 05yuki/sglang-pr@eb21c3d
+(``modelopt_quant.Mxfp4NonGatedMoEMethod``, PR 59277) and the
+vLLM Humming dequant pattern (vllm-project/vllm#75682), adapted to the
+Penny Royal 3.3.1 interfaces. The Triton kernels themselves live in
+``mistral5_moe_kernels`` and are imported lazily so that booting a QFN
+(Flash-Next) server — which imports this module through the quantization
+registry — never imports triton or defines a single Nano kernel.
+
+Both checkpoints store routed MoE experts as packed OCP MXFP4 (``U8`` E2M1
+weights + ``U8`` UE8M0 block-32 scales, non-gated ``clamped_relu2``).
+Unlike the GPT-OSS ``Mxfp4MoEMethod`` (whose plain-Triton path dequantizes
+the whole expert bank to BF16 at load), this file keeps the experts in
+native packed residency and dequantizes only per-tile inside the grouped
+GEMMs -- the 512-expert Nano bank does not fit expanded on a 96 GB SM120
+card.
+
+Non-expert linears differ between Nano and Flash:
+- **Flash** has no ``quantization`` block: all non-expert linears are BF16.
+- **Nano** ships full-scale ``BF16`` weights alongside ``F32`` power-of-2 UE8M0
+  ``[out, in // 32]`` ``*.qscale_weight`` tensors on selected linears (dense
+  FFN, DSA attention projections, DSA indexer ``wq_b``, shared experts, and
+  ``mtp_linear``), while GDP, router, latent projections, embeddings, LM head,
+  indexer ``wk``/``weights_proj``, and vision weights are pure BF16.
+
+``Mistral5Mxfp8LinearMethod`` loads the BF16 weight and F32 ``weight_scale_inv``
+(preserving standard TP sharding) and packs them into E4M3FN + UE8M0 ``uint8``
+once in ``process_weights_after_loading``. On SM100 with a native MXFP8 dense
+backend (FlashInfer TRT-LLM/CUTLASS or DeepGEMM) it hands off to
+``Fp8LinearMethod``'s GEMMs; on SM120 -- where those backends are
+SM100-only or absent -- it runs the bundled Triton MXFP8 kernel, which is
+bit-equivalent to MXFP8 and covers full prefill and decode batch sizes
+alike (the CPU reference applies the same BF16 output-store boundary).
+The activation is dynamically quantized to e4m3 + UE8M0 block-32 scales as
+the checkpoint prescribes (``qformat_act=fp8_e4m3, qscheme_act=BLOCK,
+qdynamic_act=true``). Packing is startup-only: any hot weight mutation of a
+packed layer is refused through the standard ``rejects_weight_update`` hook
+(the checkpoint pairs BF16 + F32 power-of-2 scales and re-packing cannot be
+replayed in place), so the packed parameters deliberately do not keep
+working sharded loaders. Nano's paired ``*.qscale_weight`` tensors have no
+BF16 fallback: ``has_mxfp8_linears=True`` always packs (disabling is
+rejected -- an unquantized paired module has no ``weight_scale_inv``
+parameter and the loader would half-load the checkpoint); genuinely
+unpaired checkpoints (Flash) set ``has_mxfp8_linears=False``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, List, Optional
+
+import torch
+from torch.nn import Module
+
+from sglang.srt.layers.parameter import (
+    BlockQuantScaleParameter,
+    ModelWeightParameter,
+)
+from sglang.srt.layers.quantization.base_config import (
+    FusedMoEMethodBase,
+    QuantizeMethodBase,
+)
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.utils.common import copy_or_rebind_param
+from sglang.srt.utils import set_weight_attrs
+
+logger = logging.getLogger(__name__)
+
+FP8_E4M3_MAX = 448.0
+MXFP8_BLOCK_K = 32
+MXFP4_BLOCK_K = 32
+
+# Module suffixes that carry ``.qscale_weight`` in Mistral 5 Nano checkpoints
+# (covers both SGLang model module names and native checkpoint names).
+_ALWAYS_MXFP8_SUFFIXES = (
+    ".mlp.up_proj",
+    ".mlp.down_proj",
+    ".ffn.ffn.w1",
+    ".ffn.ffn.w2",
+    ".shared_experts.up_proj",
+    ".shared_experts.down_proj",
+    ".shared_experts.w1",
+    ".shared_experts.w2",
+    ".eh_proj",
+    "eh_proj",
+    ".mtp_linear",
+    "mtp_linear",
+)
+_ATTN_MXFP8_SUFFIXES = (
+    ".self_attn.qkv_proj",
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".self_attn.o_proj",
+    ".attention.wq",
+    ".attention.wk",
+    ".attention.wv",
+    ".attention.wo",
+)
+_INDEXER_Q_MXFP8_SUFFIXES = (".indexer.wq_b",)
+_NEVER_MXFP8_FRAGMENTS = (
+    ".mixer.",
+    "vision_tower",
+    "vision_encoder",
+    "multi_modal_projector",
+    "patch_merger",
+    "vision_language_adapter",
+    "embed_tokens",
+    "tok_embeddings",
+    "lm_head",
+    ".indexer.wk",
+    ".indexer.weights_proj",
+    ".gate",
+    "fc1_latent_proj",
+    "fc2_latent_proj",
+    "routed_expert_down_proj",
+    "routed_expert_up_proj",
+)
+
+
+# ---------------------------------------------------------------------------
+# OCP MX numeric helpers (exact, device-agnostic; also the unit-test oracle)
+# ---------------------------------------------------------------------------
+
+
+def f32_pow2_to_ue8m0(scale: torch.Tensor) -> torch.Tensor:
+    """Convert positive F32 power-of-2 block scales to OCP UE8M0 ``uint8``.
+
+    For normal IEEE-754 float32 powers of two ``2^e`` (``e in [-126, 127]``),
+    the exponent bits ``(bits >> 23) & 0xFF`` equal ``e + 127`` exactly. Non-
+    positive entries (zero blocks) map to 0.
+    """
+    scale_f32 = scale.to(torch.float32).contiguous()
+    positive = scale_f32 > 0
+    # IEEE-754 exponent extraction matches exact powers of 2; round up any
+    # non-zero mantissa so the UE8M0 scale never under-scales a block.
+    bits = scale_f32.view(torch.int32)
+    exp_bits = (bits >> 23) & 0xFF
+    has_mantissa = (bits & 0x7FFFFF) != 0
+    exp_bits = torch.where(has_mantissa, (exp_bits + 1).clamp(max=254), exp_bits)
+    return torch.where(positive, exp_bits, torch.zeros_like(exp_bits)).to(torch.uint8)
+
+
+def ue8m0_to_f32(scale_u8: torch.Tensor) -> torch.Tensor:
+    """DENSE paired-scale decode: UE8M0 byte -> float32 power of two.
+
+    This is the decode for the paired-MXFP8 linear path, where byte ``0`` is
+    the intentional ``zero block`` sentinel emitted by :func:`f32_pow2_to_ue8m0`
+    for non-positive checkpoint scales (the packed payload is 0 as well, so
+    any finite decode would be equivalent); ``0 -> 0`` keeps that contract
+    explicit. Packed OCP expert scales use :func:`ue8m0_packed_to_f32`
+    instead. Byte 255 (+inf) is outside every checkpoint's observed range.
+    """
+    return torch.where(
+        scale_u8 > 0,
+        (scale_u8.to(torch.int32) << 23).view(torch.float32),
+        torch.zeros(scale_u8.shape, dtype=torch.float32, device=scale_u8.device),
+    )
+
+
+# OCP e8m0 byte 0 decodes to 2^-127 (NOT zero); byte 255 is NaN.
+_UE8M0_MIN_POW2 = 2.0**-127
+
+
+def ue8m0_packed_to_f32(scale_u8: torch.Tensor) -> torch.Tensor:
+    """OCP-correct UE8M0 decode for PACKED MXFP4 expert scale bytes.
+
+    ``b in [1, 254] -> 2^(b-127)`` exactly (fp32 bit-relabel), ``0 -> 2^-127``
+    (fp32 denormal, exact) and ``255 -> NaN`` per the OCP MX spec -- unlike
+    the dense sentinel decode above. The Heretic/scan of all 28,672 target
+    expert scale tensors showed bytes only in ``[61, 125]``, so this changes
+    nothing for the real checkpoint and removes the silent 0/inf misdecode
+    at the spec endpoints without any hot-path validation.
+    """
+    b = scale_u8.to(torch.int32)
+    val = (b << 23).view(torch.float32)
+    val = torch.where(b == 0, torch.full_like(val, _UE8M0_MIN_POW2), val)
+    return torch.where(b == 255, torch.full_like(val, float("nan")), val)
+
+
+_FP4_E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def unpack_mxfp4(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack OCP MXFP4 bytes (low nibble = even element) to float32 values."""
+    lut = torch.tensor(_FP4_E2M1_VALUES, dtype=torch.float32, device=packed.device)
+    lo = lut[(packed.to(torch.int32) & 0x0F).long()]
+    hi = lut[((packed.to(torch.int32) >> 4) & 0x0F).long()]
+    return torch.stack((lo, hi), dim=-1).reshape(
+        *packed.shape[:-1], packed.shape[-1] * 2
+    )
+
+
+def dequant_mxfp4_tensor(packed_u8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    """Dequantize packed MXFP4 ``[..., N, K//2]`` + UE8M0 ``[..., N, K//32]``
+    (OCP expert endpoints: byte 0 = 2^-127, byte 255 = NaN)."""
+    vals = unpack_mxfp4(packed_u8)
+    sc = ue8m0_packed_to_f32(scale_u8)
+    k = vals.shape[-1]
+    return (
+        vals.view(*vals.shape[:-1], k // MXFP4_BLOCK_K, MXFP4_BLOCK_K)
+        * sc.unsqueeze(-1)
+    ).view(*vals.shape[:-1], k)
+
+
+def pow2_ceil_scale_u8(amax: torch.Tensor) -> torch.Tensor:
+    """OCP UE8M0 dynamic-activation scale: ceil-to-pow2 of ``amax / 448``.
+
+    Returns unbiased-exponent bytes; ``amax == 0`` maps to ``127`` (scale 1.0).
+    """
+    s = amax.to(torch.float32) / FP8_E4M3_MAX
+    bits = s.view(torch.int32)
+    biased = (bits >> 23) & 0xFF
+    mant = (bits & 0x7FFFFF) != 0
+    # Round up to the next exponent whenever the mantissa is nonzero (s is not
+    # an exact power of two). s == 0 has biased == 0 and stays 0 below.
+    exp = torch.where(mant & (biased > 0), biased + 1, biased).clamp_(1, 254)
+    exp = torch.where(amax > 0, exp, torch.full_like(exp, 127))
+    return exp.to(torch.uint8)
+
+
+def mxfp8_group_quantize_torch(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic MXFP8 activation quantization reference for ``[M, K]`` rows.
+
+    Returns ``(q fp8_e4m3fn [M, K], scale UE8M0 uint8 [M, K//32])``, matching
+    the ``ceil(amax/448)`` UE8M0 scales the OCP spec and FlashInfer
+    ``mxfp8_quantize`` produce.
+    """
+    x = x.to(torch.float32)
+    m, k = x.shape
+    blocks = x.view(m, k // MXFP8_BLOCK_K, MXFP8_BLOCK_K)
+    amax = blocks.abs().amax(dim=-1)
+    scale_u8 = pow2_ceil_scale_u8(amax)
+    scale = ue8m0_to_f32(scale_u8)
+    q = (blocks / scale.unsqueeze(-1)).clamp_(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+    return q.view(m, k).to(torch.float8_e4m3fn), scale_u8
+
+
+def dequant_mxfp8_weight(weight: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    """Dequantize ``[..., N, K]`` e4m3 + UE8M0 ``[..., N, K//32]`` to float32."""
+    k = weight.shape[-1]
+    sc = ue8m0_to_f32(scale_u8)
+    w = weight.to(torch.float32).view(*weight.shape[:-1], k // MXFP8_BLOCK_K, MXFP8_BLOCK_K)
+    return (w * sc.unsqueeze(-1)).view(*weight.shape[:-1], k)
+
+
+def clamped_relu2_from_fp32(
+    preactivation: torch.Tensor, clamp_value: float, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Soft-clamped squared ReLU exactly as the checkpoint and kernels do it.
+
+    FP32 pre-activation (NOT pre-rounded to the storage dtype) -> FP32
+    ``c * tanh(pre / c)`` -> one round to ``out_dtype`` -> squared ReLU in
+    ``out_dtype``. Rounding the pre-activation before the tanh is a
+    different function (it moves the clamp by up to a full BF16 ulp near
+    grid midpoints) and must not be used as the oracle.
+    """
+    import torch.nn.functional as F
+
+    clamped = (clamp_value * torch.tanh(preactivation.float() / clamp_value)).to(
+        out_dtype
+    )
+    return torch.square(F.relu(clamped))
+
+
+def clamped_relu2_torch(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
+    """Storage-dtype entry point (matches D's ``models/mistral5.py`` CPU
+    reference for a BF16 input, which is how the dense MLP calls it: the
+    up-projection GEMM already rounded its output to the compute dtype)."""
+    return clamped_relu2_from_fp32(x, clamp_value, out_dtype=x.dtype)
+
+
+def mxfp4_moe_reference(
+    x: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    clamp_value: float,
+    routed_scaling_factor: float = 1.0,
+) -> torch.Tensor:
+    """Device-agnostic grouped reference for one Mistral 5 non-gated MXFP4 MoE.
+
+    Dequantizes only experts selected by this call (bounded; never expands the
+    full bank) and applies the routed scaling factor exactly once in the
+    combine. Doubles as the Triton kernel's unit-test oracle. Invalid routes
+    (``-1`` under EP/DP padding, or any id outside ``[0, E)``) contribute
+    exactly zero and never index the bank (Python would happily wrap
+    negatives to the last expert).
+    """
+    m, k = x.shape
+    out = torch.zeros(m, k, dtype=torch.float32, device=x.device)
+    ids = topk_ids.long()
+    for eid in ids.unique().tolist():
+        if not (0 <= eid < w13_packed.shape[0]):
+            continue
+        tok_idx, k_idx = (ids == eid).nonzero(as_tuple=True)
+        if tok_idx.numel() == 0:
+            continue
+        w1 = dequant_mxfp4_tensor(w13_packed[eid], w13_scale[eid])
+        w2 = dequant_mxfp4_tensor(w2_packed[eid], w2_scale[eid])
+        # Kernel-faithful sequence: FP32 accumulate -> FP32 tanh clamp ->
+        # BF16 round -> squared ReLU -> BF16 intermediate -> FP32 FC2.
+        h = x[tok_idx].float() @ w1.t()
+        act = clamped_relu2_from_fp32(h, clamp_value, x.dtype)
+        y = act.float() @ w2.t()
+        wgt = topk_weights[tok_idx, k_idx].to(torch.float32).unsqueeze(-1)
+        out.index_add_(0, tok_idx, y * wgt)
+    return (out * float(routed_scaling_factor)).to(x.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Triton kernels: lazy, once (importing this module must not load triton)
+# ---------------------------------------------------------------------------
+
+_KERNELS: Optional[tuple] = None
+_KERNELS_IMPORT_ERROR: Optional[BaseException] = None
+
+
+def _get_triton_kernels():
+    """Return ``(fc1, fc2, act_quant, mxfp8_gemm)`` after the first Nano
+    kernel use. The kernel module is imported exactly once (success or
+    failure cached); registry discovery and QFN boots never reach it."""
+    global _KERNELS, _KERNELS_IMPORT_ERROR
+    if _KERNELS is None and _KERNELS_IMPORT_ERROR is None:
+        try:
+            from sglang.srt.layers.quantization import mistral5_moe_kernels as _mk
+
+            _KERNELS = (
+                _mk._m5_fc1_kernel,
+                _mk._m5_fc2_kernel,
+                _mk._m5_act_quant_kernel,
+                _mk._m5_mxfp8_gemm_kernel,
+            )
+        except ImportError as err:  # triton missing on this host
+            _KERNELS_IMPORT_ERROR = err
+    if _KERNELS is None:
+        raise RuntimeError(
+            "Mistral 5 packed-MXFP4 / MXFP8 kernels require triton "
+            f"(import failed: {_KERNELS_IMPORT_ERROR})"
+        ) from _KERNELS_IMPORT_ERROR
+    return _KERNELS
+
+
+def _moe_align(topk_ids: torch.Tensor, block_m: int, num_experts: int):
+    return _m5_align_block_size(topk_ids, block_m, num_experts)
+
+
+def _m5_align_block_size(
+    topk_ids: torch.Tensor, block_size: int, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic, device-resident MoE alignment for the Mistral 5 grouped
+    kernels.
+
+    The generic 3.3.1 ``moe_align_block_size`` dispatches to the
+    ``sgl-kernel`` AOT CUDA path above the 64-bucket threshold (and to the
+    small-numel JIT twin below it); that kernel publishes the histogram
+    prefix without a block barrier before the binary-search phase (no
+    ``bar.sync`` between ``STS prefix`` and ``LDS prefix`` in the shipped
+    sm_120a cubin), which can misassign blocks. Rather than touching shared
+    kernel code, Nano uses this eager torch grouping adapted from
+    ``sglang.kernels.ops.moe.virtual_experts._align_block_size_torch``
+    (Apache-2.0, SGLang project) -- argsort/searchsorted/cumsum/scatter, no
+    host sync, no compile dependency, fixed-shape buffers bounded by
+    ``numel + (E+1) * (block-1)``.
+
+    Out-of-range ids (EP/DP ``-1`` sentinels or anything outside ``[0, E)``)
+    land in a reserved trailing bucket whose blocks surface to the caller as
+    expert id ``-1``; the Mistral 5 grouped kernels zero-store those rows so
+    invalid routes contribute exactly nothing. Same output contract as
+    ``moe_align_block_size``: ``(sorted_token_ids int32 [capacity],
+    expert_ids int32 [capacity // block_size], num_tokens_post_padded
+    int32 [1])`` with padding slots = ``topk_ids.numel()``.
+    """
+    device = topk_ids.device
+    flat_topk_ids = topk_ids.reshape(-1).to(torch.int64)
+    num_total_tokens = flat_topk_ids.numel()
+
+    sentinel = num_experts
+    valid_mask = (flat_topk_ids >= 0) & (flat_topk_ids < num_experts)
+    safe_topk_ids = torch.where(
+        valid_mask, flat_topk_ids, torch.full_like(flat_topk_ids, sentinel)
+    )
+
+    bucket_count = num_experts + 1
+    max_total_padded_tokens = (
+        (num_total_tokens + bucket_count * (block_size - 1) + block_size - 1)
+        // block_size
+    ) * block_size
+    max_num_blocks = max_total_padded_tokens // block_size
+
+    sorted_token_ids = torch.full(
+        (max_total_padded_tokens,),
+        num_total_tokens,
+        dtype=torch.int32,
+        device=device,
+    )
+    expert_ids = torch.full((max_num_blocks,), -1, dtype=torch.int32, device=device)
+
+    num_tokens_post_padded = torch.zeros((1,), dtype=torch.int32, device=device)
+    if num_total_tokens == 0:
+        return sorted_token_ids, expert_ids, num_tokens_post_padded
+
+    # stable=True keeps intra-expert row order = pair order run to run
+    # (the kernel treats rows independently, but the mapping is
+    # reproducible for tests and debugging).
+    sorted_order = torch.argsort(safe_topk_ids, stable=True)
+    sorted_expert_ids = safe_topk_ids[sorted_order]
+    expert_range = torch.arange(bucket_count, device=device, dtype=torch.int64)
+    counts_offsets = torch.searchsorted(sorted_expert_ids, expert_range, right=False)
+    counts_end = torch.searchsorted(sorted_expert_ids, expert_range, right=True)
+    counts = counts_end - counts_offsets
+    padded_counts = ((counts + block_size - 1) // block_size) * block_size
+    total_padded = padded_counts.sum().to(torch.int32)
+    num_tokens_post_padded = total_padded.reshape(1)
+    padded_offsets = torch.cumsum(padded_counts, dim=0) - padded_counts
+
+    token_ranks = (
+        torch.arange(num_total_tokens, device=device, dtype=torch.int64)
+        - counts_offsets[sorted_expert_ids]
+    )
+    output_positions = padded_offsets[sorted_expert_ids] + token_ranks
+    sorted_token_ids.scatter_(
+        0, output_positions.to(torch.int64), sorted_order.to(torch.int32)
+    )
+
+    block_counts = padded_counts // block_size
+    real_block_counts = block_counts.clone()
+    real_block_counts[sentinel] = 0
+    actual_num_blocks = real_block_counts.sum()
+
+    block_offsets = torch.cumsum(real_block_counts, dim=0)
+    all_block_positions = torch.arange(
+        max_num_blocks, device=device, dtype=torch.int64
+    )
+    assigned_experts = torch.searchsorted(
+        block_offsets, all_block_positions, right=True
+    ).to(torch.int32)
+    expert_ids.copy_(
+        torch.where(
+            all_block_positions < actual_num_blocks,
+            assigned_experts,
+            torch.full_like(assigned_experts, -1),
+        )
+    )
+    return sorted_token_ids, expert_ids, num_tokens_post_padded
+
+
+def mistral5_mxfp8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """MXFP8 linear: dynamic e4m3/UE8M0-block32 activation x packed MXFP8
+    weight, UE8M0 block-32 dense (row-major) scales. Exact on any device:
+    e4m3 values and UE8M0 powers of two are exact in fp32, accumulation
+    fp32, and the GEMM result crosses the BF16 store boundary on every
+    device (same rounding point as the kernel epilogue) before any bias."""
+    origin_shape = x.shape
+    x_2d = x.reshape(-1, x.shape[-1])
+    if x_2d.dtype != torch.bfloat16:
+        x_2d = x_2d.to(torch.bfloat16)
+    n, k = weight.shape
+    assert k % MXFP8_BLOCK_K == 0
+    if not x_2d.is_cuda:
+        q, xs = mxfp8_group_quantize_torch(x_2d.contiguous())
+        a = q.to(torch.float32) * ue8m0_to_f32(xs).repeat_interleave(
+            MXFP8_BLOCK_K, dim=1
+        )
+        # Round at the same boundary as the CUDA store (acc -> BF16 -> bias),
+        # so a paired Mistral5MLP sees the identical BF16 -> FP32 clamp ->
+        # BF16 -> squared-ReLU chain on CPU as on the SM120 device.
+        out = (a @ dequant_mxfp8_weight(weight, weight_scale_inv).t()).to(
+            x_2d.dtype
+        )
+    else:
+        import triton
+
+        _, _, act_quant, gemm = _get_triton_kernels()
+        # Contiguous FIRST, then allocate: empty_like on a transposed
+        # activation (e.g. [M=24, K=3072] viewing [K, M]) would inherit the
+        # (1, M) stride and the kernels' row-major K-contiguous addressing
+        # would overlap writes.
+        x_2d = x_2d.contiguous()
+        m = x_2d.shape[0]
+        groups = k // MXFP8_BLOCK_K
+        q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x_2d.device)
+        xs = torch.empty((m, groups), dtype=torch.uint8, device=x_2d.device)
+        bg = min(16, triton.next_power_of_2(groups))
+        act_quant[(m, triton.cdiv(groups, bg))](
+            x_2d,
+            q,
+            xs,
+            m,
+            K=k,
+            GROUPS=groups,
+            stride_xm=x_2d.stride(0),
+            stride_qm=q.stride(0),
+            BG=bg,
+            num_warps=4,
+        )
+        out = torch.empty((m, n), dtype=x_2d.dtype, device=x_2d.device)
+        block_m, block_n = 64, 64
+        block_k = 128 if k % 128 == 0 else (64 if k % 64 == 0 else 32)
+        grid_m, grid_n = triton.cdiv(m, block_m), triton.cdiv(n, block_n)
+        gemm[(grid_m * grid_n,)](  # ponytail: fixed tiles; autotune when profiled
+            q,
+            xs,
+            weight,
+            weight_scale_inv,
+            out,
+            m,
+            n,
+            K=k,
+            GROUPS=groups,
+            stride_am=q.stride(0),
+            stride_bn=weight.stride(0),
+            stride_om=out.stride(0),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            GROUP_M=8,
+            num_warps=4,
+            num_stages=3,
+        )
+    out = out.view(*origin_shape[:-1], n)
+    if bias is not None:
+        out = out + bias
+    return out
+
+
+class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
+    """MXFP8 linear method accepting Nano's BF16 weights + F32 UE8M0 scales.
+
+    Weights and scales load in their checkpoint dtypes (BF16 + F32) so
+    ``ColumnParallelLinear`` / ``RowParallelLinear`` / ``QKVParallelLinear``
+    shard them across TP ranks without custom sharding code. Once loaded,
+    ``process_weights_after_loading`` quantizes ``weight`` to ``float8_e4m3fn``
+    with the checkpoint's ``qscale_weight`` (packed to UE8M0 ``uint8``).
+    On SM100+ with a native MXFP8 dense backend the layer hands off to
+    ``Fp8LinearMethod``; on SM120 (RTX PRO 6000) and CPU it runs the bundled
+    exact Triton/torch MXFP8 linear, so Nano never depends on an
+    SM100-only kernel. Packing is startup-only; hot weight mutation of a
+    packed layer is refused by :meth:`rejects_weight_update` before any
+    write (the checkpoint would re-stream BF16 + F32 while the parameters
+    now hold FP8 + UE8M0, and a raw cast of a fractional F32 scale into
+    uint8 would silently become zero).
+    """
+
+    def __init__(self, fp8_config: Fp8Config):
+        super().__init__(fp8_config)
+        major = torch.cuda.get_device_capability()[0] if _cuda_available() else -1
+        # SM100/SM103/SM110 keep the native FlashInfer/DeepGEMM MXFP8 path;
+        # SM12x and everything else use the bundled exact Triton kernel.
+        self._native = major != -1 and major < 12 and not (
+            self.mxfp8_dense_backend is not None
+            and self.mxfp8_dense_backend.is_unsupported()
+        )
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
+        **extra_weight_attrs,
+    ):
+        output_size_per_partition = sum(output_partition_sizes)
+        if (
+            not skip_block_quant_check
+            and input_size_per_partition % MXFP8_BLOCK_K != 0
+        ):
+            raise ValueError(
+                f"Mistral 5 MXFP8 linear requires input_size_per_partition "
+                f"({input_size_per_partition}) divisible by {MXFP8_BLOCK_K}."
+            )
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.logical_widths = output_partition_sizes
+        layer.input_size_per_partition = input_size_per_partition
+        layer.output_size_per_partition = output_size_per_partition
+        layer.orig_dtype = params_dtype
+        layer.weight_block_size = [1, MXFP8_BLOCK_K]
+
+        weight = ModelWeightParameter(
+            data=torch.empty(
+                output_size_per_partition, input_size_per_partition, dtype=params_dtype
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight", weight)
+
+        # Initialize to 1.0 (neutral scale) so dummy loads stay finite.
+        scale = BlockQuantScaleParameter(
+            data=torch.ones(
+                output_size_per_partition,
+                (input_size_per_partition + MXFP8_BLOCK_K - 1) // MXFP8_BLOCK_K,
+                dtype=torch.float32,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight_scale_inv", scale)
+        layer.register_parameter("input_scale", None)
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        if getattr(layer, "_mistral5_mxfp8_packed", False):
+            # Startup-only packing; hot updates are refused before reaching
+            # here (see rejects_weight_update), so a repeat call is a no-op
+            # rather than a requantization on already-packed storage.
+            return
+        w = layer.weight.data
+        s = layer.weight_scale_inv.data
+        if w.dtype != torch.bfloat16 or s.dtype != torch.float32:
+            raise ValueError(
+                "Mistral 5 MXFP8 linear expects the checkpoint pair BF16 "
+                f"weight + F32 power-of-2 scale, got {w.dtype} / {s.dtype}"
+            )
+        n, k = w.shape
+        if k % MXFP8_BLOCK_K != 0:
+            raise ValueError(
+                f"Mistral 5 MXFP8 weight K={k} is not a multiple of {MXFP8_BLOCK_K}."
+            )
+        scale_u8 = f32_pow2_to_ue8m0(s)
+        # Reconstruct exact UE8M0 float32 multiplier so quantization matches
+        # what the MXFP8 kernels read from scale_u8.
+        scale_pow2 = ue8m0_to_f32(scale_u8)
+        safe_scale = torch.where(
+            scale_pow2 > 0, scale_pow2, torch.ones_like(scale_pow2)
+        )
+        w_blocks = w.to(torch.float32).view(n, k // MXFP8_BLOCK_K, MXFP8_BLOCK_K)
+        scaled = torch.where(
+            scale_pow2.unsqueeze(-1) > 0,
+            w_blocks / safe_scale.unsqueeze(-1),
+            torch.zeros_like(w_blocks),
+        )
+        w_fp8 = scaled.clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        w_fp8 = w_fp8.view(n, k).contiguous()
+
+        # Rebind in place so the sharded (QKV / row-parallel) loader attrs
+        # survive the dtype switch; the loader itself is then refused below.
+        copy_or_rebind_param(layer, "weight", w_fp8)
+        copy_or_rebind_param(layer, "weight_scale_inv", scale_u8.contiguous())
+        layer.weight_scale_inv.requires_grad_(False)
+        layer.weight_scale_inv.format_ue8m0 = True
+        layer._mistral5_mxfp8_packed = True
+        if self._native:
+            # Hand off to the native backend's scale swizzle (SM100 path).
+            self._process_mxfp8_linear_weight_scale(layer)
+        layer._mistral5_mxfp8_native = self._native
+
+    def rejects_weight_update(self, layer: torch.nn.Module, op: str) -> Optional[str]:
+        """No hot mutation on a packed paired-MXFP8 layer (any layout)."""
+        if not getattr(layer, "_mistral5_mxfp8_packed", False):
+            return None
+        return (
+            f"{op} cannot run on a Mistral 5 paired-MXFP8 linear: the BF16 "
+            "weight and F32 power-of-2 qscale were packed into FP8 + UE8M0 "
+            "once at load time, so re-streaming checkpoint BF16/F32 tensors "
+            "could not re-apply that packing in place (a fractional F32 "
+            "scale cast to uint8 is zero). Restart to re-pack."
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if getattr(layer, "_mistral5_mxfp8_native", False):
+            return super().apply(layer, x, bias)
+        return mistral5_mxfp8_linear(x, layer.weight, layer.weight_scale_inv, bias)
+
+
+def _cuda_available() -> bool:
+    return torch.cuda.is_available() and torch.cuda.device_count() > 0
+
+
+def _m5_grouped_moe_forward(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    clamp_value: float,
+    routed_scaling_factor: float,
+) -> torch.Tensor:
+    import triton
+
+    fc1, fc2, _, _ = _get_triton_kernels()
+    m, top_k = topk_ids.shape
+    e, n, _ = layer.w13_weight.shape
+    k = layer.w2_weight.shape[1]
+    block_m = 32 if m <= 256 else 64
+    sorted_ids, expert_ids, num_post = _moe_align(topk_ids, block_m, e)
+    inter = torch.empty((m * top_k, n), dtype=x.dtype, device=x.device)
+    part = torch.empty((m, top_k, k), dtype=torch.float32, device=x.device)
+    # Host-side grid over the alignment buffers' capacity; blocks past the
+    # device-side padded count exit on the num_tokens_post_padded check, and
+    # invalid-route buckets write zeros, so no host sync is needed (keeps
+    # this cuda-graph capturable later).
+    grid_m = triton.cdiv(sorted_ids.numel(), block_m)
+    assert n % 64 == 0 and k % 64 == 0, (
+        "Mistral 5 packed experts need 64-aligned intermediate/hidden sizes"
+    )
+    block_k = 128 if k % 128 == 0 else 64
+    fc1[(grid_m, n // 64)](
+        x,
+        layer.w13_weight,
+        layer.w13_weight_scale,
+        inter,
+        sorted_ids,
+        expert_ids,
+        num_post,
+        m * top_k,
+        e,
+        x.stride(0),
+        layer.w13_weight.stride(0),
+        layer.w13_weight.stride(1),
+        layer.w13_weight_scale.stride(0),
+        layer.w13_weight_scale.stride(1),
+        inter.stride(0),
+        K=k,
+        TOP_K=top_k,
+        CLAMP=float(clamp_value),
+        BLOCK_M=block_m,
+        BLOCK_N=64,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    block_k2 = 128 if n % 128 == 0 else 64
+    fc2[(grid_m, k // 64)](
+        inter,
+        layer.w2_weight,
+        layer.w2_weight_scale,
+        topk_weights,
+        part,
+        sorted_ids,
+        expert_ids,
+        num_post,
+        m * top_k,
+        e,
+        inter.stride(0),
+        layer.w2_weight.stride(0),
+        layer.w2_weight.stride(1),
+        layer.w2_weight_scale.stride(0),
+        layer.w2_weight_scale.stride(1),
+        part.stride(1),
+        K=n,
+        SCALE_MUL=float(routed_scaling_factor),
+        BLOCK_M=block_m,
+        BLOCK_N=64,
+        BLOCK_K=block_k2,
+        num_warps=4,
+        num_stages=3,
+    )
+    return part.sum(dim=1).to(x.dtype)
+
+
+class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
+    """Packed-MXFP4 non-gated experts for Mistral 5 (Nano & Flash).
+
+    Keeps the native checkpoint residency (E2M1 nibbles + UE8M0 block-32
+    scales, row-major dense layout) for the whole bank; only per-K-tile
+    dequantization happens inside the grouped GEMMs, so the 512-expert bank
+    never expands (the BF16 expansion would be 4x the packed bytes and does
+    not fit a 96 GB SM120 card). The Triton grouped kernels implement the
+    checkpoint's exact activation — FP32 accumulator, tanh soft clamp (16),
+    BF16 round, squared ReLU — for full prefill and small decode batches
+    (M=24,28) alike; unlike 05yuki's narrow M<=8 port, this implementation
+    has no batch-size ceiling, and the torch fallback (identical formulas,
+    per-active-expert bounded dequant) runs anywhere, including CPU.
+
+    Backend scope: on SM120 only ``--moe-runner-backend triton`` (the
+    bundled kernels) is wired. ``deep_gemm`` (SM100 MXF8F6F4 UMMA),
+    ``flashinfer_cutedsl``/``flashinfer_mxfp4`` (SM100 trtllm-gen; the
+    SM120 cutlass path is GPT-OSS swiglu-shaped) and ``marlin`` (plain
+    ``square(relu(x))`` epilogue, no tanh clamp) are not implemented for
+    this model; ``triton_kernels`` expands the bank to BF16 at load.
+    """
+
+    def __init__(self, quant_config: "Mistral5QuantConfig", prefix: str = ""):
+        self.quant_config = quant_config
+        self.prefix = prefix
+        self.moe_runner_config = None
+        self.runner = None
+        self.topk_indices_dtype = None
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config
+    ) -> None:
+        self.moe_runner_config = moe_runner_config
+        # The Mistral 5 grouped kernels are self-contained; the generic
+        # MoeRunner fused-op dispatch (plain SwiGLU epilogues) is bypassed.
+        self.runner = None
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        if with_bias:
+            raise NotImplementedError(
+                "Mistral 5 packed MXFP4 experts do not support bias"
+            )
+        if hidden_size % MXFP4_BLOCK_K != 0 or (
+            intermediate_size_per_partition % MXFP4_BLOCK_K != 0
+        ):
+            raise ValueError(
+                "Mistral 5 MXFP4 experts require block-32-aligned hidden "
+                f"({hidden_size}) and intermediate "
+                f"({intermediate_size_per_partition}) sizes."
+            )
+        if not getattr(layer.moe_runner_config, "is_gated", False):
+            # Non-gated clamped squared ReLU: one matrix per expert.
+            w13_rows = intermediate_size_per_partition
+        else:
+            w13_rows = 2 * intermediate_size_per_partition
+        weight_dtype = torch.uint8
+        w13_weight = torch.nn.Parameter(
+            torch.zeros(
+                num_experts, w13_rows, hidden_size // 2, dtype=weight_dtype
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+        set_weight_attrs(w13_weight, extra_weight_attrs)
+
+        w13_weight_scale = torch.nn.Parameter(
+            torch.zeros(
+                num_experts,
+                w13_rows,
+                hidden_size // MXFP4_BLOCK_K,
+                dtype=weight_dtype,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+        set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+        w13_weight_scale.quant_method = "block"
+
+        w2_weight = torch.nn.Parameter(
+            torch.zeros(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition // 2,
+                dtype=weight_dtype,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight", w2_weight)
+        set_weight_attrs(w2_weight, extra_weight_attrs)
+
+        w2_weight_scale = torch.nn.Parameter(
+            torch.zeros(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition // MXFP4_BLOCK_K,
+                dtype=weight_dtype,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+        set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+        w2_weight_scale.quant_method = "block"
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        # Native packed residency: nothing to swizzle or expand, and the
+        # checkpoint dtypes are the resident dtypes, so hot reload through
+        # the original uint8 loaders stays semantically correct here (only
+        # the paired dense linears refuse updates).
+        return None
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output,
+    ):
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+        from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        x = dispatch_output.hidden_states
+        topk_output = dispatch_output.topk_output
+        assert TopKOutputChecker.format_is_standard(topk_output)
+        topk_weights, topk_ids, _ = topk_output
+        config = layer.moe_runner_config
+        clamp_value = config.gemm1_clamp_limit
+        if clamp_value is None or not (math.isfinite(clamp_value) and clamp_value > 0):
+            raise ValueError(
+                "Mistral 5 experts require a positive activation_clamp_value"
+            )
+        # The router weights are already renormalized; the routed scaling
+        # factor is applied exactly once here (TopK was configured with
+        # should_fuse_routed_scaling_factor_in_topk == False).
+        scaling = (
+            float(config.routed_scaling_factor)
+            if config.routed_scaling_factor is not None
+            else 1.0
+        )
+        if x.is_cuda:
+            out = _m5_grouped_moe_forward(
+                layer,
+                x.contiguous(),
+                topk_ids,
+                topk_weights,
+                float(clamp_value),
+                scaling,
+            )
+        else:
+            out = mxfp4_moe_reference(
+                x,
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                topk_ids,
+                topk_weights,
+                float(clamp_value),
+                scaling,
+            )
+        return StandardCombineInput(hidden_states=out)
+
+
+class Mistral5QuantConfig(Mxfp4Config):
+    """Mixed quantization config for Mistral 5 Nano (MXFP8/BF16 + MXFP4 MoE)
+    and Flash (BF16 + MXFP4 MoE)."""
+
+    def __init__(
+        self,
+        *,
+        has_mxfp8_linears: bool = False,
+        pack_mxfp4_routed_experts: bool = True,
+        activation_scheme: str = "dynamic",
+        weight_block_size: Optional[list[int]] = None,
+        quantize_attn_projections: bool = True,
+        quantize_indexer_q_projection: bool = True,
+        use_mxfp8_linears: Optional[bool] = None,
+    ):
+        super().__init__(is_checkpoint_mxfp4_serialized=True)
+        self.has_mxfp8_linears = bool(has_mxfp8_linears)
+        self.pack_mxfp4_routed_experts = bool(pack_mxfp4_routed_experts)
+        self.activation_scheme = activation_scheme
+        self.weight_block_size = weight_block_size or [1, MXFP8_BLOCK_K]
+        self.quantize_attn_projections = bool(quantize_attn_projections)
+        self.quantize_indexer_q_projection = bool(quantize_indexer_q_projection)
+        if use_mxfp8_linears is None:
+            self.use_mxfp8_linears = self.has_mxfp8_linears
+        else:
+            self.use_mxfp8_linears = bool(use_mxfp8_linears)
+        if self.has_mxfp8_linears and not self.use_mxfp8_linears:
+            # Paired checkpoints cannot half-load: the unquantized method has
+            # no weight_scale_inv parameter, so the D loader raises on the
+            # first *.qscale_weight tensor. Genuinely unpaired checkpoints
+            # (Flash) must set has_mxfp8_linears=False instead.
+            raise ValueError(
+                "Mistral 5 Nano pairs BF16 weights with F32 power-of-2 "
+                "qscale_weight tensors; use_mxfp8_linears=False would load "
+                "them without a destination (no BF16 dense fallback is "
+                "implemented for paired scales)."
+            )
+
+        self._mxfp8_fp8_config: Optional[Fp8Config] = (
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme=self.activation_scheme,
+                weight_block_size=self.weight_block_size,
+                use_mxfp8=True,
+            )
+            if self.use_mxfp8_linears
+            else None
+        )
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "mistral5_mxfp4"
+
+    def get_min_capability(self) -> int:
+        return 100 if self.use_mxfp8_linears else 80
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> Mistral5QuantConfig:
+        return cls(
+            has_mxfp8_linears=bool(config.get("has_mxfp8_linears", False)),
+            pack_mxfp4_routed_experts=bool(
+                config.get("pack_mxfp4_routed_experts", True)
+            ),
+            activation_scheme=config.get("activation_scheme", "dynamic"),
+            weight_block_size=config.get("weight_block_size"),
+            quantize_attn_projections=bool(
+                config.get("quantize_attn_projections", True)
+            ),
+            quantize_indexer_q_projection=bool(
+                config.get("quantize_indexer_q_projection", True)
+            ),
+        )
+
+    def is_mxfp8_linear_prefix(self, prefix: str) -> bool:
+        """True iff *prefix* is one of Nano's paired ``.qscale_weight`` linears
+        and MXFP8 dense execution is active."""
+        if not self.use_mxfp8_linears or not prefix:
+            return False
+        if any(frag in prefix for frag in _NEVER_MXFP8_FRAGMENTS):
+            return False
+        if prefix.endswith(_ALWAYS_MXFP8_SUFFIXES):
+            return True
+        if self.quantize_attn_projections and prefix.endswith(_ATTN_MXFP8_SUFFIXES):
+            return True
+        if self.quantize_indexer_q_projection and prefix.endswith(
+            _INDEXER_Q_MXFP8_SUFFIXES
+        ):
+            return True
+        return False
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+
+        if isinstance(layer, FusedMoE):
+            if not self.pack_mxfp4_routed_experts:
+                raise ValueError(
+                    "Mistral 5 requires packed MXFP4 routed experts "
+                    "(pack_mxfp4_routed_experts=False is unsupported)"
+                )
+            return Mistral5Mxfp4MoEMethod(self, prefix=prefix)
+        if isinstance(layer, LinearBase):
+            if self.ignored_layers and is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedLinearMethod()
+            if self.is_mxfp8_linear_prefix(prefix):
+                assert self._mxfp8_fp8_config is not None
+                return Mistral5Mxfp8LinearMethod(self._mxfp8_fp8_config)
+            return UnquantizedLinearMethod()
+        return None
