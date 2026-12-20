@@ -227,9 +227,10 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 
 ### Choose HiCache RAM size
 
-`PENNY_HICACHE_SIZE_GB` sets the host pool in whole decimal GB. The default
-is 32. A smaller pool holds less conversation history. GPU KV sizing,
-the PLE embedding table and the disk budget are separate.
+`PENNY_HICACHE_SIZE_GB` sets the host pool in whole decimal GB per rank.
+The default is 32. A smaller pool holds less conversation history. GPU KV sizing,
+the PLE embedding table and the disk budget are separate. To give recurrent
+state a larger share of this budget, see [adjust the host Mamba pool](CONFIGURATION.md#adjust-the-host-mamba-pool).
 
 ### Limit NIXL disk use
 

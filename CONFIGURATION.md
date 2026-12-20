@@ -90,7 +90,8 @@ When running the shell recipe directly, set `CACHE_BASE` and, if NIXL is on,
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_HICACHE_SIZE_GB` | 32 | Host KV and Mamba state share this budget in decimal GB. Use a positive integer. Allow about 48 GiB more for RAM-backed PLE on the tested model. |
+| `PENNY_HICACHE_SIZE_GB` | 32 | Host RAM per rank for KV, sparse index keys and Mamba state. Use a positive integer in decimal GB. Allow about 48 GiB more for RAM-backed PLE on the tested model. |
+| `SGLANG_HICACHE_MAMBA_EXTRA_GB` | Unset | Shift part of that budget from KV and sparse index keys to host Mamba slots. [How to set it](#adjust-the-host-mamba-pool) |
 | `MAX_TOTAL_TOKENS` | Automatic | Leave blank for automatic GPU KV sizing. A manual cap must be a positive multiple of 64. The per-request limit stays at 524,288. |
 | `MAX_RUNNING_REQUESTS` | 7 at TP1, 4 at TP2 | Maximum number of active requests. |
 | `MAX_MAMBA_CACHE_SIZE` | 36 at TP1, 24 at TP2 | Device slots for recurrent state. |
@@ -98,6 +99,45 @@ When running the shell recipe directly, set `CACHE_BASE` and, if NIXL is on,
 | `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). [Startup caching](#startup-caching) under `CACHE_BASE` is separate and stays on with `NIXL=off`. |
 | `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
 | `PENNY_PLE_NVME_MODEL` | unset | Path to the prepared NVMe PLE snapshot. |
+
+### Adjust the host Mamba pool
+
+By default, HiCache divides RAM in proportion to the GPU pool sizes in bytes.
+If [NIXL writes fall short under load](MEMORY-AND-PERSISTENCE.md#host-mamba-slots),
+you can give host Mamba more room at the cost of fewer cached KV tokens.
+The override leaves total HiCache RAM and GPU Mamba slots unchanged.
+
+A positive value requests extra decimal GB per rank. The transfer stops
+when KV and sparse index keys together have 16 GB left. If they already
+have 16 GB or less, nothing moves. With a 16 GB HiCache budget, raise the
+total first if you have RAM available.
+
+In the [two-GPU example from #217](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506),
+each rank shifts 2 GB within its 20 GB budget. Total HiCache RAM is 40 GB.
+
+**Native.** Put both lines in the file passed to `./run-penny --config`.
+For the [direct recipe](RUN.md#launch-flash-next-with-fr-spec), export both
+variables in the launching shell.
+
+```dotenv
+PENNY_HICACHE_SIZE_GB=20
+SGLANG_HICACHE_MAMBA_EXTRA_GB=2
+```
+
+**Docker with `run.sh`.** Replace the existing size line in the mounted
+[`config/start-flash-next-frspec.sh`](docker/pennyroyal/launch/config/start-flash-next-frspec.sh)
+with these two lines. The script passes the size as a flag and must export
+the override to the server.
+
+```bash
+HICACHE_SIZE_GB=20
+export SGLANG_HICACHE_MAMBA_EXTRA_GB=2
+```
+
+**Compose.** Set `PENNY_HICACHE_SIZE_GB=20` in `.env`. The supplied Compose
+file does not forward the Mamba override from `.env`. Add
+`SGLANG_HICACHE_MAMBA_EXTRA_GB: "2"` to the `pennyroyal` service’s
+[`environment` mapping](docker/pennyroyal/compose.yaml).
 
 ## GPUs, TP and media
 
