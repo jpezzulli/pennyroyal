@@ -1,6 +1,6 @@
 import logging
 import warnings
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Callable, Optional, Union
 
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
@@ -361,6 +361,29 @@ def create_minicpm_flashinfer_backend(runner):
     return MiniCPMSparseBackend(runner, use_flashinfer=True)
 
 
+def _full_attention_factory(
+    spec,
+) -> Optional[Callable[["ModelRunner", object], object]]:
+    """The registered hybrid model's own full-attention backend factory, if any.
+
+    Upstream carries the factory's dotted name on ``LinearAttnModelSpec``; this
+    release's spec has no such field, so it is derived from the registered linear
+    backend's own module: a model that ships its linear backend in
+    ``<pkg>.mistral5_gdp_backend`` ships its sparse full attention next door in
+    ``<pkg>.mistral5_dsa_backend``. Only the registered hybrid model takes this
+    path -- every other hybrid (QFN's GDN, mamba2, kimi, lightning) keeps the
+    backend the runner resolved, and none of them import the Mistral 5 module.
+    """
+    name = getattr(spec, "full_attn_backend_factory_name", None)
+    if name is None:
+        module_path = spec.backend_class_name.rsplit(".", 1)[0]
+        if not module_path.endswith(".mistral5_gdp_backend"):
+            return None
+        package = module_path[: -len("mistral5_gdp_backend")]
+        name = f"{package}mistral5_dsa_backend.create_mistral5_dsa_backend"
+    return import_backend_class(name)
+
+
 def attn_backend_wrapper(
     runner: "ModelRunner",
     full_attn_backend: Union["AttentionBackend", Callable[[], "AttentionBackend"]],
@@ -470,6 +493,11 @@ def attn_backend_wrapper(
             prefill_default=prefill_default
         )
         hybrid_backend_cls = HybridLinearAttnBackend
+        # Only a registered hybrid model that supplies its own full-attention
+        # backend sets these; every other hybrid keeps the resolved backend and the
+        # layer list the runner derived.
+        full_attn_factory: Optional[Callable] = None
+        spec_full_attn_layers: Optional[list] = None
         if hybrid_gdn_config(runner.model_config) is not None:
             if is_blackwell():
                 if is_sm120_supported():
@@ -554,10 +582,19 @@ def attn_backend_wrapper(
         else:
             spec_result = get_linear_attn_config(runner.model_config.hf_config)
             if spec_result is not None:
-                spec, _ = spec_result
+                spec, spec_config = spec_result
                 cfg = runner.model_config
                 BackendClass = import_backend_class(spec.backend_class_name)
                 linear_attn_backend = BackendClass(runner)
+                full_attn_factory = _full_attention_factory(spec)
+                if full_attn_factory is not None:
+                    # A model that owns its full-attention side also owns the record
+                    # of which layers that is: the registered (unwrapped) text config,
+                    # because ``ModelConfig`` derives ``full_attention_layer_ids`` only
+                    # for hybrid-SWA models and this shape is not one.
+                    spec_full_attn_layers = getattr(
+                        spec_config, "full_attention_layer_ids", None
+                    )
                 if spec.hybrid_backend_class_name is not None:
                     hybrid_backend_cls = import_backend_class(
                         spec.hybrid_backend_class_name
@@ -571,6 +608,8 @@ def attn_backend_wrapper(
         if runner.is_draft_worker:
             # FIXME: we assume that MTP/NEXTN always use full-attention.
             full_attn_layers = [0]
+        elif spec_full_attn_layers is not None:
+            full_attn_layers = spec_full_attn_layers
         else:
             full_attn_layers = cfg.full_attention_layer_ids
         # A deferred builder is only deferred while this branch replaces the
@@ -578,6 +617,10 @@ def attn_backend_wrapper(
         # and materializes it here, eagerly as before. (The split
         # prefill/decode dispatch hands in a built HybridAttnBackend.)
         full_attn_backend = _materialize()
+        if full_attn_factory is not None:
+            # A registered hybrid model that owns its sparse full-attention
+            # backend (Mistral 5 DSA) gets it here, before the hybrid wrapper.
+            full_attn_backend = full_attn_factory(runner, full_attn_backend)
         return hybrid_backend_cls(
             full_attn_backend, linear_attn_backend, full_attn_layers
         )

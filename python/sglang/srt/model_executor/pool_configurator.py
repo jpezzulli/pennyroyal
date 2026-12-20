@@ -481,7 +481,33 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         cell_size += self._compute_qsa_cell_size(
             hf_config=model_config.hf_text_config, num_layers=num_layers
         )
+        cell_size += self._compute_mistral5_dsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_mistral5_dsa_cell_size(*, hf_config, num_layers: int) -> int:
+        """Per-token cost of Mistral 5's paged FP8 DSA index-key cache.
+
+        One FP8 index key (``index_head_dim`` bytes) plus one FP32 UE8M0 scale
+        (4 bytes) per token per full-attention layer, the same bytes the pool
+        allocates in ``Mistral5DsaTokenToKVPool.get_kv_size_bytes``. Without this
+        the profiler sizes the token budget off KV alone and the index cache
+        takes its ~1 KB/token out of memory the run already promised elsewhere.
+        The pool's spare padding page is left out, as it is for the MHA KV pool
+        this sidecar sits next to.
+        """
+        from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+
+        if num_layers == 0:
+            return 0
+        index_head_dim = Mistral5DsaTokenToKVPool.index_head_dim_of(hf_config)
+        if index_head_dim is None:
+            return 0
+        return Mistral5DsaTokenToKVPool.mistral5_dsa_bytes_per_token(
+            index_head_dim=index_head_dim, num_layers=num_layers
+        )
 
     @staticmethod
     def _compute_qsa_cell_size(*, hf_config, num_layers: int) -> int:
