@@ -47,8 +47,13 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
   sparse attention across chunks. The cache uses BF16 keys and values.
 - Execution is eager. CUDA graphs, overlapping scheduling, prefix reuse,
   HiCache and speculative decoding are off. First use of a shape can pause
-  for Triton compilation. Packed expert weights save memory, but the kernels
-  expand tiles for computation. Expect slow decoding.
+  for Triton compilation.
+- On SM120, eligible one- and two-row calls use the Strata kernel for packed
+  MXFP4 routed experts. Other calls use grouped Triton. Strata applies each
+  block scale after the dot product. At scale codes 253 and 254, the two
+  paths can differ on overflow. All routed expert scale codes in the scanned
+  Heretic 95B text model fell between 61 and 125. The kernel does not check
+  this range at startup. Other checkpoints need separate verification.
 - Optional reasoning can appear in `reasoning_content` while usage reports
   zero reasoning tokens. Do not rely on that breakdown for accounting.
 - The Python scheduler and target worker can warn about a missing `tokenizer_config.json`
