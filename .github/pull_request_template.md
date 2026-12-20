@@ -1,6 +1,8 @@
+<!-- For Penny Royal contributions, select jpezzulli/pennyroyal as the base repository and dev as the base branch. -->
+
 ## Purpose
 
-<!-- What problem does this solve, and why does it belong in Pennyroyal? -->
+<!-- What problem does this solve, and why does it belong in Penny Royal? -->
 
 ## Changes
 
@@ -9,7 +11,7 @@
 ## Scope
 
 - Affected launch settings (if applicable): <!-- One or two GPUs, width policy, KV format, or other relevant settings -->
-- Source/base: <!-- Pennyroyal branch/release/commit and any upstream issue or PR -->
+- Source/base: <!-- Commit tested, plus any related release, upstream issue or PR -->
 
 ## Validation
 
@@ -25,7 +27,7 @@
 
 ## Checklist
 
-- [ ] I submitted one functional item per pull request, with its related tests and documentation; a different item goes in a separate pull request.
+- [ ] This pull request covers one functional change with its related tests and documentation.
 - [ ] I described the affected launch settings and GPU configurations, where relevant.
 - [ ] I included focused correctness evidence appropriate to the change.
 - [ ] I documented user-visible behavior, configuration, or provenance changes.
