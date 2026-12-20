@@ -56,3 +56,26 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
   Rust renders chat into token IDs and decodes generated IDs. The Python
   scheduler still checks stop IDs and can decode a suffix for stop strings.
   The global `--skip-tokenizer-init` flag also disables Rust text handling.
+
+## Credits
+
+LeChonk adapts [JustinTong0323’s Mistral 5 implementation for SGLang](https://github.com/sgl-project/sglang/pull/59465)
+for the Nano text model, recurrent state and sparse attention.
+The packed expert implementation builds on [05yuki’s SM120 work](https://github.com/sgl-project/sglang/pull/59277)
+and [mgoin’s vLLM work on RTX Blackwell](https://github.com/vllm-project/vllm/pull/75682).
+The sparse indexer follows the FP8 scale calculation in
+[Shisa AI’s fork of Mistral’s reference implementation](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/blob/51b5919315c2c97f2b803d0a87afc4f3e9687169/vllm/models/mistral/mistral_large5/nvidia/indexer.py).
+
+The following projects informed the SM120 performance work. Each link
+points to the implementation we studied.
+
+- [JustinTong0323 and FlashInfer](https://github.com/JustinTong0323/sglang/blob/6ec737b7f11b41047d54a44678959ddb7d793334/python/sglang/srt/layers/quantization/fp8_utils.py#L1121-L1129)
+  select the native `b12x` kernel for compatible MXFP8 projections.
+- [Niko1221 and the Strata contributors](https://github.com/Niko1221/Strata/blob/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2/engine/src/nemochonk/nc_kernels.cu#L3803-L3950)
+  process selected experts directly during decode.
+  [RubenTorney’s branch](https://github.com/RubenTorney/Strata/blob/d50d1cb290b4fb4a21dc987c75245852d7915d4f/engine/src/nemochonk/nc_kernels.cu#L4220-L4351)
+  sums their outputs in a fixed order.
+- [kacper-daftcode’s vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet/tree/6a0ab177934ef2ac3577a4ebe6f3d8c15473aa7f/tools/nemochonk_sm120)
+  fuses the three recurrent updates and provides native SM120 expert kernels.
+- [iamwavecut’s NInfer-all](https://github.com/iamwavecut/ninfer-all/blob/b26ce83f2e76a72fb63f945f216838cb67e92064/src/models/mistral5/executor.cpp#L1671-L1692)
+  runs routed experts alongside the mixer on a separate CUDA stream.
