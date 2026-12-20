@@ -1,0 +1,1674 @@
+# Copyright 2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Mistral 5 Nano & Flash ("NemoChonk"): hybrid GDP / DSA-MQA / Latent Shortcut
+MoE text backbone with 3-stream Wide Residual and 30L Pixtral VLM tower.
+
+This is the model/assembly + checkpoint-mapping half of the port. The branches
+themselves live in their own modules:
+
+- ``sglang.srt.layers.mistral5_moe``           -> ``Mistral5MLP``, ``Mistral5MoE``
+  (resolved through ``_lane()`` on first use, never at import time)
+- ``sglang.srt.layers.attention.mistral5_gdp_backend``
+    -> ``Mistral5GDPMixer``, ``gdp_in_proj_blocks``, ``_slice_gdp_head_major``
+- ``sglang.srt.layers.attention.mistral5_dsa_backend`` -> ``Mistral5Attention``
+
+Wide-residual read/write here is the plain PyTorch form of the fused
+``wide_residual_write_read_rmsnorm`` kernel math, so the whole backbone runs on
+CPU/TP1 with no JIT dependency. The fused single-AR/SP variants (upstream's
+``forward_fused`` / ``forward_fused_sp``) are deliberately not ported: this
+launch target is TP1 without attention DP, where they only save launch overhead.
+
+``_WeightLoadCoverage`` makes the mapping fail closed: both entry points refuse a
+checkpoint that does not cover every component (QKV shard, expert slice, GDP
+projection) of every parameter they read, before any derived buffer is built.
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import fields
+from typing import TYPE_CHECKING, List, Optional
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from transformers import PretrainedConfig
+
+from sglang.srt.configs.mistral5 import (
+    GDP_LAYER_TYPES,
+    MOE_LAYER_TYPES,
+    Mistral5TextConfig,
+    mistral5_gdp_value_dim,
+)
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from sglang.srt.managers.mm_utils import (
+    MultiModalityDataPaddingPatternMultimodalTokens,
+    general_mm_embed_routine,
+)
+from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import add_prefix
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.mistral5_gdp_backend import Mistral5GDPMixer
+    from sglang.srt.layers.quantization import QuantizationConfig
+
+logger = logging.getLogger(__name__)
+
+# The branch lanes host the Nano CUDA/JIT kernels, and ``models/registry.py``
+# imports every ``models.*`` module at discovery time. Resolve them on first use
+# instead of at file scope so a non-Nano launch (QFN) neither imports nor
+# initializes them.
+_LANE_MEMBERS = {
+    "Mistral5MLP": "sglang.srt.layers.mistral5_moe",
+    "Mistral5MoE": "sglang.srt.layers.mistral5_moe",
+    "Mistral5GDPMixer": "sglang.srt.layers.attention.mistral5_gdp_backend",
+    "_slice_gdp_head_major": "sglang.srt.layers.attention.mistral5_gdp_backend",
+    "Mistral5Attention": "sglang.srt.layers.attention.mistral5_dsa_backend",
+}
+
+
+def _lane(member: str):
+    """Lane class/function, imported when a Mistral 5 module is actually built."""
+    return getattr(importlib.import_module(_LANE_MEMBERS[member]), member)
+
+
+_LAYER_KEY_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
+_EXPERT_KEY_RE = re.compile(r"^experts\.(\d+)\.(w[12])\.(weight|weight_scale)$")
+
+# Checkpoint key namespaces that do not belong to the text target. The built-in
+# MTP draft (``models/mistral5_mtp.py``) and the Pixtral vision tower load these
+# separately, so the text loader skips them instead of reporting them missing.
+MISTRAL5_DRAFT_PREFIXES = ("mtp_layers.", "mtp_linear.", "mtp_norm")
+MISTRAL5_VISION_PREFIXES = (
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+)
+# Namespaces the text loader never claims (draft + vision load separately).
+_TEXT_SKIP_PREFIXES = MISTRAL5_DRAFT_PREFIXES + MISTRAL5_VISION_PREFIXES
+
+
+# ---------------------------------------------------------------------------
+# Wide (multi-stream) residual
+# ---------------------------------------------------------------------------
+
+
+def _split_streams(streams: torch.Tensor, num_streams: int) -> torch.Tensor:
+    return streams.view(streams.shape[0], num_streams, streams.shape[1] // num_streams)
+
+
+class Mistral5WideResidualRead(nn.Module):
+    """sum_k sigmoid(logit_k) * stream_k; used for shortcut MoE read & readout."""
+
+    def __init__(self, config: PretrainedConfig):
+        super().__init__()
+        self.num_streams = config.wide_residual_num_streams
+        self.logit = nn.Parameter(torch.empty(self.num_streams, dtype=torch.float32))
+        self.out_dtype = torch.get_default_dtype()
+        self.register_buffer("_read_weight", None, persistent=False)
+
+    def refresh_cached_weights(self) -> None:
+        self._read_weight = torch.sigmoid(self.logit.detach()).to(torch.float32)
+
+    @property
+    def read_weight(self) -> torch.Tensor:
+        if self._read_weight is None:
+            self.refresh_cached_weights()
+        return self._read_weight
+
+    def forward(self, streams: torch.Tensor) -> torch.Tensor:
+        factors = self.read_weight.to(streams.dtype)
+        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
+        return read.to(self.out_dtype)
+
+
+class Mistral5WideResidualConnection(nn.Module):
+    """Wide residual read/write: Y_k = gamma_k * X_k + 2 * sigmoid(w_k) * U.
+
+    Verified against official Mistral 5 ref-code (wide_residual.py:181,478):
+    gamma_k = 1 - max_forget * sigmoid(-retention_logit).
+    """
+
+    write_scale: float = 2.0
+
+    def __init__(self, config: PretrainedConfig):
+        super().__init__()
+        self.num_streams = config.wide_residual_num_streams
+        self.max_forget = config.wide_residual_retention_max_forget
+        shape = (self.num_streams,)
+        self.read_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
+        self.write_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
+        self.retention_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
+        self.out_dtype = torch.get_default_dtype()
+        self.register_buffer("_read_weight", None, persistent=False)
+        self.register_buffer("_write_weight", None, persistent=False)
+        self.register_buffer("_retention", None, persistent=False)
+
+    def refresh_cached_weights(self) -> None:
+        self._read_weight = torch.sigmoid(self.read_logit.detach()).to(torch.float32)
+        self._write_weight = (
+            self.write_scale * torch.sigmoid(self.write_logit.detach())
+        ).to(torch.float32)
+        self._retention = (
+            1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.detach())
+        ).to(torch.float32)
+
+    @property
+    def read_weight(self) -> torch.Tensor:
+        if self._read_weight is None:
+            self.refresh_cached_weights()
+        return self._read_weight
+
+    @property
+    def write_weight(self) -> torch.Tensor:
+        if self._write_weight is None:
+            self.refresh_cached_weights()
+        return self._write_weight
+
+    @property
+    def retention(self) -> torch.Tensor:
+        if self._retention is None:
+            self.refresh_cached_weights()
+        return self._retention
+
+    def read(self, streams: torch.Tensor) -> torch.Tensor:
+        factors = self.read_weight.to(streams.dtype)
+        read = torch.matmul(factors, _split_streams(streams, self.num_streams))
+        return read.to(self.out_dtype)
+
+    def write(
+        self,
+        streams: torch.Tensor,
+        update: torch.Tensor,
+        extra_update: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        split = _split_streams(streams, self.num_streams)
+        write = self.write_weight.to(streams.dtype)
+        retention = self.retention.to(streams.dtype)
+        split = split * retention.view(1, -1, 1)
+        if extra_update is not None:
+            update = update + extra_update
+        out = torch.addcmul(
+            split, update.to(streams.dtype).unsqueeze(1), write.view(1, -1, 1)
+        )
+        return out.view(streams.shape)
+
+
+# ---------------------------------------------------------------------------
+# Decoder blocks
+# ---------------------------------------------------------------------------
+
+
+def _build_mixer(
+    config: PretrainedConfig,
+    layer_type: str,
+    layer_id: int,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+) -> nn.Module:
+    if layer_type in GDP_LAYER_TYPES:
+        return _lane("Mistral5GDPMixer")(
+            config, layer_id, quant_config, prefix=add_prefix("mixer", prefix)
+        )
+    return _lane("Mistral5Attention")(
+        config, layer_id, quant_config, prefix=add_prefix("self_attn", prefix)
+    )
+
+
+class Mistral5SingleBranchLayer(nn.Module):
+    """Standalone GDP ('M'), dense MLP ('-'), or full attention ('*') block."""
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_type: str,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ):
+        super().__init__()
+        self.layer_type = layer_type
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.residual_connection = Mistral5WideResidualConnection(config)
+        self.is_mlp = layer_type == "mlp"
+        if self.is_mlp:
+            self.mlp = _lane("Mistral5MLP")(
+                config,
+                intermediate_size=config.intermediate_size,
+                quant_config=quant_config,
+                prefix=add_prefix("mlp", prefix),
+                parallel_group="attn_tp",
+            )
+        elif layer_type == "linear_attention":
+            self.mixer = _lane("Mistral5GDPMixer")(
+                config, layer_id, quant_config, prefix=add_prefix("mixer", prefix)
+            )
+        elif layer_type == "full_attention":
+            self.self_attn = _lane("Mistral5Attention")(
+                config, layer_id, quant_config, prefix=add_prefix("self_attn", prefix)
+            )
+        else:
+            raise ValueError(f"Unsupported single-branch layer_type={layer_type!r}.")
+
+    def read_spec(self) -> tuple[tuple[torch.Tensor, torch.Tensor, float], ...]:
+        """(read_weight, norm_weight, eps) this block's successor reads through.
+
+        Consumed by the fused wide-residual pass (upstream ``forward_fused``),
+        which is not ported here; the serial ``forward`` below is equivalent.
+        """
+        return (
+            (
+                self.residual_connection.read_weight,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            ),
+        )
+
+    def forward(
+        self, streams: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        if forward_batch.forward_mode.is_idle():
+            return streams
+        branch_input = self.input_layernorm(self.residual_connection.read(streams))
+        if self.is_mlp:
+            update = self.mlp(branch_input)
+        elif self.layer_type == "linear_attention":
+            update = self.mixer(branch_input, forward_batch)
+        else:
+            update = self.self_attn(branch_input, forward_batch)
+        return self.residual_connection.write(streams, update)
+
+
+class Mistral5ShortcutMoELayer(nn.Module):
+    """Fused mixer (GDP or DSA-MQA) + Latent Shortcut MoE block.
+
+    Routed experts read the pre-mixer wide residual streams via
+    ``shortcut_read`` + ``shortcut_input_layernorm``; the shared expert reads the
+    post-mixer wide residual streams via ``moe_residual_connection.read`` +
+    ``pre_moe_layernorm``.
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_type: str,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+        alt_stream: Optional[torch.cuda.Stream] = None,
+    ):
+        super().__init__()
+        self.layer_type = layer_type
+        # Reserved for the overlapped routed/shared split (upstream
+        # ``forward_fused``); the serial path below is used on TP1.
+        self.alt_stream = alt_stream
+        self.uses_gdp = layer_type == "shortcut_moe_gdp"
+        self.shortcut_read = Mistral5WideResidualRead(config)
+        self.shortcut_input_layernorm = RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mixer_residual_connection = Mistral5WideResidualConnection(config)
+        self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.moe = _lane("Mistral5MoE")(
+            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+        )
+        self.moe_residual_connection = Mistral5WideResidualConnection(config)
+        mixer = _build_mixer(config, layer_type, layer_id, quant_config, prefix)
+        if self.uses_gdp:
+            self.mixer = mixer
+        else:
+            self.self_attn = mixer
+
+    def read_spec(self) -> tuple[tuple[torch.Tensor, torch.Tensor, float], ...]:
+        """Both reads this block performs: pre-mixer (routed experts) then
+        post-mixer (shared expert). See ``Mistral5SingleBranchLayer.read_spec``."""
+        return (
+            (
+                self.shortcut_read.read_weight,
+                self.shortcut_input_layernorm.weight,
+                self.shortcut_input_layernorm.variance_epsilon,
+            ),
+            (
+                self.mixer_residual_connection.read_weight,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            ),
+        )
+
+    def forward(
+        self, streams: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        # Pre-mixer read: routed experts see the residual as it was before this
+        # block's mixer ran, which is what makes the shortcut MoE "shortcut".
+        routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
+        mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
+        mixer = self.mixer if self.uses_gdp else self.self_attn
+        if not forward_batch.forward_mode.is_idle():
+            streams = self.mixer_residual_connection.write(
+                streams, mixer(mixer_input, forward_batch)
+            )
+        shared_input = self.pre_moe_layernorm(
+            self.moe_residual_connection.read(streams)
+        )
+        update = self.moe.finish_routed(
+            self.moe.forward_routed_local(routed_input)
+        ) + self.moe.shared_experts(shared_input)
+        return self.moe_residual_connection.write(streams, update)
+
+
+class Mistral5MTPDecoderLayer(nn.Module):
+    """Single-residual DSA-MQA + Latent MoE layer for the built-in MTP draft.
+
+    When ``shortcut_moe=True`` (Nano), routed experts read pre-attention state
+    via ``shortcut_input_layernorm`` while the shared expert reads post-attention
+    state via ``pre_moe_layernorm``. When ``shortcut_moe=False`` (Flash), both
+    branches read the post-attention state.
+    """
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+        *,
+        shortcut_moe: bool = False,
+        use_dsa: bool = False,
+    ):
+        super().__init__()
+        self.shortcut_moe = shortcut_moe
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = _lane("Mistral5Attention")(
+            config,
+            layer_id,
+            quant_config,
+            prefix=add_prefix("self_attn", prefix),
+            use_dsa=use_dsa,
+        )
+        if shortcut_moe:
+            self.shortcut_input_layernorm = RMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps
+            )
+        self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.moe = _lane("Mistral5MoE")(
+            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+        )
+
+    def forward(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        routed_input = (
+            self.shortcut_input_layernorm(hidden_states) if self.shortcut_moe else None
+        )
+        if not forward_batch.forward_mode.is_idle():
+            hidden_states = hidden_states + self.self_attn(
+                self.input_layernorm(hidden_states), forward_batch
+            )
+        shared_input = self.pre_moe_layernorm(hidden_states)
+        if routed_input is None:
+            routed_input = shared_input
+        return (
+            hidden_states
+            + self.moe.finish_routed(self.moe.forward_routed_local(routed_input))
+            + self.moe.shared_experts(shared_input)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Text backbone & VLM adapter
+# ---------------------------------------------------------------------------
+
+
+class Mistral5TextModel(nn.Module):
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ):
+        super().__init__()
+        self.config = config
+        self.num_streams = config.wide_residual_num_streams
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            use_attn_tp_group=is_dp_attention_enabled(),
+            prefix=add_prefix("embed_tokens", prefix),
+        )
+        layers = []
+        for layer_id, layer_type in enumerate(config.layer_types):
+            if layer_type in MOE_LAYER_TYPES:
+                layers.append(
+                    Mistral5ShortcutMoELayer(
+                        config,
+                        layer_type,
+                        layer_id,
+                        quant_config,
+                        prefix=add_prefix(f"layers.{layer_id}", prefix),
+                    )
+                )
+            else:
+                layers.append(
+                    Mistral5SingleBranchLayer(
+                        config,
+                        layer_type,
+                        layer_id,
+                        quant_config,
+                        prefix=add_prefix(f"layers.{layer_id}", prefix),
+                    )
+                )
+        self.layers = nn.ModuleList(layers)
+        self.residual_readout = Mistral5WideResidualRead(config)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def finalize_weights(self) -> None:
+        """Refresh precomputed wide-residual buffers after weight load."""
+        for module in self.modules():
+            if hasattr(module, "refresh_cached_weights"):
+                module.refresh_cached_weights()
+
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.embed_tokens
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if input_embeds is None:
+            input_embeds = self.embed_tokens(input_ids)
+        streams = input_embeds.repeat(1, self.num_streams).float()
+        for layer in self.layers:
+            streams = layer(streams, forward_batch)
+        return self.norm(self.residual_readout(streams))
+
+
+class Mistral5VisionLanguageAdapter(nn.Module):
+    """2-layer MLP projector matching checkpoint keys ``w_in.weight`` / ``w_out.weight``
+    with optional tanh-approximated GELU (``projector_gelu_tanh_approximate``)."""
+
+    def __init__(
+        self,
+        vision_hidden_size: int,
+        text_hidden_size: int,
+        *,
+        bias: bool = False,
+        gelu_tanh_approximate: bool = True,
+    ):
+        super().__init__()
+        self.w_in = nn.Linear(vision_hidden_size, text_hidden_size, bias=bias)
+        self.w_out = nn.Linear(text_hidden_size, text_hidden_size, bias=bias)
+        self.gelu_approximate = "tanh" if gelu_tanh_approximate else "none"
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_out(F.gelu(self.w_in(x), approximate=self.gelu_approximate))
+
+
+def _check_parallel_layout() -> None:
+    parallel = get_parallel()
+    unsupported = []
+    if parallel.attn_cp_size != 1:
+        unsupported.append("context-parallel attention")
+    if parallel.attn_dcp_size != 1:
+        unsupported.append("decode context parallel")
+    if parallel.moe_dp_size != 1:
+        unsupported.append("MoE data parallel")
+    if unsupported:
+        raise NotImplementedError(
+            f"Mistral 5 does not support {', '.join(unsupported)}."
+        )
+
+
+def _extract_vision_args(config: PretrainedConfig):
+    # Vision-only imports stay local so a text-only launch does not need the ViT
+    # dependency chain (models/mistral5.py must import for the text arch to register).
+    from sglang.srt.models.pixtral import PATCH_MERGE, VisionEncoderArgs
+
+    vc_dict = config.vision_config.to_dict()
+    if vc_dict.get("rope_parameters"):
+        vc_dict["rope_theta"] = vc_dict["rope_parameters"].get("rope_theta")
+    vc_dict.setdefault("image_token_id", getattr(config, "image_token_id", 10))
+    vc_dict.setdefault("spatial_merge_size", getattr(config, "spatial_merge_size", 2))
+    vc_dict.setdefault("add_pre_mm_projector_layer_norm", True)
+    vc_dict.setdefault("mm_projector_id", PATCH_MERGE)
+    vc_dict.setdefault("adapter_bias", False)
+    allowed = {f.name for f in fields(VisionEncoderArgs)}
+    return VisionEncoderArgs(**{k: v for k, v in vc_dict.items() if k in allowed})
+
+
+# ---------------------------------------------------------------------------
+# Weight loading shared across CausalLM, ConditionalGeneration, and MTP
+# ---------------------------------------------------------------------------
+
+# Native FFN/shared-expert projections. Only w1 (up) and w2 (down) exist; w3 and
+# anything else is a mapping bug, not something to alias onto down_proj.
+_FFN_PROJ_MAP = {"w1": "up_proj", "w2": "down_proj"}
+
+# Checkpoint keys that live outside ``layers.<id>.*`` and therefore skip the block
+# mapper (and with it the shape gate) unless the entry point checks them.
+_TOP_LEVEL_TEXT_KEYS = (
+    "tok_embeddings.weight",
+    "norm.weight",
+    "wide_residual_readout.read_logit",
+    "output.weight",
+)
+
+_WIDE_CONN_MAP = {
+    "reader.read_logit": "read_logit",
+    "writer.write_logit": "write_logit",
+    "writer.discount.retention_logit": "retention_logit",
+}
+
+# Params the native checkpoint genuinely does not carry: Mxfp4MoEMethod
+# zero-initializes expert biases even when no bias tensors ship.
+_OPTIONAL_PARAMS = (".w13_weight_bias", ".w2_weight_bias")
+
+
+class _WeightLoadCoverage:
+    """Exact per-target component coverage for the native checkpoint mapping.
+
+    A target is complete only when every component the checkpoint ships for it —
+    each QKV shard, each expert slice, each GDP projection — has been routed to
+    it exactly once, its packed scale counterpart covers the same components, and
+    each tensor arrived with the shape the config implies
+    (:func:`_require_native_shape`). Checked before ``finalize_weights()`` so a
+    partially mapped or malformed checkpoint can never boot silently.
+    """
+
+    def require_native_shape(
+        self, where: str, subkey: str, tensor, *, gdp_attention: bool = False
+    ) -> None:
+        """Reject a malformed tensor before the destination's weight loader runs."""
+        _require_native_shape(
+            self.config, where, subkey, tensor, gdp_attention=gdp_attention
+        )
+
+    def __init__(self, config: Mistral5TextConfig):
+        self.config = config
+        self.num_routed_experts = config.n_routed_experts
+        self._components: dict[str, set[tuple]] = {}
+        self._expected: dict[str, set[tuple]] = {}
+
+    def add(self, target: str, key: tuple, *, expected: set[tuple]) -> None:
+        seen = self._components.setdefault(target, set())
+        if key in seen:
+            raise KeyError(f"duplicate Mistral 5 weight for {target}: {key}")
+        if key not in expected:
+            raise KeyError(f"unexpected Mistral 5 component {key} for {target}")
+        seen.add(key)
+        self._expected.setdefault(target, set()).update(expected)
+
+    def add_shards(self, target: str, shard_id: str) -> None:
+        self.add(target, (shard_id,), expected={(s,) for s in ("q", "k", "v")})
+
+    def add_experts(self, target: str, expert_id: int, shard_id: str) -> None:
+        if not 0 <= int(expert_id) < self.num_routed_experts:
+            raise KeyError(
+                f"Mistral 5 expert id {expert_id} out of range for {target} "
+                f"(n_routed_experts={self.num_routed_experts})"
+            )
+        self.add(
+            target,
+            (int(expert_id), shard_id),
+            expected={(e, shard_id) for e in range(self.num_routed_experts)},
+        )
+
+    def add_projections(self, target: str, proj: str, names: Iterable[str]) -> None:
+        self.add(target, (proj,), expected={(name,) for name in names})
+
+    def problems(self, params_dict: dict[str, nn.Parameter]) -> list[str]:
+        problems = [
+            f"{target}: missing {sorted(map(str, self._expected[target] - seen))}"
+            for target, seen in sorted(self._components.items())
+            if self._expected.get(target, set()) - seen
+        ]
+        # Weight and packed-scale components of one module must match: a target
+        # may not be half-quantized (scales silently lost or silently invented).
+        for target in sorted(self._components):
+            for suffix in (".weight", ".weight_scale"):
+                if not target.endswith(suffix):
+                    continue
+                pair = target.removesuffix(suffix) + (
+                    ".weight_scale_inv" if suffix == ".weight" else ".weight"
+                )
+                if pair not in self._components:
+                    continue
+                delta = self._components[target] ^ self._components[pair]
+                if delta:
+                    problems.append(
+                        f"{target} / {pair}: scale and weight components differ "
+                        f"({sorted(map(str, delta))})"
+                    )
+        problems += [
+            f"{name}: no checkpoint tensor mapped to it"
+            for name in sorted(set(params_dict) - set(self._components))
+            if not name.endswith(_OPTIONAL_PARAMS)
+        ]
+        return problems
+
+    def report(self, params_dict: dict[str, nn.Parameter]) -> None:
+        problems = self.problems(params_dict)
+        if problems:
+            raise ValueError(
+                "Mistral 5 checkpoint is incompletely mapped "
+                f"({len(problems)} targets), e.g. {problems[:6]}"
+            )
+
+
+# OCP MXFP4 packs two 4-bit values per byte and ships one UE8M0 scale per 1x32
+# block of the input dimension, so expert and 1x32-scaled linear widths follow
+# from the same geometry as their BF16 partners.
+_MXFP4_PACK = 2
+_MXFP4_BLOCK = 32
+
+
+def _expected_native_shape(
+    config: Mistral5TextConfig, subkey: str, *, gdp_attention: bool = False
+) -> Optional[tuple[int, ...]]:
+    """Unsharded checkpoint shape every non-GDP Mistral 5 tensor must have.
+
+    Computed from the text config alone (the checkpoint always stores full,
+    unsharded tensors), so the mapper can reject a malformed tensor *before* it
+    reaches a general weight loader and before coverage is credited: this base's
+    loaders narrow an overlong QKV row block (``layers/linear.py``), copy a short
+    expert matrix into a leading slice and leave the rest zero
+    (``layers/moe/fused_moe_triton/layer.py``), and broadcast a ``[vocab, 1]``
+    embedding against the padded destination
+    (``layers/vocab_parallel_embedding.py``).
+
+    ``None`` means "not this function's business": the GDP mixer tensors, whose
+    rows are head-sharded and householder-permuted, are checked against the
+    mixer's own slices in :func:`_load_gdp_attention_weight`.
+    """
+    hidden = config.hidden_size
+    latent = config.moe_latent_size
+    inter = config.moe_intermediate_size
+    shared = config.moe_shared_expert_intermediate_size
+    scale = subkey.endswith(".qscale_weight")
+    body = subkey.removesuffix(".qscale_weight")
+    # Projection comparisons ignore the tensor suffix; both ``attention.wk.weight``
+    # and ``attention.wk.qscale_weight`` describe the same projection.
+    stem = body.removesuffix(".weight")
+    # 1x32 scales cover the input dimension of the projection they belong to.
+    in_cols = hidden // _MXFP4_BLOCK if scale else hidden
+
+    if body.startswith("experts.") and (m := _EXPERT_KEY_RE.fullmatch(body)):
+        # Expert scales are named ``weight_scale`` (MXFP4 blocks), unlike the
+        # 1x32 ``qscale_weight`` of the BF16+UE8M0 linears.
+        block = _MXFP4_BLOCK if m.group(3) == "weight_scale" else _MXFP4_PACK
+        if m.group(2) == "w1":
+            return (inter, latent // block)
+        return (latent, inter // block)
+    if gdp_attention and stem == "attention.wo":
+        # The mixer's output projection is a RowParallelLinear over the value dim,
+        # and this base narrows or pads ``input_dim=1`` even at TP1
+        # (``layers/linear.py`` ``weight_loader``), so a GDP ``attention.wo`` with a
+        # stray column, a missing column or a singleton trailing dim would be
+        # credited instead of rejected: it needs the same exact native shape as any
+        # other tensor, and it is *not* the DSA width.
+        return (hidden, mistral5_gdp_value_dim(config)) if not scale else None
+    if gdp_attention and (
+        stem.startswith("attention.w") or stem.startswith("attention.indexer")
+    ):
+        # The rest of the mixer's projections are head-major and validated against
+        # its own slices in :func:`_load_gdp_attention_weight`, and a DSA-style
+        # attention name on a GDP block is not that block's business.
+        return None
+    if stem in ("attention.wq", "attention.wk", "attention.wv"):
+        rows = (
+            config.num_attention_heads * config.head_dim
+            if stem == "attention.wq"
+            else max(1, config.num_key_value_heads) * config.head_dim
+        )
+        return (rows, in_cols)
+    if stem == "attention.wo":
+        cols = config.num_attention_heads * config.head_dim
+        return (hidden, cols // _MXFP4_BLOCK if scale else cols)
+    if stem == "attention.indexer.wq_b":
+        return (config.index_n_heads * config.index_head_dim, in_cols)
+    if stem == "attention.indexer.wk":
+        return (config.index_head_dim, hidden)
+    if stem == "attention.indexer.weights_proj":
+        return (config.index_n_heads, hidden)
+    if body.startswith("attention.indexer.q_input_norm"):
+        return (hidden,)
+    if body.startswith("attention.indexer.k_norm"):
+        return (config.index_head_dim,)
+    if body.startswith("shared_experts.") or body.startswith("ffn.ffn."):
+        # w1/w3 project hidden -> FFN width and w2 projects back; the 1x32 scales
+        # cover the projection's *input* dimension only.
+        width = (
+            shared if body.startswith("shared_experts.") else config.intermediate_size
+        )
+        # "shared_experts.w1.weight" / "ffn.ffn.w1.qscale_weight" -> "w1" (the
+        # subkey still ends in the tensor suffix here, the stripped body does not).
+        if stem.split(".")[-1] in ("w1", "w3"):
+            return (width, hidden // _MXFP4_BLOCK if scale else hidden)
+        return (hidden, width // _MXFP4_BLOCK if scale else width)
+    if body == "gate.weight":
+        return (config.n_routed_experts, hidden)
+    if body in ("router_biases", "moe_e_score_correction_bias", "moe_latent_bias"):
+        # The two router biases the checkpoint ships for MoE / shortcut-MoE blocks
+        # (``moe_latent_bias`` only when latent_step_moe_weight_rescale is False).
+        return (config.n_routed_experts,)
+    if stem == "routed_expert_down_proj":
+        return (latent, hidden)
+    if stem == "routed_expert_up_proj":
+        return (hidden, latent)
+    if stem == "routed_expert_norm":
+        return (latent,)
+    if body in (
+        "shortcut_moe_pre_norm.weight",
+        "attention_norm.weight",
+        "ffn_norm.weight",
+    ):
+        return (hidden,)
+    if body in (
+        "shortcut_moe_reader.read_logit",
+        "attention_connection.reader.read_logit",
+        "attention_connection.writer.write_logit",
+        "attention_connection.writer.discount.retention_logit",
+        "ffn_connection.reader.read_logit",
+        "ffn_connection.writer.write_logit",
+        "ffn_connection.writer.discount.retention_logit",
+    ):
+        return (config.wide_residual_num_streams,)
+    if body in ("tok_embeddings.weight", "output.weight"):
+        # Unpadded vocab: the destination is padded, and [vocab, 1] would broadcast.
+        return (config.vocab_size, hidden)
+    if body == "norm.weight":
+        return (hidden,)
+    if body == "wide_residual_readout.read_logit":
+        return (config.wide_residual_num_streams,)
+    if body in (
+        "attention.v_conv1d",
+        "attention.k_conv1d",
+        "attention.q_conv1d",
+    ):
+        # GDP conv/projection tensors are validated against the mixer's slices.
+        return None
+    return None
+
+
+def _require_native_shape(
+    config: Mistral5TextConfig,
+    where: str,
+    subkey: str,
+    loaded_weight: torch.Tensor,
+    *,
+    gdp_attention: bool = False,
+) -> None:
+    expected = _expected_native_shape(config, subkey, gdp_attention=gdp_attention)
+    if expected is not None and tuple(loaded_weight.shape) != tuple(expected):
+        raise KeyError(
+            f"Mistral 5 {where}.{subkey} must be {tuple(expected)} in the checkpoint, "
+            f"got {tuple(loaded_weight.shape)}"
+        )
+
+
+def _load_linear_tensor(
+    params_dict: dict[str, nn.Parameter],
+    loaded: set[str],
+    module_prefix: str,
+    tensor_suffix: str,
+    loaded_weight: torch.Tensor,
+    shard_id: Optional[str] = None,
+    coverage: Optional[_WeightLoadCoverage] = None,
+) -> None:
+    """Load a linear weight or Nano ``qscale_weight`` into *module_prefix*."""
+    if tensor_suffix == "qscale_weight":
+        target = f"{module_prefix}.weight_scale_inv"
+    elif tensor_suffix == "weight":
+        target = f"{module_prefix}.weight"
+    else:
+        # A native Mistral 5 linear ships exactly two tensors: the BF16 weight and its
+        # 1x32 ``qscale_weight`` partner. Anything else is a module-internal name that
+        # happens to exist on the destination (renaming a checkpoint key to
+        # ``attention.wo.weight_scale_inv``, say) and would otherwise be looked up,
+        # narrowed by the generic loader and credited as if it had been mapped: the
+        # suffix is closed here, before the lookup, not by the shape gate.
+        raise KeyError(
+            f"Unexpected Mistral 5 linear tensor suffix: {module_prefix}.{tensor_suffix}"
+        )
+
+    if target not in params_dict:
+        raise KeyError(f"Unexpected Mistral 5 linear weight target: {target}")
+    param = params_dict[target]
+    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+    if shard_id is not None:
+        weight_loader(param, loaded_weight, shard_id)
+        if coverage is not None:
+            coverage.add_shards(target, shard_id)
+    else:
+        weight_loader(param, loaded_weight)
+        if coverage is not None:
+            coverage.add(target, (), expected={()})
+    loaded.add(target)
+
+
+def _load_simple_param(
+    params_dict: dict[str, nn.Parameter],
+    loaded: set[str],
+    target: str,
+    loaded_weight: torch.Tensor,
+    coverage: Optional[_WeightLoadCoverage] = None,
+) -> None:
+    if target not in params_dict:
+        raise KeyError(f"Unexpected Mistral 5 parameter target: {target}")
+    param = params_dict[target]
+    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+    weight_loader(param, loaded_weight)
+    if coverage is not None:
+        coverage.add(target, (), expected={()})
+    loaded.add(target)
+
+
+def _require_gdp_native_shape(
+    what: str,
+    loaded_weight: torch.Tensor,
+    rows: int,
+    tail: tuple[int, ...],
+    tp_size: int,
+) -> None:
+    """Reject a malformed GDP tensor *before* W3 slices it.
+
+    The expected native shape is derived from the destination the mixer allocated
+    (head-sharded rows times the attention-TP size, plus the unsharded trailing
+    dims), so a checkpoint tensor with oversize/short rows or a singleton trailing
+    dimension cannot be broadcast or silently truncated into place.
+    """
+    expected = (rows * tp_size, *tail)
+    if tuple(loaded_weight.shape) != expected:
+        raise KeyError(
+            f"Mistral 5 GDP {what} must be {expected} in the checkpoint, got "
+            f"{tuple(loaded_weight.shape)}"
+        )
+
+
+def _copy_gdp_shard(destination: torch.Tensor, shard: torch.Tensor, what: str) -> None:
+    """Exact-shape copy: ``copy_`` would otherwise broadcast a 1-column shard."""
+    if tuple(destination.shape) != tuple(shard.shape):
+        raise KeyError(
+            f"Mistral 5 GDP {what} sliced to {tuple(shard.shape)} for destination "
+            f"{tuple(destination.shape)}"
+        )
+    destination.copy_(shard.to(destination.dtype))
+
+
+def _load_gdp_attention_weight(
+    mixer: Mistral5GDPMixer,
+    mixer_prefix: str,
+    subkey: str,
+    loaded_weight: torch.Tensor,
+    params_dict: dict[str, nn.Parameter],
+    loaded: set[str],
+    partial_tracker: dict[str, set[str]],
+    coverage: Optional[_WeightLoadCoverage] = None,
+) -> None:
+    tp_rank = get_parallel().attn_tp_rank
+    tp_size = get_parallel().attn_tp_size
+    H = mixer.global_num_heads
+
+    if subkey == "wo.weight":
+        # Belt and braces for the caller of the generic loader: the mapper gate
+        # above derives this from the config, and the output projection's own
+        # geometry says the same thing with attention-TP on the *input* axis, so a
+        # wrong-rank or wrong-row tensor cannot reach ``_load_linear_tensor`` from
+        # the draft path either (which runs without a coverage object).
+        destination = params_dict[f"{mixer_prefix}.out_proj.weight"]
+        expected = (destination.shape[0], destination.shape[1] * tp_size)
+        if tuple(loaded_weight.shape) != expected:
+            raise KeyError(
+                f"Mistral 5 GDP {mixer_prefix}.out_proj must be {expected} in the "
+                f"checkpoint, got {tuple(loaded_weight.shape)}"
+            )
+        _load_linear_tensor(
+            params_dict,
+            loaded,
+            f"{mixer_prefix}.out_proj",
+            "weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    if subkey in ("decay.A_log", "decay.dt_bias"):
+        attr = subkey.split(".", 1)[1]
+        target = f"{mixer_prefix}.{attr}"
+        destination = params_dict[target]
+        _require_gdp_native_shape(
+            subkey, loaded_weight, destination.shape[0], (), tp_size
+        )
+        shard = _lane("_slice_gdp_head_major")(
+            loaded_weight,
+            global_heads=H,
+            num_householder=1,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+        _copy_gdp_shard(destination.data, shard, subkey)
+        if coverage is not None:
+            coverage.add(target, (), expected={()})
+        loaded.add(target)
+        return
+
+    if subkey == "o_norm.weight":
+        target = f"{mixer_prefix}.norm.weight"
+        destination = params_dict[target]
+        _require_gdp_native_shape(
+            subkey, loaded_weight, destination.shape[0], (), tp_size
+        )
+        shard = _lane("_slice_gdp_head_major")(
+            loaded_weight,
+            global_heads=H,
+            num_householder=1,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+        _copy_gdp_shard(destination.data, shard, subkey)
+        if coverage is not None:
+            coverage.add(target, (), expected={()})
+        loaded.add(target)
+        return
+
+    if subkey.endswith(".weight"):
+        proj = subkey.removesuffix(".weight")
+        if proj in mixer._in_proj_slices:
+            start, end, n_h = mixer._in_proj_slices[proj]
+            target = f"{mixer_prefix}.in_proj.weight"
+            param = params_dict[target]
+            _require_gdp_native_shape(
+                proj, loaded_weight, end - start, tuple(param.shape[1:]), tp_size
+            )
+            shard = _lane("_slice_gdp_head_major")(
+                loaded_weight,
+                global_heads=H,
+                num_householder=n_h,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                checkpoint_is_head_major=True,
+            )
+            _copy_gdp_shard(param.data[start:end], shard, proj)
+            if coverage is not None:
+                coverage.add_projections(target, proj, mixer._in_proj_slices)
+            seen = partial_tracker.setdefault(target, set())
+            seen.add(proj)
+            if len(seen) == len(mixer._in_proj_slices):
+                if param.shape[0] > mixer._in_proj_local_size:
+                    param.data[mixer._in_proj_local_size :].zero_()
+                loaded.add(target)
+            return
+        if proj in mixer._conv_slices:
+            start, end, n_h = mixer._conv_slices[proj]
+            target = f"{mixer_prefix}.conv1d.weight"
+            param = params_dict[target]
+            _require_gdp_native_shape(
+                proj, loaded_weight, end - start, (param.shape[2],), tp_size
+            )
+            shard = _lane("_slice_gdp_head_major")(
+                loaded_weight,
+                global_heads=H,
+                num_householder=n_h,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                checkpoint_is_head_major=True,
+            )
+            _copy_gdp_shard(param.data[start:end], shard.unsqueeze(1), proj)
+            if coverage is not None:
+                coverage.add_projections(target, proj, mixer._conv_slices)
+            seen = partial_tracker.setdefault(target, set())
+            seen.add(proj)
+            if len(seen) == len(mixer._conv_slices):
+                loaded.add(target)
+            return
+
+    raise KeyError(f"Unrecognized Mistral 5 GDP weight: {mixer_prefix} / {subkey}")
+
+
+def load_mistral5_block_weight(
+    *,
+    block: nn.Module,
+    block_prefix: str,
+    subkey: str,
+    loaded_weight: torch.Tensor,
+    params_dict: dict[str, nn.Parameter],
+    loaded: set[str],
+    partial_tracker: dict[str, set[str]],
+    is_mtp: bool = False,
+    coverage: Optional[_WeightLoadCoverage] = None,
+) -> None:
+    """Route a single ``layers.<ckpt>.<subkey>`` or ``mtp_layers.0.<subkey>``
+    tensor into its SGLang module parameter.
+
+    Public so the MTP draft (``models/mistral5_mtp.py``) can reuse the exact
+    same mapping for its ``mtp_layers.0`` block. Pass *coverage* to require every
+    component of every target (QKV shard, expert slice, GDP projection) exactly
+    once; ``coverage.report()`` then turns an incomplete mapping into an error
+    instead of a warning.
+    """
+    if coverage is not None:
+        # Shapes first: the general loaders below narrow, slice or broadcast, and
+        # would accept a malformed tensor and let coverage credit the target.
+        coverage.require_native_shape(
+            block_prefix,
+            subkey,
+            loaded_weight,
+            # The block records its own layer type; a GDP block's ``attention.*``
+            # tensors are head-major and guarded by the mixer's slices instead.
+            gdp_attention=getattr(block, "layer_type", "") in GDP_LAYER_TYPES,
+        )
+
+    # 1. Routed experts (~98% of all checkpoint tensors — match first).
+    if subkey.startswith("experts."):
+        m = _EXPERT_KEY_RE.fullmatch(subkey)
+        if m is None:
+            raise KeyError(
+                f"Unrecognized Mistral 5 expert weight: {block_prefix}.{subkey}"
+            )
+        expert_id = int(m.group(1))
+        proj = m.group(2)  # "w1" or "w2"
+        suffix = m.group(3)  # "weight" or "weight_scale"
+        param_prefix = "w13" if proj == "w1" else "w2"
+        target = f"{block_prefix}.moe.experts.{param_prefix}_{suffix}"
+        param = params_dict[target]
+        if coverage is not None:
+            # Range-checked before the parameter is touched, so a bogus id cannot
+            # write an arbitrary expert slice on the way to the error.
+            coverage.add_experts(target, expert_id, proj)
+        param.weight_loader(
+            param,
+            loaded_weight,
+            target,
+            shard_id=proj,
+            expert_id=expert_id,
+        )
+        loaded.add(target)
+        return
+
+    # 2. Shared experts.
+    if subkey.startswith("shared_experts."):
+        rest = subkey.removeprefix("shared_experts.")
+        proj, suffix = rest.split(".", 1)
+        _load_linear_tensor(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.shared_experts.{_FFN_PROJ_MAP[proj]}",
+            suffix,
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    # 3. MoE router + latent projections.
+    if subkey == "gate.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.gate.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "router_biases":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.gate.e_score_correction_bias",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "routed_expert_down_proj.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.fc1_latent_proj.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "routed_expert_norm.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.fc2_norm.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "routed_expert_up_proj.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.moe.fc2_latent_proj.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    # 4. Shortcut MoE reader / pre-norm.
+    if subkey == "shortcut_moe_reader.read_logit":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.shortcut_read.logit",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "shortcut_moe_pre_norm.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.shortcut_input_layernorm.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    # 5. Norms and wide residual connections.
+    if subkey == "attention_norm.weight":
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.input_layernorm.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey == "ffn_norm.weight":
+        is_standalone_mlp = (
+            isinstance(block, Mistral5SingleBranchLayer) and block.is_mlp
+        )
+        norm_name = "input_layernorm" if is_standalone_mlp else "pre_moe_layernorm"
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.{norm_name}.weight",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey.startswith("attention_connection."):
+        tail = subkey.removeprefix("attention_connection.")
+        conn_attr = (
+            "residual_connection"
+            if isinstance(block, Mistral5SingleBranchLayer)
+            else "mixer_residual_connection"
+        )
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.{conn_attr}.{_WIDE_CONN_MAP[tail]}",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+    if subkey.startswith("ffn_connection."):
+        tail = subkey.removeprefix("ffn_connection.")
+        conn_attr = (
+            "residual_connection"
+            if isinstance(block, Mistral5SingleBranchLayer)
+            else "moe_residual_connection"
+        )
+        _load_simple_param(
+            params_dict,
+            loaded,
+            f"{block_prefix}.{conn_attr}.{_WIDE_CONN_MAP[tail]}",
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    # 6. Standalone dense FFN ('-').
+    if subkey.startswith("ffn.ffn."):
+        rest = subkey.removeprefix("ffn.ffn.")
+        proj, suffix = rest.split(".", 1)
+        _load_linear_tensor(
+            params_dict,
+            loaded,
+            f"{block_prefix}.mlp.{_FFN_PROJ_MAP[proj]}",
+            suffix,
+            loaded_weight,
+            coverage=coverage,
+        )
+        return
+
+    # 7. Mixer / Attention (`attention.*`).
+    if subkey.startswith("attention."):
+        attn_sub = subkey.removeprefix("attention.")
+        if hasattr(block, "mixer"):
+            _load_gdp_attention_weight(
+                block.mixer,
+                f"{block_prefix}.mixer",
+                attn_sub,
+                loaded_weight,
+                params_dict,
+                loaded,
+                partial_tracker,
+                coverage=coverage,
+            )
+            return
+        # DSA-MQA attention (main model or MTP).
+        if attn_sub.startswith("indexer."):
+            if getattr(block.self_attn, "indexer", None) is None:
+                # MTP draft runs dense attention and skips indexer weights.
+                return
+            idx_sub = attn_sub.removeprefix("indexer.")
+            mod_name, suffix = idx_sub.split(".", 1)
+            if mod_name == "wq_b":
+                _load_linear_tensor(
+                    params_dict,
+                    loaded,
+                    f"{block_prefix}.self_attn.indexer.wq_b",
+                    suffix,
+                    loaded_weight,
+                    coverage=coverage,
+                )
+            else:
+                _load_simple_param(
+                    params_dict,
+                    loaded,
+                    f"{block_prefix}.self_attn.indexer.{mod_name}.{suffix}",
+                    loaded_weight,
+                    coverage=coverage,
+                )
+            return
+        proj, suffix = attn_sub.split(".", 1)
+        if proj in ("wq", "wk", "wv"):
+            shard_id = proj[1]  # "q", "k", "v"
+            _load_linear_tensor(
+                params_dict,
+                loaded,
+                f"{block_prefix}.self_attn.qkv_proj",
+                suffix,
+                loaded_weight,
+                shard_id=shard_id,
+                coverage=coverage,
+            )
+            return
+        if proj == "wo":
+            _load_linear_tensor(
+                params_dict,
+                loaded,
+                f"{block_prefix}.self_attn.o_proj",
+                suffix,
+                loaded_weight,
+                coverage=coverage,
+            )
+            return
+
+    raise KeyError(
+        f"Unexpected Mistral 5 {'MTP ' if is_mtp else ''}layer weight: "
+        f"{block_prefix}.{subkey}"
+    )
+
+
+def warn_unloaded_params(
+    params_dict: dict[str, nn.Parameter], loaded: set[str]
+) -> list[str]:
+    """Warn about model parameters the checkpoint did not supply.
+
+    Only for information: ``_WeightLoadCoverage.report`` already failed closed on
+    the same gaps for both entry points, and the draft lane calls this on its own
+    behalf. Returns them so callers (and tests) can assert on completeness; the
+    Mxfp4MoEMethod zero-initialised expert bias buffers are expected misses.
+    """
+    missing = sorted(
+        name
+        for name in (set(params_dict) - loaded)
+        if not name.endswith((".w13_weight_bias", ".w2_weight_bias"))
+    )
+    if missing:
+        logger.warning(
+            "Mistral 5: %d parameters not loaded from checkpoint, e.g. %s",
+            len(missing),
+            missing[:8],
+        )
+    return missing
+
+
+# ---------------------------------------------------------------------------
+# Entry classes: Text-only CausalLM and Multimodal ConditionalGeneration
+# ---------------------------------------------------------------------------
+
+
+class _Mistral5LanguageWrapper(nn.Module):
+    """Holds ``language_model`` under ``self.model.language_model``."""
+
+    def __init__(
+        self,
+        text_config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ):
+        super().__init__()
+        self.language_model = Mistral5TextModel(
+            text_config, quant_config, prefix=add_prefix("language_model", prefix)
+        )
+
+
+class Mistral5ForCausalLM(nn.Module):
+    packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+    def __init__(
+        self,
+        *,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__()
+        text_config = (
+            config.get_text_config() if hasattr(config, "get_text_config") else config
+        )
+        _check_parallel_layout()
+        self.config = config
+        self.text_config = text_config
+        self.quant_config = quant_config
+        self.model = _Mistral5LanguageWrapper(
+            text_config, quant_config, prefix=add_prefix("model", prefix)
+        )
+        self.lm_head = ParallelLMHead(
+            text_config.vocab_size,
+            text_config.hidden_size,
+            quant_config=None,
+            use_attn_tp_group=get_parallel().config.enable_dp_lm_head,
+            prefix=add_prefix("lm_head", prefix),
+        )
+        self.logits_processor = LogitsProcessor(text_config)
+
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.model.language_model.embed_tokens
+
+    def get_embed_and_head(self):
+        return self.model.language_model.embed_tokens.weight, self.lm_head.weight
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        del positions, kwargs
+        hidden_states = self.model.language_model(
+            input_ids, forward_batch, input_embeds
+        )
+        return self.logits_processor(
+            input_ids, hidden_states, self.lm_head, forward_batch
+        )
+
+    def _load_text_weight(
+        self,
+        name: str,
+        loaded_weight: torch.Tensor,
+        *,
+        params_dict: dict[str, nn.Parameter],
+        loaded: set[str],
+        ckpt_to_block: dict[int, int],
+        partial_tracker: dict[str, set[str]],
+        coverage: Optional[_WeightLoadCoverage] = None,
+    ) -> None:
+        if coverage is not None and name in _TOP_LEVEL_TEXT_KEYS:
+            coverage.require_native_shape("checkpoint", name, loaded_weight)
+
+        if name == "tok_embeddings.weight":
+            _load_simple_param(
+                params_dict,
+                loaded,
+                "model.language_model.embed_tokens.weight",
+                loaded_weight,
+                coverage=coverage,
+            )
+            return
+        if name == "norm.weight":
+            _load_simple_param(
+                params_dict,
+                loaded,
+                "model.language_model.norm.weight",
+                loaded_weight,
+                coverage=coverage,
+            )
+            return
+        if name == "wide_residual_readout.read_logit":
+            _load_simple_param(
+                params_dict,
+                loaded,
+                "model.language_model.residual_readout.logit",
+                loaded_weight,
+                coverage=coverage,
+            )
+            return
+        if name == "output.weight":
+            _load_simple_param(
+                params_dict,
+                loaded,
+                "lm_head.weight",
+                loaded_weight,
+                coverage=coverage,
+            )
+            return
+
+        m = _LAYER_KEY_RE.fullmatch(name)
+        if m is None:
+            raise KeyError(f"Unexpected Mistral 5 checkpoint weight: {name}")
+        ckpt_id = int(m.group(1))
+        subkey = m.group(2)
+        if ckpt_id not in ckpt_to_block:
+            raise KeyError(
+                f"Checkpoint layer index {ckpt_id} not in ckpt_layer_ids "
+                f"({self.text_config.ckpt_layer_ids}) for weight {name}"
+            )
+        block_id = ckpt_to_block[ckpt_id]
+        block = self.model.language_model.layers[block_id]
+        load_mistral5_block_weight(
+            block=block,
+            block_prefix=f"model.language_model.layers.{block_id}",
+            subkey=subkey,
+            loaded_weight=loaded_weight,
+            params_dict=params_dict,
+            loaded=loaded,
+            partial_tracker=partial_tracker,
+            is_mtp=False,
+            coverage=coverage,
+        )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        params_dict = dict(self.named_parameters())
+        loaded: set[str] = set()
+        partial_tracker: dict[str, set[str]] = {}
+        coverage = _WeightLoadCoverage(self.text_config)
+        ckpt_to_block = {
+            ckpt_id: block_id
+            for block_id, ckpt_id in enumerate(self.text_config.ckpt_layer_ids)
+        }
+        for name, loaded_weight in weights:
+            if name.startswith(_TEXT_SKIP_PREFIXES):
+                continue
+            self._load_text_weight(
+                name,
+                loaded_weight,
+                params_dict=params_dict,
+                loaded=loaded,
+                ckpt_to_block=ckpt_to_block,
+                partial_tracker=partial_tracker,
+                coverage=coverage,
+            )
+        # Fail closed on an incomplete mapping before any derived buffer is built.
+        coverage.report(params_dict)
+        self.model.language_model.finalize_weights()
+        warn_unloaded_params(params_dict, loaded)
+
+    def post_load_weights(self) -> None:
+        self.model.language_model.finalize_weights()
+
+
+class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
+    """Mistral 5 VLM: text backbone + 30L Pixtral ViT + 2x2 patch merger +
+    tanh-GELU vision-language adapter."""
+
+    def __init__(
+        self,
+        *,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        self.has_vision = getattr(
+            config, "vision_config", None
+        ) is not None and not getattr(config, "language_model_only", False)
+        if self.has_vision:
+            from sglang.srt.models.pixtral import (
+                PATCH_MERGE,
+                PatchMerger,
+                VisionTransformer,
+            )
+
+            self.vision_args = _extract_vision_args(config)
+            self.vision_encoder = VisionTransformer(self.vision_args)
+            if self.vision_args.add_pre_mm_projector_layer_norm:
+                self.pre_mm_projector_norm = RMSNorm(
+                    self.vision_args.hidden_size, eps=1e-5
+                )
+            else:
+                self.pre_mm_projector_norm = None
+            if self.vision_args.mm_projector_id == PATCH_MERGE:
+                self.patch_merger = PatchMerger(
+                    vision_encoder_dim=self.vision_args.hidden_size,
+                    spatial_merge_size=self.vision_args.spatial_merge_size,
+                    use_mlp_bias=False,
+                )
+            else:
+                self.patch_merger = None
+            gelu_tanh = bool(
+                getattr(
+                    config.vision_config,
+                    "projector_gelu_tanh_approximate",
+                    True,
+                )
+            )
+            self.vision_language_adapter = Mistral5VisionLanguageAdapter(
+                self.vision_args.hidden_size,
+                self.text_config.hidden_size,
+                bias=self.vision_args.adapter_bias,
+                gelu_tanh_approximate=gelu_tanh,
+            )
+
+    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
+        return MultiModalityDataPaddingPatternMultimodalTokens().pad_input_tokens(
+            input_ids, mm_inputs
+        )
+
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        images = [
+            item.feature.unsqueeze(0) if item.feature.dim() == 3 else item.feature
+            for item in items
+        ]
+        image_features = self.vision_encoder(images)
+        if self.pre_mm_projector_norm is not None:
+            image_features = self.pre_mm_projector_norm(
+                image_features.view(-1, image_features.shape[-1])
+            )
+        if self.patch_merger is not None:
+            patch_size = self.vision_args.patch_size
+            img_patch_dims = [
+                (img.shape[-2] // patch_size, img.shape[-1] // patch_size)
+                for img in images
+                for _ in range(img.shape[0])
+            ]
+            image_features = self.patch_merger(
+                image_features, image_sizes=img_patch_dims
+            )
+        return self.vision_language_adapter(image_features)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        del positions, kwargs
+        if self.has_vision and input_embeds is None:
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=self.model.language_model,
+                multimodal_model=self,
+            )
+        else:
+            hidden_states = self.model.language_model(
+                input_ids, forward_batch, input_embeds
+            )
+        return self.logits_processor(
+            input_ids, hidden_states, self.lm_head, forward_batch
+        )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        params_dict = dict(self.named_parameters())
+        loaded: set[str] = set()
+        partial_tracker: dict[str, set[str]] = {}
+        coverage = _WeightLoadCoverage(self.text_config)
+        ckpt_to_block = {
+            ckpt_id: block_id
+            for block_id, ckpt_id in enumerate(self.text_config.ckpt_layer_ids)
+        }
+        for name, loaded_weight in weights:
+            if name.startswith(MISTRAL5_DRAFT_PREFIXES):
+                continue
+            if name.startswith(MISTRAL5_VISION_PREFIXES):
+                # language_model_only (e.g. --json-model-override-args
+                # '{"language_model_only":true}') builds no tower, so the vision
+                # tensors stay in the checkpoint unread and no param is missing.
+                if not self.has_vision or "fake_quantizer.qscale_act" in name:
+                    continue
+                _load_simple_param(
+                    params_dict, loaded, name, loaded_weight, coverage=coverage
+                )
+                continue
+            self._load_text_weight(
+                name,
+                loaded_weight,
+                params_dict=params_dict,
+                loaded=loaded,
+                ckpt_to_block=ckpt_to_block,
+                partial_tracker=partial_tracker,
+                coverage=coverage,
+            )
+        coverage.report(params_dict)
+        self.model.language_model.finalize_weights()
+        warn_unloaded_params(params_dict, loaded)
+
+
+EntryClass = [Mistral5ForCausalLM, Mistral5ForConditionalGeneration]

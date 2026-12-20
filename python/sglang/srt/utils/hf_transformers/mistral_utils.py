@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import math
 import tempfile
 from functools import lru_cache
 from pathlib import Path
@@ -23,7 +24,13 @@ def adapt_config_dict(
     config_dict: dict[str, Any], model: str, **kwargs
 ) -> tuple[dict, PretrainedConfig]:
     config_dict.update(kwargs)
+    has_explicit_max_seq_len = "max_seq_len" in config_dict
     config_dict = _remap_general_mistral_args(config_dict)
+
+    if _is_mistral5_params_dict(config_dict):
+        return _adapt_mistral5_config_dict(
+            config_dict, has_explicit_max_seq_len=has_explicit_max_seq_len
+        )
 
     if bool(config_dict.get("quantization")):
         config_dict = _remap_mistral_quantization_args(config_dict)
@@ -140,6 +147,242 @@ def adapt_config_dict(
     logger.debug("Initialized config %s", config)
 
     return config_dict, config
+
+
+def _is_mistral5_params_dict(config: dict[str, Any]) -> bool:
+    return bool(config.get("gdp")) and bool(config.get("hybrid_layer_pattern"))
+
+
+def _adapt_mistral5_config_dict(
+    config_dict: dict[str, Any], *, has_explicit_max_seq_len: bool
+) -> tuple[dict[str, Any], PretrainedConfig]:
+    """Adapt a native Mistral 5 Nano/Flash ``params.json`` to ``Mistral5Config``."""
+    from sglang.srt.configs.mistral5 import (
+        CAUSAL_ARCH,
+        TEXT_MODEL_TYPE,
+        VLM_ARCH,
+        VLM_MODEL_TYPE,
+        Mistral5Config,
+        Mistral5TextConfig,
+        parse_mistral5_hybrid_pattern,
+    )
+
+    if not has_explicit_max_seq_len:
+        config_dict["max_seq_len"] = config_dict["max_position_embeddings"]
+
+    # Drop null MLA keys that would shadow defaults in ModelConfig.
+    for mla_key in (
+        "q_lora_rank",
+        "qk_rope_head_dim",
+        "qk_nope_head_dim",
+        "kv_lora_rank",
+        "v_head_dim",
+    ):
+        if config_dict.get(mla_key) is None:
+            config_dict.pop(mla_key, None)
+
+    raw_num_layers = int(config_dict["num_hidden_layers"])
+    pattern = config_dict["hybrid_layer_pattern"]
+    moe = config_dict.pop("moe", None) or {}
+    gdp = config_dict.pop("gdp", None) or {}
+    dsa = config_dict.pop("dsa", None) or {}
+    residual = config_dict.pop("residual", None) or {}
+    wide_res = residual.get("wide_residual") or {}
+    retention = wide_res.get("retention") or {}
+    mtp = config_dict.pop("mtp", None) or {}
+    converted = config_dict.pop("converted", None) or {}
+    quant_block = config_dict.pop("quantization", None)
+    vision_encoder = config_dict.pop("vision_encoder", None)
+    nope_raw = config_dict.pop("nope", None)
+    decay = gdp.get("decay") or {}
+
+    shortcut_moe_pos1 = bool(moe.get("shortcut_moe_pos1", True))
+    layer_types, ckpt_layer_ids = parse_mistral5_hybrid_pattern(
+        pattern, shortcut_moe_pos1=shortcut_moe_pos1
+    )
+
+    # Validate dsa.sharing if present: every "full" entry must match a '*' slot.
+    dsa_sharing = dsa.get("sharing")
+    if isinstance(dsa_sharing, str):
+        sharing_entries = dsa_sharing.split(",")
+        full_positions = [i for i, v in enumerate(sharing_entries) if v == "full"]
+        star_positions = [i for i, ch in enumerate(pattern) if ch == "*"]
+        if full_positions != star_positions:
+            raise ValueError(
+                f"Mistral 5 dsa.sharing 'full' indices {full_positions} do not match "
+                "'*' indices {star_positions} in hybrid_layer_pattern."
+            )
+
+    if isinstance(nope_raw, str):
+        raw_nope_flags = _expand_mistral_pattern(
+            [v == "nope" for v in nope_raw.split(",")], raw_num_layers
+        )
+        nope_layer_flags = [raw_nope_flags[idx] for idx in ckpt_layer_ids]
+    else:
+        nope_layer_flags = [True] * len(layer_types)
+
+    num_shared_experts = int(moe.get("num_shared_experts", 1))
+    expert_hidden_dim = int(moe.get("expert_hidden_dim", 4096))
+    pack_mxfp4 = bool(converted.get("PackMxfp4RoutedExperts", False))
+    experts_fake_quant = moe.get("experts_fake_quant")
+
+    quant_config: Optional[dict[str, Any]] = None
+    has_mxfp8_linears = bool(quant_block)
+    if has_mxfp8_linears:
+        if quant_block.get("qformat_weight") != "fp8_e4m3":
+            raise ValueError(
+                f"Unsupported Mistral 5 quantization block: {quant_block!r}"
+            )
+    if pack_mxfp4 or experts_fake_quant == "mxfp4" or has_mxfp8_linears:
+        quant_config = {
+            "quant_method": "mistral5_mxfp4",
+            "has_mxfp8_linears": has_mxfp8_linears,
+            "pack_mxfp4_routed_experts": pack_mxfp4,
+        }
+        if has_mxfp8_linears:
+            quant_config.update(
+                {
+                    "activation_scheme": (
+                        "dynamic" if quant_block.get("qdynamic_act", True) else "static"
+                    ),
+                    "weight_block_size": [
+                        int(quant_block.get("block_size_out", 1)),
+                        int(quant_block.get("block_size_in", 32)),
+                    ],
+                    "use_ue8m0_for_qscales": bool(
+                        quant_block.get("use_ue8m0_for_qscales", True)
+                    ),
+                    "quantize_attn_projections": bool(
+                        quant_block.get("quantize_attn_projections", True)
+                    ),
+                    "quantize_indexer_q_projection": bool(
+                        quant_block.get("quantize_indexer_q_projection", True)
+                    ),
+                }
+            )
+
+    text_dict: dict[str, Any] = {
+        "model_type": TEXT_MODEL_TYPE,
+        "architectures": [CAUSAL_ARCH],
+        "vocab_size": int(config_dict["vocab_size"]),
+        "hidden_size": int(config_dict["hidden_size"]),
+        "intermediate_size": int(config_dict["intermediate_size"]),
+        "num_hidden_layers": len(layer_types),
+        "raw_num_layers": raw_num_layers,
+        "num_attention_heads": int(config_dict["num_attention_heads"]),
+        "num_key_value_heads": int(config_dict["num_key_value_heads"]),
+        "head_dim": int(config_dict["head_dim"]),
+        "hidden_act": "relu2",
+        "rms_norm_eps": float(config_dict["rms_norm_eps"]),
+        "rope_theta": float(config_dict.get("rope_theta", 10000.0)),
+        "tie_word_embeddings": bool(config_dict.get("tie_word_embeddings", False)),
+        "max_position_embeddings": int(config_dict["max_position_embeddings"]),
+        "max_seq_len": int(config_dict["max_seq_len"]),
+        "hybrid_layer_pattern": pattern,
+        "layer_naming_convention": config_dict.get(
+            "layer_naming_convention", "megatron"
+        ),
+        "layer_types": layer_types,
+        "ckpt_layer_ids": ckpt_layer_ids,
+        "nope_layer_flags": nope_layer_flags,
+        # GDP
+        "gdp_num_householder": int(gdp.get("num_householder", 3)),
+        "gdp_num_heads": int(gdp.get("n_v_heads", gdp.get("n_qk_heads", 24))),
+        "gdp_num_groups": int(gdp.get("n_qk_heads", gdp.get("n_v_heads", 24))),
+        "gdp_key_head_dim": int(gdp.get("qk_head_dim", 128)),
+        "gdp_head_dim": int(gdp.get("v_head_dim", 64)),
+        "gdp_conv_kernel": int(gdp.get("conv_kernel_size", 4)),
+        "gdp_output_gate": gdp.get("output_gate", "mamba2"),
+        "gdp_decay_activation": decay.get("activation", "softplus"),
+        "gdp_decay_lower_bound": decay.get("lower_bound"),
+        "gdp_norm_eps": float(config_dict["rms_norm_eps"]),
+        # DSA
+        "index_topk": int(dsa.get("topk", 2048)),
+        "index_n_heads": int(dsa.get("n_heads", 4)),
+        "index_head_dim": int(dsa.get("head_dim", 128)),
+        "index_rope_head_dim": int(dsa.get("rope_head_dim", 0)),
+        "indexer_match_nope": bool(dsa.get("match_nope", True)),
+        "indexer_ssmax_scaling": bool(dsa.get("ssmax_scaling", False)),
+        "indexer_norm_eps": float(dsa.get("norm_eps", 1e-6)),
+        "dsa_fp8_indexer": bool(dsa.get("fp8_indexer", True)),
+        "dsa_fp8_kv_cache": bool(dsa.get("fp8_kv_cache", True)),
+        "dsa_fp8_kv_cache_scale_floor": float(
+            dsa.get("fp8_kv_cache_scale_floor") or 0.0
+        ),
+        # MoE
+        "n_routed_experts": int(moe.get("num_experts", 512)),
+        "num_experts_per_tok": int(moe.get("num_experts_per_tok", 10)),
+        "n_group": int(moe.get("num_expert_groups", 1)),
+        "topk_group": int(moe.get("num_expert_groups_per_tok", 1)),
+        "routed_scaling_factor": float(moe.get("routed_scale", 3.16)),
+        "moe_intermediate_size": expert_hidden_dim,
+        "n_shared_experts": num_shared_experts,
+        "moe_shared_expert_intermediate_size": num_shared_experts * expert_hidden_dim,
+        "moe_latent_size": int(moe.get("expert_latent_dim", 768)),
+        "expert_latent_rms_norm": bool(moe.get("expert_latent_rms_norm", True)),
+        "shortcut_moe_pos1": shortcut_moe_pos1,
+        "moe_renorm_strategy": moe.get("renorm_strategy", "NORMALIZED_SIGMOID"),
+        "use_load_balancing_bias": bool(moe.get("use_load_balancing_bias", True)),
+        "moe_router_bias_space": moe.get("router_bias_space", "score"),
+        "experts_fake_quant": experts_fake_quant,
+        "pack_mxfp4_routed_experts": pack_mxfp4,
+        # FFN / Wide Residual / Head
+        "ffn_type": config_dict.get("ffn_type", "squared_relu"),
+        "activation_clamp_value": float(
+            config_dict.get("squared_relu_tanh_clamp_scale", 16.0)
+        ),
+        "unemb_logits_in_fp32": bool(config_dict.get("unemb_logits_in_fp32", True)),
+        "wide_residual_num_streams": int(wide_res.get("num_residuals", 3)),
+        "wide_residual_wide_embedding": bool(wide_res.get("wide_embedding", False)),
+        "wide_residual_write_init_scale": float(wide_res.get("write_init_scale", 0.01)),
+        "wide_residual_retention_init": float(retention.get("init", 0.999)),
+        "wide_residual_retention_max_forget": float(retention.get("max_forget", 0.1)),
+        # MTP
+        "num_nextn_predict_layers": int(mtp.get("depth", 3)) if mtp else 0,
+        "mtp_n_layers": int(mtp.get("n_layers", 1)) if mtp else 0,
+        "mtp_is_moe": bool(mtp.get("is_moe", True)) if mtp else False,
+        "mtp_shortcut_moe": bool(mtp.get("shortcut_moe", False)) if mtp else False,
+        "mtp_norm_strategy": mtp.get("norm_strategy", "megatron"),
+        "mtp_target_activation_layers": mtp.get("target_activation_layers", "-1"),
+        "mtp_nope": mtp.get("nope", "nope"),
+        "mtp_dsa_config": mtp.get("dsa"),
+        "mtp_config": mtp or None,
+        # Misc
+        "dtype": "bfloat16",
+        "ssmax_scaling": bool(config_dict.get("ssmax_scaling", False)),
+        "lerope": bool(config_dict.get("lerope", False)),
+    }
+    if quant_config is not None:
+        text_dict["quantization_config"] = quant_config
+
+    if vision_encoder:
+        out_dict: dict[str, Any] = {
+            "model_type": VLM_MODEL_TYPE,
+            "architectures": [VLM_ARCH],
+            "dtype": "bfloat16",
+            "text_config": text_dict,
+            "vision_config": {"model_type": "pixtral", **vision_encoder},
+            "image_token_id": int(vision_encoder.get("image_token_id", 10)),
+            "image_token_index": int(vision_encoder.get("image_token_id", 10)),
+            "image_break_token_id": int(vision_encoder.get("image_break_token_id", 12)),
+            "image_end_token_id": int(vision_encoder.get("image_end_token_id", 13)),
+            "spatial_merge_size": int(vision_encoder.get("spatial_merge_size", 2)),
+        }
+        if quant_config is not None:
+            out_dict["quantization_config"] = quant_config
+        config = Mistral5Config.from_dict(out_dict)
+    else:
+        out_dict = text_dict
+        config = Mistral5TextConfig.from_dict(out_dict)
+
+    logger.debug("Initialized Mistral 5 config %s", config)
+    return out_dict, config
+
+
+def _expand_mistral_pattern(pattern: list[Any], num_layers: int) -> list[Any]:
+    """Tile a short per-layer pattern (``nope="nope"`` is one entry) to *length*."""
+    assert pattern, "Per-layer patterns must not be empty."
+    return (pattern * math.ceil(num_layers / len(pattern)))[:num_layers]
 
 
 def _remap_mistral_vision_args(config: dict) -> dict:
@@ -350,17 +593,53 @@ class MistralConfigParser:
         return config_dict, config
 
 
-def is_mistral_model(name) -> bool:
+def is_mistral_model(name, revision: Optional[str] = None) -> bool:
     """Return True if *name* refers to a Mistral model needing the custom parser."""
     lower = str(name).lower()
     if "mistral-large-3" in lower or "mistral-small-4" in lower or "leanstral" in lower:
+        return True
+    if "nemochonk" in lower or "mistral5" in lower:
+        # Mistral 5 Nano/Flash ship native-format only (params.json +
+        # consolidated.safetensors, no config.json).
         return True
     # EAGLE drafts for Mistral targets ship native-format only (params.json +
     # consolidated.safetensors, no config.json), so route them through the
     # custom parser regardless of the base model name.
     if "eagle" in lower and "mistral" in lower:
         return True
+    # Local directories are stat'ed for free; a remote repo is only probed when it
+    # carries the Mistral name, so other models don't pay a hub round trip here.
+    if Path(name).is_dir() or "mistral" in lower:
+        return _is_mistral_native_format(name, revision)
     return False
+
+
+def _is_mistral_native_format(name, revision: Optional[str] = None) -> bool:
+    """True for checkpoints whose only config is Mistral's ``params.json``.
+
+    A ``config.json`` next to it is a transformers view of the same weights, so
+    the HF parser keeps those (this mirrors the load_format=mistral autodetect in
+    ``ServerArgs._is_mistral_native_format``, which additionally looks at the
+    weight files). Metadata probes only, nothing is downloaded.
+    """
+    local_dir = Path(name)
+    if local_dir.is_dir():
+        if not (local_dir / "params.json").is_file():
+            return False
+        if not (local_dir / "config.json").is_file():
+            return True
+        return bool(list(local_dir.glob("consolidated*.safetensors"))) and not bool(
+            list(local_dir.glob("model*.safetensors"))
+        )
+
+    has_params = _cached_file_exists(
+        name, "params.json", revision
+    ) or _remote_file_exists(name, "params.json", revision)
+    if not has_params:
+        return False
+    return not _cached_file_exists(
+        name, "config.json", revision
+    ) and not _remote_file_exists(name, "config.json", revision)
 
 
 @lru_cache(maxsize=2)
