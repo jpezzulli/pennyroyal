@@ -70,32 +70,31 @@ allocator free-list, the radix track-save) is out of scope, as is the track-save
 inside the graph — tracking is off here, so ``mamba_track_mask`` is None on the
 batch just as it is for a runner whose input-buffer registry has no such slot.
 
-``TestFusedSm120Decode`` covers the other half of the same decode step: the SM120
-fused kernel (``kernels/ops/attention/gdp_sm120_decode``, adapted with credit from
-the published vLLM-Moet SM120 GDP decode kernel) that replaces the FP32 gate math
-and the ``n*T`` FLA recurrence when it is available. It steps production
-``forward_decode`` twice over — once with the fused hook resolved, once with it
-forced off — on two pools initialised the same way, and compares the BF16 output
-and the whole FP32 pool over several steps, across a slot re-point, across a batch
-row on the negative padding sentinel, and across a captured graph. It holds that
-the fused path is reproducible (a path against itself, eager *and* recorded) and
-that it is NOT bitwise identical to the FLA pool, which is what stops a silent
-fallback from satisfying the numeric comparison; the fused hook's own return value
-is recorded per step, so a ``None`` there fails the case outright. The step is fed
-strided ``in_proj`` slices (``a`` / ``b`` as the mixer splits them out of one
-packed row) rather than three dense buffers — the graph side of the file does the
-same, see ``_split_projected``.
+``TestFusedSm120Decode`` checks the fused SM120 recurrence against eager FLA
+using separate state pools. It compares BF16 outputs and FP32 state over
+multiple steps with reassigned slots and padding. It then compares graph
+replay with eager fused decode. Both paths use the mixer's packed gate slices.
+The test checks the fused hook's return value directly. An unexpected fallback,
+including a build failure on SM120, fails the test.
 
-Run on the SM120 box:
+Run the full suite on SM120 with normal backend selection.
 
     python test/manual/attention/test_mistral5_gdp_decode_replay.py -v
 
-``TestFixture`` runs anywhere (no CUDA device, no graph): the geometry contract,
-the replay preparation view, the per-bucket buffers read through reversed rows, the
-capture batch's aliasing of the buffers a load refreshes, and the slot/clear
-semantics are checked on CPU. ``TestRecordedGdpDecodeGraph`` needs the device and
-any GPU; ``TestFusedSm120Decode`` needs an SM120 device *and* a working build of
-the fused GDP decode kernel, and skips with the reason on a box missing either.
+``TestRecordedGdpDecodeGraph`` exercises the automatically selected backend.
+To check FLA replay even when the fused kernel is available, repeat that
+class in a separate process with the fused module marked unavailable.
+
+    python - TestRecordedGdpDecodeGraph -v <<'PY'
+    import runpy
+    from sglang.srt.layers.attention import mistral5_gdp_backend as gdp
+    gdp._fused_decode_module = False
+    runpy.run_path("test/manual/attention/test_mistral5_gdp_decode_replay.py", run_name="__main__")
+    PY
+
+``TestFixture`` checks packing, replay preparation and slot management on CPU.
+The recorded graph cases require CUDA. The fused cases require SM120 and the
+Nano geometry.
 """
 
 from __future__ import annotations

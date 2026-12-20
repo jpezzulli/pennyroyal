@@ -19,9 +19,8 @@ and its query reads the state AFTER the last update. Upstream sglang runs it on
 FlashInfer's Cake/cuDNN GDP kernels (PR 59465); those are SM90/SM100-only, so
 this module is self-contained for SM120 (RTX PRO 6000) and reduces GDP to the
 repo's own Triton FLA gated-delta-rule kernels with an exact ``n*T`` step
-expansion (see :func:`gdp_expand_to_gdn`) -- no new kernel, no vendor library,
-except the opt-in SM120 fused decode step documented under MODES below, which is
-a CUDA part of this repo rather than a vendor library.
+expansion (see :func:`gdp_expand_to_gdn`). On eligible SM120 decode steps the
+backend automatically selects the fused CUDA recurrence described under MODES.
 
 STATE / PACKING CONTRACT (identical to upstream PR 59465; the pool is allocated
 by ``Mistral5TextConfig.mamba2_cache_params``, which W1 owns):
@@ -366,7 +365,7 @@ def gdp_recurrent_step(
 
 
 # ==============================================================================
-# SM120 fused decode step (opt-in; kernels/ops/attention/gdp_sm120_decode)
+# SM120 fused decode step (automatic dispatch to kernels/ops/attention/gdp_sm120_decode)
 # ==============================================================================
 
 # Heads the fused kernel is compiled for == the model's GDP head count is what
