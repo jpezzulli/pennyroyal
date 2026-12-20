@@ -1081,6 +1081,185 @@ def _m5_grouped_moe_forward(
     return part.sum(dim=1).to(x.dtype)
 
 
+# ---------------------------------------------------------------------------
+# SM120 packed-MXFP4 routed-expert decode fast path (Nano / "LeChonk" only)
+#
+# Adapted from Strata's BF16-input batched MXFP4 expert kernels; the CUDA
+# header carries the MIT notice and every modification made for this tree.
+# ---------------------------------------------------------------------------
+
+# Nano's exact routed geometry: experts, latent, intermediate, top-k. The bank
+# shapes below follow from it, and an exact match is what confines this path to
+# TP1 Nano: a TP-sharded intermediate, a gated w13 pair (2*I rows) or a
+# different expert count all miss it.
+_NANO_GEMV_GEOMETRY = (512, 768, 4096, 10)
+_NANO_GEMV_CAPABILITY = (12, 0)
+_NANO_GEMV_MAX_M = 2
+_NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
+
+
+def nano_gemv_banks_ok(
+    capability: Tuple[int, int],
+    shapes: Tuple[Tuple[int, ...], ...],
+    dtypes: Tuple[torch.dtype, ...],
+    contiguous: bool,
+    aligned: bool,
+) -> bool:
+    """Pure resident-bank/device half of the fast-path decision (the facts come
+    from :func:`_nano_gemv_bank_facts`). No device call, no import, so the CPU
+    tests can drive every exclusion.
+
+    ``shapes``/``dtypes`` are ``(w13, w13_scale, w2, w2_scale)``: the exact-shape
+    equality also pins the separately stored U8 payload + UE8M0 block-32 scale
+    layout and the non-gated one-matrix-per-expert form.
+    """
+    e, latent, inter, _ = _NANO_GEMV_GEOMETRY
+    return (
+        capability == _NANO_GEMV_CAPABILITY
+        and contiguous
+        and aligned
+        and dtypes == (torch.uint8, torch.uint8, torch.uint8, torch.uint8)
+        and shapes
+        == (
+            (e, inter, latent // 2),
+            (e, inter, latent // MXFP4_BLOCK_K),
+            (e, latent, inter // 2),
+            (e, latent, inter // MXFP4_BLOCK_K),
+        )
+    )
+
+
+def nano_gemv_call_ok(
+    m: int,
+    top_k: int,
+    dtypes: Tuple[torch.dtype, torch.dtype, torch.dtype],
+    contiguous: bool,
+    aligned: bool,
+) -> bool:
+    """Pure per-call half of the decision: a small-row step of 1 or 2 rows -- by
+    row count only, so a short extend is eligible and no forward-mode or
+    scheduler state is consulted -- with Nano's top-10, BF16 activations, I32
+    device ids and FP32 route weights, contiguous and with the 16B alignment the
+    vector loads need. Cheaper than the grouped launch's own bookkeeping, so it
+    stays on the hot path; the device capability and the banks are checked once,
+    at weight preparation."""
+    return (
+        1 <= m <= _NANO_GEMV_MAX_M
+        and top_k == _NANO_GEMV_GEOMETRY[3]
+        and dtypes == (torch.bfloat16, torch.int32, torch.float32)
+        and contiguous
+        and aligned
+    )
+
+
+def _nano_gemv_bank_facts(layer: torch.nn.Module) -> tuple:
+    """Return ``(shapes, dtypes, all_contiguous, all_16B_aligned)`` of the four
+    expert banks, read without touching their contents."""
+    banks = (
+        layer.w13_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight,
+        layer.w2_weight_scale,
+    )
+    return (
+        tuple(tuple(int(s) for s in b.shape) for b in banks),
+        tuple(b.dtype for b in banks),
+        all(b.is_contiguous() for b in banks),
+        all(b.data_ptr() % _NANO_GEMV_ALIGN == 0 for b in banks),
+    )
+
+
+# One build decision per compute capability, failures included: the JIT layer's
+# own cache remembers successes only, so without this an unavailable compiler
+# would re-run -- and re-fail -- the same build once per expert layer (28 of
+# them on Nano) and turn every startup into 28 nvcc probes.
+_NANO_GEMV_BUILDS: dict[Tuple[int, int], bool] = {}
+
+
+def _nano_gemv_build(capability: Tuple[int, int]) -> bool:
+    """Build the extension once for this worker/target and remember the outcome.
+
+    A build failure is warned about once and degrades to the grouped kernels;
+    it is never retried per layer, and nothing is caught around the kernels
+    themselves -- only around the build, so a real execution error still
+    propagates.
+    """
+    decided = _NANO_GEMV_BUILDS.get(capability)
+    if decided is not None:
+        return decided
+    try:
+        from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import prepare
+
+        prepare()
+    except Exception as err:  # no toolkit/tvm-ffi on a CUDA host: keep Triton
+        logger.warning(
+            "Mistral 5 Nano MXFP4 decode fast path disabled for SM%d%d (the "
+            "grouped Triton kernels remain): %s",
+            capability[0],
+            capability[1],
+            err,
+        )
+        _NANO_GEMV_BUILDS[capability] = False
+        return False
+    _NANO_GEMV_BUILDS[capability] = True
+    return True
+
+
+def _nano_gemv_supported(layer: torch.nn.Module) -> bool:
+    """Resolve the fast path once per layer, while its weights are prepared --
+    never during registry discovery (a QFN boot imports neither this module's
+    JIT wrapper nor nvcc plumbing), never per token, and never on a
+    CPU-resident layer.
+
+    Building the extension here rather than on the first decode is deliberate:
+    the first capture of a decode graph must not be the thing that asks for a
+    compile, and ``_nano_gemv_build`` makes that one attempt for the whole
+    worker rather than one per expert layer.
+    """
+    if not _cuda_available() or not layer.w13_weight.is_cuda:
+        return False
+    capability = torch.cuda.get_device_capability(layer.w13_weight.device)
+    shapes, dtypes, contiguous, aligned = _nano_gemv_bank_facts(layer)
+    if not nano_gemv_banks_ok(capability, shapes, dtypes, contiguous, aligned):
+        return False
+    return _nano_gemv_build(capability)
+
+
+def _nano_gemv_decode(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    clamp_value: float,
+    routed_scaling_factor: float,
+) -> Optional[torch.Tensor]:
+    """The fast path, or ``None`` when this call must take the grouped kernels
+    (batch/top-k/dtype/layout miss, or a layer prepared without the flag)."""
+    if not getattr(layer, "_mistral5_nano_gemv", False):
+        return None
+    if not nano_gemv_call_ok(
+        x.shape[0],
+        topk_ids.shape[1],
+        (x.dtype, topk_ids.dtype, topk_weights.dtype),
+        x.is_contiguous() and topk_ids.is_contiguous() and topk_weights.is_contiguous(),
+        x.data_ptr() % _NANO_GEMV_ALIGN == 0,
+    ):
+        return None
+    from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import nano_mxfp4_moe_gemv
+
+    return nano_mxfp4_moe_gemv(
+        x,
+        layer.w13_weight.data,
+        layer.w13_weight_scale.data,
+        layer.w2_weight.data,
+        layer.w2_weight_scale.data,
+        topk_ids,
+        topk_weights,
+        clamp_value,
+        routed_scaling_factor,
+    )
+
+
 class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     """Packed-MXFP4 non-gated experts for Mistral 5 (Nano & Flash).
 
@@ -1101,6 +1280,14 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     SM120 cutlass path is GPT-OSS swiglu-shaped) and ``marlin`` (plain
     ``square(relu(x))`` epilogue, no tanh clamp) are not implemented for
     this model; ``triton_kernels`` expands the bank to BF16 at load.
+
+    On top of that, an SM120 TP1 Nano gets a narrow decode fast path: M=1/2
+    steps run the adapted Strata batched register-unpack kernels on the resident
+    packed banks (see ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``), and
+    every other shape, environment or unsupported layout keeps the grouped
+    Triton kernels above. The fast path is decided once while the weights are
+    prepared, so a step either reads a cached flag or never imports the
+    extension at all.
     """
 
     def __init__(self, quant_config: "Mistral5QuantConfig", prefix: str = ""):
@@ -1198,6 +1385,10 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
         # checkpoint dtypes are the resident dtypes, so hot reload through
         # the original uint8 loaders stays semantically correct here (only
         # the paired dense linears refuse updates).
+        # SM120: the one and only place the decode fast path asks about the
+        # device or reaches nvcc (the copy_ based reload cannot change a shape,
+        # a stride or an alignment, so this decision cannot go stale).
+        layer._mistral5_nano_gemv = _nano_gemv_supported(layer)
         return None
 
     def apply(
@@ -1227,14 +1418,24 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
             else 1.0
         )
         if x.is_cuda:
-            out = _m5_grouped_moe_forward(
+            xc = x.contiguous()
+            out = _nano_gemv_decode(
                 layer,
-                x.contiguous(),
+                xc,
                 topk_ids,
                 topk_weights,
                 float(clamp_value),
                 scaling,
             )
+            if out is None:
+                out = _m5_grouped_moe_forward(
+                    layer,
+                    xc,
+                    topk_ids,
+                    topk_weights,
+                    float(clamp_value),
+                    scaling,
+                )
         else:
             out = mxfp4_moe_reference(
                 x,

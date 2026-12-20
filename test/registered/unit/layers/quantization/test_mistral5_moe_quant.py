@@ -12,10 +12,17 @@ checked directly), the FusedMoE weight loader exercises the exact checkpoint
 tensor contract (w13_weight, w13_weight_scale, w2_weight, w2_weight_scale via
 ``weight_loader(param, loaded, target, shard_id=..., expert_id=...)``), and
 the end-to-end block test checks the TP1 routing/latent/shared math against
-a naive fp32 reference.
+a naive fp32 reference. The one exception is TestMistral5NanoGemvDevice, the
+opt-in SM120 correctness class for the packed-MXFP4 decode fast path, which
+skips itself unless SGLANG_RUN_MISTRAL5_NANO_GEMV=1 is set on a real (12,0)
+card (it is a correctness check against the grouped kernels and the reference,
+not a timing harness).
 """
 
+import importlib
 import importlib.util
+import os
+import sys
 import types
 import unittest
 from unittest import mock
@@ -35,8 +42,12 @@ from sglang.srt.layers.quantization.mistral5_quant import (
     Mistral5Mxfp4MoEMethod,
     Mistral5Mxfp8LinearMethod,
     Mistral5QuantConfig,
+    _NANO_GEMV_GEOMETRY,
     _m5_align_block_size,
     _m5_grouped_moe_forward,
+    _nano_gemv_bank_facts,
+    _nano_gemv_decode,
+    _nano_gemv_supported,
     b12x_gate_ok,
     clamped_relu2_from_fp32,
     clamped_relu2_torch,
@@ -1486,6 +1497,10 @@ mod = sys.modules["sglang.srt.layers.quantization.mistral5_quant"]
 assert q.get_quantization_config("mistral5_mxfp4") is mod.Mistral5QuantConfig
 assert "sglang.srt.layers.quantization.mistral5_moe_kernels" not in sys.modules, \
     "Nano kernels defined at registry discovery"
+# the SM120 decode fast path must stay behind its gate too (no JIT plumbing,
+# no nvcc, at registry discovery -- a QFN boot never reaches either)
+assert "sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv" not in sys.modules, \
+    "Nano decode fast path imported at registry discovery"
 assert getattr(mod, "_m5_fc1_kernel", None) is None
 assert getattr(mod, "_m5_fc2_kernel", None) is None
 mod._get_triton_kernels()  # first use imports them
@@ -1895,6 +1910,627 @@ class TestRegistration(CustomTestCase):
             cfg.get_quant_method(plain, "model.layers.0.mlp.up_proj"),
             Mistral5Mxfp8LinearMethod,
         )
+
+
+_GEMV_MODULE = "sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv"
+
+
+class _ExplodingModule(types.ModuleType):
+    """``sys.modules`` stand-in for "this module must never be reached": any
+    attribute use (i.e. any import of a name from it) fails the test, and it
+    works whether or not an earlier test already imported the real wrapper."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"{self.__name__}.{name} reached on a CPU fallback")
+
+
+class _CudaBank:
+    """Metadata-only view of one resident expert bank (no storage, no device).
+    ``.data`` is itself, like a Parameter's view of its own tensor."""
+
+    def __init__(self, shape, dtype=torch.uint8, contiguous=True, ptr=1 << 20):
+        self.shape = shape
+        self.dtype = dtype
+        self.is_cuda = True
+        self.device = torch.device("cuda", 0)
+        self._contiguous = contiguous
+        self._ptr = ptr
+
+    @property
+    def data(self):
+        return self
+
+    def is_contiguous(self):
+        return self._contiguous
+
+    def data_ptr(self):
+        return self._ptr
+
+
+def _prmt_b32(a, b, sel):
+    """Model PTX ``prmt.b32`` (default mode): nibble ``i`` of ``sel`` builds result
+    byte ``i`` from the 8 bytes of ``{a,b}`` -- 0-3 pick a, 4-7 pick b, 8-B and
+    C-F replicate the MSB of the corresponding byte."""
+    pool = [(a >> (8 * i)) & 0xFF for i in range(4)] + [
+        (b >> (8 * i)) & 0xFF for i in range(4)
+    ]
+    out = 0
+    for i in range(4):
+        d = (sel >> (4 * i)) & 0xF
+        byte = pool[d & 7]
+        if d >= 8:
+            byte = 0xFF if (byte >> 7) & 1 else 0x00
+        out |= byte << (8 * i)
+    return out
+
+
+def _byte_perm(lo, hi, sel):
+    return _prmt_b32(lo, hi, sel)
+
+
+def _gemv_header_source():
+    from sglang.kernels.jit.utils.compile.spec import resolve_sources
+    from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import CUDA_HEADER
+
+    with open(resolve_sources([CUDA_HEADER])[0]) as f:
+        return f.read()
+
+
+class TestMistral5NanoGemvGate(CustomTestCase):
+    """CPU-only coverage of the SM120 M=1/2 packed-MXFP4 decode fast path. The
+    two pure predicates carry every exclusion (no device call, no import), the
+    lazy-JIT wiring is checked statically against the header, and the adapted
+    register-unpack decode is simulated exactly here -- the kernels themselves
+    can only be validated on the card (see TestMistral5NanoGemvDevice)."""
+
+    _SM120 = (12, 0)
+
+    @staticmethod
+    def _banks(e=512, latent=768, inter=4096, blocks=32, dtype=torch.uint8, gated=False):
+        """``(shapes, dtypes)`` of the four resident banks (non-gated: one
+        matrix per expert, so w13 has ``inter`` rows, not ``2 * inter``)."""
+        rows = 2 * inter if gated else inter
+        return (
+            (
+                (e, rows, latent // 2),
+                (e, rows, latent // blocks),
+                (e, latent, inter // 2),
+                (e, latent, inter // blocks),
+            ),
+            (dtype,) * 4,
+        )
+
+    def test_exact_nanobanks_on_sm120_pass(self):
+        shapes, dtypes = self._banks()
+        self.assertTrue(
+            mistral5_quant.nano_gemv_banks_ok(self._SM120, shapes, dtypes, True, True)
+        )
+
+    def test_banks_reject_every_other_environment(self):
+        shapes, dtypes = self._banks()
+        ok = mistral5_quant.nano_gemv_banks_ok
+        # SM120 only: not GB10 (12,1), not SM100/SM89/SM80.
+        for cap in [(12, 1), (10, 0), (12, 8), (9, 0)]:
+            self.assertFalse(ok(cap, shapes, dtypes, True, True), cap)
+        for bad, why in (
+            (self._banks(inter=2048), "TP-sharded intermediate"),
+            (self._banks(latent=1024), "another latent size"),
+            (self._banks(e=128), "another expert count"),
+            (self._banks(gated=True), "gated w13"),
+            (self._banks(blocks=64), "not block-32 scales"),
+            (self._banks(dtype=torch.float32), "FP32 bank"),
+            (self._banks(dtype=torch.bfloat16), "BF16 bank"),
+        ):
+            self.assertFalse(ok(self._SM120, bad[0], bad[1], True, True), why)
+        self.assertFalse(ok(self._SM120, shapes, (torch.int8,) * 4, True, True), "int8 payload")
+        self.assertFalse(ok(self._SM120, shapes, dtypes, False, True), "strided bank")
+        self.assertFalse(ok(self._SM120, shapes, dtypes, True, False), "misaligned bank")
+
+    def test_call_gate(self):
+        ok = mistral5_quant.nano_gemv_call_ok
+        f32 = (torch.bfloat16, torch.int32, torch.float32)
+        for m in (1, 2):
+            self.assertTrue(ok(m, 10, f32, True, True), m)
+        for m in (0, 3, 4, 8, 24, 256):
+            self.assertFalse(ok(m, 10, f32, True, True), m)
+        for top_k in (1, 8, 9, 11):
+            self.assertFalse(ok(1, top_k, f32, True, True), top_k)
+        for dtypes, why in (
+            ((torch.float16, torch.int32, torch.float32), "non-BF16 activation"),
+            ((torch.bfloat16, torch.int64, torch.float32), "I64 route ids"),
+            ((torch.bfloat16, torch.int32, torch.bfloat16), "non-FP32 route weights"),
+        ):
+            self.assertFalse(ok(1, 10, dtypes, True, True), why)
+        self.assertFalse(ok(1, 10, f32, False, True), "strided router tensors")
+        self.assertFalse(ok(1, 10, f32, True, False), "misaligned activation")
+
+    def test_jit_wiring_and_attribution(self):
+        """The wrapper must ask the existing JIT layer to build the header that
+        is actually in the tree, specializing on the gate's geometry in the
+        header's template-parameter order -- and carry the donor's full MIT
+        notice, credits and pinned revision."""
+        from sglang.kernels.ops.gemm import mistral5_nano_mxfp4_gemv as gemv
+
+        self.assertEqual(
+            (gemv.NANO_EXPERTS, gemv.NANO_LATENT, gemv.NANO_INTER, gemv.NANO_TOP_K),
+            _NANO_GEMV_GEOMETRY,
+        )
+        self.assertEqual(gemv.NANO_MAX_M, mistral5_quant._NANO_GEMV_MAX_M)
+        mod = importlib.reload(gemv)  # a fresh cache_once closure for the stub
+        calls, real = [], mod.load_jit
+        mod.load_jit = lambda *a, **kw: calls.append((a, kw)) or "stub"
+        try:
+            mod._jit_mistral5_nano_gemv_module()
+        finally:
+            mod.load_jit = real
+            importlib.reload(mod)  # do not leave the stub memoized
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        self.assertEqual(
+            args,
+            ("mistral5_nano_mxfp4_gemv", "512", "768", "4096", "10"),
+            "module marker / template arguments",
+        )
+        self.assertEqual(kwargs["cuda_files"], [gemv.CUDA_HEADER])
+        export, target = kwargs["cuda_wrappers"][0]
+        self.assertEqual(export, "run")
+        self.assertEqual(target, "sglang::NanoMxfp4DecodeKernel<512, 768, 4096, 10>::run")
+        src = _gemv_header_source()
+        self.assertIn("struct NanoMxfp4DecodeKernel", src)
+        # ... in this order, or the geometry lands on the wrong dimensions.
+        self.assertIn(
+            "template <uint32_t kExperts, uint32_t kLatent, uint32_t kInter, uint32_t kTopK>",
+            src,
+        )
+        self.assertIn("low nibble = even element", src)
+        for needle in (
+            "Copyright (c) 2026 Niko1221 and the Strata contributors",
+            "Permission is hereby granted, free of charge",
+            'THE SOFTWARE IS PROVIDED "AS IS"',
+            "RubenTorney/Strata/blob/d50d1cb290b4fb4a21dc987c75245852d7915d4f",
+        ):
+            self.assertIn(needle, src)
+        # Our UE8M0 endpoint decode (Strata decodes both endpoints to 0.0).
+        self.assertIn("0x00400000u", src)  # byte 0 -> 2^-127
+        self.assertIn("0x7FC00000u", src)  # byte 255 -> NaN
+        # A NaN block scale must survive the epilogue exactly as the torch
+        # reference's square(relu(clamped)) does, so the clamp cannot be
+        # written as `c > 0 ? c*c : 0` (that maps NaN to zero).
+        self.assertIn("(c <= 0.0f) ? 0.0f : (c * c)", src)
+        # OCP layout: the low nibble is the even element (as in unpack_mxfp4).
+        self.assertIn("low nibble = even element", src)
+
+    def test_adapted_prmt_decode_is_exact(self):
+        """Drive the header's four LUT constants through a model of prmt.b32 and
+        require the OCP E2M1 table, doubled (the kernel folds the 0.5 back into
+        the block scale). Bit-exact, including -0.0 and the lane pairing."""
+        import re
+
+        body = _gemv_header_source()
+        body = body[body.index("dot8_e2m1_bf16") :]
+        body = body[: body.index("return s;")]
+        lo_a, lo_b, hi_a, hi_b = (
+            int(c, 16) for c in re.findall(r"0x([0-9a-f]{8})u", body)[:4]
+        )
+
+        def bf16_bits(nib):
+            k = nib & 0x07  # selector with only result byte 0 populated
+            lo = _prmt_b32(lo_a, lo_b, k) & 0xFF
+            hi = _prmt_b32(hi_a, hi_b, k) & 0xFF
+            sign = _prmt_b32(0x80808080, 0x80808080, nib)
+            return ((hi | ((sign << 1) & 0x80)) << 8) | lo
+
+        want = torch.tensor(
+            [2.0 * v for v in mistral5_quant._FP4_E2M1_VALUES], dtype=torch.bfloat16
+        ).view(torch.int16)
+        for nib in range(16):
+            got = bf16_bits(nib) & 0xFFFF
+            if mistral5_quant._FP4_E2M1_VALUES[nib] == 0.0:
+                self.assertEqual(got & 0x7FFF, 0, hex(nib))  # +-0: sign only
+            else:
+                self.assertEqual(got, int(want[nib]) & 0xFFFF, hex(nib))
+
+        # Lane pairing: selector 0x5140 yields (nibble 0, nibble 1), 0x7362
+        # yields (nibble 2, nibble 3) -- so the low nibble pairs with the even
+        # activation, and the two uint32s of the weight word cover 0..3/4..7.
+        lo, hi = 0x03020100, 0x47464544
+        for sel, lanes in ((0x5140, (0, 1)), (0x7362, (2, 3))):
+            p = _byte_perm(lo, hi, sel)
+            for i, lane in enumerate(lanes):
+                self.assertEqual(
+                    (p >> (16 * i)) & 0xFFFF,
+                    (((hi >> (8 * lane)) & 0xFF) << 8) | ((lo >> (8 * lane)) & 0xFF),
+                    hex(sel),
+                )
+
+    def test_cpu_layer_declines_without_importing_anything(self):
+        """Import isolation + fallback: on a CPU-resident layer the gate declines
+        from the bank facts alone, so the JIT wrapper is neither imported nor
+        called and no compiler is reachable (the QFN boot case, in miniature).
+        Checked through an exploding ``sys.modules`` stand-in, so the result
+        cannot depend on which earlier test imported the real wrapper."""
+        layer = _FakeLayer(moe_runner_config=types.SimpleNamespace(is_gated=False))
+        e, k, n = 4, 64, 128
+        Mistral5Mxfp4MoEMethod(Mistral5QuantConfig(), prefix="x").create_weights(
+            layer,
+            num_experts=e,
+            hidden_size=k,
+            intermediate_size_per_partition=n,
+            params_dtype=torch.bfloat16,
+        )
+        self.assertEqual(
+            _nano_gemv_bank_facts(layer)[0], self._banks(e=e, latent=k, inter=n)[0]
+        )
+        x = torch.zeros(1, k, dtype=torch.bfloat16)
+        ids = torch.zeros(1, 10, dtype=torch.int32)
+        wts = torch.ones(1, 10, dtype=torch.float32)
+        strided = torch.zeros(2, 2 * k, dtype=torch.bfloat16)[:, :k]
+        ids9 = torch.zeros(1, 9, dtype=torch.int32)  # contiguous, 9 columns
+        wts9 = torch.ones(1, 9, dtype=torch.float32)
+        ids3 = torch.zeros(3, 10, dtype=torch.int32)
+        with mock.patch.dict(
+            sys.modules, {_GEMV_MODULE: _ExplodingModule(_GEMV_MODULE)}
+        ), mock.patch.dict(mistral5_quant._NANO_GEMV_BUILDS, {}, clear=True):
+            self.assertFalse(_nano_gemv_supported(layer))  # CPU-resident
+            self.assertEqual(mistral5_quant._NANO_GEMV_BUILDS, {}, "no compiler probe")
+            # no flag yet -> the grouped kernels
+            self.assertIsNone(_nano_gemv_decode(layer, x, ids, wts, 16.0, 1.0))
+            layer._mistral5_nano_gemv = True
+            # flagged on, but every one of these must fall back rather than reach
+            # the extension (a real call would raise through the stand-in)
+            for bad, why in (
+                (dict(x=x.float()), "non-BF16 activation"),
+                (dict(ids=ids.long()), "I64 route ids"),
+                (dict(ids=ids9, wts=wts9), "top-9"),
+                (dict(x=x.repeat(3, 1), ids=ids3, wts=wts.repeat(3, 1)), "M=3"),
+                (
+                    dict(
+                        x=strided,
+                        ids=torch.zeros(2, 10, dtype=torch.int32),
+                        wts=torch.ones(2, 10, dtype=torch.float32),
+                    ),
+                    "strided activation",
+                ),
+                (dict(wts=torch.ones(1, 10, dtype=torch.bfloat16)), "BF16 route weights"),
+            ):
+                t = dict(x=x, ids=ids, wts=wts)
+                t.update(bad)
+                self.assertIsNone(
+                    _nano_gemv_decode(layer, t["x"], t["ids"], t["wts"], 16.0, 1.0), why
+                )
+            self.assertEqual(mistral5_quant._NANO_GEMV_BUILDS, {}, "no compiler probe")
+            layer._mistral5_nano_gemv = False
+
+    def test_accepted_call_reaches_the_extension_once_per_target(self):
+        """The other side of the gate, CPU-runnable: an accepted call does reach
+        the extension with the banks, ids, weights and both scalars, and the
+        build is attempted -- and warned about -- once per compute capability
+        whether it succeeds or fails: 28 Nano expert layers must not become 28
+        nvcc probes at startup when the compiler is missing."""
+        layer = types.SimpleNamespace(
+            w13_weight=_CudaBank((512, 4096, 384)),
+            w13_weight_scale=_CudaBank((512, 4096, 24)),
+            w2_weight=_CudaBank((512, 768, 2048)),
+            w2_weight_scale=_CudaBank((512, 768, 128)),
+        )
+        attempts = []
+        reached = []
+
+        def failing_prepare():
+            attempts.append("prepare")
+            raise RuntimeError("no compiler on this host")
+
+        def fake_gemv(x, w13, s13, w2, s2, ids, wts, clamp, scaling):
+            reached.append((tuple(w13.shape), tuple(ids.shape), clamp, scaling))
+            return "STUB"
+
+        fake = types.ModuleType(_GEMV_MODULE)
+        fake.prepare = failing_prepare
+        fake.nano_mxfp4_moe_gemv = fake_gemv
+        method = Mistral5Mxfp4MoEMethod(Mistral5QuantConfig(), prefix="x")
+        x = torch.zeros(2, 768, dtype=torch.bfloat16)
+        ids = torch.zeros(2, 10, dtype=torch.int32)
+        wts = torch.ones(2, 10, dtype=torch.float32)
+        with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}), mock.patch.dict(
+            mistral5_quant._NANO_GEMV_BUILDS, {}, clear=True
+        ), mock.patch.object(
+            mistral5_quant, "_cuda_available", lambda: True
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", lambda device=None: (12, 0)
+        ), self.assertLogs(
+            level="WARNING"
+        ) as logged:
+            # 28 expert layers, one unavailable compiler, one warning -- a list
+            # comprehension, not all(): the call is *expected* to return False,
+            # and all() would short-circuit on the first one and prove nothing
+            decisions = [_nano_gemv_supported(layer) for _ in range(28)]
+            self.assertEqual(decisions, [False] * 28, "all 28 layers fall back")
+            self.assertEqual(len(attempts), 1, "one build attempt for 28 layers")
+            self.assertEqual(
+                sum(
+                    "Mistral 5 Nano MXFP4 decode fast path" in m
+                    for m in logged.output
+                ),
+                1,
+                "warned once, not per layer",
+            )
+            # the failed build leaves the layer on the grouped fallback ...
+            method.process_weights_after_loading(layer)
+            self.assertFalse(layer._mistral5_nano_gemv)
+            self.assertIsNone(_nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16))
+            # ... and a different target is decided on its own merits
+            self.assertFalse(mistral5_quant._nano_gemv_build((12, 1)))
+            self.assertEqual(len(attempts), 2)
+            # a build that succeeds is remembered the same way
+            fake.prepare = lambda: attempts.append("built")
+            mistral5_quant._NANO_GEMV_BUILDS.clear()
+            method.process_weights_after_loading(layer)
+            self.assertTrue(layer._mistral5_nano_gemv)
+            method.process_weights_after_loading(layer)
+            self.assertEqual(attempts[2:], ["built"], "one build per target")
+            self.assertEqual(_nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16), "STUB")
+        self.assertEqual(
+            reached,
+            [((512, 4096, 384), (2, 10), 16.0, 3.16)],
+            "the accepted call went to the fast path, grouped untouched",
+        )
+
+    def test_apply_still_routes_to_the_reference_on_cpu(self):
+        """The edited ``apply`` must keep the existing CPU behaviour (grouped
+        kernels are CUDA-only, so the torch reference) bit-for-bit."""
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        e, k, n = 4, 64, 128
+        layer = _FakeLayer(
+            moe_runner_config=types.SimpleNamespace(
+                is_gated=False, gemm1_clamp_limit=16.0, routed_scaling_factor=3.16
+            )
+        )
+        method = Mistral5Mxfp4MoEMethod(Mistral5QuantConfig(), prefix="x")
+        method.create_weights(
+            layer,
+            num_experts=e,
+            hidden_size=k,
+            intermediate_size_per_partition=n,
+            params_dtype=torch.bfloat16,
+        )
+        method.process_weights_after_loading(layer)
+        self.assertFalse(layer._mistral5_nano_gemv)
+        torch.manual_seed(3)
+        layer.w13_weight.data.copy_(
+            torch.randint(0, 256, layer.w13_weight.shape, dtype=torch.uint8)
+        )
+        layer.w13_weight_scale.data.copy_(
+            torch.randint(121, 128, layer.w13_weight_scale.shape, dtype=torch.uint8)
+        )
+        layer.w2_weight.data.copy_(
+            torch.randint(0, 256, layer.w2_weight.shape, dtype=torch.uint8)
+        )
+        layer.w2_weight_scale.data.copy_(
+            torch.randint(121, 128, layer.w2_weight_scale.shape, dtype=torch.uint8)
+        )
+        x = torch.randn(2, k, dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 3], [1, 3]], dtype=torch.int32)
+        wts = torch.tensor([[0.7, 0.3], [0.9, 0.1]])
+        out = method.apply(
+            layer,
+            types.SimpleNamespace(
+                hidden_states=x,
+                topk_output=StandardTopKOutput(wts, ids, torch.zeros(2, e)),
+            ),
+        ).hidden_states
+        ref = mxfp4_moe_reference(
+            x,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            ids,
+            wts,
+            16.0,
+            3.16,
+        )
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out, ref))
+
+
+_NANO_GEMV_DEVICE_OK = bool(
+    os.environ.get("SGLANG_RUN_MISTRAL5_NANO_GEMV") == "1"
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (12, 0)
+)
+
+
+@unittest.skipUnless(
+    _NANO_GEMV_DEVICE_OK,
+    "needs a real SM120 GPU and SGLANG_RUN_MISTRAL5_NANO_GEMV=1 (opt-in device "
+    "correctness; no timing, no benchmark)",
+)
+class TestMistral5NanoGemvDevice(CustomTestCase):
+    """Opt-in on-device correctness of the fast path against the existing grouped
+    kernels and the torch reference, at Nano's exact 512 x 768 x 4096 / top-10
+    geometry: selection through the real preparation path and through ``apply``,
+    overlapping and invalid routing, and CUDA graph replay over reused buffers
+    with changed routes."""
+
+    E, L, I, TOP_K, CLAMP, SCALE = 512, 768, 4096, 10, 16.0, 3.16
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        cls._topk_output = StandardTopKOutput
+        torch.manual_seed(11)
+        dev = torch.device("cuda")
+        # Realistic scale bytes only (the checkpoint scan saw [61, 125]), so no
+        # UE8M0 endpoint is exercised here; those are checked on CPU.
+        cls.w13 = torch.randint(
+            0, 256, (cls.E, cls.I, cls.L // 2), dtype=torch.uint8, device=dev
+        )
+        cls.s13 = torch.randint(
+            61, 126, (cls.E, cls.I, cls.L // 32), dtype=torch.uint8, device=dev
+        )
+        cls.w2 = torch.randint(
+            0, 256, (cls.E, cls.L, cls.I // 2), dtype=torch.uint8, device=dev
+        )
+        cls.s2 = torch.randint(
+            61, 126, (cls.E, cls.L, cls.I // 32), dtype=torch.uint8, device=dev
+        )
+        cls.layer = _FakeLayer(
+            moe_runner_config=types.SimpleNamespace(
+                is_gated=False,
+                gemm1_clamp_limit=cls.CLAMP,
+                routed_scaling_factor=cls.SCALE,
+            )
+        )
+        for name, bank in (
+            ("w13_weight", cls.w13),
+            ("w13_weight_scale", cls.s13),
+            ("w2_weight", cls.w2),
+            ("w2_weight_scale", cls.s2),
+        ):
+            setattr(cls.layer, name, torch.nn.Parameter(bank, requires_grad=False))
+        cls.method = Mistral5Mxfp4MoEMethod(Mistral5QuantConfig(), prefix="x")
+        cls.method.create_moe_runner(cls.layer, cls.layer.moe_runner_config)
+        # Selection is decided by weight preparation on this device, not by the
+        # test setting a flag.
+        cls.method.process_weights_after_loading(cls.layer)
+        assert bool(cls.layer._mistral5_nano_gemv), (
+            "an SM120 layer at Nano's exact geometry must select the fast path"
+        )
+
+    def _reference(self, x, ids, wts):
+        return mxfp4_moe_reference(
+            x, self.w13, self.s13, self.w2, self.s2, ids, wts, self.CLAMP, self.SCALE
+        )
+
+    def _fast(self, x, ids, wts):
+        from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import nano_mxfp4_moe_gemv
+
+        return nano_mxfp4_moe_gemv(
+            x, self.w13, self.s13, self.w2, self.s2, ids, wts, self.CLAMP, self.SCALE
+        )
+
+    def _apply(self, x, ids, wts):
+        return self.method.apply(
+            self.layer,
+            types.SimpleNamespace(
+                hidden_states=x,
+                topk_output=self._topk_output(
+                    wts, ids, torch.zeros(x.shape[0], self.E)
+                ),
+            ),
+        ).hidden_states
+
+    def _routing(self, m, seed, pool=24):
+        """``m`` rows of DISTINCT expert ids, every row drawn from the same small
+        pool, so the tokens overlap each other's experts."""
+        gen = torch.Generator().manual_seed(seed)
+        ids = torch.stack(
+            [torch.randperm(pool, generator=gen)[: self.TOP_K] for _ in range(m)]
+        ).to(torch.int32)
+        wts = torch.rand(m, self.TOP_K, generator=gen).to(torch.float32)
+        return ids.cuda(), wts.cuda()
+
+    def _assert_close(self, got, ref, msg=""):
+        self.assertEqual(got.shape, ref.shape)
+        self.assertEqual(got.dtype, torch.bfloat16)
+        self.assertTrue(bool(torch.isfinite(got).all()), f"unset scratch: {msg}")
+        span = ref.abs().max().float().item()
+        # Both paths accumulate in FP32 in a different order; the clamp/round/
+        # square and store boundaries are shared, so this is order slop, not an
+        # approximation of the checkpoint math.
+        self.assertTrue(
+            torch.allclose(
+                got.float(), ref.float(), rtol=2e-2, atol=2e-2 * span
+            ),
+            f"max diff {(got.float() - ref.float()).abs().max().item()} on {span}: {msg}",
+        )
+
+    def test_apply_selects_by_row_count(self):
+        """Dispatch is proven by which kernel ran, not by output agreement."""
+        seen = []
+        real = mistral5_quant._m5_grouped_moe_forward
+
+        def spy(layer, x, ids, wts, clamp, scaling):
+            seen.append(tuple(x.shape))
+            return real(layer, x, ids, wts, clamp, scaling)
+
+        with mock.patch.object(mistral5_quant, "_m5_grouped_moe_forward", spy):
+            for m in (1, 2):
+                x = torch.randn(m, self.L, dtype=torch.bfloat16, device="cuda")
+                ids, wts = self._routing(m, seed=m)
+                fast = self._apply(x, ids, wts)
+                self.assertEqual(seen, [], f"M={m} must not reach the grouped kernels")
+                self._assert_close(fast, self._reference(x, ids, wts), f"M={m} vs reference")
+                # the same tensors through the real grouped forward: this is the
+                # fast-path-vs-grouped comparison, not a fallback check
+                self._assert_close(
+                    fast,
+                    real(self.layer, x, ids, wts, self.CLAMP, self.SCALE),
+                    f"M={m} vs grouped",
+                )
+            # M=4: every tensor at M=4, and the grouped kernels must run
+            x4 = torch.randn(4, self.L, dtype=torch.bfloat16, device="cuda")
+            ids4, wts4 = self._routing(4, seed=4)
+            got4 = self._apply(x4, ids4, wts4)
+            self.assertEqual(seen, [(4, self.L)], "M=4 must reach the grouped kernels")
+            ref4 = real(self.layer, x4, ids4, wts4, self.CLAMP, self.SCALE)
+            self.assertTrue(torch.equal(got4, ref4))
+            self._assert_close(got4, self._reference(x4, ids4, wts4), "M=4 grouped")
+
+    def test_overlapping_distinct_and_invalid_routes(self):
+        # distinct within a token, overlapping across tokens
+        x = torch.randn(2, self.L, dtype=torch.bfloat16, device="cuda")
+        ids, wts = self._routing(2, seed=31, pool=12)
+        self._assert_close(self._fast(x, ids, wts), self._reference(x, ids, wts), "overlap")
+        # -1 and out-of-range slots against a fat router weight: only a hard
+        # zero stays out of the sum, and the invalid slots must not fold onto
+        # expert 0 (the last assert proves they were really dropped).
+        ids = torch.tensor(
+            [[0, -1, 5, 511, -1, 512, 7, 3, -1, 0], [1, 2, -1, 4, 5, 6, 7, 8, 9, 10]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        wts = torch.full((2, self.TOP_K), 1024.0, device="cuda")
+        fast = self._fast(x, ids, wts)
+        self._assert_close(fast, self._reference(x, ids, wts), "invalid ids")
+        dropped = ids.clone()
+        dropped[dropped < 0] = 0
+        self.assertFalse(torch.equal(fast, self._reference(x, dropped, wts)))
+
+    def test_graph_replay_follows_changed_routes(self):
+        x = torch.randn(2, self.L, dtype=torch.bfloat16, device="cuda")
+        ids, wts = self._routing(2, seed=41)
+        ids_b, wts_b = self._routing(2, seed=42)
+        self.assertFalse(torch.equal(ids, ids_b), "the fixture must change routes")
+        ref_a = self._reference(x, ids, wts)
+        ref_b = self._reference(x, ids_b, wts_b)
+        self.assertFalse(
+            torch.equal(ref_a, ref_b), "fixture: both routings are meaningful"
+        )
+        g = torch.cuda.CUDAGraph()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(3):  # eager warmup: nothing may be compiled on first capture
+                self._apply(x, ids, wts)
+        torch.cuda.current_stream().wait_stream(s)
+        with torch.cuda.graph(g):
+            out = self._apply(x, ids, wts)
+        g.replay()
+        torch.cuda.synchronize()
+        self._assert_close(out, ref_a, "captured routing")
+        # in place: same buffers, no host plan, the device ids are the only input
+        ids.copy_(ids_b)
+        wts.copy_(wts_b)
+        g.replay()
+        torch.cuda.synchronize()
+        self._assert_close(out, ref_b, "replayed with changed routing")
+        self.assertFalse(torch.equal(out, ref_a), "replay kept the stale routing")
+        g.replay()
+        torch.cuda.synchronize()
+        self._assert_close(out, ref_b, "second replay")
 
 
 if __name__ == "__main__":
