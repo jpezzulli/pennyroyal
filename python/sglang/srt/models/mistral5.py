@@ -323,23 +323,13 @@ def _routed_side_stream(config: PretrainedConfig) -> Optional[torch.cuda.Stream]
     """The side stream this model's shortcut-MoE blocks share, or ``None`` to keep
     them serial.
 
-    Asked once, at construction, never at import: registry discovery imports this
-    module for every launch, and the lease is a driver call that must stay outside
-    graph capture (what a named-stream lease requires of its caller). Blocks just
-    reuse the stream they were handed.
+    Registry discovery imports this file for every model. Lease the named stream
+    only when constructing the Nano model, before graph capture. Mistral Flash
+    uses logit-space routing and exits before the SM120 capability check.
 
-    The ``and`` chain is ordered so a Mistral Flash checkpoint -- or any launch on a
-    host without CUDA -- declines on the config alone, before the (cached) device
-    capability read and the parallel context. The three facts, in policy order:
-    ``moe_router_bias_space == "score"`` is NemoChonk **Nano**, ``"logit"`` is
-    NemoChonk **Flash** (Flash-Next / QFN is a different model and never reaches this
-    file), ``is_sm120()`` is the RTX Blackwell target, and one process per device
-    means ``world_size == 1`` (which covers TP x PP) *and* ``dp_size == 1`` -- with
-    attention DP each replica is its own world, so the live world size alone cannot
-    tell a TP1/DP1 launch from one replica of many. Together those make the split
-    collective-free. "alt" is the house side stream, and on this launch nothing
-    but this model leases it: no SBO/TBO, no offloader, and no stream use at all in
-    the Nano lanes.
+    Ordinary data-parallel replicas have separate distributed worlds. A single
+    rank in the current world rules out tensor and pipeline sharding, but another
+    replica may still exist. Check the configured replica count separately.
     """
     if not (
         config.moe_router_bias_space == "score"
@@ -357,20 +347,14 @@ def _fork_routed(
     """This block's routed branch on *side_stream*; returns ``(local partial, main
     stream)`` for :func:`_join_routed`.
 
-    Only ``forward_routed_local`` crosses, the narrow safe subset: it reduces
-    nothing (no TP all-reduce, no attn-DP gather -- ``reduce_routed`` and
-    ``gather_tokens`` are both off under the one-process-per-device gate) and
-    allocates every buffer it touches inside the call, including the cuBLAS(Lt)
-    workspace, which PyTorch keys per stream. So no private workspace is shared
-    unfenced with the main stream, unlike the donor's single cuBLAS handle, which is
-    why it bars cuBLAS from this branch (``executor.cpp:1692``).
+    Only ``forward_routed_local`` runs on the side stream. This configuration
+    needs no collectives. The expert kernels use per-call scratch and PyTorch
+    manages the router and latent projection workspaces by stream. Keep shared
+    scratch out of this branch unless its use is ordered across both streams.
 
-    Fences: the side stream waits on the main one, so it sees the pre-mixer read and
-    norm; ``routed_input`` is marked as used on the side stream, or the allocator
-    would hand that memory to the next main-stream allocation while the side work
-    still reads it; the partial's mark for the main stream is in
-    :func:`_join_routed`. Nothing here syncs the host, reads the device or compiles a
-    kernel -- once warm, that is what makes this capturable.
+    The wait makes the pre-mixer input available to the routed experts.
+    Recording the side stream keeps the allocator from recycling that input
+    while the experts still use it. :func:`_join_routed` protects the result.
     """
     main_stream = torch.cuda.current_stream(routed_input.device)
     side_stream.wait_stream(main_stream)

@@ -45,9 +45,13 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
 - Defaults are 8,192 tokens per request, two simultaneous requests, 16,384
   total cache tokens and 2,048-token prefill chunks. Longer prompts exercise
   sparse attention across chunks. The cache uses BF16 keys and values.
-- Execution is eager. CUDA graphs, overlapping scheduling, prefix reuse,
-  HiCache and speculative decoding are off. First use of a shape can pause
-  for Triton compilation.
+- The recipe uses eager execution. CUDA graphs, scheduler overlap, prefix
+  reuse, HiCache and speculative decoding are off. First use of a shape can
+  pause for Triton compilation.
+- Within a shortcut layer, Nano can run routed experts on a second CUDA
+  stream while the mixer and shared expert run on the main stream. This
+  happens automatically for one or two decode rows on a single SM120 GPU
+  with one replica. The shared expert still waits for the mixer output.
 - On SM120, eligible one- and two-row calls use the Strata kernel for packed
   MXFP4 routed experts. Other calls use grouped Triton. Strata applies each
   block scale after the dot product. At scale codes 253 and 254, the two

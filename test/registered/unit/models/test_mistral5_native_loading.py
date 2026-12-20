@@ -2201,10 +2201,8 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
                 # TP x PP: a multi-process world is not one device.
                 with get_parallel().override(world_size=2):
                     self.assertIsNone(mistral5._routed_side_stream(nano))
-                # And the live world size is exactly what an attention-DP launch
-                # cannot be judged by: each replica is its own world, so a TP1/DP2
-                # launch reports world_size 1 here while the controller runs two of
-                # them. Only the published config sees that.
+                # Ordinary data parallelism starts a separate world per replica.
+                # Each TP1 worker still sees world_size 1 in a DP2 launch.
                 dp = get_context().override_server_args(
                     model_path="/tmp", tp_size=1, dp_size=2
                 )
