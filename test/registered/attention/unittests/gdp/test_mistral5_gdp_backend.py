@@ -53,7 +53,15 @@ What is held here:
 * ``forward_sp`` refuses to half-work without the sequence-parallel collectives;
 * the source shape: only stdlib/torch plus the hybrid base are imported at
   module scope, so loading GDP cannot pull the kernel graph, and every ported
-  call site still exists in the tree with the parameters being passed.
+  call site still exists in the tree with the parameters being passed;
+* the SM120 fused decode step (``kernels/ops/attention/gdp_sm120_decode``): the
+  geometry gate accepts the strided q/k/v + ``a``/``b`` packing decode actually
+  hands over and refuses every other layout, an unavailable kernel (no build,
+  no toolchain, a capture in progress) falls back to the FLA path and is cached,
+  a launch error is never retried, decode's conv / track / output contract is
+  unchanged either way, and the CUDA source still matches the wrapper that calls
+  it. Its numbers are a device question: see
+  ``test/manual/attention/test_mistral5_gdp_decode_replay.py``.
 
 Every sglang stand-in is installed for exactly one import or call (``with
 patched_modules(...)`` / ``addCleanup``), and the port is exec'd under a private
@@ -842,19 +850,24 @@ class FakePool:
 
 
 class FakeRunner:
-    def __init__(self, pool, topk=0):
+    def __init__(self, pool, topk=0, gdp_num_heads=HEADS):
         self.device = torch.device("cpu")
         self.req_to_token_pool = pool
         self.is_draft_worker = False
         self.topk = topk  # speculative_eagle_topk; 0 == no speculation
         self.model_config = types.SimpleNamespace(
-            hf_text_config=types.SimpleNamespace(gdp_num_householder=N)
+            hf_text_config=types.SimpleNamespace(
+                gdp_num_householder=N, gdp_num_heads=gdp_num_heads
+            )
         )
 
 
-def make_backend(slots, intermediate_steps=0, envelope=False, topk=0):
+def make_backend(
+    slots, intermediate_steps=0, envelope=False, topk=0, gdp_num_heads=HEADS
+):
     pool = FakePool(slots, intermediate_steps, envelope=envelope)
-    return gdp.Mistral5GDPAttnBackend(FakeRunner(pool, topk=topk)), pool
+    runner = FakeRunner(pool, topk=topk, gdp_num_heads=gdp_num_heads)
+    return gdp.Mistral5GDPAttnBackend(runner), pool
 
 
 def batch_of(metadata, mode, **attrs):
@@ -2126,6 +2139,582 @@ class TestNoImportContamination(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_backend(path=broken)
             self._assert_untouched(names, markers)
+
+
+# ==============================================================================
+# SM120 fused decode step (kernels/ops/attention/gdp_sm120_decode)
+# ==============================================================================
+
+FUSED_WRAPPER = KERNELS / "ops" / "attention" / "gdp_sm120_decode.py"
+FUSED_HEADER = KERNELS / "jit" / "csrc" / "attention" / "gdp_sm120_decode.cuh"
+
+# The single geometry the kernel is compiled for: Nano/Flash GDP at TP1 -- the
+# same numbers test_tp1_row_blocks and
+# test_pool_shape_math_matches_the_documented_conv_dim hold.
+F_HEADS, F_K, F_V, F_N = 24, 128, 64, 3
+F_VALUE_DIM = F_HEADS * F_V
+F_CONV_DIM = F_N * F_HEADS * F_V + (F_N + 1) * F_HEADS * F_K  # 16896
+F_SPLIT = [F_VALUE_DIM, F_CONV_DIM, F_N * F_HEADS, F_HEADS]  # the mixer's split_sizes
+F_IN_PROJ = sum(F_SPLIT)  # 18528
+
+
+def fused_jit_fakes():
+    """The kernel wrapper's JIT seam: no tvm-ffi, no nvcc, no build here."""
+    fakes = _missing_package_fakes()
+    fakes["sglang.kernels.jit"] = _fake_module("sglang.kernels.jit")
+    fakes["sglang.kernels.jit.utils"] = _fake_module(
+        "sglang.kernels.jit.utils",
+        cache_once=lambda fn: fn,
+        load_jit=lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("the CPU checks never build a kernel")
+        ),
+        make_cpp_args=lambda *args: [str(a) for a in args],
+    )
+    return fakes
+
+
+def load_fused_wrapper():
+    """Exec ``kernels/ops/attention/gdp_sm120_decode.py`` from its source under the
+    faked JIT seam, under a private module name (as ``load_backend`` does)."""
+    with patched_modules(fused_jit_fakes()):
+        spec = importlib.util.spec_from_file_location(
+            f"{__name__}.gdp_sm120_decode", FUSED_WRAPPER
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.modules.pop(spec.name, None)
+    return module
+
+
+def fused_inputs(
+    rows=3,
+    slots=(2, 5, -1),
+    pool_slots=6,
+    seed=7,
+    indices_dtype=torch.int32,
+    conv_row=F_CONV_DIM,
+):
+    """The tensors ``forward_decode`` hands the fused step, in the layouts decode
+    actually produces: q/k/v as views of a post-conv row (through the backend's
+    own ``gdp_split_conv_output``), ``a`` / ``b`` as slices of one in_proj row
+    (the mixer's split), and an FP32 ``[slots, 24, 64, 128]`` state pool.
+
+    Everything but the pool is strided, so a check here cannot pass by accident
+    on a ``.contiguous()`` copy of a dense tensor.
+    """
+    g = torch.Generator().manual_seed(seed)
+
+    def rand(*shape):
+        return (torch.randn(*shape, generator=g) * 2 - 1).to(torch.bfloat16)
+
+    # ``conv_row`` wider than the packing = the conv output is a slice of a
+    # padded buffer, which is what moves the q rows off the 8-byte grid.
+    query, key, value = gdp.gdp_split_conv_output(
+        rand(rows, conv_row)[:, :F_CONV_DIM],
+        num_householder=F_N,
+        num_heads=F_HEADS,
+        head_k_dim=F_K,
+        head_v_dim=F_V,
+    )
+    _z, _vkq, beta_logits, a = rand(rows, F_IN_PROJ).split(F_SPLIT, -1)
+    return dict(
+        query=query,
+        key=key,
+        value=value,
+        a=a,
+        beta_logits=beta_logits,
+        A_log=(torch.randn(F_HEADS, generator=g) - 3.0).float(),
+        dt_bias=torch.randn(F_HEADS, generator=g).float(),
+        ssm_states=torch.zeros(pool_slots, F_HEADS, F_V, F_K, dtype=torch.float32),
+        cache_indices=torch.tensor(list(slots), dtype=indices_dtype),
+    )
+
+
+class _ClaimsCuda:
+    """Wrap a CPU tensor so the wrapper believes it lives on the device: it reads
+    only ``.is_cuda`` / ``.device`` / ``.shape`` before the launch, and the gate
+    still runs on the real strides underneath."""
+
+    is_cuda = True
+    device = torch.device("cpu")
+
+    def __init__(self, tensor):
+        self._tensor = tensor
+
+    @property
+    def shape(self):
+        return self._tensor.shape
+
+    def __getattr__(self, name):
+        return getattr(self._tensor, name)
+
+
+_NO_ATTRIBUTE = object()
+
+
+def install_fused_kernel_fake(test, fused_decode, *, sm120=True):
+    """Put the fused kernel module and the SM120 arch probe in place for one test.
+
+    The backend reaches the kernel through ``from sglang.kernels.ops.attention
+    import gdp_sm120_decode``, and that resolves the name as an ATTRIBUTE OF THE
+    PARENT PACKAGE: in an environment that has already imported the real package,
+    a ``sys.modules`` entry alone is ignored and the real module -- which refuses
+    CPU tensors -- answers instead. So the attribute is set on the parent too, and
+    both the parent attribute and every module entry are put back afterwards,
+    whether the parent here is the real package or a stub for absent deps.
+    """
+    child = "sglang.kernels.ops.attention.gdp_sm120_decode"
+    fakes = _missing_package_fakes()  # the real modules, where this box has them
+    fakes[child] = _fake_module(
+        child, fused_decode=fused_decode, is_gdp_sm120_fake=True
+    )
+    fakes["sglang.srt.utils.common"] = _fake_module(
+        "sglang.srt.utils.common", is_sm120=lambda: sm120
+    )
+    install_for_test(test, fakes)
+    parent = sys.modules["sglang.kernels.ops.attention"]
+    previous = getattr(parent, "gdp_sm120_decode", _NO_ATTRIBUTE)
+    setattr(parent, "gdp_sm120_decode", fakes[child])
+
+    def restore():  # runs first (addCleanup is LIFO), before the fakes come out
+        if previous is _NO_ATTRIBUTE:
+            try:
+                delattr(parent, "gdp_sm120_decode")
+            except AttributeError:
+                pass
+        else:
+            setattr(parent, "gdp_sm120_decode", previous)
+
+    test.addCleanup(restore)
+    return fakes[child]
+
+
+class _FakeRun:
+    """The tvm-ffi entry point, recording what the wrapper handed the kernel."""
+
+    error = None
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, *args):
+        if self.error is not None:
+            raise self.error
+        self.calls.append(args)
+
+
+class TestSM120FusedDecode(unittest.TestCase):
+    """The fused step's GPU-free half: the geometry gate, the availability cache,
+    and the marshalling. What the recurrence is worth numerically is a device
+    question -- see ``test/manual/attention/test_mistral5_gdp_decode_replay.py``."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fused = load_fused_wrapper()
+
+    def setUp(self):
+        self.addCleanup(
+            setattr, self.fused, "_kernel_run", self.fused._kernel_run
+        )
+        self.addCleanup(
+            setattr,
+            self.fused,
+            "_jit_gdp_sm120_decode_module",
+            self.fused._jit_gdp_sm120_decode_module,
+        )
+        self.fused._kernel_run = None
+        # Not a capture, and no CUDA on this box to ask.
+        real_capturing = torch.cuda.is_current_stream_capturing
+        torch.cuda.is_current_stream_capturing = lambda: False
+        self.addCleanup(
+            setattr, torch.cuda, "is_current_stream_capturing", real_capturing
+        )
+
+    def _pretend_cuda(self, data):
+        """The same tensors with a query that claims to be on the device, so the
+        launch path is reachable without a GPU (and the gate still has to pass)."""
+        return {**data, "query": _ClaimsCuda(data["query"])}
+
+    # -- the gate -------------------------------------------------------------
+
+    def test_the_packing_decode_actually_hands_over_is_covered(self):
+        data = fused_inputs(rows=3, slots=(2, 5, -1))
+        self.assertTrue(self.fused.covered(**data))
+        for name in ("query", "key", "value", "a", "beta_logits"):
+            self.assertFalse(data[name].is_contiguous(), f"{name} is not strided")
+        # An envelope-strided pool is fine: the kernel reads the real slot pitch.
+        wide = torch.zeros(12, F_HEADS, F_V, F_K, dtype=torch.float32)
+        self.assertTrue(self.fused.covered(**{**data, "ssm_states": wide[::2]}))
+
+    def test_everything_the_kernel_was_not_compiled_for_is_refused(self):
+        data = fused_inputs()
+        query, key, state = data["query"], data["key"], data["ssm_states"]
+        misaligned = torch.zeros(state.numel() + 1, dtype=torch.float32)[1:].view_as(
+            state
+        )
+        cases = {
+            # 12 local heads: the kernel wants all 24, i.e. an unsharded TP1.
+            "tp2": {**data, "query": query[:, :12], "key": key[:, :, :12]},
+            # One extra conv row moves every q row off the 8-byte grid.
+            "odd_conv_row": fused_inputs(conv_row=F_CONV_DIM + 2),
+            # Slots that are not 16 bytes apart break the float4 state loads.
+            "misaligned_pool": {**data, "ssm_states": misaligned},
+            # The n=1 (plain gated-delta-rule) beta block.
+            "rank_1": {**data, "beta_logits": data["beta_logits"][:, : F_HEADS]},
+            # --mamba-ssm-dtype=bf16 is not the FP32 pool the kernel updates.
+            "bf16_pool": {**data, "ssm_states": state.to(torch.bfloat16)},
+            # A slot table with no entry for a row.
+            "short_indices": {**data, "cache_indices": data["cache_indices"][:1]},
+            # A strided slot table would have to be gathered first (three entries,
+            # so it is the stride doing the refusing, not the length).
+            "strided_indices": {
+                **data,
+                "cache_indices": torch.arange(1, 6, dtype=torch.int32)[::2],
+            },
+            # A checkpoint that stored A_log in FP16.
+            "fp16_A_log": {**data, "A_log": data["A_log"].to(torch.float16)},
+            # A slot table that will not narrow to int32 exactly.
+            "int16_indices": {
+                **data,
+                "cache_indices": data["cache_indices"].to(torch.int16),
+            },
+            # An int64 table would have to be narrowed, which truncates pool ids
+            # before the device can bounds-check them; every table decode can hand
+            # this path is int32 (memory_pool.req_index_to_mamba_index_mapping and
+            # both cuda-graph state_indices_list buffers), so it is refused.
+            "int64_indices": {
+                **data,
+                "cache_indices": data["cache_indices"].to(torch.int64),
+            },
+        }
+        for label, case in cases.items():
+            with self.subTest(case=label):
+                self.assertFalse(self.fused.covered(**case))
+
+    def test_only_the_compiled_geometry_reaches_the_gate(self):
+        """Rank != 3 or a sharded head count must not import, probe or build."""
+        tensors = tuple(torch.zeros(9))
+        for householder, heads_are_local in ((2, True), (4, True), (3, False)):
+            gdp._fused_decode_module = None
+            self.addCleanup(setattr, gdp, "_fused_decode_module", None)
+            self.assertIsNone(
+                gdp._fused_gdp_decode(householder, heads_are_local, *tensors)
+            )
+            self.assertIsNone(
+                gdp._fused_decode_module,
+                "availability was probed for a geometry the kernel was never "
+                "compiled for",
+            )
+
+    def test_a_machine_the_kernel_was_not_built_for_refuses_once(self):
+        """The arch probe is simulated off, so the case does not depend on whether
+        this box can import the real modules or has an SM120 card."""
+        gdp._fused_decode_module = None
+        self.addCleanup(setattr, gdp, "_fused_decode_module", None)
+        calls = []
+        install_fused_kernel_fake(
+            self, lambda *args: calls.append(args), sm120=False
+        )
+        self.assertIsNone(gdp._fused_gdp_decode(3, True, *tuple(torch.zeros(9))))
+        self.assertIs(gdp._fused_decode_module, False)  # cached, per process
+        self.assertEqual(calls, [])
+
+    # -- the launch -----------------------------------------------------------
+
+    def test_the_kernel_gets_the_caller_storage(self):
+        run = _FakeRun()
+        self.fused._kernel_run = run
+        data = self._pretend_cuda(fused_inputs(rows=3, slots=(2, 5, -1)))
+        out = self.fused.fused_decode(**data)
+        self.assertEqual(len(run.calls), 1)
+        q, k, v, a, beta, _a_log, _dt, state, indices, passed_out = run.calls[0]
+        self.assertIs(q, data["query"])  # the caller's object, not a copy
+        for passed, name in (
+            (k, "key"),
+            (v, "value"),
+            (a, "a"),
+            (beta, "beta_logits"),
+            (state, "ssm_states"),
+        ):
+            self.assertIs(passed, data[name], f"{name} was copied before the launch")
+        self.assertIs(indices, data["cache_indices"])  # int32 already: no copy
+        self.assertEqual(out.shape, (3, F_HEADS, F_V))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertIs(out, passed_out)
+
+    def test_an_int64_slot_table_refuses_rather_than_truncates(self):
+        """Narrowing an int64 slot table is not a free normalisation: 2**32 + 1 is
+        slot 1 to the truncated kernel and -1 to no one. The gate has to refuse, so
+        nothing is launched and the FLA path (which casts under its own rules) keeps
+        the step."""
+        run = _FakeRun()
+        self.fused._kernel_run = run
+        ids = [4294967297, -4294967295, -1]  # truncates to [1, 1, -1]
+        data = fused_inputs(slots=ids, indices_dtype=torch.int64)
+        self.assertEqual(
+            data["cache_indices"].to(torch.int32).tolist(), [1, 1, -1]
+        )  # the hazard, spelled out
+        self.assertIsNone(self.fused.fused_decode(**self._pretend_cuda(data)))
+        self.assertEqual(run.calls, [], "an int64 slot table reached the kernel")
+        self.assertIsNot(self.fused._kernel_run, False)  # refused, not unavailable
+        # What that table would have become is exactly what an int32 table means
+        # here, and an int32 table is launched untouched (no cast, no copy).
+        accepted = self._pretend_cuda(
+            fused_inputs(slots=(1, 1, -1), indices_dtype=torch.int32)
+        )
+        self.assertIsNotNone(self.fused.fused_decode(**accepted))
+        self.assertIs(run.calls[0][8], accepted["cache_indices"])
+        self.assertEqual(run.calls[0][8].tolist(), [1, 1, -1])
+
+    def test_a_launch_error_is_not_retried_on_the_fla_path(self):
+        """The kernel may already have advanced the pool, so the recurrence must
+        not run a second time underneath a swallowed error."""
+        run = _FakeRun()
+        run.error = RuntimeError("launch failed")
+        self.fused._kernel_run = run
+        with self.assertRaises(RuntimeError):
+            self.fused.fused_decode(**self._pretend_cuda(fused_inputs()))
+        self.assertIs(self.fused._kernel_run, run)  # not demoted to "unavailable"
+
+    def test_a_failed_build_refuses_once_and_is_cached(self):
+        builds = []
+
+        def boom():
+            builds.append(1)
+            raise RuntimeError("no nvcc on this box")
+
+        self.fused._jit_gdp_sm120_decode_module = boom
+        data = self._pretend_cuda(fused_inputs())
+        self.assertIsNone(self.fused.fused_decode(**data))
+        self.assertIs(self.fused._kernel_run, False)
+        self.assertIsNone(self.fused.fused_decode(**data))
+        self.assertEqual(builds, [1])  # not retried per layer, per step
+
+    def test_a_first_build_is_never_recorded_in_a_graph(self):
+        builds = []
+
+        def builder():
+            builds.append(1)
+            return types.SimpleNamespace(run=_FakeRun())
+
+        self.fused._jit_gdp_sm120_decode_module = builder
+        data = self._pretend_cuda(fused_inputs())
+        try:
+            torch.cuda.is_current_stream_capturing = lambda: True
+            self.assertIsNone(self.fused.fused_decode(**data))
+            self.assertEqual(builds, [], "a compile was attempted inside a capture")
+            torch.cuda.is_current_stream_capturing = lambda: False
+            self.assertIsNotNone(self.fused.fused_decode(**data))
+        finally:
+            torch.cuda.is_current_stream_capturing = lambda: False
+        self.assertEqual(builds, [1])
+
+
+class TestSM120FusedDecodeSeam(GDPTestCase):
+    """``forward_decode`` from the backend's side: the fused step replaces the
+    gates and the recurrence, the FLA path takes it back on any refusal, and the
+    convolution, the track hook and the output shape are the same either way."""
+
+    KERNEL_ARGS = (
+        "query",
+        "key",
+        "value",
+        "a",
+        "beta_logits",
+        "A_log",
+        "dt_bias",
+        "ssm_states",
+        "cache_indices",
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, gdp, "_fused_decode_module", gdp._fused_decode_module)
+        self.recurrent = []
+        real = gdp.gdp_recurrent_step
+
+        def spy(**kwargs):
+            self.recurrent.append(kwargs)
+            return real(**kwargs)
+
+        gdp.gdp_recurrent_step = spy
+        self.addCleanup(setattr, gdp, "gdp_recurrent_step", real)
+        gdp._fused_decode_module = None
+
+    def _decode(self, backend, layer, slots):
+        data = Fixture(len(slots), 701)
+        meta = metadata_of(list(slots), list(range(len(slots) + 1)))
+        backend.forward_metadata = meta
+        out = backend.forward_decode(
+            layer, batch_of(meta, "decode"), data.conv_in, data.a_in, data.b_in
+        )
+        return data, out
+
+    def _faked_kernel(self, fused_decode, *, sm120=True):
+        return install_fused_kernel_fake(self, fused_decode, sm120=sm120)
+
+    def test_the_fused_step_replaces_gates_and_recurrence_only(self):
+        sentinel = torch.zeros(2, HEADS, HEAD_V, dtype=torch.bfloat16)
+        seen = {}
+
+        def fused_decode(*args):
+            seen.update(zip(self.KERNEL_ARGS, args))
+            return sentinel
+
+        fake = self._faked_kernel(fused_decode)
+        backend, pool = make_backend(4, gdp_num_heads=F_HEADS)  # 24 == local: TP1
+        self.assertTrue(backend.fused_decode_heads_are_local)
+        _data, out = self._decode(backend, Fixture(2, 702).layer(), slots=(2, -1))
+        self.assertEqual(out.shape, (1, 2, HEADS, HEAD_V))
+        # The stub answered (out IS its tensor unsqueezed), not the real module:
+        # ``from sglang.kernels.ops.attention import gdp_sm120_decode`` resolves
+        # the parent's attribute, which the installer patched for this test.
+        self.assertIs(fake.fused_decode, fused_decode)
+        self.assertEqual(out.data_ptr(), sentinel.data_ptr())
+        self.assertEqual(self.recurrent, [], "FLA ran beside the kernel")
+        self.assertTrue(
+            any("conv_update_shape" in c for c in KERNEL_CALLS),
+            "the convolution was skipped, so the fused step read no conv output",
+        )
+        self.assertEqual(len(pool.tracked), 1, "decode must still run the track hook")
+        # It is handed this step's post-conv split, not the raw conv input.
+        self.assertEqual(tuple(seen["query"].shape), (2, HEADS, HEAD_K))
+        self.assertEqual(tuple(seen["key"].shape), (2, N, HEADS, HEAD_K))
+        self.assertEqual(tuple(seen["value"].shape), (2, N, HEADS, HEAD_V))
+        self.assertEqual(tuple(seen["a"].shape), (2, HEADS))
+        self.assertEqual(tuple(seen["beta_logits"].shape), (2, N * HEADS))
+        self.assertFalse(seen["query"].is_contiguous())  # the real packing
+        self.assertEqual(seen["cache_indices"].tolist(), [2, -1])
+        self.assertIs(seen["ssm_states"], pool.cache.temporal)
+        self.assertEqual(tuple(seen["A_log"].shape), (HEADS,))
+        self.assertEqual(seen["A_log"].dtype, torch.float32)  # FP32 gate math
+        self.assertEqual(tuple(seen["dt_bias"].shape), (HEADS,))
+
+    def test_the_installer_leaves_no_stub_wired_to_the_parent(self):
+        """Runs last in this class: no installer above may leave its stub as an
+        attribute of ``sglang.kernels.ops.attention``, or a later import of the real
+        module in this process would keep seeing the fake."""
+        parent = sys.modules.get("sglang.kernels.ops.attention")
+        wired = getattr(parent, "gdp_sm120_decode", None) if parent else None
+        self.assertFalse(
+            getattr(wired, "is_gdp_sm120_fake", False),
+            "a fused-kernel stub leaked onto the parent package",
+        )
+
+    def test_a_sharded_geometry_never_probes_for_the_kernel(self):
+        """12 local heads (TP2) is not the compiled geometry, and asking for the
+        kernel would mean importing the arch probe and the kernel module."""
+        backend, _pool = make_backend(4, gdp_num_heads=2 * HEADS)
+        self.assertFalse(backend.fused_decode_heads_are_local)
+        _data, out = self._decode(backend, Fixture(2, 703).layer(), slots=(2, -1))
+        self.assertEqual(out.shape, (1, 2, HEADS, HEAD_V))
+        self.assertEqual(len(self.recurrent), 1, "the FLA path did not run")
+        self.assertIsNone(gdp._fused_decode_module, "availability was probed anyway")
+
+    def test_a_refusal_is_cached_and_never_retried(self):
+        """``is_sm120() == False`` is simulated rather than hoped for, so this says
+        the same thing with the real modules preloaded or the deps absent, and on
+        any host GPU. The refusal is then remembered: a kernel that shows up later
+        in the same process is not asked again, because the probe already cost it
+        once, and the FLA path keeps decode whole."""
+        backend, _pool = make_backend(4, gdp_num_heads=F_HEADS)
+        early = []
+        self._faked_kernel(lambda *args: early.append(args), sm120=False)
+        _data, out = self._decode(backend, Fixture(2, 704).layer(), slots=(2, -1))
+        self.assertEqual(out.shape, (1, 2, HEADS, HEAD_V))
+        self.assertEqual(len(self.recurrent), 1, "the FLA path did not run")
+        self.assertEqual(early, [], "the kernel was called on a refused arch")
+        self.assertIs(gdp._fused_decode_module, False)
+        late = []
+        self._faked_kernel(lambda *args: late.append(args), sm120=True)
+        _data, out = self._decode(backend, Fixture(2, 705).layer(), slots=(2, -1))
+        self.assertEqual(len(self.recurrent), 2, "the refusal was retried")
+        self.assertEqual(late, [], "a cached refusal asked the kernel again")
+
+
+class TestFusedKernelSource(unittest.TestCase):
+    """Static guards on the CUDA part: provenance, and the contracts the two
+    sides cannot check at runtime before somebody pays for a build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = FUSED_HEADER.read_text()
+        # Prose may quote the donor's rules; the code may not follow them.
+        cls.code = "\n".join(
+            line
+            for line in cls.source.splitlines()
+            if not line.lstrip().startswith("//")
+        )
+
+    def test_provenance_credit_and_pinned_revision(self):
+        self.assertIn("SPDX-License-Identifier: Apache-2.0", self.source)
+        self.assertIn("kacper-daftcode/vLLM-Moet", self.source)
+        self.assertIn("6a0ab177934ef2ac3577a4ebe6f3d8c15473aa7f", self.source)
+        self.assertIn("Modifications vs. the donor kernel", self.source)
+        self.assertIn("gdp_decode_fp32_kernel", self.source)  # the adapted donor
+
+    def test_the_slot_rule_is_this_repo_s_not_the_donor_s(self):
+        self.assertIn("slot >= 0", self.code)
+        self.assertNotIn("slot <= 0", self.code)
+        self.assertIn("kDecayFloor = 1e-38f", self.code)
+        self.assertIn("kL2NormEps = 1e-6f", self.code)
+        self.assertIn("fmaxf(expf(log_g), kDecayFloor)", self.code)
+
+    def test_both_slot_bounds_are_enforced_on_device(self):
+        """The slot table is a device tensor and no sync is allowed, so the bounds
+        have to be checked in the kernel against the pool's own size -- and the
+        state pointer must not be formed outside the pool for a slot that will not
+        be used at all."""
+        self.assertIn("slot >= 0 && slot < st_num_slots", self.code)
+        self.assertIn("int64_t st_num_slots", self.code)
+        self.assertIn("Slots_.unwrap()", self.code)
+        self.assertRegex(self.code, r"float4\* state_row = nullptr;")
+        self.assertIn("if (live) {", self.code)  # read and write behind one guard
+
+    def test_the_compiled_geometry_is_the_one_the_wrapper_asks_for(self):
+        fused = load_fused_wrapper()
+        for name, value in (
+            ("kHeads", fused.HEADS),
+            ("kK", fused.HEAD_K),
+            ("kV", fused.HEAD_V),
+            ("kRank", fused.RANK),
+        ):
+            self.assertRegex(
+                self.code,
+                rf"constexpr int {name} = {value};",
+                f"the two sides disagree about {name}",
+            )
+        self.assertRegex(self.code, r"__launch_bounds__\(kThreads\)")
+        # And the backend's own gate asks for that same head count.
+        self.assertEqual(gdp._FUSED_DECODE_HEADS, fused.HEADS)
+
+    def test_the_exported_name_is_reachable_from_the_generated_binding(self):
+        """``load_jit`` emits the tvm-ffi export inside ``namespace sglang``, so the
+        wrapper name must be qualified by the header's own namespace -- or the
+        build fails on a name nobody wrote down."""
+        self.assertIn("namespace gdp_sm120 {", self.code)
+        self.assertIn("struct GdpSm120DecodeKernel {", self.code)
+        self.assertIn(
+            '"gdp_sm120::GdpSm120DecodeKernel::run"', FUSED_WRAPPER.read_text()
+        )
+
+    def test_the_ffi_signature_matches_the_launch_call_site(self):
+        """An argument-count slip costs a build cycle to find; find it here."""
+        exported = self.code.count("const tvm::ffi::TensorView")
+        tree = ast.parse(FUSED_WRAPPER.read_text())
+        launch = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_kernel_run"
+        )
+        self.assertFalse(launch.keywords)
+        self.assertEqual(len(launch.args), exported)
+        self.assertEqual(exported, 10)  # q k v a beta a_log dt_bias state indices out
 
 
 class TestSourceContract(unittest.TestCase):

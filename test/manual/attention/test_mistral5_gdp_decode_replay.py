@@ -70,6 +70,22 @@ allocator free-list, the radix track-save) is out of scope, as is the track-save
 inside the graph — tracking is off here, so ``mamba_track_mask`` is None on the
 batch just as it is for a runner whose input-buffer registry has no such slot.
 
+``TestFusedSm120Decode`` covers the other half of the same decode step: the SM120
+fused kernel (``kernels/ops/attention/gdp_sm120_decode``, adapted with credit from
+the published vLLM-Moet SM120 GDP decode kernel) that replaces the FP32 gate math
+and the ``n*T`` FLA recurrence when it is available. It steps production
+``forward_decode`` twice over — once with the fused hook resolved, once with it
+forced off — on two pools initialised the same way, and compares the BF16 output
+and the whole FP32 pool over several steps, across a slot re-point, across a batch
+row on the negative padding sentinel, and across a captured graph. It holds that
+the fused path is reproducible (a path against itself, eager *and* recorded) and
+that it is NOT bitwise identical to the FLA pool, which is what stops a silent
+fallback from satisfying the numeric comparison; the fused hook's own return value
+is recorded per step, so a ``None`` there fails the case outright. The step is fed
+strided ``in_proj`` slices (``a`` / ``b`` as the mixer splits them out of one
+packed row) rather than three dense buffers — the graph side of the file does the
+same, see ``_split_projected``.
+
 Run on the SM120 box:
 
     python test/manual/attention/test_mistral5_gdp_decode_replay.py -v
@@ -77,18 +93,21 @@ Run on the SM120 box:
 ``TestFixture`` runs anywhere (no CUDA device, no graph): the geometry contract,
 the replay preparation view, the per-bucket buffers read through reversed rows, the
 capture batch's aliasing of the buffers a load refreshes, and the slot/clear
-semantics are checked on CPU. Only ``TestRecordedGdpDecodeGraph`` needs the device,
-and it skips without one.
+semantics are checked on CPU. ``TestRecordedGdpDecodeGraph`` needs the device and
+any GPU; ``TestFusedSm120Decode`` needs an SM120 device *and* a working build of
+the fused GDP decode kernel, and skips with the reason on a box missing either.
 """
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.configs.mistral5 import Mistral5TextConfig, mistral5_gdp_conv_dim
+from sglang.srt.layers.attention import mistral5_gdp_backend as gdp_module
 from sglang.srt.layers.attention.mistral5_gdp_backend import Mistral5GDPAttnBackend
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
@@ -252,6 +271,32 @@ def _projected(bs, seed, device):
     return rand(bs, _GEO.conv_dim), rand(bs, _GEO.heads), rand(bs, _GEO.n * _GEO.heads)
 
 
+def _split_sizes():
+    """The mixer's packed ``in_proj`` row blocks: ``[z, conv rows, b, a]``."""
+    return [
+        _GEO.heads * _GEO.head_v,
+        _GEO.conv_dim,
+        _GEO.n * _GEO.heads,
+        _GEO.heads,
+    ]
+
+
+def _pack(projected):
+    """``_projected``'s three blocks as one packed ``in_proj`` row (with a zero
+    gate block for ``z``), i.e. the storage ``Mistral5GDPMixer`` splits."""
+    mixed_qkv, a, b = projected
+    z = mixed_qkv.new_zeros((*mixed_qkv.shape[:-1], _split_sizes()[0]))
+    return torch.cat([z, mixed_qkv, b, a], -1)
+
+
+def _split_projected(packed):
+    """One packed ``in_proj`` row as :class:`Mistral5GDPMixer` hands it to
+    ``forward_decode``: ``mixed_qkv`` (conv rows), ``a``, ``b`` — all strided
+    slices of ``packed``, because the blocks are neighbours in one row."""
+    _z, mixed_qkv, b, a = packed.split(_split_sizes(), -1)
+    return mixed_qkv, a, b
+
+
 def _set_mapping(pool, row_to_slot):
     """Refresh the request-row -> mamba-slot table in place (what
     ``HybridReqToTokenPool.alloc`` does), leaving every other row at the padding
@@ -326,12 +371,11 @@ class _GdpGraphMirror:
             encoder_lens=None,
             mamba_track_indices=None,  # tracking is off for this batch
         )
-        self.mixed_qkv = torch.zeros(
-            MAX_BS, _GEO.conv_dim, dtype=_GEO.conv_dtype, device=device
-        )
-        self.a = torch.zeros(MAX_BS, _GEO.heads, dtype=_GEO.conv_dtype, device=device)
-        self.b = torch.zeros(
-            MAX_BS, _GEO.n * _GEO.heads, dtype=_GEO.conv_dtype, device=device
+        # One static in_proj row set, split per step exactly as the mixer splits
+        # it, so the conv input and both gate blocks reach the backend with the
+        # strides the model actually produces (not three dense buffers).
+        self.projected = torch.zeros(
+            MAX_BS, sum(_split_sizes()), dtype=_GEO.conv_dtype, device=device
         )
         # The graph records its write through this buffer; the runtime batch's own
         # locations are a separate tensor that the replay view carries.
@@ -362,10 +406,15 @@ class _GdpGraphMirror:
         return view
 
     def step(self, bs):
-        """The region the graph records, in the order ``run_once`` records it."""
+        """The region the graph records, in the order ``run_once`` records it.
+
+        The conv rows are made contiguous (the mixer does that for the unfused
+        backend); the two gate blocks go over as strided slices.
+        """
         self.backend.init_forward_metadata_in_graph(self.batch)
+        mixed_qkv, a, b = _split_projected(self.projected[:bs])
         return self.backend.forward_decode(
-            self.layer, self.batch, self.mixed_qkv[:bs], self.a[:bs], self.b[:bs]
+            self.layer, self.batch, mixed_qkv.contiguous(), a, b
         )
 
     def capture_batch(self, bs):
@@ -424,9 +473,7 @@ class _GdpGraphMirror:
         locs = torch.arange(1, MAX_BS + 1, dtype=torch.int64, device=self.device)
         self.out_cache_loc[:bs].copy_(locs[:bs])
         self.runtime_out_cache_loc[:bs].copy_(locs[:bs])
-        self.mixed_qkv[:bs].copy_(projected[0])
-        self.a[:bs].copy_(projected[1])
-        self.b[:bs].copy_(projected[2])
+        self.projected[:bs].copy_(_pack(projected))
 
     def replay(self, bs, forward_batch, prep=True):
         """Replay-prep over the production view, then the recorded region."""
@@ -866,6 +913,468 @@ class TestRecordedGdpDecodeGraph(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available(), "the fused GDP decode step is a CUDA part"
+)
+class TestFusedSm120Decode(unittest.TestCase):
+    """Device check of the SM120 fused decode step, against the FLA path it replaces.
+
+    The thing under test is production ``forward_decode`` with its fused hook
+    resolved; the baseline is the same ``forward_decode`` with that hook forced off
+    -- the ``n*T`` FLA reduction -- on separate pools initialised the same way and
+    stepped on identical inputs. Dispatch is proven by the hook: what it returned is
+    recorded per step, so a silent fallback fails the case instead of quietly
+    comparing FLA with FLA, and the fused path is also compared with itself (two
+    pools, eager against recorded). Numerical agreement is a separate question,
+    answered against the reference pools.
+
+    Nothing is compiled in ``setUpClass``: production resolves the kernel lazily on
+    the first eager step (or on a capture warmup), and a build that fails on a
+    supported card must FAIL here rather than skip -- only an unavailable arch (or a
+    fixture geometry the kernel was not compiled for) skips.
+
+    Held here: several steps in a row, each reading what the previous one wrote; a
+    live row re-pointed at another slot; a batch row on the negative sentinel (no
+    state written, no unrelated state moved, and only the defined output rows
+    compared, because the convolution leaves a sentinel row's output uninitialised
+    on both paths); the BF16 output and the FP32 pool agreeing with FLA; the conv
+    window agreeing exactly; strided ``in_proj`` gate slices; the recorded step
+    replaying a bucket whose padding row carries the sentinel; and the slot rules at
+    the kernel boundary itself -- slot 0 addressable and advanced like any other live
+    row, a negative slot and a slot past the end of the pool computing an output
+    while reading and writing no state.
+    """
+
+    # (request row -> mamba slot, batch rows, slots this step must not move) per
+    # step. The third row carries the negative sentinel, which is how bucket padding
+    # reaches a decode batch; step 2 swaps the two live rows over one table, step 3
+    # re-points one row at a fresh slot and leaves the slot it came from behind. Only
+    # the first ``LIVE_ROWS`` output rows of a step are comparable, for the reason
+    # above.
+    ROWS = (REQ_A, REQ_B, REQ_C)
+    LIVE_ROWS = 2
+    STEPS = (
+        ({REQ_A: SLOT_A, REQ_B: SLOT_B, REQ_C: -1}, ROWS, ()),
+        ({REQ_A: SLOT_A, REQ_B: SLOT_B, REQ_C: -1}, ROWS, ()),
+        ({REQ_A: SLOT_B, REQ_B: SLOT_A, REQ_C: -1}, ROWS, ()),
+        ({REQ_A: SLOT_A, REQ_B: SLOT_FRESH, REQ_C: -1}, ROWS, (SLOT_B,)),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.attention import gdp_sm120_decode
+        from sglang.srt.utils.common import is_sm120
+
+        if not is_sm120():
+            raise unittest.SkipTest("the fused GDP decode kernel is an SM120 part")
+        if (_GEO.heads, _GEO.head_k, _GEO.head_v, _GEO.n) != (
+            gdp_sm120_decode.HEADS,
+            gdp_sm120_decode.HEAD_K,
+            gdp_sm120_decode.HEAD_V,
+            gdp_sm120_decode.RANK,
+        ):
+            raise unittest.SkipTest(
+                "the fixture geometry is not the geometry the kernel is compiled for"
+            )
+        cls.fused = gdp_sm120_decode
+        cls.device = torch.device("cuda")
+        cls.layer = _layer(cls.device)
+
+    def setUp(self):
+        # FLA baseline, fused under test, and a second fused copy so the fused path
+        # can be compared with itself. No kernel is built here: the first fused step
+        # below is the production lazy compile.
+        self.pools = {}
+        for name in ("fla", "fused", "again"):
+            pool = _pool(self.device)
+            _set_mapping(pool, {})
+            self.pools[name] = (
+                pool,
+                Mistral5GDPAttnBackend(_runner(pool, self.device)),
+            )
+        self.addCleanup(
+            setattr, gdp_module, "_fused_gdp_decode", gdp_module._fused_gdp_decode
+        )
+        torch.cuda.synchronize()
+
+    # -- one step, one path ---------------------------------------------------
+
+    @contextlib.contextmanager
+    def _watch(self, *, fused):
+        """Force one path, recording what the fused hook returned per step."""
+        real = gdp_module._fused_gdp_decode
+        seen = []
+
+        def hook(*args, **kwargs):
+            out = real(*args, **kwargs) if fused else None
+            seen.append(out is not None)
+            return out
+
+        gdp_module._fused_gdp_decode = hook
+        try:
+            yield seen
+        finally:
+            gdp_module._fused_gdp_decode = real
+
+    def _step(self, name, projected, rows, length, *, fused):
+        """One ``forward_decode`` on ``name``'s pool, over one packed in_proj row.
+
+        The gate blocks reach the backend as strided slices of that row, as the
+        mixer hands them; the conv rows are made contiguous first, as it does too.
+        """
+        _state_pool, backend = self.pools[name]
+        batch = _batch(len(rows), rows, length, self.device)
+        mixed_qkv, a, b = _split_projected(_pack(projected))
+        # Both gate blocks must arrive as slices of ONE packed in_proj row, so the
+        # row stride is the whole row at any batch size. ``is_contiguous()`` cannot
+        # say that: a size-1 batch dimension is contiguous by definition, which is
+        # exactly the padded-bucket step (one live row) below.
+        gate_stride = (sum(_split_sizes()), 1)
+        self.assertEqual(
+            a.stride(), gate_stride, "the decay input is not a packed-row slice"
+        )
+        self.assertEqual(
+            b.stride(), gate_stride, "the beta gate is not a packed-row slice"
+        )
+        with self._watch(fused=fused) as seen:
+            backend.init_forward_metadata(batch)
+            out = backend.forward_decode(
+                self.layer, batch, mixed_qkv.contiguous(), a, b
+            )
+        self.assertEqual(len(seen), 1, "one decode step, one hook call")
+        self.assertEqual(
+            seen[0],
+            fused,
+            f"the {name} step "
+            + (
+                "fell back to FLA (a build failure is a failure, not a skip)"
+                if fused
+                else "ran the fused kernel"
+            ),
+        )
+        return out
+
+    def _ssm(self, name, slots=None):
+        """One pool's recurrent state: whole, or at the named slots."""
+        state = _states(self.pools[name][0])[1]
+        return state if slots is None else _rows(state, slots)
+
+    def _conv(self, name, slots=None):
+        state = _states(self.pools[name][0])[0]
+        return state if slots is None else _rows(state, slots)
+
+    def _clear(self, *names):
+        """Zero every slot of the named pools, the way the pool retires one."""
+        rows = torch.arange(POOL_ROWS + 1, dtype=torch.int64, device=self.device)
+        for name in names:
+            self.pools[name][0].mamba_pool.clear_slots(rows)
+        torch.cuda.synchronize()
+
+    # -- cases ----------------------------------------------------------------
+
+    def test_fused_decode_matches_the_fla_path_it_replaces(self):
+        """Four steps, a re-pointed row and a padded row, against the unfused path."""
+        for tick, (mapping, rows, frozen) in enumerate(self.STEPS):
+            projected = _projected(len(rows), 60 + tick, self.device)
+            for name in self.pools:
+                _set_mapping(self.pools[name][0], mapping)
+            quiet = {
+                name: self._ssm(name, list(frozen)).clone() for name in ("fla", "fused")
+            }
+            with self.subTest(step=tick, mapping=mapping, rows=rows):
+                args = (projected, rows, LENGTHS[tick])
+                expected = self._step("fla", *args, fused=False)
+                got = self._step("fused", *args, fused=True)
+                again = self._step("again", *args, fused=True)
+                live = (slice(None), slice(0, self.LIVE_ROWS))
+                self.assertTrue(
+                    torch.equal(got[live], again[live]),
+                    "the fused path is not even reproducible, so nothing below is a "
+                    "comparison with anything",
+                )
+                self.assertTrue(
+                    bool(got[live].isfinite().all()),
+                    "the fused step returned a non-finite output",
+                )
+                torch.testing.assert_close(
+                    got[live].float(),
+                    expected[live].float(),
+                    rtol=2e-2,
+                    atol=2e-2,
+                    msg=lambda m: f"step {tick}: the fused output is not the FLA "
+                    f"one\n{m}",
+                )
+                fused_ssm, fla_ssm = self._ssm("fused"), self._ssm("fla")
+                torch.testing.assert_close(
+                    fused_ssm,
+                    fla_ssm,
+                    rtol=1e-3,
+                    atol=1e-5,
+                    msg=lambda m: f"step {tick}: the fused FP32 pool is not the FLA "
+                    f"one\n{m}",
+                )
+                self.assertTrue(
+                    torch.equal(self._conv("fused"), self._conv("fla")),
+                    "the convolution changed between the two paths",
+                )
+                for slot in (SLOT_PAD, SLOT_SPARE):
+                    self.assertFalse(
+                        _nonzero(fused_ssm[slot])
+                        or _nonzero(self._conv("fused")[slot]),
+                        f"the row on the negative sentinel wrote slot {slot}",
+                    )
+                for name, snapshot in quiet.items():
+                    self.assertTrue(
+                        torch.equal(snapshot, self._ssm(name, list(frozen))),
+                        f"step {tick} moved a slot the {name} path does not own",
+                    )
+                for slot in (SLOT_A, SLOT_B, SLOT_FRESH):
+                    if slot in mapping.values():
+                        self.assertTrue(
+                            _nonzero(fused_ssm[slot]),
+                            f"slot {slot} never advanced, so the matches "
+                            "above were free",
+                        )
+
+    def test_a_captured_fused_step_replays_on_the_refreshed_slot_table(self):
+        """The lazy compile happens on the warmups, the replay is the eager fused
+        step bitwise, and it follows the slot table the runner refreshed rather than
+        the one the capture saw."""
+        pool, backend = self.pools["fused"]
+        backend.init_cuda_graph_state(MAX_BS, MAX_BS)
+        mirror = _GdpGraphMirror(backend, self.layer, self.device)
+        _set_mapping(pool, {REQ_A: SLOT_A, REQ_B: SLOT_B})
+        with self._watch(fused=True) as seen:
+            mirror.capture(MAX_BS)
+        # Two side-stream warmups, then the captured region: three steps and every
+        # one of them fused. A first compile reaching the capture would have left
+        # the third entry a fallback, and an empty list would mean the hook -- and so
+        # the kernel -- never ran at all.
+        self.assertEqual(seen, [True, True, True])
+        # The warmups and the capture ran against the padding slot; start the
+        # comparisons with both pools empty again.
+        self._clear("fused", "again")
+        # Step 2 re-points row A at a fresh slot: the replay has to follow the
+        # refreshed table and leave the slot row A came from alone.
+        steps = (
+            ({REQ_A: SLOT_A, REQ_B: SLOT_B}, [SLOT_A, SLOT_B], []),
+            ({REQ_A: SLOT_FRESH, REQ_B: SLOT_B}, [SLOT_FRESH, SLOT_B], [SLOT_A]),
+        )
+        for tick, (mapping, live, frozen) in enumerate(steps):
+            projected = _projected(MAX_BS, 70 + tick, self.device)
+            for name in ("fused", "again"):
+                _set_mapping(self.pools[name][0], mapping)
+            mirror.load(MAX_BS, [REQ_A, REQ_B], LENGTHS[tick], projected)
+            before = {
+                name: _rows(self._ssm(name), frozen).clone()
+                for name in ("fused", "again")
+            }
+            with self.subTest(step=tick, mapping=mapping):
+                replayed = mirror.replay(
+                    MAX_BS, mirror.runtime_batch(MAX_BS, [REQ_A, REQ_B], LENGTHS[tick])
+                )
+                eager = self._step(
+                    "again", projected, [REQ_A, REQ_B], LENGTHS[tick], fused=True
+                )
+                self.assertTrue(
+                    torch.equal(replayed, eager),
+                    "the recorded step is not the eager fused step (a fallback would "
+                    "show up here too)",
+                )
+                self.assertTrue(
+                    torch.equal(self._ssm("fused", live), self._ssm("again", live))
+                    and torch.equal(
+                        self._conv("fused", live), self._conv("again", live)
+                    ),
+                    "the replay advanced different state than the eager step",
+                )
+                self.assertFalse(
+                    _nonzero(self._ssm("fused", [SLOT_SPARE])),
+                    "the replay wrote a slot no live row names",
+                )
+                for name, snapshot in before.items():
+                    self.assertTrue(
+                        torch.equal(snapshot, _rows(self._ssm(name), frozen)),
+                        "the replay moved a slot this step does not own",
+                    )
+
+        # -- and a padded bucket: the replay prep hands the recorded kernels a
+        # second row whose slot is the negative sentinel, so its state is read by
+        # nothing, written by nothing, and only its live neighbour's output row is
+        # defined (the conv leaves a sentinel row's conv output uninitialised).
+        mapping = {REQ_A: SLOT_A, REQ_B: SLOT_B}
+        for name in ("fused", "again"):
+            _set_mapping(self.pools[name][0], mapping)
+        padded_inputs = _projected(MAX_BS, 72, self.device)
+        mirror.load(MAX_BS, [REQ_A, REQ_C], LENGTHS[2], padded_inputs)
+        untouched = {name: self._ssm(name).clone() for name in ("fused", "again")}
+        # The same step as a real one-row batch, on the reference pool.
+        eager = self._step(
+            "again",
+            tuple(block[:1] for block in padded_inputs),
+            [REQ_A],
+            LENGTHS[2],
+            fused=True,
+        )
+        view = build_replay_fb_view(
+            mirror.runtime_batch(1, [REQ_A], LENGTHS[2]),
+            mirror.buffers,
+            MAX_BS,
+            1,
+            MAX_BS,
+            mirror.fill,
+            ForwardMode.DECODE,
+            False,
+        )
+        backend.init_forward_metadata_out_graph(view)
+        self.assertEqual(
+            backend.forward_metadata.mamba_cache_indices.tolist(), [SLOT_A, -1]
+        )  # the padding row arrives as the sentinel, not as slot 0
+        mirror.graphs[MAX_BS].replay()
+        torch.cuda.synchronize()
+        padded = mirror.outs[MAX_BS].clone()
+        self.assertTrue(
+            torch.equal(padded[0, :1], eager[0, :1]),
+            "a padded bucket replayed a different answer for its live row",
+        )
+        moved = [slot for slot in range(POOL_ROWS + 1) if slot != SLOT_A]
+        self.assertTrue(
+            torch.equal(
+                _rows(self._ssm("fused"), moved), _rows(untouched["fused"], moved)
+            ),
+            "the sentinel row of the replay read or wrote state it does not own",
+        )
+        self.assertTrue(
+            torch.equal(
+                _rows(self._ssm("again"), moved), _rows(untouched["again"], moved)
+            ),
+            "the one-row eager step moved state beside its own slot",
+        )
+
+    def test_the_kernel_boundary_holds_slot_zero_padding_and_a_slot_past_the_pool(self):
+        """The slot rules, checked on the fused step itself with initialised strided
+        inputs and no convolution in the way (the conv hands the pool its own slots
+        and expects valid ones).
+
+        Slot 0 is an ordinary live row -- read, advanced, and bit-for-bit what the
+        same row produces against an identical copy in another slot. A negative slot
+        and a slot past the end of the pool compute an output from the zero state (the
+        same answer the same rows give against zeroed, live slots) and neither read nor
+        write pool state, so the pool is untouched and nothing is addressed outside it.
+        """
+        g = torch.Generator().manual_seed(SEED)
+        rows, slots = 3, POOL_ROWS + 1
+
+        def rand(*shape):
+            return (
+                (torch.rand(*shape, generator=g) * 2 - 1)
+                .to(_GEO.conv_dtype)
+                .to(self.device)
+            )
+
+        query, key, value = gdp_module.gdp_split_conv_output(
+            rand(rows, _GEO.conv_dim),
+            num_householder=_GEO.n,
+            num_heads=_GEO.heads,
+            head_k_dim=_GEO.head_k,
+            head_v_dim=_GEO.head_v,
+        )
+        _z, _vkq, beta_logits, a = rand(rows, sum(_split_sizes())).split(
+            _split_sizes(), -1
+        )
+        state = (
+            torch.rand(slots, _GEO.heads, _GEO.head_v, _GEO.head_k, generator=g)
+            .to(torch.float32)
+            .to(self.device)
+        )
+        state[0] = state[1]  # slot 0 and slot 1 start identical, and non-zero
+        before = state.clone()
+        self.assertTrue(self.fused.covered(query, key, value, a, beta_logits,
+                                          self.layer.A_log, self.layer.dt_bias, state,
+                                          torch.tensor([0, -1, slots + 7],
+                                                       dtype=torch.int32,
+                                                       device=self.device)))
+
+        def run(indices, where):
+            out = self.fused.fused_decode(
+                query,
+                key,
+                value,
+                a,
+                beta_logits,
+                self.layer.A_log,
+                self.layer.dt_bias,
+                where,
+                torch.tensor(indices, dtype=torch.int32, device=self.device),
+            )
+            self.assertIsNotNone(out, "the fused step refused what it is for")
+            torch.cuda.synchronize()  # an out-of-range pool write lands here or traps
+            return out
+
+        def one_row(indices, where):
+            out = self.fused.fused_decode(
+                query[:1],
+                key[:1],
+                value[:1],
+                a[:1],
+                beta_logits[:1],
+                self.layer.A_log,
+                self.layer.dt_bias,
+                where,
+                torch.tensor(indices, dtype=torch.int32, device=self.device),
+            )
+            torch.cuda.synchronize()
+            return out
+
+        others = [slot for slot in range(slots) if slot != 0]
+
+        out = run([0, -1, slots + 7], state)
+        self.assertTrue(bool(out.isfinite().all()), "non-finite fused output")
+        self.assertFalse(torch.equal(state[0], before[0]), "slot 0 was not advanced")
+        self.assertTrue(
+            torch.equal(_rows(state, others), _rows(before, others)),
+            "a non-live slot -- the sentinel, or one past the end of the pool -- "
+            "wrote state it does not own",
+        )
+
+        # Slot 0 is not a special case: the same row against an identical state in
+        # slot 1 gives the same answer and the same advanced row.
+        copy = before.clone()
+        against_slot_1 = one_row([1], copy)
+        self.assertTrue(
+            torch.equal(against_slot_1[0], out[0]),
+            "slot 0 is not an ordinary addressable row",
+        )
+        self.assertTrue(
+            torch.equal(copy[1], state[0]),
+            "slot 0 and slot 1 advanced differently",
+        )
+
+        # And the two non-live rows really were computed from the ZERO state rather
+        # than from some other slot: the same three rows against explicitly zeroed,
+        # live slots agree on rows 1 and 2 bitwise, and disagree on row 0, which read
+        # state. Those zeroed slots come back advanced, so the agreement is not two
+        # runs that wrote nothing anywhere.
+        zeroed = torch.zeros_like(before)
+        from_zero = run([0, 1, 2], zeroed)
+        self.assertTrue(
+            torch.equal(from_zero[1:], out[1:]),
+            "the sentinel row and the past-the-pool row were not computed from the "
+            "zero state (a read of the wrong slot shows up here)",
+        )
+        self.assertFalse(
+            torch.equal(from_zero[0].float(), out[0].float()),
+            "the live row read the zero state instead of its own slot",
+        )
+        for slot in (1, 2):
+            self.assertTrue(
+                _nonzero(zeroed[slot]),
+                f"slot {slot} was never advanced, so the comparison above is vacuous",
+            )
+
+
+
+
 class TestFixture(unittest.TestCase):
     """The parts that cost nothing to check: no CUDA device, no graph."""
 
@@ -930,6 +1439,21 @@ class TestFixture(unittest.TestCase):
         backend.init_cuda_graph_state(MAX_BS, MAX_BS)
         _set_mapping(pool, {REQ_A: SLOT_A, REQ_B: SLOT_B})
         return pool, backend, _GdpGraphMirror(backend, _layer(self.device), self.device)
+
+    def test_packed_in_proj_rows_keep_the_mixer_strides_at_any_batch_size(self):
+        """The gate blocks the fused step is handed are slices of one packed in_proj
+        row, so the row stride -- not ``is_contiguous()``, which a size-1 batch
+        dimension satisfies for any stride -- is what pins that. Checked here, on
+        CPU, at both batch sizes the graphs are captured at."""
+        gate_stride = (sum(_split_sizes()), 1)
+        for bs in (1, MAX_BS):
+            with self.subTest(bs=bs):
+                projected = _projected(bs, bs, self.device)
+                packed = _pack(projected)
+                self.assertEqual(packed.shape, (bs, sum(_split_sizes())))
+                for block, source in zip(_split_projected(packed), projected):
+                    self.assertEqual(block.stride(), gate_stride)
+                    self.assertTrue(torch.equal(block, source))
 
     def test_replay_view_is_the_production_view_and_refreshes_captured_storage(self):
         """The prep hook needs nothing the production view does not carry — and the

@@ -19,7 +19,9 @@ and its query reads the state AFTER the last update. Upstream sglang runs it on
 FlashInfer's Cake/cuDNN GDP kernels (PR 59465); those are SM90/SM100-only, so
 this module is self-contained for SM120 (RTX PRO 6000) and reduces GDP to the
 repo's own Triton FLA gated-delta-rule kernels with an exact ``n*T`` step
-expansion (see :func:`gdp_expand_to_gdn`) -- no new kernel, no vendor library.
+expansion (see :func:`gdp_expand_to_gdn`) -- no new kernel, no vendor library,
+except the opt-in SM120 fused decode step documented under MODES below, which is
+a CUDA part of this repo rather than a vendor library.
 
 STATE / PACKING CONTRACT (identical to upstream PR 59465; the pool is allocated
 by ``Mistral5TextConfig.mamba2_cache_params``, which W1 owns):
@@ -87,6 +89,17 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   ``supports_mistral5_fused_gdp`` stays False, so :class:`Mistral5GDPMixer`
   takes the unfused path. A fused SM120 prep kernel can opt in later by
   advertising that flag; no model-side change is needed.
+* the decode *recurrence* does have an SM120 fused kernel
+  (``kernels/ops/attention/gdp_sm120_decode``, adapted with credit from the
+  published vLLM-Moet SM120 GDP decode kernel): one launch replaces
+  ``gdp_gates`` + ``gdp_expand_to_gdn`` + the FLA update on an eligible step --
+  TP1 (24 local heads == the model's 24 GDP heads), K=128, V=64, rank 3, one
+  token per sequence, FP32 pool it can update in place -- and nothing else about
+  decode changes: the conv, the radix-track hook and the output shape are the
+  same. Availability is resolved lazily on the first decode step and refused
+  (once, cached) for a machine or a batch it was not compiled for, so every other
+  configuration, and a box without the JIT toolchain, keeps the FLA path above.
+  Prefill, chunked continuation and target verify always use FLA.
 * :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
   wide-residual collectives module, which is not part of this serial TP1 scope;
   it raises rather than half-working.
@@ -353,6 +366,77 @@ def gdp_recurrent_step(
 
 
 # ==============================================================================
+# SM120 fused decode step (opt-in; kernels/ops/attention/gdp_sm120_decode)
+# ==============================================================================
+
+# Heads the fused kernel is compiled for == the model's GDP head count is what
+# makes the step TP1: heads shard head-wise across attn ranks, so 24 local heads
+# at 24 global heads means one rank.
+_FUSED_DECODE_HEADS = 24
+# Tri-state availability cache: None = not resolved yet, False = unavailable
+# (wrong arch, no kernel module, no JIT toolchain), module = usable. Resolved on
+# the first decode step, so a process that never runs one pays nothing, and a
+# refusal is remembered rather than retried every layer of every step.
+_fused_decode_module: object = None
+
+
+def _fused_gdp_decode(
+    num_householder: int,
+    heads_are_local: bool,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """One rank-3 GDP decode step on the SM120 fused kernel, or ``None`` to run
+    the FLA ``n*T`` reduction instead.
+
+    Only the gates and the recurrence move into the kernel; the caller has run
+    the conv and runs the radix-track hook either way. ``None`` is returned by
+    decisions taken *before* anything is mutated -- wrong geometry, wrong arch,
+    an unbuilt kernel, or a first compile that would be recorded inside a CUDA
+    graph capture -- so the FLA path is still exact. An error from the launch
+    itself propagates: the kernel may already have advanced the state pool, and
+    re-running the step on FLA would apply the recurrence twice.
+    """
+    global _fused_decode_module
+    if _fused_decode_module is False or num_householder != 3 or not heads_are_local:
+        return None
+    if _fused_decode_module is None:
+        _fused_decode_module = False
+        try:
+            from sglang.kernels.ops.attention import gdp_sm120_decode
+            from sglang.srt.utils.common import is_sm120
+
+            if is_sm120():
+                _fused_decode_module = gdp_sm120_decode
+        except Exception:  # no CUDA / no kernel module / no build toolchain
+            logger.warning(
+                "Mistral 5 GDP: SM120 fused decode step unavailable; decode runs "
+                "on the FLA n*T reduction.",
+                exc_info=True,
+            )
+    if _fused_decode_module is False:
+        return None
+    return _fused_decode_module.fused_decode(
+        query,
+        key,
+        value,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+    )
+
+
+# ==============================================================================
 # Extra-buffer radix-cache state snapshots
 # ==============================================================================
 
@@ -491,6 +575,11 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = int(text_config.gdp_num_householder)
+        # The fused SM120 decode kernel takes the heads unsharded, so it applies
+        # only where the local head count is the whole head count (TP1).
+        self.fused_decode_heads_are_local = (
+            int(text_config.gdp_num_heads) == _FUSED_DECODE_HEADS
+        )
         self.conv_states_shape = (
             model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
         )
@@ -614,22 +703,36 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        alpha, beta = gdp_gates(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            a=a,
-            b=b,
-            num_householder=self.num_householder,
+        out = _fused_gdp_decode(
+            self.num_householder,
+            self.fused_decode_heads_are_local,
+            query,
+            key,
+            value,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            ssm_states,
+            cache_indices,
         )
-        out = gdp_recurrent_step(
-            query=query,
-            key=key,
-            value=value,
-            alpha=alpha,
-            beta=beta,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-        )
+        if out is None:
+            alpha, beta = gdp_gates(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+            )
+            out = gdp_recurrent_step(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
         self._track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
