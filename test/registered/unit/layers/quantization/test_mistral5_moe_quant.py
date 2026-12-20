@@ -15,11 +15,13 @@ the end-to-end block test checks the TP1 routing/latent/shared math against
 a naive fp32 reference.
 """
 
+import importlib.util
 import types
 import unittest
 from unittest import mock
 
 import torch
+from packaging.version import Version
 
 from sglang.srt.layers.mistral5_moe import (
     Mistral5MLP,
@@ -27,6 +29,7 @@ from sglang.srt.layers.mistral5_moe import (
     route_logit_space,
     route_score_space,
 )
+from sglang.srt.layers.quantization import mistral5_quant
 from sglang.srt.layers.quantization.mistral5_quant import (
     FP8_E4M3_MAX,
     Mistral5Mxfp4MoEMethod,
@@ -34,6 +37,7 @@ from sglang.srt.layers.quantization.mistral5_quant import (
     Mistral5QuantConfig,
     _m5_align_block_size,
     _m5_grouped_moe_forward,
+    b12x_gate_ok,
     clamped_relu2_from_fp32,
     clamped_relu2_torch,
     dequant_mxfp4_tensor,
@@ -41,6 +45,7 @@ from sglang.srt.layers.quantization.mistral5_quant import (
     f32_pow2_to_ue8m0,
     mxfp4_moe_reference,
     mxfp8_group_quantize_torch,
+    mxfp8_scale_swizzle_128x4,
     ue8m0_packed_to_f32,
     ue8m0_to_f32,
     unpack_mxfp4,
@@ -516,6 +521,351 @@ class TestMistral5QuantMethods(CustomTestCase):
             )
         )
         self.assertTrue(torch.isfinite(with_oor.float()).all())
+
+
+class TestMistral5B12xSelection(CustomTestCase):
+    """SM120 paired-MXFP8 -> FlashInfer b12x: the selection gate (every
+    exclusion, including the version probes FlashInfer itself enforces), the
+    load-time scale layout and the apply-time dispatch boundary. All CPU: the
+    gate is driven with facts, the serving-time backend initialization is run for
+    real, and the GEMM wrapper and Triton packer are stubbed."""
+
+    @staticmethod
+    def _facts(**over):
+        """An eligible host: actual SM120, auto policy, FlashInfer that claims
+        b12x for cc 120, a CUDA 13 toolkit and CuTe DSL 4.8."""
+        facts = dict(
+            capability=(12, 0),
+            policy_is_auto=True,
+            api_supports_b12x=True,
+            cuda_version="13.0",
+            dsl_version="4.8.0",
+        )
+        facts.update(over)
+        return facts
+
+    def test_gate_takes_every_eligible_projection(self):
+        for n, k in ((128, 128), (3072, 4096), (4096, 3072), (1024, 16384)):
+            with self.subTest(n=n, k=k):
+                self.assertTrue(b12x_gate_ok(n, k, **self._facts()))
+
+    def test_gate_exclusions(self):
+        ok, f = self._facts(), self._facts
+        cases = [
+            ("no cuda", f(capability=(-1, -1)), 4096, 3072),
+            ("sm100 keeps the handoff path", f(capability=(10, 0)), 4096, 3072),
+            ("sm121/GB10 is out of auto", f(capability=(12, 1)), 4096, 3072),
+            ("explicit --fp8-gemm-backend", f(policy_is_auto=False), 4096, 3072),
+            ("flashinfer without b12x", f(api_supports_b12x=False), 4096, 3072),
+            ("nvcc 12.8 under a cu13 wheel", f(cuda_version="12.8"), 4096, 3072),
+            ("no cuda toolkit found", f(cuda_version=None), 4096, 3072),
+            ("cute-dsl 4.6.0rc1 is below 4.6.0", f(dsl_version="4.6.0rc1"), 4096, 3072),
+            ("no cute-dsl wheel", f(dsl_version=None), 4096, 3072),
+            ("unparsable version", f(dsl_version="not-a-version"), 4096, 3072),
+            ("K is not a BK128 tile", ok, 4096, 3008),
+            ("K below the floor", ok, 4096, 64),
+            ("N below the floor", ok, 64, 4096),
+            ("N not 128-aligned (TP shard)", ok, 296, 4096),
+        ]
+        for label, facts, n, k in cases:
+            with self.subTest(case=label):
+                self.assertFalse(b12x_gate_ok(n, k, **facts))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flashinfer") is not None,
+        "drives FlashInfer's real version probe and backend table",
+    )
+    def test_probes_match_flashinfer_own_checks(self):
+        """The gate must decline what FlashInfer would refuse at call time, and
+        a probe that cannot answer must decline rather than raise."""
+        import flashinfer.jit.cpp_ext as cpp_ext
+        import importlib.metadata as md
+
+        probe = mistral5_quant._b12x_host_versions
+        # FlashInfer's own backend table: b12x is claimed for SM12x, not SM100.
+        self.assertTrue(mistral5_quant._b12x_api_supports_b12x(120))
+        self.assertFalse(mistral5_quant._b12x_api_supports_b12x(100))
+        try:
+            for nvcc, want in (
+                (Version("13.5"), "13.5"),
+                (Version("12.8"), "12.8"),
+                (RuntimeError("nvcc not found"), None),
+            ):
+                probe.cache_clear()
+                spec = (
+                    {"side_effect": nvcc}
+                    if isinstance(nvcc, Exception)
+                    else {"return_value": nvcc}
+                )
+                with mock.patch.object(cpp_ext, "get_cuda_version", **spec):
+                    cuda, _ = probe()
+                self.assertEqual(cuda, want, f"nvcc={nvcc}")
+            probe.cache_clear()
+            with mock.patch.object(
+                cpp_ext, "get_cuda_version", return_value=Version("13.0")
+            ), mock.patch.object(
+                md, "version", side_effect=md.PackageNotFoundError("nope")
+            ):
+                self.assertEqual(probe(), ("13.0", None))  # missing wheel declines
+            # A cu13 torch wheel on a CUDA 12.8 toolkit: everything else is
+            # eligible, and the real probe still refuses the GEMM.
+            probe.cache_clear()
+            with mock.patch.object(
+                cpp_ext, "get_cuda_version", return_value=Version("12.8")
+            ), mock.patch.object(
+                mistral5_quant, "_b12x_policy_is_auto", return_value=True
+            ), mock.patch.object(
+                mistral5_quant, "is_flashinfer_available", return_value=True
+            ), mock.patch.object(
+                torch.cuda, "get_device_capability", return_value=(12, 0)
+            ):
+                self.assertFalse(
+                    mistral5_quant._b12x_supported(4096, 3072, torch.device("cuda:0"))
+                )
+        finally:
+            probe.cache_clear()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flashinfer") is not None,
+        "the gate reads FlashInfer's real b12x backend table",
+    )
+    def test_serving_initializer_rewrites_auto_but_b12x_still_takes_it(self):
+        """The default SM120 serving path: scheduler.py initializes the FP8 GEMM
+        config before the model loads, and that rewrites the resolved global
+        auto -> cutlass on SM120. The gate must read the CONFIGURED policy, so
+        auto keeps b12x and every explicit preference does not."""
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.runtime_context import get_context
+
+        saved = fp8_utils.FP8_GEMM_RUNNER_BACKEND
+        # A direct call with no published context keeps the ServerArgs default.
+        self.assertTrue(mistral5_quant._b12x_policy_is_auto())
+        try:
+            for preference, want in (
+                ("auto", True),
+                ("cutlass", False),
+                ("flashinfer_cutlass", False),
+                ("triton", False),
+            ):
+                with self.subTest(
+                    preference=preference
+                ), get_context().override_server_args(
+                    model_path="dummy", fp8_gemm_runner_backend=preference
+                ), mock.patch.object(
+                    fp8_utils, "is_sm120_supported", return_value=True
+                ), mock.patch.object(
+                    torch.cuda, "get_device_capability", return_value=(12, 0)
+                ), mock.patch.object(
+                    mistral5_quant, "is_flashinfer_available", return_value=True
+                ), mock.patch.object(
+                    mistral5_quant,
+                    "_b12x_host_versions",
+                    return_value=("13.0", "4.8.0"),
+                ):
+                    fp8_utils.initialize_fp8_gemm_config()
+                    self.assertFalse(
+                        fp8_utils.get_fp8_gemm_runner_backend().is_auto(),
+                        "SM120 initialization must have rewritten the global",
+                    )
+                    self.assertEqual(
+                        mistral5_quant._b12x_supported(
+                            4096, 3072, torch.device("cuda:0")
+                        ),
+                        want,
+                    )
+        finally:
+            fp8_utils.FP8_GEMM_RUNNER_BACKEND = saved
+
+    def _loaded(self, method, n, k):
+        layer = _FakeLayer()
+        method.create_weights(
+            layer,
+            input_size_per_partition=k,
+            output_partition_sizes=[n],
+            input_size=k,
+            output_size=n,
+            params_dtype=torch.bfloat16,
+        )
+        g = torch.Generator().manual_seed(7)
+        layer.weight.data.copy_(torch.randn(n, k, generator=g) * 0.1)
+        # Distinct power-of-2 exponent per scale column, so a wrong scale
+        # layout cannot pass by symmetry.
+        layer.weight_scale_inv.data.copy_(
+            _pow2_f32(list(range(-3, -3 + k // 32))).repeat(n).view(n, k // 32)
+        )
+        return layer
+
+    def test_prep_falls_back_off_sm120(self):
+        """This host (no CUDA, and the gate is device-checked) must keep the
+        released packing exactly: row-major UE8M0 scales, no b12x parameter."""
+        method = Mistral5Mxfp8LinearMethod(
+            Mistral5QuantConfig(has_mxfp8_linears=True)._mxfp8_fp8_config
+        )
+        layer = self._loaded(method, 256, 128)
+        method.process_weights_after_loading(layer)
+        self.assertFalse(getattr(layer, "_mistral5_mxfp8_b12x", True))
+        self.assertFalse(hasattr(layer, "weight_scale_inv_b12x"))
+        self.assertEqual(tuple(layer.weight_scale_inv.shape), (256, 4))
+
+    def test_prep_swizzles_once_and_still_refuses_hot_updates(self):
+        n, k = 256, 128
+        method = Mistral5Mxfp8LinearMethod(
+            Mistral5QuantConfig(has_mxfp8_linears=True)._mxfp8_fp8_config
+        )
+        layer = self._loaded(method, n, k)
+        with mock.patch(
+            "sglang.srt.layers.quantization.mistral5_quant._b12x_supported",
+            return_value=True,
+        ) as gate:
+            method.process_weights_after_loading(layer)
+        self.assertTrue(layer._mistral5_mxfp8_b12x)
+        self.assertEqual(gate.call_args[0][:2], (n, k))
+        scale_u8 = layer.weight_scale_inv.data
+        self.assertEqual(scale_u8.dtype, torch.uint8)
+        self.assertEqual(tuple(scale_u8.shape), (n, k // 32))
+        swizzled = layer.weight_scale_inv_b12x
+        self.assertEqual(tuple(swizzled.shape), (n * (k // 32),))
+        self.assertTrue(
+            torch.equal(swizzled, mxfp8_scale_swizzle_128x4(scale_u8)),
+            "weight scale was not re-laid once into the 128x4 layout",
+        )
+        # A permutation of the same bytes, not a requantization.
+        self.assertTrue(
+            torch.equal(swizzled.sort().values, scale_u8.reshape(-1).sort().values)
+        )
+        reason = method.rejects_weight_update(layer, "update_weights_from_disk")
+        self.assertIsInstance(reason, str)
+        # Repeat post-load stays a no-op (no second swizzle of swizzled bytes).
+        before = swizzled.clone()
+        method.process_weights_after_loading(layer)
+        self.assertTrue(torch.equal(layer.weight_scale_inv_b12x, before))
+
+    class _StubActQuant:
+        """Stand-in for ``_m5_act_quant_kernel``: records the launch contract
+        and writes row 0 only, so the test can see the padded zero tail."""
+
+        def __init__(self):
+            self.launches = []
+
+        def __getitem__(self, grid):
+            def launch(x, q, sf, m, **kw):
+                self.launches.append({"grid": tuple(grid), "m": m, "kw": kw})
+                q.view(torch.uint8).fill_(0)
+                sf[:] = 0
+                sf[: kw["GROUPS"]] = 127
+
+            return launch
+
+    def _dispatch(self, n, k, bias, x_builder):
+        method = Mistral5Mxfp8LinearMethod(
+            Mistral5QuantConfig(has_mxfp8_linears=True)._mxfp8_fp8_config
+        )
+        layer = self._loaded(method, n, k)
+        with mock.patch(
+            "sglang.srt.layers.quantization.mistral5_quant._b12x_supported",
+            return_value=True,
+        ):
+            method.process_weights_after_loading(layer)
+        stub, calls = self._StubActQuant(), []
+
+        def fake_mm(q_input, weight_t, x_scale, weight_scale, **kw):
+            calls.append((q_input, weight_t, x_scale, weight_scale, kw))
+            return torch.full(
+                (q_input.shape[0], weight_t.shape[1]), 3.0, dtype=kw["out_dtype"]
+            )
+
+        with mock.patch(
+            "sglang.srt.layers.quantization.mistral5_quant._get_triton_kernels",
+            return_value=(None, None, stub, None),
+        ), mock.patch(
+            "sglang.srt.layers.quantization.fp8_utils.flashinfer_mm_mxfp8",
+            fake_mm,
+            create=True,
+        ):
+            out = method.apply(layer, x_builder(k), bias)
+        return out, stub, calls, layer
+
+    def test_apply_dispatches_the_b12x_contract(self):
+        n, k, m = 256, 128, 6
+        bias = torch.ones(n, dtype=torch.bfloat16)
+        out, stub, calls, layer = self._dispatch(
+            n, k, bias, lambda k: torch.randn(m, k, dtype=torch.bfloat16)
+        )
+        self.assertEqual(len(calls), 1)
+        q_input, weight_t, x_scale, weight_scale, kw = calls[0]
+        # b12x operands: e4m3 A row-major, W[N,K] passed transposed (no copy),
+        # both scales flat 128x4 uint8, BF16 out, 8x4 layout off, b12x pinned.
+        self.assertEqual(q_input.dtype, torch.float8_e4m3fn)
+        self.assertEqual(tuple(q_input.shape), (m, k))
+        self.assertEqual(q_input.stride(1), 1)
+        self.assertEqual(tuple(weight_t.shape), (k, n))
+        self.assertEqual(weight_t.stride(), (1, k))
+        self.assertIs(weight_scale, layer.weight_scale_inv_b12x)
+        self.assertEqual(x_scale.dtype, torch.uint8)
+        self.assertEqual(x_scale.ndim, 1)
+        self.assertEqual(x_scale.numel(), 128 * (k // 32))  # rows padded to 128
+        self.assertEqual(int((x_scale == 0).sum()), x_scale.numel() - (k // 32))
+        self.assertEqual(kw["backend"], "b12x")
+        self.assertFalse(kw["use_8x4_sf_layout"])
+        self.assertIs(kw["out_dtype"], torch.bfloat16)
+        launch = stub.launches[0]
+        self.assertEqual(launch["grid"], (m, 1))
+        self.assertTrue(launch["kw"]["SF_SWIZZLE"])
+        self.assertEqual(launch["kw"]["GROUPS"], k // 32)
+        self.assertEqual(launch["kw"]["K"], k)
+        # The stubbed GEMM returns BF16 3.0; the bias must be added after that
+        # store boundary and keep the row/feature shape and dtype.
+        self.assertEqual(out.shape, (m, n))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out, torch.full((m, n), 4.0, dtype=torch.bfloat16)))
+
+    def test_apply_keeps_batch_dims_transposed_input_and_empty_batch(self):
+        n, k = 128, 128
+        out, _, calls, _ = self._dispatch(
+            n, k, None, lambda k: torch.randn(2, 3, k, dtype=torch.bfloat16)
+        )
+        self.assertEqual(out.shape, (2, 3, n))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        # A transposed activation must not reach the packer stride-(1, M).
+        out_t, _, calls_t, _ = self._dispatch(
+            n, k, None, lambda k: torch.randn(k, 24, dtype=torch.bfloat16).t()
+        )
+        self.assertEqual(out_t.shape, (24, n))
+        self.assertEqual(calls_t[0][0].stride(1), 1)
+        # Empty batch: no GEMM at all, just the zero-row result (b12x needs a
+        # non-empty M).
+        out_e, stub_e, calls_e, _ = self._dispatch(
+            n, k, torch.randn(n), lambda k: torch.randn(0, k, dtype=torch.bfloat16)
+        )
+        self.assertEqual(out_e.shape, (0, n))
+        self.assertEqual(calls_e, [])
+        self.assertEqual(stub_e.launches, [])
+
+    def test_scale_swizzle_matches_the_interleave_offset_formula(self):
+        for r, c in ((128, 4), (256, 8), (192, 3), (40, 1), (128, 96)):
+            with self.subTest(r=r, c=c):
+                scale = (
+                    ((torch.arange(r * c) + 1).remainder(250) + 1)
+                    .to(torch.uint8)
+                    .view(r, c)
+                )
+                r_pad, c_pad = ((r + 127) // 128) * 128, ((c + 3) // 4) * 4
+                flat = mxfp8_scale_swizzle_128x4(scale)
+                self.assertEqual(flat.numel(), r_pad * c_pad)
+                written = set()
+                for rr in range(r):
+                    for cc in range(c):
+                        off = (
+                            ((rr // 128) * (c_pad // 4) + cc // 4) * 512
+                            + (rr % 32) * 16
+                            + ((rr % 128) // 32) * 4
+                            + cc % 4
+                        )
+                        written.add(off)
+                        self.assertEqual(int(flat[off]), int(scale[rr, cc]))
+                self.assertEqual(len(written), r * c)
+                for off in set(range(r_pad * c_pad)) - written:
+                    self.assertEqual(int(flat[off]), 0, "padding is not zeroed")
 
 
 class TestMistral5Align(CustomTestCase):
@@ -1266,6 +1616,23 @@ mk._m5_act_quant_kernel[(M, 1)](
 assert q.stride(0) == KG and q.stride(1) == 1  # row-major by construction
 rq, rxs = mq.mxfp8_group_quantize_torch(xc)
 assert torch.equal(xs, rxs), "act scale mismatch"
+# Same launch in FlashInfer's 128x4 layout (the b12x path): the packer must
+# emit byte-for-byte what the load-time weight swizzle produces, padding rows
+# to 128 with zeros. K2 = 256 so GROUPS % 4 == 0 and M2 = 200 so the row
+# padding spans two 128-row blocks, as every b12x gate condition requires.
+M2, K2 = 200, 256
+x2 = torch.randn(M2, K2, dtype=torch.bfloat16)
+q2 = torch.empty((M2, K2), dtype=torch.float8_e4m3fn)
+sw = torch.zeros(((M2 + 127) // 128 * 128) * (K2 // 32), dtype=torch.uint8)
+mk._m5_act_quant_kernel[(M2, 2)](
+    x2, q2, sw, M2, K=K2, GROUPS=K2 // 32,
+    stride_xm=x2.stride(0), stride_qm=q2.stride(0), BG=4, SF_SWIZZLE=True,
+    num_warps=1,
+)
+_rq2, _rxs2 = mq.mxfp8_group_quantize_torch(x2)
+# The oracle's real rows are never byte 0, so equality also proves the kernel
+# covered every row it was launched for and left only the 128-padding at 0.
+assert torch.equal(sw, mq.mxfp8_scale_swizzle_128x4(_rxs2)), "b12x act swizzle mismatch"
 # NOTE: Triton's CPU interpreter implements the f32->fp8e4nv cast with
 # truncation instead of RTNE, so fp8 payload bytes are not compared here;
 # the exponent bytes pin the scale math and the GEMM below runs on the

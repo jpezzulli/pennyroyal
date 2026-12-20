@@ -43,10 +43,12 @@ Non-expert linears differ between Nano and Flash:
 (preserving standard TP sharding) and packs them into E4M3FN + UE8M0 ``uint8``
 once in ``process_weights_after_loading``. On SM100 with a native MXFP8 dense
 backend (FlashInfer TRT-LLM/CUTLASS or DeepGEMM) it hands off to
-``Fp8LinearMethod``'s GEMMs; on SM120 -- where those backends are
-SM100-only or absent -- it runs the bundled Triton MXFP8 kernel, which is
-bit-equivalent to MXFP8 and covers full prefill and decode batch sizes
-alike (the CPU reference applies the same BF16 output-store boundary).
+``Fp8LinearMethod``'s GEMMs; on SM120 it runs the real FlashInfer ``b12x``
+MXFP8 GEMM when the installed FlashInfer supports it (see
+``_b12x_supported``), and otherwise -- including CPU and every other
+architecture -- the bundled Triton MXFP8 kernel, which is bit-equivalent to
+MXFP8 and covers full prefill and decode batch sizes alike (the CPU reference
+applies the same BF16 output-store boundary).
 The activation is dynamically quantized to e4m3 + UE8M0 block-32 scales as
 the checkpoint prescribes (``qformat_act=fp8_e4m3, qscheme_act=BLOCK,
 qdynamic_act=true``). Packing is startup-only: any hot weight mutation of a
@@ -62,11 +64,14 @@ unpaired checkpoints (Flash) set ``has_mxfp8_linears=False``.
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import math
-from typing import Any, List, Optional
+from functools import lru_cache
+from typing import Any, List, Optional, Tuple
 
 import torch
+from packaging.version import InvalidVersion, Version
 from torch.nn import Module
 
 from sglang.srt.layers.parameter import (
@@ -82,7 +87,8 @@ from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import copy_or_rebind_param
-from sglang.srt.utils import set_weight_attrs
+from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.utils import is_flashinfer_available, set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -569,6 +575,250 @@ def mistral5_mxfp8_linear(
     return out
 
 
+# ---------------------------------------------------------------------------
+# SM120 native dense MXFP8 GEMM: FlashInfer mm_mxfp8(backend="b12x")
+# ---------------------------------------------------------------------------
+#
+# The SM12x auto-selection rule is adapted (this file only) from SGLang PR
+# #59476 (Apache-2.0), JustinTong0323/sglang @
+# 6ec737b7f11b41047d54a44678959ddb7d793334,
+# python/sglang/srt/layers/quantization/fp8_utils.py:1121-1129 and 1212-1225:
+# under the ``auto`` FP8 GEMM policy, prefer FlashInfer's ``b12x`` ``mm_mxfp8``
+# backend over CUTLASS on SM120 whenever ``K % 128 == 0`` (the donor measures it
+# faster there at every M; it needs one full BK128 tile). We claim no speedup of
+# our own -- no GPU ran here. The donor makes that choice inside the shared
+# ``dispatch_w8a8_mxfp8_linear``; here it is made per paired linear at weight
+# preparation instead, so the shared selection, the released quantization and
+# every other architecture keep behaving exactly as before -- and it reads the
+# CONFIGURED backend policy, because ``initialize_fp8_gemm_config()`` has already
+# rewritten ``auto`` to ``cutlass`` on this device by the time weights load.
+# FlashInfer's own ``mxfp8_quantize`` is deliberately NOT used: its
+# zero/tiny-block scales differ from the checkpoint's UE8M0 packer, so the
+# activation stays on ``_m5_act_quant_kernel`` and only the layout that kernel
+# writes changes.
+
+_B12X_CAPABILITY = (12, 0)
+_B12X_MIN_CUDA = "13"  # flashinfer gemm_mm_mxfp8_cute_dsl._b12x_gemm_mxfp8_requirement
+_B12X_MIN_DSL = "4.6.0"  # nvidia-cutlass-dsl (cute.nvgpu.warp.MmaMXF8Op)
+_B12X_MIN_DIM = 128  # flashinfer _check_mm_mxfp8_problem_size (N and K floors)
+
+
+def b12x_gate_ok(
+    n: int,
+    k: int,
+    *,
+    capability: Tuple[int, int],
+    policy_is_auto: bool,
+    api_supports_b12x: bool,
+    cuda_version: Optional[str],
+    dsl_version: Optional[str],
+) -> bool:
+    """Pure SM120 b12x eligibility decision (the facts come from
+    :func:`_b12x_supported`); no imports or device calls, so the CPU tests can
+    drive every branch.
+
+    Versions are compared the way FlashInfer compares them -- PEP 440, so a
+    ``4.6.0rc1`` DSL and a CUDA 12.8 toolkit both decline here rather than
+    raising inside the first forward, and an unreadable version declines.
+    ``K % 128 == 0`` is FlashInfer's requirement (one full BK128 tile);
+    ``N % 128 == 0`` is Nano's own tightening -- it is what lets the
+    checkpoint's scale grid be re-laid into the swizzled layout without
+    zero-padding, and every Nano TP1 projection satisfies it.
+    """
+    # SM120 only: FlashInfer's API also claims SM121, but its own auto selection
+    # (and the donor's) skips GB10, where cutlass/cudnn are faster in most cases.
+    if not (policy_is_auto and api_supports_b12x) or capability != _B12X_CAPABILITY:
+        return False
+    if cuda_version is None or dsl_version is None:
+        return False
+    try:
+        cuda_ok = Version(cuda_version) >= Version(_B12X_MIN_CUDA)
+        dsl_ok = Version(dsl_version) >= Version(_B12X_MIN_DSL)
+    except InvalidVersion:
+        return False
+    if not (cuda_ok and dsl_ok):
+        return False
+    return n >= _B12X_MIN_DIM and k >= _B12X_MIN_DIM and n % 128 == 0 and k % 128 == 0
+
+
+def _b12x_policy_is_auto() -> bool:
+    """Whether the user left ``--fp8-gemm-backend`` at ``auto``, read from the
+    CONFIGURED server arg rather than from ``get_fp8_gemm_runner_backend()``:
+    the scheduler calls ``initialize_fp8_gemm_config()`` before the model is
+    loaded, and on SM120 that already rewrote the resolved global ``auto`` ->
+    ``cutlass``, so the resolved value is false for the default config on the
+    very device this path exists for. An unpublished context keeps the server
+    default (a direct call, as the CPU tests make)."""
+    ctx = get_context()
+    if not ctx.is_config_namespace_published("exec"):
+        return True
+    return get_exec().kernel.fp8_gemm_runner_backend == "auto"
+
+
+@lru_cache(maxsize=1)
+def _b12x_host_versions() -> Tuple[Optional[str], Optional[str]]:
+    """``(cuda, dsl)`` read the way FlashInfer's b12x checker reads them: its own
+    ``get_cuda_version()`` -- the selected nvcc, with torch's build-time value
+    only as its fallback -- instead of SGLang's ``torch.version.cuda`` helper,
+    plus the installed DSL wheel. ``None`` on either side means "unknown", which
+    the gate declines; a missing toolkit or wheel is not an error here, and no
+    CUDA failure at forward time can be masked by it."""
+    try:
+        from flashinfer.jit.cpp_ext import get_cuda_version
+
+        try:
+            cuda = str(get_cuda_version())
+        except (RuntimeError, ValueError):  # no nvcc and torch is not CUDA-built
+            cuda = None
+    except ImportError:  # FlashInfer went away since the availability check
+        cuda = None
+    try:
+        dsl = importlib.metadata.version("nvidia-cutlass-dsl")
+    except importlib.metadata.PackageNotFoundError:
+        dsl = None
+    return cuda, dsl
+
+
+def _b12x_api_supports_b12x(cc: int) -> bool:
+    """FlashInfer's own claim that a ``b12x`` MXFP8 backend exists for compute
+    capability ``cc``. Only that: FlashInfer enforces the CUDA/DSL floors and the
+    problem size at call time, which the gate re-checks."""
+    try:
+        from flashinfer import mm_mxfp8
+    except ImportError:  # disappeared since the availability check
+        return False
+    check = getattr(mm_mxfp8, "is_backend_supported", None)
+    return bool(check is not None and check("b12x", cc))
+
+
+def _b12x_supported(n: int, k: int, device: torch.device) -> bool:
+    """Collect the b12x facts and gate on them. Called once per paired linear
+    while its weights are prepared -- never during registry discovery (a QFN boot
+    imports neither FlashInfer nor the CuTe DSL), never per token, and with no
+    kernel launch or host sync: the configured policy, the device capability, the
+    toolkit probe and the wheel metadata are the only queries, the last two
+    cached."""
+    # Shape and policy first: an ineligible layer, a non-auto backend or a
+    # FlashInfer-less host must not pay for the toolkit probe or the import.
+    if device.type != "cuda" or n % 128 != 0 or k % 128 != 0:
+        return False
+    if not _b12x_policy_is_auto() or not is_flashinfer_available():
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    api_supports_b12x = capability == _B12X_CAPABILITY and _b12x_api_supports_b12x(
+        capability[0] * 10 + capability[1]
+    )
+    cuda_version, dsl_version = _b12x_host_versions()
+    return b12x_gate_ok(
+        n,
+        k,
+        capability=capability,
+        policy_is_auto=True,
+        api_supports_b12x=api_supports_b12x,
+        cuda_version=cuda_version,
+        dsl_version=dsl_version,
+    )
+
+
+def mxfp8_scale_swizzle_128x4(scale_u8: torch.Tensor) -> torch.Tensor:
+    """Row-major UE8M0 bytes ``[R, C]`` -> FlashInfer's flat 128x4-swizzled scale
+    layout, i.e. the bytes ``flashinfer.block_scale_interleave`` writes: rows
+    padded to 128 and columns to 4, then the offset
+    ``((r // 128) * (C_pad // 4) + c // 4) * 512 + (r % 32) * 16
+      + ((r % 128) // 32) * 4 + c % 4``.
+
+    Reimplemented rather than called, because that op is a FlashInfer CUDA
+    kernel with no CPU path: this way the weight re-layout and the layout the
+    activation kernel stores share one definition that the CPU tests can pin
+    against the formula (device-side b12x output is the remaining check).
+    """
+    r, c = scale_u8.shape
+    r_pad, c_pad = ((r + 127) // 128) * 128, ((c + 3) // 4) * 4
+    padded = scale_u8
+    if (r_pad, c_pad) != (r, c):
+        padded = torch.zeros(
+            (r_pad, c_pad), dtype=scale_u8.dtype, device=scale_u8.device
+        )
+        padded[:r, :c] = scale_u8
+    return (
+        padded.view(r_pad // 128, 4, 32, c_pad // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(-1)
+        .contiguous()
+    )
+
+
+def mistral5_mxfp8_linear_b12x(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_swizzled: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Paired-MXFP8 linear on the real SM120 MXFP8 GEMM: the same e4m3/UE8M0
+    block-32 activation the Triton path produces (written straight into the
+    128x4 layout b12x reads), the packed weight passed transposed, BF16 store,
+    bias after the store boundary -- so only the GEMM differs from
+    :func:`mistral5_mxfp8_linear`.
+    """
+    origin_shape = x.shape
+    x_2d = x.reshape(-1, x.shape[-1])
+    if x_2d.dtype != torch.bfloat16:
+        x_2d = x_2d.to(torch.bfloat16)
+    # Contiguous FIRST, then allocate (a transposed activation would otherwise
+    # hand the packer a stride-(1, M) buffer).
+    x_2d = x_2d.contiguous()
+    m, k = x_2d.shape
+    n = weight.shape[0]
+    groups = k // MXFP8_BLOCK_K
+    if m == 0:
+        # b12x needs a non-empty M; an empty batch has nothing to multiply, so
+        # return the (undefined) zero-row result the Triton path's empty grid
+        # would have produced.
+        out = torch.empty(
+            (*origin_shape[:-1], n), dtype=torch.bfloat16, device=x_2d.device
+        )
+        return out if bias is None else out + bias
+
+    import triton
+
+    _, _, act_quant, _ = _get_triton_kernels()
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x_2d.device)
+    # Rows past M are never multiplied but must not be garbage: UE8M0 byte 255
+    # decodes to NaN under OCP, which would poison an accumulator lane.
+    xs = torch.zeros(
+        ((m + 127) // 128) * 128 * groups, dtype=torch.uint8, device=x_2d.device
+    )
+    bg = min(16, triton.next_power_of_2(groups))
+    act_quant[(m, triton.cdiv(groups, bg))](
+        x_2d,
+        q,
+        xs,
+        m,
+        K=k,
+        GROUPS=groups,
+        stride_xm=x_2d.stride(0),
+        stride_qm=q.stride(0),
+        BG=bg,
+        SF_SWIZZLE=True,
+        num_warps=4,
+    )
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mm_mxfp8
+
+    out = flashinfer_mm_mxfp8(
+        q,
+        weight.t(),
+        xs,
+        weight_scale_swizzled,
+        out_dtype=torch.bfloat16,
+        use_8x4_sf_layout=False,
+        backend="b12x",
+    )
+    out = out.view(*origin_shape[:-1], n)
+    if bias is not None:
+        out = out + bias
+    return out
+
+
 class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
     """MXFP8 linear method accepting Nano's BF16 weights + F32 UE8M0 scales.
 
@@ -578,13 +828,14 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
     ``process_weights_after_loading`` quantizes ``weight`` to ``float8_e4m3fn``
     with the checkpoint's ``qscale_weight`` (packed to UE8M0 ``uint8``).
     On SM100+ with a native MXFP8 dense backend the layer hands off to
-    ``Fp8LinearMethod``; on SM120 (RTX PRO 6000) and CPU it runs the bundled
-    exact Triton/torch MXFP8 linear, so Nano never depends on an
-    SM100-only kernel. Packing is startup-only; hot weight mutation of a
-    packed layer is refused by :meth:`rejects_weight_update` before any
-    write (the checkpoint would re-stream BF16 + F32 while the parameters
-    now hold FP8 + UE8M0, and a raw cast of a fractional F32 scale into
-    uint8 would silently become zero).
+    ``Fp8LinearMethod``; on SM120 it runs the real FlashInfer ``b12x`` MXFP8
+    GEMM when the installed FlashInfer supports it (see ``_b12x_supported``);
+    on SM120 without that support and on CPU it runs the bundled exact
+    Triton/torch MXFP8 linear, so Nano never depends on an SM100-only kernel.
+    Packing is startup-only; hot weight mutation of a packed layer is refused by
+    :meth:`rejects_weight_update` before any write (the checkpoint would
+    re-stream BF16 + F32 while the parameters now hold FP8 + UE8M0, and a raw
+    cast of a fractional F32 scale into uint8 would silently become zero).
     """
 
     def __init__(self, fp8_config: Fp8Config):
@@ -693,6 +944,18 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
             # Hand off to the native backend's scale swizzle (SM100 path).
             self._process_mxfp8_linear_weight_scale(layer)
         layer._mistral5_mxfp8_native = self._native
+        # SM120: re-lay the packed scales ONCE into the flat 128x4 layout
+        # mm_mxfp8(backend="b12x") reads (the row-major copy above stays as the
+        # fallback / reference layout), and only for the shapes b12x can take.
+        layer._mistral5_mxfp8_b12x = not self._native and _b12x_supported(
+            n, k, layer.weight.device
+        )
+        if layer._mistral5_mxfp8_b12x:
+            copy_or_rebind_param(
+                layer,
+                "weight_scale_inv_b12x",
+                mxfp8_scale_swizzle_128x4(layer.weight_scale_inv.data),
+            )
 
     def rejects_weight_update(self, layer: torch.nn.Module, op: str) -> Optional[str]:
         """No hot mutation on a packed paired-MXFP8 layer (any layout)."""
@@ -714,6 +977,10 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
     ) -> torch.Tensor:
         if getattr(layer, "_mistral5_mxfp8_native", False):
             return super().apply(layer, x, bias)
+        if getattr(layer, "_mistral5_mxfp8_b12x", False):
+            return mistral5_mxfp8_linear_b12x(
+                x, layer.weight, layer.weight_scale_inv_b12x, bias
+            )
         return mistral5_mxfp8_linear(x, layer.weight, layer.weight_scale_inv, bias)
 
 

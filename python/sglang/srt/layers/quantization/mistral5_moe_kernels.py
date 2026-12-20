@@ -271,6 +271,7 @@ def _m5_act_quant_kernel(
     stride_xm,
     stride_qm,
     BG: tl.constexpr,
+    SF_SWIZZLE: tl.constexpr = False,
 ):
     # Q is written into an explicitly row-major (K-contiguous) buffer; the
     # launcher must not hand us an empty_like of a transposed activation.
@@ -294,7 +295,19 @@ def _m5_act_quant_kernel(
         q.to(Q_ptr.dtype.element_ty),
         mask=g_ok[:, None],
     )
-    tl.store(S_ptr + pid_m * GROUPS + offs_g, exp.to(tl.uint8), mask=g_ok)
+    if SF_SWIZZLE:
+        # FlashInfer's 128x4 scale layout for mm_mxfp8(backend="b12x"): the
+        # [R, GROUPS] grid re-laid by
+        # ((r // 128) * (GROUPS // 4) + g // 4) * 512 + (r % 32) * 16
+        # + ((r % 128) // 32) * 4 + g % 4, identical to
+        # mxfp8_scale_swizzle_128x4 (which the unit tests check the kernel
+        # against). Needs GROUPS % 4 == 0, i.e. K % 128 == 0 -- already a b12x
+        # gate condition -- so no column padding happens here.
+        tile = (pid_m // 128) * (GROUPS // 4) + offs_g // 4
+        soff = tile * 512 + (pid_m % 32) * 16 + ((pid_m % 128) // 32) * 4 + offs_g % 4
+        tl.store(S_ptr + soff, exp.to(tl.uint8), mask=g_ok)
+    else:
+        tl.store(S_ptr + pid_m * GROUPS + offs_g, exp.to(tl.uint8), mask=g_ok)
 
 
 @triton.jit
