@@ -7,6 +7,9 @@ head on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 Install Penny Royal 3.3.1 from the `pennyroyal-v3.3.1` ref used below.
 [Release notes](RELEASE_NOTES_3.3.1.md) · [Release record](release-3.3.1.json)
 
+For a development checkout, see the [tokenizer dependency update](#development-checkouts)
+before using the release instructions.
+
 Penny Royal 3.3.1 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to
 build the Rust HTTP server. Two more scripts install the Rust cache tree
@@ -30,6 +33,26 @@ Check the [tested versions](#qualified-environment) and
 The [NIXL POSIX installation](#nixl-posix) below is optional. It serves the disk
 tier, which is on by default. With `NIXL=off` the GPU radix cache and the
 host-RAM HiCache tier need no NIXL packages.
+
+## Development checkouts
+
+Keep the development revision checked out in place of the release tag in
+the commands below. On Linux x86-64 with Python 3.12, a fresh editable
+install selects `mistral-common==1.13.0` for both Flash-Next and the opt-in
+LeChonk beta. LeChonk needs it to read the v15 settings in `tekken.json`.
+
+For an upgrade, stop the server and activate the existing environment
+first. Run this once before rebuilding the editable package. The rebuild
+uses `--no-deps` and would otherwise leave the old version installed.
+
+```bash
+uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
+```
+
+When moving from 3.3.1 to this checkout, use the same
+[editable rebuild command as for 3.3.0](#from-330) after this step.
+Native qualification and image verification are pending. Skip this step
+when installing the published 3.3.1 tag.
 
 ## Fresh install
 
@@ -93,7 +116,9 @@ that; compiler paths can also be overridden.
 
 Stop the server using this checkout and save any local edits. The commands
 assume your public remote is named `origin`. Run these common steps, then
-follow the section for your installed version. For releases older than 3.1.7,
+follow the section for your installed version. If targeting a
+[development checkout](#development-checkouts), keep that revision and
+apply the tokenizer update before the rebuild. For releases older than 3.1.7,
 [start with a fresh environment](#fresh-install).
 
 ```bash
@@ -316,7 +341,7 @@ Check the installed package identities from the activated environment:
 ```bash
 python - <<'PY'
 import importlib.metadata as m
-for name in ("sglang", "torch", "flashinfer-python"):
+for name in ("sglang", "torch", "flashinfer-python", "mistral-common"):
     print(name, m.version(name))
 PY
 nvcc --version
@@ -382,7 +407,7 @@ These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The December 19 [3.3.1 baseline](docker/pennyroyal/native-baseline.json)
+The December 19 [3.3.1 baseline](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.1/docker/pennyroyal/native-baseline.json)
 covers 232 native packages. The image excludes 14 development tools and adds
 `types-PyYAML`. All shared runtime pins match 3.3.0. See the
 [package checks](release-3.3.1.json).
@@ -407,8 +432,10 @@ The December 3 measurement run set both explicitly on one GPU.
 ### Dependency baseline and image parity
 
 The release container installs exact versions instead of resolving them.
-`docker/pennyroyal/native-baseline.json` is the one list: one entry per distribution
-of the qualified native environment above, at its exact version including any local
+The [manifest in this checkout](docker/pennyroyal/native-baseline.json)
+stages the [development change](#development-checkouts) against the 3.3.1
+inventory. Refresh it from the qualified native environment before building
+the release image. It lists each distribution at its exact version including any local
 build tag, classified as a runtime dependency, a build tool, a native-only
 development tool the image excludes, a source build (`nixl`, from the pinned POSIX
 commit below), the editable checkout -- checked against the revision it is built
@@ -421,12 +448,26 @@ the retained Humming wheel requires it unconditionally.
 `requirements` prints arbitrary-equality (`===`) pins, grouped by the one index that
 publishes each exact build so a base version cannot admit a local-tagged sibling,
 and `indexes` names those indexes. `check` verifies an environment, and `refresh`
-re-derives the list from a qualified environment:
+re-derives the list from a qualified environment.
+
+Set `NATIVE_INVENTORY` to a new JSON file path in the release evidence
+directory. Capture the qualified environment once and review the manifest
+diff before accepting the pins.
 
 ```bash
-.venv/bin/python -m pip list --format=json | .venv/bin/python \
-  scripts/pennyroyal/dependency_parity.py refresh      # --write applies it
+(set -C; .venv/bin/python -m pip list --format=json > "$NATIVE_INVENTORY") &&
+  sha256sum "$NATIVE_INVENTORY" &&
+  .venv/bin/python scripts/pennyroyal/dependency_parity.py refresh --write < "$NATIVE_INVENTORY" &&
+  git diff -- docker/pennyroyal/native-baseline.json
 ```
+
+`refresh` updates the package list and count only. Before the release build,
+use the same retained native capture to update `inspected`, `sglang_source`
+and `package_list_sha256` under `qualified`. Record the source
+actually imported and hash the exact `pip list` output used for the refresh.
+Verify the interpreter, Python version and platform, then replace the pending
+note with the qualification details. Update the matching capture checks in
+[`test_dependency_parity.py`](scripts/pennyroyal/test_dependency_parity.py).
 
 Read `pip list --format=json` rather than a freeze: the cubin and NIXL wheels are
 direct installs, and a freeze omits the bootstrap tools. A name the list has never
