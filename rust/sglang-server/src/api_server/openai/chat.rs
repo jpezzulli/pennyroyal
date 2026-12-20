@@ -720,7 +720,8 @@ enum ImageRoles {
 /// Takes the serialized `messages` so the walk is the same one
 /// [`super::contains_media`] already performs, and so a caller can pass either
 /// the parsed request or raw JSON. Only image parts of the permitted roles are
-/// accepted, and only as inline `data:` URLs of PNG/JPEG bytes or `http(s)`
+/// accepted, and only as inline `data:` URLs of GIF/PNG/JPEG/WEBP bytes or
+/// `http(s)`
 /// URLs; file URLs and disk paths are never fetched. A URL source stays a
 /// plain string in the list — the route fetches it once through the prefetch
 /// step, after this walk, before anything is submitted.
@@ -785,8 +786,9 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
                 .ok_or_else(|| "image message content must carry a URL".to_string())?;
             if !is_inline_image_data_url(url) && !is_http_image_url(url) {
                 return Err(
-                    "unsupported image source: only inline data:image/png and data:image/jpeg \
-                     base64 URLs and http(s) URLs are supported; file URLs are never fetched"
+                    "unsupported image source: only inline data:image/gif, data:image/jpeg, \
+                     data:image/png and data:image/webp base64 URLs and http(s) URLs are \
+                     supported; file URLs are never fetched"
                         .to_string(),
                 );
             }
@@ -796,7 +798,7 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
     Ok(images)
 }
 
-/// An in-memory PNG/JPEG `data:` URL — the only image source this endpoint
+/// An in-memory GIF/PNG/JPEG/WEBP `data:` URL — the only image source this endpoint
 /// decodes without I/O (the MM worker decodes the base64 inline).
 pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("data:image/") else {
@@ -805,7 +807,7 @@ pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(mime) = rest.split([';', ',']).next() else {
         return false;
     };
-    matches!(mime, "png" | "jpeg" | "jpg")
+    matches!(mime, "gif" | "png" | "jpeg" | "jpg" | "webp")
         && rest[mime.len()..]
             .strip_prefix(";base64,")
             .is_some_and(|base64| !base64.is_empty())
@@ -3213,6 +3215,24 @@ mod tests {
         );
     }
 
+    /// The mimes the decoder accepts go through the same inline path as PNG.
+    /// (Animated GIF/WebP decode to their first frame, matching the Python
+    /// AnthropicServing behaviour.)
+    #[test]
+    fn chat_image_data_accepts_gif_and_webp_data_urls() {
+        let messages = serde_json::json!([{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lGOD"}},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklGRg"}},
+            ]
+        }]);
+        assert_eq!(
+            chat_image_data(&messages, ImageRoles::User).unwrap(),
+            vec!["data:image/gif;base64,R0lGOD", "data:image/webp;base64,UklGRg"]
+        );
+    }
+
     /// URL sources join inline data URLs, in message order, with role rules
     /// unchanged (only user content is walked here).
     #[test]
@@ -3255,12 +3275,12 @@ mod tests {
         .unwrap();
         assert!(err.contains("unsupported image source"), "{err}");
 
-        // Other schemes and mimes are the same rejection; only inline PNG/JPEG
-        // and http(s) survive.
+        // Other schemes and mimes are the same rejection; only inline
+        // GIF/PNG/JPEG/WEBP and http(s) survive.
         for url in [
             "ftp://x/y.png",
             "file:///tmp/y.png",
-            "data:image/gif;base64,R0lGOD",
+            "data:image/tiff;base64,R0lGOD",
             "data:image/png;charset=utf8,R0lGOD",
             "data:image/png;base64,",
             "iVBORw0KGgo",
@@ -3689,7 +3709,7 @@ mod tests {
         };
         rejected(&state, with("file:///tmp/never-read.png", 1));
         rejected(&state, with("ftp://example.com/never-fetch.png", 1));
-        rejected(&state, with("data:image/gif;base64,R0lGOD", 1));
+        rejected(&state, with("data:image/tiff;base64,R0lGOD", 1));
         rejected(&state, with(PNG_1X1, MAX_ITEMS_PER_REQUEST + 1));
         state.server_args = server_args();
         rejected(&state, with(PNG_1X1, 1));
