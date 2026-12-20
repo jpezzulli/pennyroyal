@@ -1,7 +1,7 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/pennyroyal`. Launch: **2026-08-24**.
-Collected: **2026-12-19T11:21:40Z**. Coverage through **2026-12-18** (UTC).
+Collected: **2026-12-20T04:59:10Z**. Coverage through **2026-12-18** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
@@ -15,13 +15,13 @@ Counts are exact sums of GitHub-reported daily counts for the covered dates; the
 | Current rolling-window clones | 17,430 |
 | Current rolling-window unique cloners | 923 |
 | clones: `sum_of_daily_uniques` | 7,458 |
-| Current stars | 221 |
+| Current stars | 225 |
 | Current forks | 30 |
 
 **No exact lifetime unique-person count is available.** Daily unique values and rolling-window unique values are GitHub metrics. Summing daily uniques does not deduplicate people across days or windows.
 
 Missing dates through latest exposed date: none.
-Not yet exposed: 2026-12-19.
+Not yet exposed: 2026-12-19, 2026-12-20.
 
 ## Daily history
 
@@ -175,7 +175,7 @@ Not yet exposed: 2026-12-19.
 | /jpezzulli/sglang-rtxpro6000/blob/pennyroyal-main-sm120-final/README.md | 45 | 31 |
 | /jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2 | 37 | 24 |
 
-[Latest full snapshot](snapshots/2026-12-19/2026-12-19T112140Z-50481184990-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2026-12-20/2026-12-20T045910Z-50583487674-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
