@@ -54,6 +54,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_model,
     get_schedule,
@@ -348,9 +349,12 @@ class TpModelWorker(BaseTpWorker):
 
         self._init_dllm_algorithm()
 
-        if get_serving().skip_tokenizer_init or self.is_draft_worker:
-            # A draft worker's tokenizer would only duplicate the target's:
-            # tokenizer_path always points at the target model.
+        # tokenizer_path points at the target model, even for draft workers.
+        if (
+            get_serving().skip_tokenizer_init
+            or self.is_draft_worker
+            or self._can_skip_target_tokenizer_init()
+        ):
             self.tokenizer = self.processor = None
         else:
             if self.model_config.is_multimodal:
@@ -393,6 +397,46 @@ class TpModelWorker(BaseTpWorker):
         self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
+
+    def _can_skip_target_tokenizer_init(self) -> bool:
+        # The scheduler already initializes its own tokenizer for request and
+        # grammar handling and its processor for Rust multimodal ingress and
+        # M-RoPE. These two single-GPU serving paths have no worker consumer.
+        config = self.model_config
+        if (
+            not envs.SGLANG_RUST_SERVER.get()
+            or (self.ps.tp_size, self.ps.pp_size, self.ps.dp_size) != (1, 1, 1)
+            or self.model_runner.device != "cuda"
+            or not config.is_generation
+            or get_disagg().disaggregation_mode != "null"
+            or self.is_dllm()
+        ):
+            return False
+
+        arch = config.hf_config.architectures[0]
+        model = get_model()
+        spec = get_spec()
+        if arch == "Qwen4ExpForConditionalGeneration":
+            # NEXTN resolves to EAGLE. Match the same-checkpoint FR-Spec draft.
+            return (
+                config.is_multimodal
+                and config.quantization == "modelopt_fp4"
+                and spec.speculative_algorithm == "EAGLE"
+                and spec.speculative_draft_model_path == model.model_path
+                and spec.speculative_draft_model_revision == model.revision
+                and not config.is_multi_layer_eagle
+                and spec.speculative_eagle_topk == 1
+                and spec.speculative_token_map is not None
+            )
+        return (
+            arch == "Mistral5ForConditionalGeneration"
+            and config.is_lm_only
+            and not config.is_multimodal
+            and spec.speculative_algorithm is None
+            and config.model_config_parser == "mistral"
+            and model.load_format == "mistral"
+            and config.quantization == "mistral5_mxfp4"
+        )
 
     def alloc_memory_pool(
         self,
