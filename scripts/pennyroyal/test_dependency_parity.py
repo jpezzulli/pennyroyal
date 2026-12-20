@@ -16,8 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).parent / "dependency_parity.py"
@@ -144,6 +148,39 @@ class DependencyParityTests(unittest.TestCase):
 
     def test_qualified_baseline_is_parity_clean(self):
         self.assertEqual(self.problems(qualified_environment()), [])
+
+    def test_mistral_common_matches_native_install_and_image(self):
+        project = tomllib.loads((ROOT / "python/pyproject.toml").read_text())["project"]
+        target = {
+            "sys_platform": "linux",
+            "platform_machine": "x86_64",
+            "python_version": "3.12",
+        }
+        requirements = [
+            req
+            for req in map(Requirement, project["dependencies"])
+            if canonicalize_name(req.name) == "mistral-common"
+        ]
+
+        def native(**overrides):
+            return [
+                str(req.specifier)
+                for req in requirements
+                if not req.marker or req.marker.evaluate(target | overrides)
+            ]
+
+        self.assertEqual(native(), ["==1.13.0"])
+        self.assertEqual(native(python_version="3.10"), [">=1.11.5"])
+        self.assertEqual(native(platform_machine="aarch64"), [">=1.11.5"])
+        self.assertEqual(native(sys_platform="darwin"), [">=1.11.5"])
+        self.assertIn(
+            "mistral-common===1.13.0",
+            MODULE.requirements(MANIFEST, MODULE.DEFAULT_INDEX),
+        )
+        self.assertEqual(
+            self.problems(qualified_environment(**{"mistral-common": "1.11.7"})),
+            ["mistral-common is 1.11.7, the baseline pins 1.13.0"],
+        )
 
     def test_shared_dependency_version_drift_fails(self):
         self.assertEqual(
