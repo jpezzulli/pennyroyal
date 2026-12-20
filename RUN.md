@@ -312,9 +312,9 @@ defaults. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 ## Images in chat
 
-For Chat Completions, send a PNG or JPEG in an `image_url` part. Use an
-inline data URL or an HTTP or HTTPS URL the server can reach. The Rust
-worker processes images on CPU. [Download limits and allowed hosts](CONFIGURATION.md#image-urls)
+For Chat Completions, send an `image_url` part in a user message. Use a
+base64 data URL or an HTTP or HTTPS URL the server can reach. The Rust
+worker processes images on the CPU. [Image formats, download limits and allowed hosts](CONFIGURATION.md#image-urls)
 · [Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code)
 
 ## Optional host and launcher controls

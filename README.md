@@ -73,7 +73,7 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 
 Penny Royal 3.3 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The only launch profile is `next`. FR-Spec narrows the draft head to 65,536 tokens. The model still verifies proposals against its full vocabulary. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
-On one or two GPUs, strict thinking filters tool-call markers while the model reasons. Send PNG or JPEG images inline or by [HTTP or HTTPS URL](CONFIGURATION.md#image-urls). Rust processes images on the CPU. Its [image preprocessing cache](CONFIGURATION.md#shared-image-preprocessing-cache) is off by default.
+On one or two GPUs, strict thinking filters tool-call markers while the model reasons. Send images [inline or by URL](CONFIGURATION.md#image-urls). Rust processes images on the CPU. Its [image preprocessing cache](CONFIGURATION.md#shared-image-preprocessing-cache) is off by default.
 
 On one GPU, the default FR-Spec setup uses medium reasoning, seven request slots, 36 Mamba state slots and fixed W4. Penny sizes the shared GPU KV pool automatically. Explicit settings carry over. To use the new defaults, clear any saved overrides for `MAX_RUNNING_REQUESTS`, `MAX_MAMBA_CACHE_SIZE` and `PENNY_MTP_POLICY`. [Measured capacity and settings](RESULTS.md#penny-royal-33)
 

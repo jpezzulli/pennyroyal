@@ -24,7 +24,8 @@ search remains unsupported. [Client settings](CONFIGURATION.md#codex-and-claude-
 
 ## Images in chat
 
-Send PNG or JPEG images inline or by [HTTP or HTTPS URL](CONFIGURATION.md#image-urls).
+Send images [inline or by HTTP or HTTPS URL](CONFIGURATION.md#image-urls).
+The model sees only the first frame of an animated GIF or WebP image.
 The Rust Chat Completions endpoint rejects video, audio and file parts.
 Python preprocessing settings do not control the Rust image cache.
 
