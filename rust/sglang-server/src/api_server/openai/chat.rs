@@ -3229,7 +3229,10 @@ mod tests {
         }]);
         assert_eq!(
             chat_image_data(&messages, ImageRoles::User).unwrap(),
-            vec!["data:image/gif;base64,R0lGOD", "data:image/webp;base64,UklGRg"]
+            vec![
+                "data:image/gif;base64,R0lGOD",
+                "data:image/webp;base64,UklGRg"
+            ]
         );
     }
 
