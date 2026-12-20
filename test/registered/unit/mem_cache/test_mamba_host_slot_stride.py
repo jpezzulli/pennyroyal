@@ -3,6 +3,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -70,6 +72,40 @@ def _pool_stub(layout="page_first", num_slots=4):
     for spec in pool.slot_sibling_specs:
         spec.host_buffer = _host_allocate(spec, num_slots)
     return pool
+
+
+class TestMambaHostCapacity(unittest.TestCase):
+    @patch(f"{MambaPoolHost.__module__}.host_memory_budget_bytes", lambda: 1 << 20)
+    def test_capacity_warning_uses_mamba_slots(self):
+        device_pool = SimpleNamespace(
+            device="cpu",
+            size=48,
+            num_mamba_layers=1,
+            mamba_cache=SimpleNamespace(
+                conv=[torch.empty(1, 49, 2, 3)], temporal=torch.empty(1, 49, 1, 2, 3)
+            ),
+        )
+
+        def make_pool(slots):
+            # The host pool adds one slot after applying the ratio.
+            return MambaPoolHost(
+                device_pool,
+                host_to_device_ratio=(slots - 1) / device_pool.size,
+                host_size=0,
+                layout="page_first",
+                pin_memory=False,
+            )
+
+        for slots in (16, 48):
+            with self.subTest(slots=slots):
+                with self.assertLogs(MambaPoolHost.__module__, level="WARNING") as logs:
+                    make_pool(slots)
+                self.assertIn(f"host Mamba pool ({slots} slots)", logs.output[0])
+                self.assertIn(
+                    "no larger than the GPU Mamba pool (48 slots)", logs.output[0]
+                )
+        with self.assertNoLogs(MambaPoolHost.__module__, level="WARNING"):
+            make_pool(87)
 
 
 class TestMambaHostSlotStride(unittest.TestCase):
