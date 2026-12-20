@@ -3215,27 +3215,6 @@ mod tests {
         );
     }
 
-    /// The mimes the decoder accepts go through the same inline path as PNG.
-    /// (Animated GIF/WebP decode to their first frame, matching the Python
-    /// AnthropicServing behaviour.)
-    #[test]
-    fn chat_image_data_accepts_gif_and_webp_data_urls() {
-        let messages = serde_json::json!([{
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lGOD"}},
-                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklGRg"}},
-            ]
-        }]);
-        assert_eq!(
-            chat_image_data(&messages, ImageRoles::User).unwrap(),
-            vec![
-                "data:image/gif;base64,R0lGOD",
-                "data:image/webp;base64,UklGRg"
-            ]
-        );
-    }
-
     /// URL sources join inline data URLs, in message order, with role rules
     /// unchanged (only user content is walked here).
     #[test]
@@ -3380,6 +3359,22 @@ mod tests {
     const PNG_1X1: &str = concat!(
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8",
         "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    );
+
+    /// The two mimes the allowlist widened to cover, as the same kind of fixture
+    /// rather than a truncated stand-in: bytes the MM worker's decoder takes (it
+    /// is built with the gif/png/jpeg/webp/bmp decoders, and
+    /// `sglang_mm::common::tests::decodes_webp_gif_bmp` pins that), so a test
+    /// that forwards one forwards an image the pipeline can resample. Both
+    /// fixtures are stills; an animated source of either mime resolves to its
+    /// first frame, as the Python `AnthropicServing` path resolves it.
+    const GIF_1X1: &str = concat!(
+        "data:image/gif;base64,R0lGODdhAQABAIEAAH",
+        "goyAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+    );
+    const WEBP_1X1: &str = concat!(
+        "data:image/webp;base64,UklGRjoAAABXRUJQVlA4IC4AAACwAQCdASoBAAEAAUAmJaACdLoABdQAAP",
+        "7xTa/9lY/9Kx/6Vj9kj/cGZ9XX+AAA",
     );
 
     /// How long a route test waits for the submission before calling a hang.
@@ -4211,6 +4206,43 @@ mod tests {
             .map(|url| url.as_str().expect("a string source"))
             .collect();
         assert_eq!(urls, vec![jpeg, png], "ordered, unmodified data URLs");
+        assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
+    /// The GIF/WebP widening at the route, not only at the allowlist: real bytes
+    /// of both mimes take the same inline path as PNG/JPEG, one placeholder
+    /// each, and reach the scheduler as unmodified sources.
+    #[tokio::test]
+    async fn chat_route_submits_gif_and_webp_images() {
+        let generated = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "two stills"},
+                {"type": "image_url", "image_url": {"url": GIF_1X1}},
+                {"type": "image_url", "image_url": {"url": WEBP_1X1, "detail": "high"}}
+            ]}]
+        }))
+        .await;
+        let prompt = generated.text.expect("a rendered prompt");
+        assert!(prompt.contains("two stills"), "{prompt}");
+        assert_eq!(
+            prompt.matches(vision_placeholder().as_str()).count(),
+            2,
+            "one placeholder per image: {prompt}"
+        );
+        let mm = generated.mm.expect("images ride the mm path");
+        let image_data = mm.image_data.expect("image_data");
+        let urls: Vec<&str> = image_data
+            .as_array()
+            .expect("a list of sources")
+            .iter()
+            .map(|url| url.as_str().expect("a string source"))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![GIF_1X1, WEBP_1X1],
+            "ordered, unmodified data URLs"
+        );
         assert!(generated.skip_special_tokens, "the template owns specials");
     }
 

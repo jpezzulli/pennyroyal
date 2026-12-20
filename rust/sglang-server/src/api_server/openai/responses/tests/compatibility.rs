@@ -84,24 +84,44 @@ fn inline_only_tool_is_callable_with_its_original_name() {
     assert_eq!(turn.chat.tools.as_ref().unwrap().len(), 1);
 }
 
+/// Real 1x1 bytes of three of the four mimes the route takes, so the parts that
+/// survive are images the MM decoder accepts rather than opaque strings.
+const PNG_1X1: &str = concat!(
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8",
+    "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+);
+const GIF_1X1: &str = concat!(
+    "data:image/gif;base64,R0lGODdhAQABAIEAAH",
+    "goyAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+);
+const WEBP_1X1: &str = concat!(
+    "data:image/webp;base64,UklGRjoAAABXRUJQVlA4IC4AAACwAQCdASoBAAEAAUAmJaACdLoABdQAAP",
+    "7xTa/9lY/9Kx/6Vj9kj/cGZ9XX+AAA",
+);
+
 #[test]
 fn images_survive_in_user_and_tool_parts_in_order() {
-    let photo = "data:image/png;base64,YWJj";
     let mut input = json!({"input":[
         {"type":"message","role":"user","content":[{"type":"input_text","text":"see"},
-           {"type":"input_image","image_url":photo,"detail":"high"}]},
+           {"type":"input_image","image_url":PNG_1X1,"detail":"high"},
+           {"type":"input_image","image_url":GIF_1X1}]},
         {"type":"function_call","name":"view_image","call_id":"image","arguments":"{}"},
         {"type":"function_call_output","call_id":"image","output":[
-            {"type":"input_text","text":"left"},{"type":"input_image","image_url":photo},{"type":"input_text","text":"right"}]}
+            {"type":"input_text","text":"left"},{"type":"input_image","image_url":WEBP_1X1},{"type":"input_text","text":"right"}]}
     ]});
     let turns = messages(input.clone());
-    assert_eq!(turns[0]["content"][1]["image_url"]["url"], photo);
+    assert_eq!(turns[0]["content"][1]["image_url"]["url"], PNG_1X1);
+    assert_eq!(turns[0]["content"][2]["image_url"]["url"], GIF_1X1);
     assert_eq!(turns[2]["content"][0]["text"], "left");
-    assert_eq!(turns[2]["content"][1]["image_url"]["url"], photo);
+    assert_eq!(turns[2]["content"][1]["image_url"]["url"], WEBP_1X1);
     assert_eq!(turns[2]["content"][2]["text"], "right");
     assert_eq!(turns[2]["tool_call_id"], "image");
     input["input"][0]["role"] = json!("developer");
     assert!(chat_messages(&input, &identities(&input)).is_err());
+    // A mime the decoder is not built with stays refused on this route too.
+    let tiff = json!({"input":[{"type":"message","role":"user","content":[
+        {"type":"input_image","image_url":"data:image/tiff;base64,R0lGOD"}]}]});
+    assert!(chat_messages(&tiff, &identities(&tiff)).is_err());
 }
 
 #[test]
