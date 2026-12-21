@@ -1,6 +1,61 @@
 const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 
+/// PIL's RGB conversion in mistral-common composites alpha over white.
+fn over_white([r, g, b, a]: [u8; 4]) -> [u8; 3] {
+    let a = u32::from(a);
+    [r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8)
+}
+
+pub(super) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    use image::ColorType;
+    let image = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
+    let (h, w) = (image.height() as usize, image.width() as usize);
+    // The decoder expands PNG color keys (tRNS) into alpha. The validated
+    // IHDR color type distinguishes these from actual alpha channels. PIL
+    // leaves truecolor PNGs in RGB mode and keeps the keyed pixels verbatim.
+    let png_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        bytes.get(25).copied()
+    } else {
+        None
+    };
+    let rgb = match image.color() {
+        ColorType::Rgb8 | ColorType::L8 => image.into_rgb8().into_raw(),
+        ColorType::Rgba8 if png_type == Some(2) => image.into_rgb8().into_raw(),
+        ColorType::La8 | ColorType::Rgba8 => image
+            .into_rgba8()
+            .pixels()
+            .flat_map(|p| over_white(p.0))
+            .collect(),
+        ColorType::Rgb16 | ColorType::Rgba16 | ColorType::L16 | ColorType::La16 => {
+            // Pillow clips grayscale I;16 samples but takes the high byte
+            // of each channel for RGB, grayscale+alpha and RGBA PNGs.
+            image
+                .into_rgba16()
+                .pixels()
+                .flat_map(|p| {
+                    let [r, g, b, a] = p.0;
+                    let channel = |c: u16| {
+                        if png_type == Some(0) {
+                            c.min(255) as u8
+                        } else {
+                            (c >> 8) as u8
+                        }
+                    };
+                    let alpha = if png_type == Some(2) {
+                        255
+                    } else {
+                        (a >> 8) as u8
+                    };
+                    over_white([channel(r), channel(g), channel(b), alpha])
+                })
+                .collect()
+        }
+        color => return Err(format!("image decode: unsupported color {color:?}")),
+    };
+    Ok((rgb, h, w))
+}
+
 struct CubicSample {
     indices: [usize; 4],
     weights: [f32; 4],

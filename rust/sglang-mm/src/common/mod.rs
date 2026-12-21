@@ -53,13 +53,6 @@ pub fn content_hash_u64(data: &[u8]) -> u64 {
 }
 
 pub fn decode_rgb(data: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
-    decode_rgb_with_background(data, false)
-}
-
-pub(crate) fn decode_rgb_with_background(
-    data: &[u8],
-    white_background: bool,
-) -> Result<(Vec<u8>, usize, usize), String> {
     use image::ColorType;
 
     let img = image::load_from_memory(data).map_err(|e| format!("image decode: {e}"))?;
@@ -70,24 +63,6 @@ pub(crate) fn decode_rgb_with_background(
         ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8
     ) {
         return Err(format!("image decode: unsupported color {:?}", img.color()));
-    }
-    // The PNG decoder expands tRNS into alpha. PIL retains mode RGB for a
-    // truecolor PNG (IHDR color type 2), so mistral-common keeps its RGB
-    // values verbatim. An actual RGBA image must still be composited.
-    let rgb_png = data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(25) == Some(&2);
-    if white_background && img.color().has_alpha() && !rgb_png {
-        // Mistral's PIL conversion pastes RGBA over white before resizing.
-        // Round the blend to the nearest byte, as PIL does.
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-        for pixel in rgba.pixels() {
-            let a = u32::from(pixel[3]);
-            for &c in &pixel.0[..3] {
-                rgb.push(((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8);
-            }
-        }
-        return Ok((rgb, h as usize, w as usize));
     }
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();

@@ -74,8 +74,8 @@ impl Mistral5Processor {
 }
 
 impl MmFamilyProcessor for Mistral5Processor {
-    fn white_background(&self) -> bool {
-        true
+    fn decode_image(&self, bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        pixels::decode_rgb(bytes)
     }
 
     fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem, String> {
@@ -263,6 +263,58 @@ mod tests {
         assert_eq!(drain.features.len(), offset + 3 * 28 * 84);
         assert!(drain.features[0] > 1. && drain.features[2 * 56 * 56] < 0.);
         assert!(drain.features[offset] < 0. && drain.features[offset + 2 * 28 * 84] > 1.);
+    }
+
+    #[test]
+    fn sixteen_bit_pngs_follow_native_rgb_conversion() {
+        use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, Rgba};
+        for (image, expected) in [
+            (
+                DynamicImage::ImageRgb16(ImageBuffer::from_pixel(
+                    1,
+                    1,
+                    Rgb([0x80ff, 0x4001, 0x1000]),
+                )),
+                [128, 64, 16],
+            ),
+            (
+                DynamicImage::ImageRgba16(ImageBuffer::from_pixel(
+                    1,
+                    1,
+                    Rgba([65535, 0, 0, 0x8080]),
+                )),
+                [255, 127, 127],
+            ),
+            (
+                DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([256]))),
+                [255; 3],
+            ),
+            (
+                DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([53]))),
+                [53; 3],
+            ),
+            (
+                DynamicImage::ImageLumaA16(ImageBuffer::from_pixel(1, 1, LumaA([53, 0x804f]))),
+                [127; 3],
+            ),
+        ] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut buf, ImageFormat::Png).unwrap();
+            let data = buf.into_inner();
+            assert!(crate::common::decode_rgb(&data).is_err());
+            let actual = pack_drain(
+                SPEC,
+                process(&[10], vec![ImageSource::Bytes(data)]).unwrap(),
+            )
+            .unwrap();
+            let [r, g, b] = expected;
+            let reference = pack_drain(
+                SPEC,
+                process(&[10], vec![png(1, 1, [r, g, b, 255])]).unwrap(),
+            )
+            .unwrap();
+            assert!(actual.features == reference.features, "{:?}", image.color());
+        }
     }
 
     #[test]

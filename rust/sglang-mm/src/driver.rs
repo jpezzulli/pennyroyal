@@ -145,10 +145,7 @@ pub fn process_cached_with_slots(
                     return Ok((item, hash));
                 }
             }
-            // Inputs PIL accepts but decode_rgb refuses (e.g. 16-bit PNG)
-            // error here and reject the request.
-            let (rgb, height, width) =
-                common::decode_rgb_with_background(bytes, family.white_background())?;
+            let (rgb, height, width) = family.decode_image(bytes)?;
             let item = family.process_item(&DecodedMedia::Image { rgb, height, width })?;
             if let (Some(cache), Some(key)) = (cache, key) {
                 // The cache keeps its own copy rather than an `Arc` handed to
