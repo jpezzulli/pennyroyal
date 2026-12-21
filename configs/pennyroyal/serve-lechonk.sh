@@ -4,8 +4,8 @@
 # An opt-in second launch path, not a variant of serve-flash-next-frspec.sh: it
 # sources no QFN execution helper, no FR-Spec launcher and no width-policy
 # selector, so the Flash-Next qualification cannot leak into it and it cannot drift
-# when that profile moves. One model is selected at boot, from TARGET_MODEL
-# (mistralai/NemoChonk-Nano-95B-A7B-Preview or
+# when that profile moves. One model is selected at boot, from --model-path or
+# TARGET_MODEL (mistralai/NemoChonk-Nano-95B-A7B-Preview or
 # synthetic0x/NemoChonk-Nano-95B-A7B-Heretic, as released), with no download and no
 # second checkpoint, and the eager BF16 text-only line below is what a first load
 # is measured against.
@@ -15,9 +15,11 @@
 # failure rather than a Cargo question. Nothing here installs, builds or fetches: a
 # checkpoint that is not on disk is an error, not a download.
 #
-# Nothing selects this file: it is a path an operator (or a service unit) names.
-#   TARGET_MODEL=/models/NemoChonk-Nano-95B-A7B-Preview CACHE_BASE=/cache \
-#     configs/pennyroyal/serve-lechonk.sh
+# Nothing selects this file: it is a path an operator (or a service unit) names,
+# and the settings it boots with are named on the same line, as long options.
+#   configs/pennyroyal/serve-lechonk.sh \
+#     --model-path /models/NemoChonk-Nano-95B-A7B-Preview --cache-base /cache
+# The environment spellings still work, and --help lists the whole set.
 set -euo pipefail
 # Source credit for the checkpoint format: Mistral's native consolidated release
 # (params.json / tekken.json / consolidated.safetensors.index.json).
@@ -28,8 +30,120 @@ REPO_ROOT="${REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
 # native plan resolves them: the venv's `sglang`, and the `python` beside it.
 SGLANG_EXE="${SGLANG_EXE:-$REPO_ROOT/.venv/bin/sglang}"
 PYTHON="${PYTHON:-$(dirname "$SGLANG_EXE")/python}"
-TARGET_MODEL="${TARGET_MODEL:?Set TARGET_MODEL to the LeChonk checkpoint directory}"
-CACHE_BASE="${CACHE_BASE:?Set CACHE_BASE to the durable compiler-cache root}"
+
+# Name the release and its source before any step can fail -- including the
+# argument check below, so a refused command line still says what refused it.
+source "$SCRIPT_DIR/startup-summary.sh"
+pennyroyal_version_banner
+
+pennyroyal_usage() {
+  cat <<'LECHONK_USAGE'
+Usage: configs/pennyroyal/serve-lechonk.sh [long options]
+
+Use --option VALUE or --option=VALUE. Command-line values override the
+environment settings shown below. Each option takes one nonempty value.
+Use ./ for relative paths that start with a dash.
+
+To let the runtime size the KV pool, omit --max-total-tokens and leave
+MAX_TOTAL_TOKENS unset or empty. An inherited cap still applies when you
+set --mem-fraction-static.
+
+  --model-path DIR            checkpoint directory (TARGET_MODEL)
+  --cache-base DIR            durable compiler-cache root (CACHE_BASE, this recipe only)
+  --served-model-name NAME    model id API clients use (SERVED_MODEL_NAME, default pennyroyal)
+  --context-length N          tokens per request (CONTEXT_LENGTH, default 8192)
+  --max-running-requests N    simultaneous requests (MAX_RUNNING_REQUESTS, default 2)
+  --max-total-tokens N        KV pool ceiling in tokens, a multiple of the 64-token page
+                              (MAX_TOTAL_TOKENS, default: sized by the runtime)
+  --chunked-prefill-size N    prefill chunk in tokens, a multiple of the 64-token page
+                              (PREFILL_CHUNK_SIZE, default 2048)
+  --mem-fraction-static F     GPU memory fraction for weights and KV pool, e.g. 0.9
+                              (no environment setting, default: sized by the runtime)
+  --kv-cache-dtype TYPE       auto (BF16, the default) or fp8_e4m3
+                              (no environment setting)
+
+WATCHDOG_TIMEOUT, SGLANG_MAMBA_CONV_DTYPE and TP_SIZE remain environment
+settings. This beta uses one device, 64-token pages, BF16 with MXFP4 experts,
+eager execution and port 8001 on all interfaces. Radix caching, scheduler
+overlap and CUDA graphs are off.
+LECHONK_USAGE
+}
+
+# One option name, one value. Nothing is forwarded from here: the launch line
+# below is still written out flag by flag, so a name this file does not know is
+# an error rather than a suggestion, and the recipe-only --cache-base can never
+# reach the CLI among the arguments of this source. A missing, empty or
+# dash-leading value is refused in both spellings rather than read as "not
+# chosen": an operator who writes --model-path= beside a valid export means the
+# one thing, and a silently chosen other thing is a boot nobody asked for -- the
+# same reason --cache-base=-x is refused instead of becoming an option to mkdir.
+declare -A cli_option=()
+pennyroyal_take_option() {
+  local name="$1" value="$2"
+  case "$name" in
+    --model-path | --cache-base | --served-model-name | --context-length \
+      | --max-running-requests | --max-total-tokens | --chunked-prefill-size \
+      | --mem-fraction-static | --kv-cache-dtype) ;;
+    *)
+      printf '%s is not an option of this recipe.\n\n' "$name" >&2
+      pennyroyal_usage >&2
+      exit 1
+      ;;
+  esac
+  if [[ -z "$value" || "$value" == -* ]]; then
+    # A relative path is a value like any other, because one starts with a dot
+    # (./models, ../models); a dash is the start of the next option.
+    printf '%s needs a value, and not an empty one or one starting with -\n\n' "$name" >&2
+    pennyroyal_usage >&2
+    exit 1
+  fi
+  if [[ -n ${cli_option[$name]+set} ]]; then
+    printf '%s was given more than once; one value per option.\n' "$name" >&2
+    exit 1
+  fi
+  cli_option[$name]="$value"
+}
+while (( $# )); do
+  argument="$1"
+  shift
+  case "$argument" in
+    -h | --help)
+      pennyroyal_usage
+      exit 0
+      ;;
+    --*=*)
+      pennyroyal_take_option "${argument%%=*}" "${argument#*=}"
+      ;;
+    --*)
+      # With nothing left after the option, the empty value is what gets refused.
+      value=""
+      if (( $# )); then
+        value="$1"
+        shift
+      fi
+      pennyroyal_take_option "$argument" "$value"
+      ;;
+    *)
+      printf 'Unexpected argument: %s\n\n' "$argument" >&2
+      pennyroyal_usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+# The options above always carry a value, so a setting this file reads from the
+# command line is the operator's answer and the environment is only consulted
+# where no option named that setting.
+TARGET_MODEL="${cli_option[--model-path]:-${TARGET_MODEL:-}}"
+CACHE_BASE="${cli_option[--cache-base]:-${CACHE_BASE:-}}"
+[[ -n "$TARGET_MODEL" ]] || {
+  echo "Set TARGET_MODEL or pass --model-path to the LeChonk checkpoint directory" >&2
+  exit 1
+}
+[[ -n "$CACHE_BASE" ]] || {
+  echo "Set CACHE_BASE or pass --cache-base to the durable compiler-cache root" >&2
+  exit 1
+}
 # The checkpoint path is used exactly as it was given -- no realpath, no symlink
 # resolution, no renaming -- except that its trailing separators are trimmed. The
 # loader joins the index's shard names onto the path it is handed and compares that
@@ -50,8 +164,9 @@ done
 # stated after the clear, assigned rather than defaulted: an ambient value for
 # either would be a silent fallback to the old HTTP server, or to a Cargo build of
 # an extension this image is expected to carry. Every generic launcher name stays
-# the operator's: TARGET_MODEL, CACHE_BASE, PYTHON, CUDA_VISIBLE_DEVICES, the
-# capacity settings below, and SGLANG_MAMBA_CONV_DTYPE.
+# the operator's, exported or named as one of the long options above: TARGET_MODEL,
+# CACHE_BASE, PYTHON, CUDA_VISIBLE_DEVICES, the capacity settings below, and
+# SGLANG_MAMBA_CONV_DTYPE.
 qfn_profile_exports=(
   PENNY_MEM_FRACTION_STATIC
   PENNY_MOE_RUNNER_BACKEND
@@ -83,10 +198,6 @@ unset "${qfn_profile_exports[@]}"
 export SGLANG_RUST_SERVER=1
 export SGLANG_RUST_BUILD_MODE=never
 
-# Name the release and its source before any preflight step can fail.
-source "$SCRIPT_DIR/startup-summary.sh"
-pennyroyal_version_banner
-
 # A single-device baseline. An exported TP_SIZE is honored only while it says the
 # same thing this file does, so a startup environment carried over from the
 # two-card launch cannot ask for ranks this recipe never passes.
@@ -95,18 +206,24 @@ if [[ -n "${TP_SIZE:-}" && "$TP_SIZE" != 1 ]]; then
   exit 1
 fi
 # Modest starting limits for a functional boot. Every one of them yields to the
-# name the other launch paths already use, so the service can pick its own
-# capacity without editing this file; the page size is part of the baseline
-# (64, with the radix cache off below) rather than a knob.
+# long option above, and to the name the other launch paths already use, so the
+# service can pick its own capacity without editing this file; the page size is
+# part of the baseline (64, with the radix cache off below) rather than a knob.
 #
 # Omit --max-total-tokens when the setting is empty so the runtime can
 # size the KV pool from available memory after loading weights.
 PAGE_SIZE=64
-CONTEXT_LENGTH="${CONTEXT_LENGTH:-8192}"
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-2}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"
-PREFILL_CHUNK_SIZE="${PREFILL_CHUNK_SIZE:-2048}"
+CONTEXT_LENGTH="${cli_option[--context-length]:-${CONTEXT_LENGTH:-8192}}"
+MAX_RUNNING_REQUESTS="${cli_option[--max-running-requests]:-${MAX_RUNNING_REQUESTS:-2}}"
+MAX_TOTAL_TOKENS="${cli_option[--max-total-tokens]:-${MAX_TOTAL_TOKENS:-}}"
+PREFILL_CHUNK_SIZE="${cli_option[--chunked-prefill-size]:-${PREFILL_CHUNK_SIZE:-2048}}"
 WATCHDOG_TIMEOUT="${WATCHDOG_TIMEOUT:-1800}"
+# Two settings are only ever asked for on the command line, so they have no
+# environment spelling to preserve and no default number of their own: the KV
+# cache format is the runtime's auto (the BF16 this baseline was measured on,
+# because the weights are BF16) and the memory fraction is left to the runtime.
+KV_CACHE_DTYPE="${cli_option[--kv-cache-dtype]:-auto}"
+MEM_FRACTION_STATIC="${cli_option[--mem-fraction-static]:-}"
 # The recurrent conv state stays BF16 (the runtime's own default) while the SSM
 # state is asked for in FP32 on the launch line; the accepted spellings are the
 # runtime's (python/sglang/srt/configs/mamba_utils.py reads
@@ -140,6 +257,31 @@ if [[ -n "$MAX_TOTAL_TOKENS" ]]; then
   fi
   MAX_TOTAL_TOKENS_ARGS=(--max-total-tokens "$MAX_TOTAL_TOKENS")
 fi
+# A chosen memory fraction stays a fraction: it reaches the CLI as
+# --mem-fraction-static and is never turned into a token ceiling here, so the
+# pool the runtime profiles is still the runtime's to size, and the two settings
+# can be named together. The fraction has no environment spelling and no preset
+# of its own, because this bring-up measures what the launch states.
+MEM_FRACTION_ARGS=()
+if [[ -n "$MEM_FRACTION_STATIC" ]]; then
+  if [[ ! "$MEM_FRACTION_STATIC" =~ ^0\.[0-9]*[1-9][0-9]*$ ]]; then
+    echo "--mem-fraction-static must be a fraction below 1 spelled 0.N, got '$MEM_FRACTION_STATIC'" >&2
+    exit 1
+  fi
+  MEM_FRACTION_ARGS=(--mem-fraction-static "$MEM_FRACTION_STATIC")
+fi
+# The two KV cache formats this recipe is measured on, and no new capacity with
+# either: fp8_e4m3 stores attention keys and values in FP8 while the checkpoint
+# weights are loaded exactly as they are for auto (configs/pennyroyal/LECHONK.md,
+# "Optional FP8 KV cache"). Every other format the runtime knows is refused here
+# rather than booted unmeasured on this checkpoint.
+case "$KV_CACHE_DTYPE" in
+  auto | fp8_e4m3) ;;
+  *)
+    echo "--kv-cache-dtype must be auto or fp8_e4m3, got '$KV_CACHE_DTYPE'" >&2
+    exit 1
+    ;;
+esac
 # Prefill chunks must be page-aligned even with automatic pool sizing.
 if (( PREFILL_CHUNK_SIZE % PAGE_SIZE )); then
   echo "PREFILL_CHUNK_SIZE must be aligned to the page size $PAGE_SIZE, got '$PREFILL_CHUNK_SIZE'" >&2
@@ -157,7 +299,7 @@ fi
 # 'cache [nvme]' is an operator's own choice.
 case "$TARGET_MODEL" in
   *[*?[]*)
-    echo "TARGET_MODEL cannot contain the glob characters * ? or [: $TARGET_MODEL" >&2
+    echo "TARGET_MODEL (--model-path) cannot contain the glob characters * ? or [: $TARGET_MODEL" >&2
     exit 1
     ;;
 esac
@@ -252,7 +394,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" MKL_NUM_THREADS="${MKL_NUM_THREAD
 # baseline.
 HOST=0.0.0.0
 PORT=8001
-SERVED_MODEL="${SERVED_MODEL_NAME:-pennyroyal}"
+SERVED_MODEL="${cli_option[--served-model-name]:-${SERVED_MODEL_NAME:-pennyroyal}}"
 # --language-model-only is admitted by the runtime for one composite architecture
 # only, so for this checkpoint the same switch reaches the config through the JSON
 # override, which the mistral parser applies after it has parsed params.json.
@@ -274,11 +416,12 @@ launch_args=(serve
   --quantization mistral5_mxfp4 \
   --moe-runner-backend triton \
   --attention-backend flashinfer \
-  --page-size "$PAGE_SIZE" --kv-cache-dtype auto \
+  --page-size "$PAGE_SIZE" --kv-cache-dtype "$KV_CACHE_DTYPE" \
   --mamba-ssm-dtype float32 \
   --reasoning-parser mistral --tool-call-parser mistral \
   --context-length "$CONTEXT_LENGTH" --max-running-requests "$MAX_RUNNING_REQUESTS" \
-  "${MAX_TOTAL_TOKENS_ARGS[@]}" --chunked-prefill-size "$PREFILL_CHUNK_SIZE" \
+  "${MAX_TOTAL_TOKENS_ARGS[@]}" "${MEM_FRACTION_ARGS[@]}" \
+  --chunked-prefill-size "$PREFILL_CHUNK_SIZE" \
   # Bring-up guards, not permanent policy: the mamba no_buffer strategy the
   # default radix cache would select accepts only page 1 and no overlap schedule,
   # so the cache is off for this launch and page 64 stands; captured graphs are
@@ -296,10 +439,10 @@ printf '  Model: %s (served as %s) | TP: 1 | eager, text only\n' \
 printf '  Endpoint: http://%s:%s | runtime: %s | Rust server: on, prebuilt only\n' \
   "$HOST" "$PORT" "$SGLANG_EXE"
 printf '  Weights: dtype bfloat16 | quantization mistral5_mxfp4 | MoE runner triton | attention flashinfer\n'
-printf '  States: mamba SSM float32 | mamba conv %s | KV dtype auto | page size %s\n' \
-  "$MAMBA_CONV_DTYPE" "$PAGE_SIZE"
-printf '  Limits: context %s | total tokens %s | requests %s | chunked prefill %s | watchdog %s\n' \
-  "$CONTEXT_LENGTH" "${MAX_TOTAL_TOKENS:-auto}" "$MAX_RUNNING_REQUESTS" "$PREFILL_CHUNK_SIZE" "$WATCHDOG_TIMEOUT"
+printf '  States: mamba SSM float32 | mamba conv %s | KV dtype %s | page size %s\n' \
+  "$MAMBA_CONV_DTYPE" "$KV_CACHE_DTYPE" "$PAGE_SIZE"
+printf '  Limits: context %s | total tokens %s | memory fraction %s | requests %s | chunked prefill %s | watchdog %s\n' \
+  "$CONTEXT_LENGTH" "${MAX_TOTAL_TOKENS:-auto}" "${MEM_FRACTION_STATIC:-auto}" "$MAX_RUNNING_REQUESTS" "$PREFILL_CHUNK_SIZE" "$WATCHDOG_TIMEOUT"
 printf '  Cache root: %s\n' "$CACHE_BASE"
 printf '  Guards: radix cache, overlap schedule and both CUDA graphs off\n\n'
 
