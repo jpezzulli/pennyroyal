@@ -11,7 +11,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Lazily JIT-loaded SM120 decode fast path for Mistral 5 Nano's packed-MXFP4
-routed experts ("LeChonk"): M=1 or M=2, top-10, TP1, BF16 activations.
+routed experts ("LeChonk"): M in 1..NANO_MAX_M, top-10, TP1, BF16 activations.
+Rows 1/2 match the baseline; rows 3..NANO_MAX_M reach the run() host guard only
+when mistral5_quant's per-call gate has the live decode-mode proof (see
+nano_gemv_decode_step there) -- this wrapper does not re-check the mode.
 
 Runs the native resident banks (U8 E2M1 + U8 UE8M0 block-32 scales, stored
 separately for w13/w2) with a register-unpack batched GEMV per (token, slot)
@@ -48,7 +51,11 @@ NANO_EXPERTS = 512
 NANO_LATENT = 768
 NANO_INTER = 4096
 NANO_TOP_K = 10
-NANO_MAX_M = 2
+# The row ceiling, restated from ``mistral5_quant._NANO_GEMV_MAX_M`` (that
+# module cannot import this one: the JIT wrapper stays off the quantization
+# registry's import path). The CPU test pins this constant, the two gate
+# constants and the header's ``kMaxDecodeRows`` to the same number.
+NANO_MAX_M = 7
 
 CUDA_HEADER = "gemm/mistral5_nano_mxfp4_gemv.cuh"
 
@@ -85,7 +92,7 @@ def nano_mxfp4_moe_gemv(
     clamp_value: float,
     routed_scaling_factor: float = 1.0,
 ) -> torch.Tensor:
-    """Packed-MXFP4 experts for M in {1, 2}: ``[M, 768]`` BF16 in, ``[M, 768]``
+    """Packed-MXFP4 experts for M in 1..NANO_MAX_M: ``[M, 768]`` BF16 in, ``[M, 768]``
     BF16 out, with the routed scaling factor applied exactly once.
 
     ``topk_ids`` (``I32``) and ``topk_weights`` (``FP32``) are the router's own

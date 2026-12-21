@@ -2324,6 +2324,15 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
         self.assertFalse([b for b in single if hasattr(b, "alt_stream")])
 
     def test_per_call_gate(self):
+        from sglang.srt.layers.quantization import mistral5_quant
+
+        # The fork gate and the packed-MXFP4 fast path must open and close on
+        # exactly the same rows (their own module pins the CUDA-side copies).
+        self.assertEqual(
+            mistral5._ROUTED_OVERLAP_MAX_TOKENS,
+            mistral5_quant._NANO_GEMV_MAX_M,
+            "the side-stream overlap and the decode fast path disagree on rows",
+        )
         log = []
         stream = _FakeStream("alt", log, device=torch.device("cuda", 0))
         layer = _shortcut_block("shortcut_moe_gdp", log, alt_stream=stream)
@@ -2332,10 +2341,13 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
         def rows(count, device=torch.device("cuda", 0)):
             return SimpleNamespace(device=device, shape=(count, 32))
 
-        self.assertIs(layer._routed_overlap_stream(rows(1), decode), stream)
-        self.assertIs(layer._routed_overlap_stream(rows(2), decode), stream)
+        # 1/2 unchanged; 3..7 (including the padded sizes 4 and 6) newly
+        # overlap alongside the widened fast path.
+        for count in (1, 2, 3, 4, 5, 6, 7):
+            with self.subTest(rows=count):
+                self.assertIs(layer._routed_overlap_stream(rows(count), decode), stream)
         declined = {
-            "three rows": (rows(3), decode),
+            "eight rows": (rows(8), decode),
             "empty batch": (rows(0), decode),
             "prefill": (rows(1), SimpleNamespace(forward_mode=ForwardMode.EXTEND)),
             "verify": (
@@ -2351,6 +2363,35 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
                 self.assertIsNone(layer._routed_overlap_stream(routed_input, batch))
         layer.alt_stream = None
         self.assertIsNone(layer._routed_overlap_stream(rows(1), decode))
+
+    def test_block_forward_proves_the_live_mode_to_the_fast_path(self):
+        # The shortcut block must hand its live forward_batch.forward_mode to
+        # the quantization module's per-call proof on every forward -- decode,
+        # extend, decode again -- so wide rows fall back on extends without
+        # any mutable state surviving the call.
+        import sglang.srt.layers.quantization.mistral5_quant as quant
+
+        log = []
+        layer = _shortcut_block("shortcut_moe_gdp", log, alt_stream=None)
+        seen_modes = []
+        real_step = quant.nano_gemv_decode_step
+
+        def spy(mode):
+            seen_modes.append(mode)
+            return real_step(mode)
+
+        with mock.patch.object(quant, "nano_gemv_decode_step", spy):
+            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.DECODE):
+                layer(torch.randn(4, 3 * 32), SimpleNamespace(forward_mode=mode))
+        self.assertEqual(
+            seen_modes,
+            [ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.DECODE],
+            "the block must prove the live mode to the wide-row gate per call",
+        )
+        # Outside every scope the proof is gone: the ContextVar default again
+        # leaves wide rows grouped (the decision itself is pinned in the
+        # quantization tests).
+        self.assertFalse(quant._NANO_GEMV_DECODE.get())
 
     # -- scheduling --------------------------------------------------------
 
@@ -2389,11 +2430,11 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
         # so its memory cannot be recycled under the consumer.
         self.assertEqual(log, ["partial.record_stream(main)", "main.wait(side)"])
 
-    def _overlap_runs_the_same_block(self, layer_type):
+    def _overlap_runs_the_same_block(self, layer_type, tokens=2):
         log = []
         stream = _FakeStream("alt", log)
         layer = _shortcut_block(layer_type, log, alt_stream=None)
-        streams = torch.randn(2, 3 * 32)
+        streams = torch.randn(tokens, 3 * 32)
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
 
         serial = layer(streams.clone(), batch)
@@ -2449,6 +2490,15 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
             with self.subTest(layer_type):
                 self._overlap_runs_the_same_block(layer_type)
 
+    def test_every_eligible_width_overlaps_the_same_block(self):
+        # The widened band: the overlapped branch must compute the serial
+        # block's expressions in the serial order at every row count the gate
+        # accepts, not just at the narrow two (3..7 includes the padded
+        # sizes 4 and 6).
+        for tokens in (1, 3, 4, 5, 6, 7):
+            with self.subTest(tokens=tokens):
+                self._overlap_runs_the_same_block("shortcut_moe_gdp", tokens=tokens)
+
     def test_serial_path_when_the_gate_declines(self):
         log = []
         layer = _shortcut_block(
@@ -2503,63 +2553,74 @@ class TestMistral5RoutedOverlapCuda(unittest.TestCase):
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
         side = torch.cuda.Stream()
         block.alt_stream = side
-        for _ in range(3):  # a different batch every round, not one frozen input
-            inputs = self._streams(2)
-            log.clear()
-            block.moe.seen.clear()
-            routed_on.clear()
-            main_stream = torch.cuda.current_stream(self.device).cuda_stream
-            block.alt_stream = None
-            serial = block(inputs.clone(), batch)
-            serial_log = list(log)
-            serial_seen = dict(block.moe.seen)
-            serial_routed_on = list(routed_on)
-            log.clear()
-            block.moe.seen.clear()
-            routed_on.clear()
-            block.alt_stream = side
-            overlapped = block(inputs.clone(), batch)
-            torch.cuda.synchronize()
-            self.assertTrue(torch.equal(overlapped, serial))
-            self.assertTrue(torch.isfinite(overlapped).all())
-            # The routed half ran on the stream it is on, and the overlapped block
-            # moved it ahead of the mixer and the shared MLP it overlaps.
-            self.assertEqual(serial_routed_on, [main_stream])
-            self.assertEqual(routed_on, [side.cuda_stream])
-            self.assertEqual(serial_log, ["mixer", "routed", "finish", "shared"])
-            self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
-            for name in ("routed", "shared"):
-                self.assertTrue(
-                    torch.equal(block.moe.seen[name], serial_seen[name]), name
-                )
+        # rows 2: the narrow batch as before; rows 5: the widened band (the
+        # fork/join bookkeeping is row-count agnostic -- same fences, same
+        # single crossing tensor).
+        for rows in (2, 5):
+            for _ in range(3):  # a different batch every round, not one frozen input
+                inputs = self._streams(rows)
+                log.clear()
+                block.moe.seen.clear()
+                routed_on.clear()
+                main_stream = torch.cuda.current_stream(self.device).cuda_stream
+                block.alt_stream = None
+                serial = block(inputs.clone(), batch)
+                serial_log = list(log)
+                serial_seen = dict(block.moe.seen)
+                serial_routed_on = list(routed_on)
+                log.clear()
+                block.moe.seen.clear()
+                routed_on.clear()
+                block.alt_stream = side
+                overlapped = block(inputs.clone(), batch)
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(overlapped, serial))
+                self.assertTrue(torch.isfinite(overlapped).all())
+                # The routed half ran on the stream it is on, and the overlapped
+                # block moved it ahead of the mixer and the shared MLP it
+                # overlaps.
+                self.assertEqual(serial_routed_on, [main_stream])
+                self.assertEqual(routed_on, [side.cuda_stream])
+                self.assertEqual(serial_log, ["mixer", "routed", "finish", "shared"])
+                self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
+                for name in ("routed", "shared"):
+                    self.assertTrue(
+                        torch.equal(block.moe.seen[name], serial_seen[name]), name
+                    )
 
     def test_graph_replay_over_changing_inputs(self):
-        routed_on = []
-        log, block = self._block(routed_on)
-        side = torch.cuda.Stream()
-        block.alt_stream = side
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        static_in = self._streams(2)
-        for _ in range(3):  # the side stream must exist, and be warmed, pre-capture
-            block(static_in, batch)
-        torch.cuda.synchronize()
-        log.clear()
-        routed_on.clear()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_out = block(static_in, batch)
-            captured_on = list(routed_on)
-        # What went into the graph, and on which stream -- not what the warmups did.
-        self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
-        self.assertEqual(captured_on, [side.cuda_stream])
-        log.clear()
-        routed_on.clear()
-        block.alt_stream = None
-        for _ in range(3):
-            static_in.copy_(self._streams(2))
-            graph.replay()
-            torch.cuda.synchronize()
-            self.assertTrue(torch.equal(static_out, block(static_in, batch)))
+        # rows 2 replays exactly as before; rows 6 replays a widened eligible
+        # batch (the capture contains the same single fork and single join).
+        for rows in (2, 6):
+            with self.subTest(rows=rows):
+                routed_on = []
+                log, block = self._block(routed_on)
+                side = torch.cuda.Stream()
+                block.alt_stream = side
+                static_in = self._streams(rows)
+                # The side stream must exist, and be warmed, pre-capture.
+                for _ in range(3):
+                    block(static_in, batch)
+                torch.cuda.synchronize()
+                log.clear()
+                routed_on.clear()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    static_out = block(static_in, batch)
+                    captured_on = list(routed_on)
+                # What went into the graph, and on which stream -- not what the
+                # warmups did.
+                self.assertEqual(log, ["routed", "mixer", "shared", "finish"])
+                self.assertEqual(captured_on, [side.cuda_stream])
+                log.clear()
+                routed_on.clear()
+                block.alt_stream = None
+                for _ in range(3):
+                    static_in.copy_(self._streams(rows))
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(static_out, block(static_in, batch)))
 
 
 class TestMistral5KernelIsolation(unittest.TestCase):

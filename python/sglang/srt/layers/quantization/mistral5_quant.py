@@ -64,6 +64,8 @@ unpaired checkpoints (Flash) set ``has_mxfp8_linears=False``.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import importlib.metadata
 import logging
 import math
@@ -1097,8 +1099,42 @@ def _m5_grouped_moe_forward(
 # different expert count all miss it.
 _NANO_GEMV_GEOMETRY = (512, 768, 4096, 10)
 _NANO_GEMV_CAPABILITY = (12, 0)
-_NANO_GEMV_MAX_M = 2
+# One row ceiling for the whole path, restated (never derived) at every
+# dispatch layer: here, NANO_MAX_M in the JIT wrapper, kMaxDecodeRows in the
+# CUDA host guard and _ROUTED_OVERLAP_MAX_TOKENS in models/mistral5.py; the
+# CPU tests pin them together. Up to _NANO_GEMV_MODE_FREE_M rows keep the
+# baseline row-count-only dispatch (narrow extends included); wider rows
+# (3..7, including the padded/capture sizes 4 and 6) additionally require the
+# live ordinary-decode proof of nano_gemv_decode_step and default to grouped
+# when unproven. M>=8 stays the grouped Triton control. The kernels
+# themselves are row-count agnostic (pairs land in gridDim.y, whose own bound
+# the host guard checks), so these two lines are the whole threshold knob.
+_NANO_GEMV_MAX_M = 7
+_NANO_GEMV_MODE_FREE_M = 2
 _NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
+
+_NANO_GEMV_DECODE = contextvars.ContextVar("mistral5_nano_gemv_decode", default=False)
+
+
+@contextlib.contextmanager
+def nano_gemv_decode_step(forward_mode):
+    """Prove a live ``forward_batch.forward_mode`` (or ``None``) to this call's
+    routed-expert dispatch, for rows past the baseline band.
+
+    Per-invocation, never stale: the ContextVar token is reset in a finally,
+    so an exception mid-forward unwinds it, nesting restores the outer scope,
+    and concurrent worker contexts never share the proof. CUDA graph capture
+    evaluates the gate host-side, so the decision is baked into what is
+    captured and replay never re-reads this. The mode object is duck-typed on
+    purpose -- nothing scheduler-side may enter the quantization module's
+    imports -- and an absent mode is simply unproven, which keeps the grouped
+    path."""
+    proven = forward_mode is not None and bool(forward_mode.is_decode())
+    token = _NANO_GEMV_DECODE.set(proven)
+    try:
+        yield
+    finally:
+        _NANO_GEMV_DECODE.reset(token)
 
 
 def nano_gemv_banks_ok(
@@ -1138,21 +1174,26 @@ def nano_gemv_call_ok(
     dtypes: Tuple[torch.dtype, torch.dtype, torch.dtype],
     contiguous: bool,
     aligned: bool,
+    decode: bool = False,
 ) -> bool:
-    """Pure per-call half of the decision: a small-row step of 1 or 2 rows -- by
-    row count only, so a short extend is eligible and no forward-mode or
-    scheduler state is consulted -- with Nano's top-10, BF16 activations, I32
-    device ids and FP32 route weights, contiguous and with the 16B alignment the
-    vector loads need. Cheaper than the grouped launch's own bookkeeping, so it
-    stays on the hot path; the device capability and the banks are checked once,
-    at weight preparation."""
-    return (
+    """Pure per-call half of the decision: rows up to ``_NANO_GEMV_MODE_FREE_M``
+    go by row count only -- the baseline dispatch, narrow extends included --
+    while wider rows up to ``_NANO_GEMV_MAX_M`` additionally need ``decode``,
+    the live ordinary-decode proof of :func:`nano_gemv_decode_step`, and fall
+    back to grouped when unproven. In both bands: Nano's top-10, BF16
+    activations, I32 device ids and FP32 route weights, contiguous and with
+    the 16B alignment the vector loads need. Cheaper than the grouped launch's
+    own bookkeeping, so it stays on the hot path; the device capability and
+    the banks are checked once, at weight preparation."""
+    if not (
         1 <= m <= _NANO_GEMV_MAX_M
         and top_k == _NANO_GEMV_GEOMETRY[3]
         and dtypes == (torch.bfloat16, torch.int32, torch.float32)
         and contiguous
         and aligned
-    )
+    ):
+        return False
+    return m <= _NANO_GEMV_MODE_FREE_M or decode
 
 
 def _nano_gemv_bank_facts(layer: torch.nn.Module) -> tuple:
@@ -1237,7 +1278,8 @@ def _nano_gemv_decode(
     routed_scaling_factor: float,
 ) -> Optional[torch.Tensor]:
     """The fast path, or ``None`` when this call must take the grouped kernels
-    (batch/top-k/dtype/layout miss, or a layer prepared without the flag)."""
+    (batch/top-k/dtype/layout miss, an unproven decode mode on wide rows, or a
+    layer prepared without the flag)."""
     if not getattr(layer, "_mistral5_nano_gemv", False):
         return None
     if not nano_gemv_call_ok(
@@ -1246,6 +1288,7 @@ def _nano_gemv_decode(
         (x.dtype, topk_ids.dtype, topk_weights.dtype),
         x.is_contiguous() and topk_ids.is_contiguous() and topk_weights.is_contiguous(),
         x.data_ptr() % _NANO_GEMV_ALIGN == 0,
+        _NANO_GEMV_DECODE.get(),
     ):
         return None
     from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import nano_mxfp4_moe_gemv
@@ -1284,9 +1327,11 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     ``square(relu(x))`` epilogue, no tanh clamp) are not implemented for
     this model; ``triton_kernels`` expands the bank to BF16 at load.
 
-    On top of that, an SM120 TP1 Nano gets a narrow decode fast path: M=1/2
-    steps run the adapted Strata batched register-unpack kernels on the resident
-    packed banks (see ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``), and
+    On top of that, an SM120 TP1 Nano gets a narrow decode fast path: steps of
+    one or two rows (baseline, extends included) and ordinary decode steps of
+    up to seven rows run the adapted Strata batched register-unpack kernels on
+    the resident packed banks (see
+    ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``), and
     every other shape, environment or unsupported layout keeps the grouped
     Triton kernels above. The fast path is decided once while the weights are
     prepared, so a step either reads a cached flag or never imports the

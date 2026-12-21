@@ -53,10 +53,12 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
   pause for Triton compilation.
 - Within a shortcut layer, Nano can run routed experts on a second CUDA
   stream while the mixer and shared expert run on the main stream. This
-  happens automatically for one or two decode rows on a single SM120 GPU
-  with one replica. The shared expert still waits for the mixer output.
+  can overlap ordinary decode for one through seven rows on a single SM120
+  GPU with one replica. The shared expert still waits for the mixer output.
+  The recipe still defaults to two simultaneous requests.
 - On SM120, eligible one- and two-row calls use the Strata kernel for packed
-  MXFP4 routed experts. Other calls use grouped Triton. Strata applies each
+  MXFP4 routed experts. Three through seven rows can also use Strata during
+  ordinary decode. Other calls use grouped Triton. Strata applies each
   block scale after the dot product. At scale codes 253 and 254, the two
   paths can differ on overflow. All routed expert scale codes in the scanned
   Heretic 95B text model fell between 61 and 125. The kernel does not check

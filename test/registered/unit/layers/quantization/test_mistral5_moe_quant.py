@@ -1963,7 +1963,7 @@ def _gemv_header_source():
 
 
 class TestMistral5NanoGemvGate(CustomTestCase):
-    """CPU-only coverage of the SM120 M=1/2 packed-MXFP4 decode fast path. The
+    """CPU-only coverage of the SM120 M=1..7 packed-MXFP4 decode fast path. The
     two pure predicates carry every exclusion (no device call, no import), the
     lazy-JIT wiring is checked statically against the header, and the adapted
     register-unpack decode is simulated exactly here -- the kernels themselves
@@ -2021,10 +2021,21 @@ class TestMistral5NanoGemvGate(CustomTestCase):
     def test_call_gate(self):
         ok = mistral5_quant.nano_gemv_call_ok
         f32 = (torch.bfloat16, torch.int32, torch.float32)
+        # Rows 1/2 are row-count-only, exactly as the original path: eligible
+        # whether or not a decode mode is proven (a narrow extend stays fast).
         for m in (1, 2):
-            self.assertTrue(ok(m, 10, f32, True, True), m)
-        for m in (0, 3, 4, 8, 24, 256):
-            self.assertFalse(ok(m, 10, f32, True, True), m)
+            for decode in (False, True):
+                self.assertTrue(ok(m, 10, f32, True, True, decode), (m, decode))
+        # Rows 3..7 (the padded/capture sizes 4 and 6 included) require the
+        # proven decode mode; without it they must fall back to grouped.
+        for m in (3, 4, 5, 6, 7):
+            self.assertTrue(ok(m, 10, f32, True, True, True), f"M={m} decoded")
+            self.assertFalse(ok(m, 10, f32, True, True, False), f"M={m} unproven")
+        # Empty batch, and M>=8 the grouped control, are rejected even with a
+        # proven decode mode.
+        for m in (0, 8, 9, 24, 256):
+            for decode in (False, True):
+                self.assertFalse(ok(m, 10, f32, True, True, decode), (m, decode))
         for top_k in (1, 8, 9, 11):
             self.assertFalse(ok(1, top_k, f32, True, True), top_k)
         for dtypes, why in (
@@ -2035,6 +2046,75 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             self.assertFalse(ok(1, 10, dtypes, True, True), why)
         self.assertFalse(ok(1, 10, f32, False, True), "strided router tensors")
         self.assertFalse(ok(1, 10, f32, True, False), "misaligned activation")
+
+    def test_wide_rows_need_the_live_decode_mode(self):
+        """The real decision path, CPU: identical shapes, different modes. Wide
+        rows reach the extension only inside a live ordinary-decode scope --
+        EXTEND/verify/idle, a missing mode, no scope at all, or an unwound
+        scope all keep the grouped path; the baseline 1/2 rows never consult
+        the mode, so a narrow extend still runs the fast kernels."""
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        layer = types.SimpleNamespace(
+            _mistral5_nano_gemv=True,
+            w13_weight=_CudaBank((512, 4096, 384)),
+            w13_weight_scale=_CudaBank((512, 4096, 24)),
+            w2_weight=_CudaBank((512, 768, 2048)),
+            w2_weight_scale=_CudaBank((512, 768, 128)),
+        )
+        fake = types.ModuleType(_GEMV_MODULE)
+        fake.prepare = lambda: None
+        fake.nano_mxfp4_moe_gemv = lambda *a: "STUB"
+        x = torch.zeros(8, 768, dtype=torch.bfloat16)
+        ids = torch.zeros(8, 10, dtype=torch.int32)
+        wts = torch.ones(8, 10, dtype=torch.float32)
+
+        def decide(m, clamp=16.0, scaling=1.0):
+            return _nano_gemv_decode(layer, x[:m], ids[:m], wts[:m], clamp, scaling)
+
+        step = mistral5_quant.nano_gemv_decode_step
+        with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}):
+            self.assertIsNone(decide(4), "wide row with no live mode at all")
+            for mode, why in (
+                (ForwardMode.DECODE, "proven decode"),
+                (ForwardMode.EXTEND, "extend: prefill tail must stay grouped"),
+                (ForwardMode.TARGET_VERIFY, "verify"),
+                (ForwardMode.IDLE, "idle"),
+                (None, "missing mode"),
+            ):
+                with step(mode):
+                    got = decide(4)
+                    if mode is ForwardMode.DECODE:
+                        self.assertEqual(got, "STUB", why)
+                    else:
+                        self.assertIsNone(got, why)
+            # Baseline rows: mode-free, exactly as before the widening.
+            with step(ForwardMode.EXTEND):
+                self.assertEqual(decide(1), "STUB", "narrow extend stays fast")
+                self.assertEqual(decide(2), "STUB", "narrow extend stays fast")
+            self.assertEqual(decide(2), "STUB", "narrow without any scope")
+            # The grouped control band ignores the proof too.
+            with step(ForwardMode.DECODE):
+                self.assertIsNone(decide(8), "M=8 stays grouped even decoded")
+            # decode -> prefill -> decode: the proof neither leaks nor sticks.
+            proven = []
+            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.DECODE):
+                with step(mode):
+                    proven.append(decide(4))
+            self.assertEqual(proven, ["STUB", None, "STUB"])
+            # Exception mid-forward: the finally resets the token, so the very
+            # next call decides unproven again -- no state to clear by hand.
+            with self.assertRaises(RuntimeError):
+                with step(ForwardMode.DECODE):
+                    self.assertEqual(decide(4), "STUB")
+                    raise RuntimeError("mid-forward failure")
+            self.assertIsNone(decide(4), "scope unwound; wide row unproven")
+            # Nesting restores the outer (weaker) proof on exit.
+            with step(ForwardMode.EXTEND):
+                self.assertIsNone(decide(4))
+                with step(ForwardMode.DECODE):
+                    self.assertEqual(decide(4), "STUB")
+                self.assertIsNone(decide(4), "outer unproven scope restored")
 
     def test_jit_wiring_and_attribution(self):
         """The wrapper must ask the existing JIT layer to build the header that
@@ -2048,6 +2128,32 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             _NANO_GEMV_GEOMETRY,
         )
         self.assertEqual(gemv.NANO_MAX_M, mistral5_quant._NANO_GEMV_MAX_M)
+        self.assertEqual(
+            mistral5_quant._NANO_GEMV_MODE_FREE_M,
+            2,
+            "raising the baseline band changes the narrow-extend dispatch too",
+        )
+        # The CUDA host guard carries the same ceiling as a literal, and the
+        # model-side fork gate opens on exactly the same rows: all four
+        # dispatch layers must move together or not at all.
+        import re
+
+        from sglang.srt.models import mistral5 as mistral5_model
+
+        header_cap = re.search(r"kMaxDecodeRows = (\d+)", _gemv_header_source())
+        self.assertIsNotNone(
+            header_cap, "the CUDA host guard must carry the row ceiling"
+        )
+        self.assertEqual(
+            int(header_cap.group(1)),
+            mistral5_quant._NANO_GEMV_MAX_M,
+            "CUDA host guard and Python gate disagree on the row ceiling",
+        )
+        self.assertEqual(
+            mistral5_model._ROUTED_OVERLAP_MAX_TOKENS,
+            mistral5_quant._NANO_GEMV_MAX_M,
+            "the side-stream overlap must widen exactly with the fast path",
+        )
         mod = importlib.reload(gemv)  # a fresh cache_once closure for the stub
         calls, real = [], mod.load_jit
         mod.load_jit = lambda *a, **kw: calls.append((a, kw)) or "stub"
@@ -2161,7 +2267,11 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         strided = torch.zeros(2, 2 * k, dtype=torch.bfloat16)[:, :k]
         ids9 = torch.zeros(1, 9, dtype=torch.int32)  # contiguous, 9 columns
         wts9 = torch.ones(1, 9, dtype=torch.float32)
+        # M=3..7 without a scoped decode mode and M=8 (one past the ceiling)
+        # both stay on the grouped path here -- this layer is CPU-resident, so
+        # the flag is forced on by hand and no decode scope is entered.
         ids3 = torch.zeros(3, 10, dtype=torch.int32)
+        ids8 = torch.zeros(8, 10, dtype=torch.int32)
         with mock.patch.dict(
             sys.modules, {_GEMV_MODULE: _ExplodingModule(_GEMV_MODULE)}
         ), mock.patch.dict(mistral5_quant._NANO_GEMV_BUILDS, {}, clear=True):
@@ -2176,7 +2286,11 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                 (dict(x=x.float()), "non-BF16 activation"),
                 (dict(ids=ids.long()), "I64 route ids"),
                 (dict(ids=ids9, wts=wts9), "top-9"),
-                (dict(x=x.repeat(3, 1), ids=ids3, wts=wts.repeat(3, 1)), "M=3"),
+                (
+                    dict(x=x.repeat(3, 1), ids=ids3, wts=wts.repeat(3, 1)),
+                    "M=3, no decode scope",
+                ),
+                (dict(x=x.repeat(8, 1), ids=ids8, wts=wts.repeat(8, 1)), "M=8"),
                 (
                     dict(
                         x=strided,
@@ -2345,9 +2459,12 @@ _NANO_GEMV_DEVICE_OK = bool(
 class TestMistral5NanoGemvDevice(CustomTestCase):
     """Opt-in on-device correctness of the fast path against the existing grouped
     kernels and the torch reference, at Nano's exact 512 x 768 x 4096 / top-10
-    geometry: selection through the real preparation path and through ``apply``,
-    overlapping and invalid routing, and CUDA graph replay over reused buffers
-    with changed routes."""
+    geometry: selection through the real preparation path and through ``apply``
+    at every eligible row count (1..7, inside the model's live decode-mode
+    scope) and at the first grouped control (M=8, decoded and extended),
+    overlapping/repeated/invalid routing over full-width and padded batches, and
+    CUDA graph replay over reused buffers with changed routes at a narrow and a
+    wider batch."""
 
     E, L, I, TOP_K, CLAMP, SCALE = 512, 768, 4096, 10, 16.0, 3.16
 
@@ -2418,6 +2535,17 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             ),
         ).hidden_states
 
+    def _apply_decode(self, x, ids, wts, mode=None):
+        """``apply`` inside a live forward-mode scope -- the wide-row band only
+        runs the fast kernels on a proven ordinary decode, exactly as the
+        model block proves it per call (see the EXTEND cases)."""
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        with mistral5_quant.nano_gemv_decode_step(
+            ForwardMode.DECODE if mode is None else mode
+        ):
+            return self._apply(x, ids, wts)
+
     def _routing(self, m, seed, pool=24):
         """``m`` rows of DISTINCT expert ids, every row drawn from the same small
         pool, so the tokens overlap each other's experts."""
@@ -2443,6 +2571,8 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
 
     def test_apply_selects_by_row_count(self):
         """Dispatch is proven by which kernel ran, not by output agreement."""
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
         seen = []
         real = mistral5_quant._m5_grouped_moe_forward
 
@@ -2451,10 +2581,10 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             return real(layer, x, ids, wts, clamp, scaling)
 
         with mock.patch.object(mistral5_quant, "_m5_grouped_moe_forward", spy):
-            for m in (1, 2):
+            for m in (1, 2, 3, 4, 5, 6, 7):  # the whole eligible band
                 x = torch.randn(m, self.L, dtype=torch.bfloat16, device="cuda")
                 ids, wts = self._routing(m, seed=m)
-                fast = self._apply(x, ids, wts)
+                fast = self._apply_decode(x, ids, wts)
                 self.assertEqual(seen, [], f"M={m} must not reach the grouped kernels")
                 self._assert_close(
                     fast, self._reference(x, ids, wts), f"M={m} vs reference"
@@ -2466,14 +2596,30 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                     real(self.layer, x, ids, wts, self.CLAMP, self.SCALE),
                     f"M={m} vs grouped",
                 )
-            # M=4: every tensor at M=4, and the grouped kernels must run
-            x4 = torch.randn(4, self.L, dtype=torch.bfloat16, device="cuda")
-            ids4, wts4 = self._routing(4, seed=4)
-            got4 = self._apply(x4, ids4, wts4)
-            self.assertEqual(seen, [(4, self.L)], "M=4 must reach the grouped kernels")
-            ref4 = real(self.layer, x4, ids4, wts4, self.CLAMP, self.SCALE)
-            self.assertTrue(torch.equal(got4, ref4))
-            self._assert_close(got4, self._reference(x4, ids4, wts4), "M=4 grouped")
+            # M=8, the first grouped control row: every tensor at M=8, and the
+            # grouped kernels must run -- even on a proven decode step
+            x8 = torch.randn(8, self.L, dtype=torch.bfloat16, device="cuda")
+            ids8, wts8 = self._routing(8, seed=8)
+            got8 = self._apply_decode(x8, ids8, wts8)
+            self.assertEqual(seen, [(8, self.L)], "M=8 must reach the grouped kernels")
+            ref8 = real(self.layer, x8, ids8, wts8, self.CLAMP, self.SCALE)
+            self.assertTrue(torch.equal(got8, ref8))
+            self._assert_close(got8, self._reference(x8, ids8, wts8), "M=8 grouped")
+            # A wide EXTEND (prefill tail) at an otherwise-eligible width must
+            # also reach the grouped kernels: the row band alone is not enough.
+            seen.clear()
+            x4e = torch.randn(4, self.L, dtype=torch.bfloat16, device="cuda")
+            ids4e, wts4e = self._routing(4, seed=64)
+            got4e = self._apply_decode(x4e, ids4e, wts4e, mode=ForwardMode.EXTEND)
+            self.assertEqual(seen, [(4, self.L)], "wide extend must stay grouped")
+            ref4e = real(self.layer, x4e, ids4e, wts4e, self.CLAMP, self.SCALE)
+            self.assertTrue(torch.equal(got4e, ref4e))
+            # narrow extend: the baseline dispatch, fast kernels as ever
+            seen.clear()
+            x2e = torch.randn(2, self.L, dtype=torch.bfloat16, device="cuda")
+            ids2e, wts2e = self._routing(2, seed=65)
+            self._apply_decode(x2e, ids2e, wts2e, mode=ForwardMode.EXTEND)
+            self.assertEqual(seen, [], "M=2 extend stays on the fast path")
 
     def test_overlapping_distinct_and_invalid_routes(self):
         # distinct within a token, overlapping across tokens
@@ -2497,10 +2643,44 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         dropped[dropped < 0] = 0
         self.assertFalse(torch.equal(fast, self._reference(x, dropped, wts)))
 
+        # Full eligible width with the control beside it: repeated experts
+        # inside a row (each slot recomputes and is summed in slot order),
+        # overlap across rows, and one fully padded (EP/DP) row of -1 ids.
+        gen = torch.Generator().manual_seed(53)
+        ids6 = torch.randint(
+            0, self.E, (6, self.TOP_K), generator=gen, dtype=torch.int32
+        )
+        ids6[0, 1] = ids6[0, 0]  # the same expert twice in one token
+        ids6[3, 4] = ids6[3, 2]
+        ids6[5] = -1  # a padded row contributes exactly zero
+        ids6, wts6 = ids6.cuda(), torch.rand(6, self.TOP_K, generator=gen).cuda()
+        x6 = torch.randn(6, self.L, dtype=torch.bfloat16, device="cuda")
+        self._assert_close(
+            self._fast(x6, ids6, wts6),
+            self._reference(x6, ids6, wts6),
+            "M=6: repeats, overlap, padded row",
+        )
+        self._assert_close(
+            self._fast(x6, ids6, wts6),
+            mistral5_quant._m5_grouped_moe_forward(
+                self.layer, x6, ids6, wts6, self.CLAMP, self.SCALE
+            ),
+            "M=6: fast vs grouped",
+        )
+
     def test_graph_replay_follows_changed_routes(self):
-        x = torch.randn(2, self.L, dtype=torch.bfloat16, device="cuda")
-        ids, wts = self._routing(2, seed=41)
-        ids_b, wts_b = self._routing(2, seed=42)
+        for m in (2, 6):  # narrow unchanged; a wider eligible batch replays too
+            with self.subTest(m=m):
+                self._replay_follows_changed_routes(m)
+
+    def _replay_follows_changed_routes(self, m):
+        # Captured inside the same decode scope the model uses, so the graph
+        # holds the fast kernels; replay never re-reads the (host-side) proof.
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        x = torch.randn(m, self.L, dtype=torch.bfloat16, device="cuda")
+        ids, wts = self._routing(m, seed=41)
+        ids_b, wts_b = self._routing(m, seed=42)
         self.assertFalse(torch.equal(ids, ids_b), "the fixture must change routes")
         ref_a = self._reference(x, ids, wts)
         ref_b = self._reference(x, ids_b, wts_b)
@@ -2512,9 +2692,11 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(3):  # eager warmup: nothing may be compiled on first capture
-                self._apply(x, ids, wts)
+                self._apply_decode(x, ids, wts)
         torch.cuda.current_stream().wait_stream(s)
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g), mistral5_quant.nano_gemv_decode_step(
+            ForwardMode.DECODE
+        ):
             out = self._apply(x, ids, wts)
         g.replay()
         torch.cuda.synchronize()
