@@ -340,6 +340,15 @@ mod tests {
                 ),
                 &[0, 255, 255, 255, 255][..],
             ),
+            // Samples [53, 20], key 309 with a trailing byte. Both the
+            // PNG decoder and Pillow accept this nonstandard tRNS length.
+            (
+                concat!(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABEAAAAACB2fwVAAAAA3RSTlMBNQBZhWxf",
+                    "AAAADUlEQVR4nGNgMGUQAQAAuABKlPj8hwAAAABJRU5ErkJggg=="
+                ),
+                &[255, 20][..],
+            ),
         ] {
             let bytes = STANDARD.decode(encoded).unwrap();
             let (rgb, height, width) = pixels::decode_rgb(&bytes).unwrap();

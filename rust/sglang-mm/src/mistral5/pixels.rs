@@ -17,10 +17,8 @@ fn grayscale_key_byte(png: &[u8]) -> Option<u8> {
         let len = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
         let (data, rest) = rest.split_at_checked(len)?;
         match &header[4..] {
-            b"tRNS" => {
-                let [_, low] = data else { return None };
-                return Some(*low);
-            }
+            // Pillow reads the first two bytes even if the chunk is longer.
+            b"tRNS" => return data.get(1).copied(),
             b"IDAT" | b"IEND" => return None,
             _ => chunks = rest.get(4..)?, // skip CRC
         }
