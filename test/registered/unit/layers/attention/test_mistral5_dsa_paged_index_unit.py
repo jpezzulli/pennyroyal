@@ -835,12 +835,16 @@ class TestPagedKernelOnDevice(unittest.TestCase):
         # themselves stay where they were built (production tensors in place).
         self.assertTrue(torch.equal(self.cu.table.cpu(), self.cpu.table))
 
-    def _score(self, fx, out):
-        """One paged scoring call on ``fx``'s own device, from the same step."""
-        fb = _decode_batch(
-            fx.table, list(self.ROWS), list(self.LENS), fx.backend.device
-        )
-        q, w = (t.to(fx.backend.device) for t in _index_inputs(len(self.ROWS)))
+    def _score(self, fx, out, rows=None, lens=None):
+        """One paged scoring call on ``fx``'s own device, from the same step.
+
+        ``rows`` / ``lens`` default to the class's batch; a caller scoring the
+        state a replay left in the buffers passes those instead.
+        """
+        rows = list(self.ROWS if rows is None else rows)
+        lens = list(self.LENS if lens is None else lens)
+        fb = _decode_batch(fx.table, rows, lens, fx.backend.device)
+        q, w = (t.to(fx.backend.device) for t in _index_inputs(len(rows)))
         out.fill_(SENTINEL)
         L.paged_index_key_scores(
             fx.packed,
@@ -1011,15 +1015,60 @@ class TestPagedKernelOnDevice(unittest.TestCase):
                 finally:
                     del backend._select_slots
                 torch.cuda.synchronize()
+                # What the recorded step ranks, and so what the reference below has
+                # to be scored at: the clamped table, not the megabyte of context.
+                self.assertEqual(backend._index_scratch.shape, (2, self.width))
                 reference = self.cpu.eager(
                     _decode_batch(self.cpu.table, req_rows, lens),
                     *_index_inputs(2),
                 )
                 self.assertEqual(valid.cpu().tolist(), reference[1].tolist())
-                self.assertEqual(
+                kept, from_eager = (
                     _kept(slots.cpu(), valid.cpu()),
                     _kept(reference[0], reference[1]),
                 )
+                # The same live step, scored off graph on the host by the torch
+                # mirror of the recorded kernel (bit-identical to the grouped path).
+                host = self._score(
+                    self.cpu,
+                    torch.empty((2, self.width), dtype=torch.float32),
+                    req_rows,
+                    lens,
+                )
+                # Which of two keys that tie exactly at the k-th score takes the last
+                # slot is ``torch.topk``'s, and its tie rule is per-device: this
+                # fixture's 4096-key row cuts at 70080, where slots 50400 and 64624
+                # hold that score, and the host and the device each kept one of them.
+                # So rank the independent scores with *this* device's top-k: the
+                # retained slots are then comparable exactly, no slot exempted and no
+                # slack, and the eager step is held to the scores it keeps, which no
+                # tie-break can move. A slot or a score error moves one or the other.
+                cut = causal_topk(
+                    host.cuda(),
+                    torch.tensor(lens, dtype=torch.int64, device="cuda"),
+                    TOPK,
+                )
+                self.assertEqual(
+                    kept,
+                    _kept(
+                        L.live_slots_for_positions(
+                            self.cu.table,
+                            torch.tensor(req_rows, dtype=torch.int64, device="cuda"),
+                            cut,
+                        ).cpu(),
+                        valid.cpu(),
+                    ),
+                )
+                for row, request in enumerate(req_rows):
+                    owned = dict(
+                        zip(self.cpu.table[request].tolist(), host[row].tolist())
+                    )
+                    self.assertEqual(
+                        sorted(owned[int(s)] for s in kept[row]),
+                        sorted(owned[int(s)] for s in from_eager[row]),
+                        f"row {row}: a difference other than two keys of one score "
+                        "trading places at the cut",
+                    )
 
     def test_recorded_work_is_bounded_by_the_live_length(self):
         """Zero the scratch, replay a dummy batch, and only two columns move."""
