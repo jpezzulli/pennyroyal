@@ -117,11 +117,11 @@ fn images_survive_in_user_and_tool_parts_in_order() {
     assert_eq!(turns[2]["content"][2]["text"], "right");
     assert_eq!(turns[2]["tool_call_id"], "image");
     input["input"][0]["role"] = json!("developer");
-    assert!(chat_messages(&input, &identities(&input)).is_err());
+    assert!(chat_messages(&input, &identities(&input), true).is_err());
     // A mime the decoder is not built with stays refused on this route too.
     let tiff = json!({"input":[{"type":"message","role":"user","content":[
         {"type":"input_image","image_url":"data:image/tiff;base64,R0lGOD"}]}]});
-    assert!(chat_messages(&tiff, &identities(&tiff)).is_err());
+    assert!(chat_messages(&tiff, &identities(&tiff), true).is_err());
 }
 
 #[test]

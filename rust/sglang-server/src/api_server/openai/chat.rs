@@ -461,15 +461,6 @@ async fn chat_completions(
     }
 
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
-    // The v15 baseline has no tool grammar, so `required`/named (MUST-call)
-    // choices cannot be guaranteed: reject them before scheduling instead of
-    // silently executing a different tool (review #3). `auto`/`none` are
-    // fully supported.
-    if state.mistral5
-        && let Some(message) = mistral5_tool_choice_rejection(&tool_choice)
-    {
-        return openai_error(StatusCode::BAD_REQUEST, message, false);
-    }
     // `tool_choice: none` on v15 must omit the declarations from the prompt and
     // leave nothing executable (a hallucinated call re-enters as content text).
     let v15_no_tools = state.mistral5 && tool_choice == DynamoToolChoice::None;
@@ -478,23 +469,16 @@ async fn chat_completions(
         .as_ref()
         .is_some_and(|tools| !tools.is_empty())
         && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
-        .then(|| state.server_args.tool_call_parser.clone())
-        .flatten();
-    if tools_enabled && parser.is_none() {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "tool calls require --tool-call-parser",
-            false,
-        );
-    }
+    let parser = match chat_parser(&state, tools_enabled) {
+        Ok(parser) => parser,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
+    };
     let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
     let RenderedChat {
         request,
         mut prompt,
-        mut input_ids,
         mut assistant_prefix,
         image_data,
         mut image_slots,
@@ -509,30 +493,18 @@ async fn chat_completions(
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
-    let mistral5 = state.mistral5;
-    // For a Nano-v15 server, swap the operator's `--tool-call-parser mistral` for
-    // the internal `mistral5` sentinel so the Rust v15 parse/reasoning paths run
-    // (the sampling constraint short-circuits, and the jail/unary parse key off
-    // it). Unconditional: the v15 parser also *normalizes* the control-marked
-    // stream, which every v15 response needs even when nothing is executable.
-    let parser = if mistral5 {
-        Some(super::tools::MISTRAL5_PARSER.to_string())
-    } else {
-        parser
-    };
 
     // Rendering decides the parser's initial state and scheduler requirement.
     // The request switches affect only delivery, after that choice is made.
-    let (reasoning_parser, require_reasoning) = if input_ids.is_some() {
+    let (reasoning_parser, require_reasoning) = match &prompt {
         // v15: reasoning is an OPTIONAL `[THINK]` block (handled natively, not by
         // the Dynamo `mistral` parser which forces reasoning from the first token).
-        (ReasoningMode::mistral5(), false)
-    } else {
-        reasoning_for_chat_continuation(
+        ChatPrompt::NativeIds(_) => (ReasoningMode::mistral5(), false),
+        ChatPrompt::Text(text) => reasoning_for_chat_continuation(
             state.server_args.reasoning_parser.as_deref(),
-            &prompt,
+            text,
             assistant_prefix.as_deref(),
-        )
+        ),
     };
     let reasoning_parser =
         reasoning_parser.with_chat_delivery(separate_reasoning, stream_reasoning, tools_enabled);
@@ -541,6 +513,7 @@ async fn chat_completions(
     // models, even when the request has no image. Only media from the rendered
     // history can consume image slots; placeholder text in the prefix is literal.
     if state.server_args.model_is_multimodal()
+        && let ChatPrompt::Text(prompt) = &mut prompt
         && let Some(prefix) = assistant_prefix.take()
     {
         let literal_slots = prefix.matches(IMAGE_PAD).count();
@@ -655,20 +628,12 @@ async fn chat_completions(
         // actually submits (see `to_scheduler::push_to_ring`). `None` when the
         // client asked for no echo: no allocation, no write, no wire change.
         let cell = (return_token_ids || return_prompt_token_ids).then(|| Arc::new(OnceLock::new()));
+        let (text, input_ids) = choice_prompt.into_inputs();
         let native = GenerateRequest {
             rid: rid.clone(),
-            // v15 arrives already tokenized (input_ids) and skips the pool; every
-            // other template is submitted as text and encoded by the pool.
-            text: if input_ids.is_some() {
-                None
-            } else {
-                Some(choice_prompt)
-            },
-            input_ids: if index + 1 == n {
-                input_ids.take()
-            } else {
-                input_ids.clone()
-            },
+            text,
+            input_ids,
+            tekken_output_controls: state.mistral5,
             assistant_prefix: if index + 1 == n {
                 assistant_prefix.take()
             } else {
@@ -897,15 +862,65 @@ fn copy_mm(mm: &MmData) -> Box<MmData> {
     })
 }
 
+/// All three chat-shaped routes consume the same control-marked v15 stream.
+/// Even without tools, the v15 parser must unescape literal content.
+pub(in crate::api_server) fn chat_parser(
+    state: &AppState,
+    tools_enabled: bool,
+) -> Result<Option<String>, &'static str> {
+    let parser = state.server_args.tool_call_parser.as_deref();
+    if tools_enabled && parser.is_none() {
+        return Err("tool calls require --tool-call-parser");
+    }
+    Ok(if state.mistral5 {
+        Some(super::tools::MISTRAL5_PARSER.to_owned())
+    } else if tools_enabled {
+        parser.map(str::to_owned)
+    } else {
+        None
+    })
+}
+
+/// A template produces exactly one input. Tekken structural IDs cannot be
+/// round-tripped through text without reinterpreting literal user content.
+#[derive(Clone, Debug)]
+pub(in crate::api_server) enum ChatPrompt {
+    Text(String),
+    NativeIds(Vec<i32>),
+}
+
+impl ChatPrompt {
+    pub(in crate::api_server) fn into_inputs(self) -> (Option<String>, Option<Vec<i32>>) {
+        match self {
+            Self::Text(text) => (Some(text), None),
+            Self::NativeIds(ids) => (None, Some(ids)),
+        }
+    }
+
+    pub(in crate::api_server) fn reasoning(&self, name: Option<&str>) -> (Option<String>, bool) {
+        match self {
+            Self::Text(text) => reasoning_for_prompt(name, text),
+            Self::NativeIds(_) => (Some(super::reasoning::MISTRAL5_OPTIONAL.to_owned()), false),
+        }
+    }
+}
+
 /// Render translated Responses and Anthropic histories for one generation.
 /// Keep the template and native media payload bound to the same ordered
 /// history, including image parts within individual tool responses.
 pub(in crate::api_server) fn prepare_chat_with_media(
     state: &AppState,
-    request: CreateChatCompletionRequest,
+    mut request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
-    raw_tools: Option<Value>,
-) -> Result<(CreateChatCompletionRequest, String, Option<Box<MmData>>), Response> {
+    mut raw_tools: Option<Value>,
+) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
+    if state.mistral5 {
+        let choice = dynamo_tool_choice(&request.tool_choice);
+        if choice == DynamoToolChoice::None {
+            request.tools = None;
+            raw_tools = None;
+        }
+    }
     let RenderedChat {
         request,
         prompt,
@@ -926,21 +941,15 @@ pub(in crate::api_server) fn prepare_chat_with_media(
 
 struct RenderedChat {
     request: CreateChatCompletionRequest,
-    prompt: String,
-    /// Present for the native Mistral5 path: the prompt is built directly as a
-    /// token-id sequence (raw text runs + structural specials), so the request
-    /// skips the tokenizer pool (which would re-tokenize the prompt *string* and
-    /// could re-split a `[/INST]` that occurs inside caller text).
-    input_ids: Option<Vec<i32>>,
+    prompt: ChatPrompt,
     assistant_prefix: Option<String>,
     image_data: Option<rmpv::Value>,
     image_slots: Option<Vec<bool>>,
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
-/// formatter or a render failure to the standard 400. The rendered prompt is
-/// submitted as text — the tokenizer pool encodes it (with
-/// `skip_special_tokens`, since the template owns its special tokens).
+/// formatter or a render failure to the standard 400. Only text prompts
+/// need a pass through the tokenizer pool.
 /// `request_template_kwargs` is the raw `chat_template_kwargs` object lifted
 /// out of the request body before the typed parse; it is merged with the
 /// server's `--default-chat-template-kwargs` per
@@ -967,9 +976,15 @@ fn render_chat_request(
     // Native Mistral5 v15: build the prompt as a token-id sequence (raw text runs
     // + structural specials by construction) and hand it to the request already
     // tokenized, so the tokenizer pool never re-tokenizes (and re-splits) caller
-    // text. First boot is text prefill/decode: no media, no continue_final_message.
+    // text. The native renderer also keeps a continued assistant turn open.
     if matches!(formatter, ChatFormatter::Mistral5) {
-        return render_mistral5_request(state, &request, request_template_kwargs, raw_tools);
+        return render_mistral5_request(
+            state,
+            &request,
+            request_template_kwargs,
+            raw_tools,
+            continue_final_message,
+        );
     }
     let template_kwargs = resolve_chat_template_kwargs(
         &request,
@@ -1053,8 +1068,7 @@ fn render_chat_request(
     .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok(RenderedChat {
         request,
-        prompt,
-        input_ids: None,
+        prompt: ChatPrompt::Text(prompt),
         assistant_prefix,
         image_data: chat_image_payload(images),
         image_slots,
@@ -1067,11 +1081,19 @@ fn render_mistral5_request(
     request: &CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     raw_tools: Option<Value>,
+    continue_final_message: bool,
 ) -> Result<RenderedChat, Response> {
     let messages = normalized_chat_messages(request, false)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    let msgs = super::mistral5::parse_messages(&messages)
+    let mut msgs = super::mistral5::parse_messages(&messages)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if continue_final_message
+        && let Some(last) = msgs.last_mut()
+        && last.role == super::mistral5::Role::Assistant
+    {
+        // The v15 prefix is an intact assistant turn without its final EOS.
+        last.prefix = true;
+    }
     let enc = state
         .tokenizer
         .as_ref()
@@ -1105,8 +1127,7 @@ fn render_mistral5_request(
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok(RenderedChat {
         request: request.clone(),
-        prompt: String::new(),
-        input_ids: Some(ids),
+        prompt: ChatPrompt::NativeIds(ids),
         assistant_prefix: None,
         image_data: None,
         image_slots: None,
@@ -1138,25 +1159,6 @@ fn mistral5_effort(value: Value) -> Result<super::mistral5::Effort, String> {
         }),
         Value::Null => Ok(Effort::None),
         other => Err(format!("invalid reasoning_effort {other}")),
-    }
-}
-
-/// The v15 baseline cannot honor MUST-call tool choices (no grammar constraint
-/// yet); `auto`/`none` are supported. Returns the 400 message when the choice
-/// must be refused before scheduling.
-fn mistral5_tool_choice_rejection(choice: &DynamoToolChoice) -> Option<&'static str> {
-    match choice {
-        DynamoToolChoice::Required => Some(
-            "tool_choice 'required' is not supported by the Mistral5 v15 baseline \
-             (no constrained decoding; refusing to silently run a different tool); \
-             use 'auto' or 'none'",
-        ),
-        DynamoToolChoice::Named(_) => Some(
-            "a named tool_choice is not supported by the Mistral5 v15 baseline \
-             (no constrained decoding; refusing to silently run a different tool); \
-             use 'auto' or 'none'",
-        ),
-        _ => None,
     }
 }
 
@@ -1935,7 +1937,9 @@ fn finish_chat_sampling(
 ) -> Result<SamplingParams, String> {
     // Resolve a tool constraint separately when the client supplied a regex.
     // This also preserves any client JSON schema for normal mutual-exclusion validation.
-    let mut tool_sampling = sampling.regex.is_some().then(SamplingParams::default);
+    let mut tool_sampling = (sampling.regex.is_some()
+        && parser != Some(super::tools::MISTRAL5_PARSER))
+    .then(SamplingParams::default);
     apply_tool_constraint(
         tool_sampling.as_mut().unwrap_or(&mut sampling),
         parser,
@@ -3954,6 +3958,9 @@ mod tests {
         );
         let (chat, prompt, mm) =
             super::prepare_chat_with_media(&vision_state(), chat, None, None).unwrap();
+        let super::ChatPrompt::Text(prompt) = prompt else {
+            panic!("the template should render text");
+        };
         let rendered = serde_json::to_value(chat.messages).unwrap();
         assert_eq!(rendered[2]["tool_call_id"], "call_1");
         assert!(
@@ -7072,16 +7079,6 @@ Hello.<|im_end|>
         assert!(mistral5_effort(Value::Bool(true)).is_err());
     }
 
-    #[test]
-    fn v15_must_call_choices_are_rejected_before_scheduling() {
-        use super::mistral5_tool_choice_rejection;
-        use dynamo_parsers::ToolChoice as DynamoToolChoice;
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Auto).is_none());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::None).is_none());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Required).is_some());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Named("f".into())).is_some());
-    }
-
     // ---- Mistral5 v15 route probes (review round 4) ------------------------------------
 
     fn v15_tekken() -> crate::tokenizer_manager::tekken::Tekkenizer {
@@ -7220,6 +7217,43 @@ Hello.<|im_end|>
             .as_str()
             .unwrap_or_default()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn v15_final_assistant_continuation_omits_only_its_eos() {
+        use crate::tokenizer_manager::tekken::special;
+
+        let messages = json!([
+            {"role": "user", "content": "Think about it."},
+            {"role": "assistant", "content": "First answer."},
+            {"role": "user", "content": "Keep going."},
+            {"role": "assistant", "reasoning_content": "Prior reasoning.", "content": "Then"},
+            {"role": "assistant", "content": "we"}
+        ]);
+        let t = v15_tekken();
+        let mut tail = vec![special::BEGIN_THINK];
+        tail.extend(t.encode_text("Prior reasoning."));
+        tail.push(special::END_THINK);
+        tail.extend(t.encode_text("Then\n\nwe"));
+        for continuation in [false, true] {
+            let (response, ids, status) = v15_response(
+                json!({"continue_final_message": continuation, "messages": messages}),
+                &["continue".to_string()],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response:?}");
+            assert_eq!(
+                ids.iter().filter(|&&id| id == special::EOS).count(),
+                if continuation { 1 } else { 2 }
+            );
+            let mut expected = tail.clone();
+            if !continuation {
+                expected.push(special::EOS);
+            }
+            assert!(ids.ends_with(&expected), "{ids:?}");
+            assert_eq!(unary_text(&response[0]), "continue");
+        }
     }
 
     /// Review #1 at the route: raw model TEXT that happens to contain

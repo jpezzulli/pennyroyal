@@ -18,7 +18,8 @@
 //! (V15→V13→V7→V2), Apache-2.0/MIT (Mistral AI), verified against mistral-common
 //! v1.13.0's `InstructTokenizerV13/V15` encoders.
 
-use serde_json::{Map, Value};
+use dynamo_parsers::{ToolChoice, ToolDefinition};
+use serde_json::{Map, Value, json};
 
 use crate::tokenizer_manager::tekken::{ctrl, special};
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
@@ -30,6 +31,99 @@ pub const ARGS_OPEN: &str = "[ARGS]";
 /// Reasoning delimiters (`[THINK]` / `[/THINK]`).
 pub const THINK_OPEN: &str = "[THINK]";
 pub const THINK_CLOSE: &str = "[/THINK]";
+
+/// Match by token ID, so typing the spelling of a control in prose or a
+/// string argument never opens a tool call. The entire call is one tag,
+/// with a separate name + [ARGS] + JSON alternative per selected function.
+pub(super) fn tool_grammar(
+    choice: &ToolChoice,
+    tools: &[ToolDefinition],
+    parallel: Option<bool>,
+) -> Result<Option<String>, String> {
+    let required = matches!(choice, ToolChoice::Required | ToolChoice::Named(_));
+    if *choice == ToolChoice::None || (!required && !tools.iter().any(|t| t.strict == Some(true))) {
+        return Ok(None);
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut alternatives = Vec::new();
+    for tool in tools {
+        if matches!(choice, ToolChoice::Named(name) if name != &tool.name) {
+            continue;
+        }
+        if tool.name.is_empty()
+            || tool.name.trim() != tool.name
+            || tool.name.chars().any(char::is_control)
+            || !names.insert(tool.name.as_str())
+        {
+            return Err("Constrained Mistral5 tools need distinct, nonempty names without control characters or surrounding whitespace.".into());
+        }
+        let schema = tool_arguments_schema(tool)?;
+        alternatives.push(json!({"type":"sequence", "elements":[
+            {"type":"const_string", "value":tool.name},
+            {"type":"token", "token":special::ARGS},
+            {"type":"json_schema", "json_schema":schema}
+        ]}));
+    }
+    let calls = json!({
+        "type":"token_triggered_tags",
+        "trigger_tokens":[special::TOOL_CALLS],
+        "tags":[{
+            "type":"tag",
+            "begin":{"type":"token", "token":special::TOOL_CALLS},
+            "content":{"type":"or", "elements":alternatives},
+            "end":""
+        }],
+        "at_least_one":required,
+        "stop_after_first":parallel == Some(false)
+    });
+    // Required mode starts at the first call. Permit native reasoning before
+    // it, including the implicit close at TOOL_CALLS understood by the splitter.
+    // Auto already permits free text and reasoning before a call.
+    let format = if required {
+        let thought = json!({"type":"sequence", "elements":[
+            {"type":"token", "token":special::BEGIN_THINK},
+            {"type":"any_tokens", "exclude_tokens":[
+                special::BEGIN_THINK, special::END_THINK, special::TOOL_CALLS, special::ARGS
+            ]},
+            {"type":"optional", "content":{"type":"token", "token":special::END_THINK}}
+        ]});
+        json!({"type":"sequence","elements":[{"type":"optional","content":thought},calls]})
+    } else {
+        calls
+    };
+    // Only this internal payload needs the native-control vocabulary.
+    // The Python grammar backend consumes the marker before compilation.
+    Ok(Some(
+        json!({
+            "type":"structural_tag", "format":format, "sglang_v15_tools":true
+        })
+        .to_string(),
+    ))
+}
+
+// complete_arg only promotes JSON objects to executable calls. A grammar
+// allowing any JSON value could satisfy a required call with a scalar.
+fn tool_arguments_schema(tool: &ToolDefinition) -> Result<Value, String> {
+    if tool.strict != Some(true) {
+        return Ok(json!({"type":"object","additionalProperties":true}));
+    }
+    let Some(mut schema) = tool.parameters.clone() else {
+        return Ok(json!({"type":"object","properties":{},"additionalProperties":false}));
+    };
+    // XGrammar 0.2.1 can follow a root union or reference instead of a
+    // sibling type constraint. Only accept a direct object at the root.
+    // Property schemas, including nested references, pass through intact.
+    let direct = schema.is_object()
+        && schema.get("type").is_none_or(|kind| kind == "object")
+        && !["$ref", "anyOf", "oneOf", "allOf", "const", "enum"]
+            .iter()
+            .any(|key| schema.get(*key).is_some());
+    if !direct {
+        return Err("Strict Mistral5 tools require a direct object schema for their arguments. Put references and alternatives inside properties.".into());
+    }
+    schema["type"] = json!("object");
+    Ok(schema)
+}
 
 /// A reasoning-effort tier the v15 model settings accept (`low | high | max`),
 /// with the model default (`high`) and an explicit "off" (no settings block).
