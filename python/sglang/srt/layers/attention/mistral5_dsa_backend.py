@@ -35,7 +35,9 @@ re-scoring of tokens already written. Outside a graph the plan is page-rounded t
 live lengths; a captured *decode* plan prices the whole configured request table
 instead, so replay — which updates the runner's stable buffers, not the captured
 Python objects — sees every causal key, with the live lengths clipping the causal
-bound.
+bound. Reading that table by the row is what the paged selection in
+``mistral5_lechonk_index`` is for: the captured width bounds what a step *may*
+reach, and the per-request kernel bounds what it does.
 
 What is deliberately NOT here (each raises, no silent degradation):
 
@@ -69,6 +71,7 @@ from torch import nn
 
 from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
 from sglang.srt.layers.attention import mistral5_fp8_kv
+from sglang.srt.layers.attention import mistral5_lechonk_index as lechonk
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -605,6 +608,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._slot_window: Optional[torch.Tensor] = None
         self._slot_window_width: int = 0
         self._slot_window_batch: Optional[ForwardBatch] = None
+        # Captured-decode state: this step scores its rows through the paged
+        # kernel, out of a score scratch that outlives every captured graph.
+        self._paged_decode_step = False
+        self._index_scratch: Optional[torch.Tensor] = None
+        self._index_scratch_blocks: List[torch.Tensor] = []
 
     # ---------------------------------------------------------------- delegation
 
@@ -691,11 +699,20 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         live lengths the causal bound reads through the stable buffer, never
         from this width. Extend-mode capture batches keep this plan's
         live-length rule.
+
+        That width is a bound on what the step may reach, not on what it reads:
+        the captured decode step takes the paged selection in
+        :meth:`_select_slots_paged`, which stops each row at the live length it
+        loads from the same stable buffer, and it gets its score scratch here --
+        out of the graph, before the warmup forwards run, so no allocation is
+        recorded and the address the kernels are captured against stays valid for
+        the life of the backend.
         """
         mode = forward_batch.forward_mode
         self.rows = None
         self.is_sparse = False
         self.score_width_step = self.score_width
+        self._paged_decode_step = False
         self._reset_slot_window()
         if mode.is_target_verify():
             raise NotImplementedError(
@@ -710,6 +727,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # runner passes the same in_capture flag for EXTEND batches --
             # there the original live-length plan stands.
             max_len = self.score_width
+            # The table is the *bound*; it is not what the step has to read. The
+            # captured selection goes through the paged kernel, which stops each
+            # row at the live length it reads out of the buffers replay updates,
+            # so a short request in a megabyte-wide table scores its own keys.
+            self._paged_decode_step = True
+            self._index_score_scratch(
+                forward_batch.batch_size, self._paged_score_width()
+            )
         elif forward_batch.seq_lens_cpu is not None:
             max_len = int(forward_batch.seq_lens_cpu.max())
         elif not torch.cuda.is_current_stream_capturing():
@@ -743,6 +768,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 # someone else.
                 context_lens=forward_batch.seq_lens,
                 spans=[1] * int(forward_batch.batch_size),
+                batch_order=True,
             )
             return
         batch = torch.arange(
@@ -789,6 +815,52 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._slot_window = None
         self._slot_window_batch = None
         self._slot_window_width = 0
+
+    # ------------------------------------------------------------ request window
+
+    def _paged_score_width(self) -> int:
+        """Columns a captured decode step can score: the table, clamped to the cache.
+
+        The capture plan's width is the configured request table, but no step can
+        have a live token past the index cache: a sequence of L tokens occupies L
+        KV slots, the cache spans the whole pool (plus the allocator's reserved
+        page), and a slot at or beyond its last page reads back as an empty key
+        however the request table labels it (``scratch_addressing``). Nano
+        configures 1,048,576 tokens of context; a launch whose cache is smaller
+        than that gets a score scratch -- and with it the causal top-k over that
+        scratch -- the size of the cache instead of the size of the context.
+        """
+        layers = sorted(self.full_layer_to_idx)
+        if not layers:  # nothing to score against: the row itself is the only bound
+            cache_slots = self.req_to_token.shape[1]
+        else:
+            # Every layer's buffer is the same page count; the pool allocates them
+            # as one tensor, so any layer answers the question.
+            cache_slots = (
+                self._kv_pool.get_index_k_packed_buffer(layers[0]).shape[0]
+                * MISTRAL5_DSA_INDEX_PAGE
+            )
+        return min(self.score_width, self.req_to_token.shape[1], cache_slots)
+
+    def _index_score_scratch(self, rows: int, width: int) -> torch.Tensor:
+        """The step's ``[rows, width]`` FP32 score row, out of the persistent scratch.
+
+        Allocated before the capture (the decode-capture plan hook calls it, and so
+        does any direct caller) and never freed while the backend lives: a replayed
+        graph writes the address it recorded, so growing the scratch for a larger
+        bucket leaves the graphs captured against a smaller one holding the block
+        they were recorded against. That is the only reason the old blocks are kept
+        rather than replaced -- one buffer covers every bucket when the runner
+        captures its widest shape first, which ``DecodeCudaGraphRunner`` does.
+        """
+        scratch = self._index_scratch
+        if scratch is None or scratch.shape[0] < rows or scratch.shape[1] < width:
+            scratch = torch.empty(
+                (rows, width), dtype=torch.float32, device=self.device
+            )
+            self._index_scratch_blocks.append(scratch)
+            self._index_scratch = scratch
+        return scratch[:rows, :width]
 
     # ------------------------------------------------------------------- stores
 
@@ -898,10 +970,18 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         have ranked at. The selector, ``torch.topk``'s physical resolution of exact
         ties at the top-k boundary, and the position-to-slot mapping are then
         identical to full-width scoring, not merely equivalent; the work that
-        shrinks is the dequantized gather and the score GEMM. Captured steps, a
-        missing host mirror and decode keep the conservative full width, and the
-        narrowed path reads no device state.
+        shrinks is the dequantized gather and the score GEMM.
+        Captured extend, eager decode and steps without a host mirror retain
+        the conservative width. Narrowing uses only host metadata.
+
+        Captured decode reads each request's live keys through paged selection.
+        Ranking still spans the captured width and resolves physical slots
+        through the live request table.
         """
+        if self._paged_decode_step:
+            return self._select_slots_paged(
+                layer, forward_batch, index_q_fp8, index_weights, rows, width
+            )
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
         window = self._request_slot_window(forward_batch, width)
         num_rows = index_q_fp8.shape[0]
@@ -989,6 +1069,100 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 f"row spans cover {offset} rows but {num_rows} were scored"
             )
         return out, valid
+
+    def _select_slots_paged(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        index_q_fp8: torch.Tensor,
+        index_weights: torch.Tensor,
+        rows: _Mistral5DsaRows,
+        width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score the live keys of every request of a captured decode step.
+
+        The grouped path is correct here and costs the table: it gathers
+        ``[batch, width]`` slots and dequantizes every key behind them, per DSA
+        layer, for rows that may each hold one token. This goes through the
+        paged kernel in ``mistral5_lechonk_index``, which takes the request rows
+        and the causal lengths out of the step's own buffers (so a replay sees
+        what replay wrote, not what capture saw), reads each row's keys as the FP8
+        bytes the cache holds, and stops at that row's live length. One FP32 score
+        per live token is written; no key is materialized.
+
+        From the scores on it is the grouped path's own selection: ``causal_topk``
+        ranks the causal set, so the surviving keys, the ``-1`` padding, the valid
+        counts and the physical slot mapping follow the rule the eager step uses --
+        the same algorithm on the same FP32 values, with the FP32 dot summed in the
+        kernel's order instead of ``torch.einsum``'s. That difference is why the
+        crafted fixtures (scores exact in FP32 in any order) are compared bit for
+        bit while realistic near-boundary scores are only claimed to be inside the
+        measured drift: a swap of two keys whose scores sit within the drift of
+        each other at the k-th boundary is possible here, as it already is between
+        one ``torch.topk`` call and another. The device case that draws the line is
+        ``test_realistic_signed_inputs_stay_inside_the_measured_drift`` in
+        ``test_mistral5_dsa_paged_index_unit.py``.
+
+        What is *not* bounded this way is that ranking. It reads one FP32 score per
+        column of the captured width, because ``torch.topk`` takes a static width
+        rather than a per-row device length, and the causal mask it applies is a
+        full-width copy -- the ``arange``/``where``/``gather`` temporaries the
+        grouped path pays are paid here too. So the width still costs 4 bytes per
+        token of the clamped table per row, in the scratch and in the mask, instead
+        of the 132 a gathered key costs. The length-bounded alternative is the
+        selection the QSA decode path already uses (``qsa_fast_topk`` /
+        ``fast_topk_v2``: device ``lengths`` and ``row_starts``, ``topk`` in
+        ``(512, 2048)``), whose within-row order is unspecified and whose tie rule is
+        its own; switching to it would change the ranking, so it is not done here.
+        """
+        num_rows = index_q_fp8.shape[0]
+        if num_rows == 0:
+            return (
+                index_q_fp8.new_empty((0, self.index_topk), dtype=torch.int32),
+                torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
+            )
+        if (
+            not rows.batch_order
+            or rows.requests.shape[0] != num_rows
+            or forward_batch.req_pool_indices.shape[0] < num_rows
+        ):
+            raise NotImplementedError(
+                "the captured decode index selection addresses the request-row "
+                f"buffer by row position; this plan has {len(rows.spans)} requests "
+                f"for {num_rows} queries, batch_order={rows.batch_order}, and the "
+                f"batch carries {forward_batch.req_pool_indices.shape[0]} rows"
+            )
+        packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
+        width = min(width, self._paged_score_width())
+        # The runner's own request-row buffer, sliced -- not ``rows.requests``, the
+        # plan's device temporary. ``_init_dsa_metadata`` builds that arange outside
+        # the capture and every replan replaces it, so recording a read through it
+        # leaves the replay indexing storage the allocator is free to hand to
+        # someone else, exactly the trap the causal lengths avoid by aliasing
+        # ``seq_lens``. A decode plan is one row per request in batch order (the
+        # check above), so the buffer's own order is the row mapping, and a slice is
+        # a view of storage the runner keeps alive: no copy, no second lifetime.
+        table_rows = forward_batch.req_pool_indices[:num_rows]
+        scores = self._index_score_scratch(num_rows, width)
+        lechonk.paged_index_key_scores(
+            packed,
+            self.req_to_token,
+            table_rows,
+            rows.context_lens,
+            index_q_fp8,
+            index_weights,
+            index_head_dim=self.index_head_dim,
+            out=scores,
+        )
+        positions = causal_topk(scores, rows.context_lens, self.index_topk)
+        slots = lechonk.live_slots_for_positions(
+            self.req_to_token, table_rows, positions
+        )
+        # Causal at the boundary, exactly as the grouped path computes it: a row
+        # shorter than top-k kept every causal key, so it contributes that many
+        # rather than the -1 padding of a longer row's list.
+        valid = rows.context_lens[:num_rows].clamp(max=self.index_topk).to(torch.int32)
+        return slots, valid
 
     def _sparse_attention(
         self,
@@ -1219,19 +1393,28 @@ class _Mistral5DsaRows:
     decode is one row per request), so the scoring loop gathers one key window per
     *request* rather than one per row, and reading the spans costs no device sync that
     a captured graph would trip over.
+
+    ``batch_order`` says what the decode plan knows and the extend plan does not:
+    that query row ``i`` belongs to request ``i`` of the batch. The captured-decode
+    index selection needs that to address the runner's request-row buffer directly,
+    because ``requests`` is a device temporary the plan builds outside the capture
+    and every replan replaces -- recording a read of it would leave the replay
+    indexing storage the allocator is free to hand to someone else.
     """
 
-    __slots__ = ("requests", "context_lens", "spans")
+    __slots__ = ("requests", "context_lens", "spans", "batch_order")
 
     def __init__(
         self,
         requests: torch.Tensor,
         context_lens: torch.Tensor,
         spans: List[int],
+        batch_order: bool = False,
     ):
         self.requests = requests
         self.context_lens = context_lens
         self.spans = [int(n) for n in spans]
+        self.batch_order = bool(batch_order)
 
     @property
     def groups(self) -> List[tuple]:
