@@ -109,6 +109,12 @@ pub enum PositionOutput {
 /// runtime spec JSON (resolved from the HF config on the Python side);
 /// nothing is hardcoded per model.
 pub trait MmFamilyProcessor: Send + Sync {
+    /// Most processors discard alpha. A family that composites over white
+    /// must request it before decoding loses the alpha channel.
+    fn white_background(&self) -> bool {
+        false
+    }
+
     /// Modalities beyond images this family accepts. Default: images only.
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()

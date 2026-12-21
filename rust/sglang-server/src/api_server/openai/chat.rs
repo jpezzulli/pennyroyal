@@ -815,6 +815,32 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
     Ok(images)
 }
 
+fn validated_chat_images(
+    state: &AppState,
+    messages: &Value,
+    roles: ImageRoles,
+) -> Result<Vec<String>, Response> {
+    let images = chat_image_data(messages, roles)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if images.len() > MAX_ITEMS_PER_REQUEST {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
+            false,
+        ));
+    }
+    // Intake only processes image_data for a multimodal model. Reject before
+    // prefetch or submission so the template's image slots always have sources.
+    if !images.is_empty() && !state.server_args.model_is_multimodal() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "image content requires a multimodal model",
+            false,
+        ));
+    }
+    Ok(images)
+}
+
 /// An in-memory GIF/PNG/JPEG/WEBP `data:` URL — the only image source this endpoint
 /// decodes without I/O (the MM worker decodes the base64 inline).
 pub(super) fn is_inline_image_data_url(url: &str) -> bool {
@@ -992,9 +1018,10 @@ fn render_chat_request(
     if matches!(formatter, ChatFormatter::Mistral5) {
         return render_mistral5_request(
             state,
-            &request,
+            request,
             request_template_kwargs,
             raw_tools,
+            roles,
             continue_final_message,
         );
     }
@@ -1019,30 +1046,7 @@ fn render_chat_request(
         } else {
             None
         };
-    let images = chat_image_data(&history_messages, roles)
-        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    // The pipeline's own per-request item budget: the same borrowed constant the
-    // native prefetch layer charges (`api_server::prefetch`), applied here so an
-    // over-budget request is a 400 before the render, before any choice is
-    // submitted and before the stream opens — not an MM worker error holding 65
-    // decoded images.
-    if images.len() > MAX_ITEMS_PER_REQUEST {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
-            false,
-        ));
-    }
-    // The MM Encoding branch runs only for a multimodal model
-    // (`to_scheduler`'s `mm.enabled`), which would otherwise ignore `image_data`
-    // and answer from a prompt still holding its placeholders: reject here.
-    if !images.is_empty() && !state.server_args.model_is_multimodal() {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "image content requires a multimodal model",
-            false,
-        ));
-    }
+    let images = validated_chat_images(state, &history_messages, roles)?;
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
@@ -1090,13 +1094,22 @@ fn render_chat_request(
 /// Build the native Mistral5 v15 token-id prompt for a chat request.
 fn render_mistral5_request(
     state: &AppState,
-    request: &CreateChatCompletionRequest,
+    request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     raw_tools: Option<Value>,
+    roles: ImageRoles,
     continue_final_message: bool,
 ) -> Result<RenderedChat, Response> {
-    let messages = normalized_chat_messages(request, false)
+    let messages = normalized_chat_messages(&request, false)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let images = validated_chat_images(state, &messages, roles)?;
+    if !images.is_empty() && roles == ImageRoles::UserAndTool {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "Mistral5 image inputs require Chat Completions",
+            false,
+        ));
+    }
     let mut msgs = super::mistral5::parse_messages(&messages)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     if continue_final_message
@@ -1119,7 +1132,7 @@ fn render_mistral5_request(
     // (review #4). Outside the v15 tiers the request is rejected — a silent
     // default hid the numeric-effort bug (review #5).
     let kwargs = resolve_chat_template_kwargs(
-        request,
+        &request,
         request_template_kwargs,
         state
             .server_args
@@ -1138,10 +1151,12 @@ fn render_mistral5_request(
     let ids = super::mistral5::render_prompt_ids(&msgs, raw_tools.as_ref(), effort, enc.as_ref())
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok(RenderedChat {
-        request: request.clone(),
+        request,
         prompt: ChatPrompt::NativeIds(ids),
         assistant_prefix: None,
-        image_data: None,
+        // The native renderer inserts structural IMG ids directly, so every
+        // slot belongs to its corresponding source without a literal mask.
+        image_data: chat_image_payload(images),
         image_slots: None,
     })
 }
@@ -1368,8 +1383,7 @@ fn normalized_chat_messages(
             // The space-join is the JINJA layer's rendering of tool parts.
             // Mistral5 encodes them at the token layer, where mistral-common
             // concatenates verbatim (`abcd`, not `ab cd`) — the v15 route
-            // passes false and `parse_messages`'s own content fold applies
-            // (which also rejects non-text parts, as v15 text boot does).
+            // passes false and `parse_messages`'s native content fold applies.
             if flatten_tool_parts {
                 flatten_tool_content(message);
             }
@@ -7125,6 +7139,195 @@ Hello.<|im_end|>
             crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
         )
         .unwrap()
+    }
+
+    fn v15_image_state(senders: Senders, multimodal: bool) -> Arc<AppState> {
+        Arc::new(AppState {
+            senders,
+            response_buf: 8,
+            server_args: if multimodal {
+                mm_server_args()
+            } else {
+                server_args()
+            },
+            chat_formatter: Some(ChatFormatter::Mistral5),
+            mistral5: true,
+            tokenizer: Some(Arc::new(v15_tekken())),
+            response_activity: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn v15_chat_submits_images_in_native_token_order() {
+        use crate::message::config::MmSpec;
+        use crate::message::request::MmRequest;
+        use crate::multi_modality::sidecar::{FeatureStore, Sidecar};
+        use crate::multi_modality::worker::{Context, MmWorker};
+        use crate::tokenizer_manager::tekken::special;
+        use crate::utils::runtime::Runnable;
+
+        // Different colors, orientations and grid sizes expose both a source
+        // swap and accidentally padding a batch to a common feature shape.
+        const RED: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAAQUlEQVR42u3O",
+            "AQ0AMAjAsHH/nkHHk1ZBZ/vDS1RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUtKoDD+QB",
+            "b364+IoAAAAASUVORK5CYII=",
+        );
+        const BLUE: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADkAAAAUCAIAAAC4SAI6AAAAKUlEQVR42u3O",
+            "AQ0AAAgDoGv/zprjGyRgkkuJTQ9XV1dXV1dXV1dXV9cHepUBJ4Y4sY0AAAAASUVORK5CYII=",
+        );
+
+        let (senders, mock) = mock_scheduler();
+        let _keep_intake_open = senders.tok_manager_tx.clone();
+        let mut task = tokio::spawn(post_json(
+            routes().with_state(v15_image_state(senders, true)),
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": [
+                {"role": "system", "content": "Compare the pictures."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Literal [IMG], then first: "},
+                    {"type": "image_url", "image_url": {"url": RED}},
+                    {"type": "text", "text": " and second: "},
+                    {"type": "image_url", "image_url": {"url": BLUE, "detail": "high"}},
+                    {"type": "text", "text": " What differs?"}
+                ]}
+            ]}),
+        ));
+        let (rid, _, mut generation) = tokio::select! {
+            result = tokio::time::timeout(RECV_TIMEOUT, take_generate(&mock)) => {
+                result.expect("the image request must submit")
+            }
+            response = &mut task => {
+                let response = response.unwrap();
+                panic!("image request returned {}: {}", response.status(), body_json(response).await);
+            }
+        };
+        task.abort();
+
+        let tek = v15_tekken();
+        let mut expected = vec![special::BOS, special::BEGIN_SYSTEM];
+        expected.extend(tek.encode_text("Compare the pictures."));
+        expected.extend([special::END_SYSTEM, special::BEGIN_MODEL_SETTINGS]);
+        expected.extend(tek.encode_text(r#"{"reasoning_effort": "high"}"#));
+        expected.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        expected.extend(tek.encode_text("Literal [IMG], then first: "));
+        let first = expected.len();
+        expected.push(special::IMG);
+        expected.extend(tek.encode_text(" and second: "));
+        let second = expected.len();
+        expected.push(special::IMG);
+        expected.extend(tek.encode_text(" What differs?"));
+        expected.push(special::END_INST);
+        assert_eq!(generation.input_ids.as_ref().unwrap(), &expected);
+        assert!(generation.text.is_none());
+        assert!(generation.skip_special_tokens);
+        assert!(generation.mm.as_ref().unwrap().image_slots.is_none());
+
+        // The native worker needs no tokenizer. Pass the actual submitted
+        // request through the same extraction and sidecar used at runtime.
+        let sidecar = Sidecar::default();
+        let ctx = Context::new(
+            MmSpec::mistral5(false, 10, 12, 13, 14, 2, 1540),
+            None,
+            sidecar.clone(),
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let (events, results) = flume::unbounded();
+        tx.send(MmRequest {
+            rid: rid.clone(),
+            work: generation.take_mm_work(),
+        })
+        .unwrap();
+        drop(tx);
+        MmWorker::new(rx, events, Arc::new(ctx)).run();
+        let input_ids = match results.try_recv().unwrap() {
+            TmEvent::MmEncoded { input_ids, .. } => input_ids,
+            TmEvent::MmFailed { message, .. } => panic!("{message}"),
+            _ => panic!("expected a multimodal result"),
+        };
+        expected.splice(second..=second, [10, 10, 10, 13]);
+        expected.splice(first..=first, [10, 10, 12, 10, 10, 13]);
+        assert_eq!(input_ids, expected);
+        let entry = sidecar.take(rid.as_str()).unwrap();
+        assert_eq!(entry.grids, [[3, 56, 56], [3, 28, 84]]);
+        assert_eq!(entry.image_sizes, [(56, 56), (20, 57)]);
+        let (a, b) = (first as u32, second as u32 + 5);
+        assert_eq!(
+            entry.row_offsets,
+            [vec![(a, a + 1), (a + 3, a + 4)], vec![(b, b + 2)]]
+        );
+        assert!(entry.mrope.is_empty());
+        let FeatureStore::Inline(pixels) = entry.features else {
+            panic!("expected inline pixels")
+        };
+        assert!(pixels[0] > 1. && pixels[3 * 56 * 56] < 0.);
+    }
+
+    #[tokio::test]
+    async fn v15_chat_rejects_images_disallowed_by_media_policy() {
+        let image = json!({"type": "image_url", "image_url": {"url": PNG_1X1}});
+        for (multimodal, message, expected) in [
+            (
+                false,
+                json!({"role": "user", "content": [image]}),
+                "image content requires a multimodal model".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "tool", "tool_call_id": "c1", "content": [image]}),
+                "images are only supported in user messages".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "file:///unused.png"}}
+                ]}),
+                "unsupported image source:".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "user", "content": vec![image.clone(); MAX_ITEMS_PER_REQUEST + 1]}),
+                format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
+            ),
+        ] {
+            let (senders, mock) = mock_scheduler();
+            let response = tokio::time::timeout(
+                RECV_TIMEOUT,
+                post_json(
+                    routes().with_state(v15_image_state(senders, multimodal)),
+                    "/v1/chat/completions",
+                    json!({"model": "model", "messages": [message]}),
+                ),
+            )
+            .await
+            .expect("a rejected image request must finish without submission");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(response).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&expected),
+                "{body}"
+            );
+            assert!(mock.intake.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn v15_translated_requests_keep_image_inputs_unsupported() {
+        let request = serde_json::from_value(json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": PNG_1X1}}
+            ]}]
+        }))
+        .unwrap();
+        let state = v15_image_state(senders(), true);
+        let response = super::prepare_chat_with_media(&state, request, None, None).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Decode id frames EXACTLY as the tekken detokenizer would (the shared

@@ -101,34 +101,58 @@ pub enum Role {
     Tool,
 }
 
-/// A message prepared for rendering. Content is plain text (the chat route
-/// normalizes content before it reaches here); `prefix` marks a
-/// generation-continuation turn (no EOS). `tool_call_id` (tool role) pairs a
-/// result with the assistant call it answers.
+/// A message prepared for rendering. `prefix` marks a generation-continuation
+/// turn (no EOS). `tool_call_id` (tool role) pairs a result with the assistant
+/// call it answers.
 #[derive(Debug, Clone)]
 pub struct Msg {
     pub role: Role,
     pub content: Option<String>,
-    /// Assistant content as the mistral-common chunk stream it is: each
-    /// message contributes `[Reasoning?]` then `[Text?]` (the ThinkChunk
-    /// precedes the TextChunk of its message), and merging adjacent assistants
-    /// CONCATENATES these segments — flattening reasoning into one field and
-    /// texts into another loses the interleaving the reference encodes
-    /// (review #2: `a[THINK]R[/THINK][TOOL_CALLS]…`,
-    /// `[THINK]first[/THINK]a [THINK]R[/THINK]b…`).
+    /// Ordered user text and image slots, or assistant reasoning and text.
+    /// Each assistant message contributes reasoning before its text, and
+    /// merging adjacent assistants preserves that interleaving.
     pub segments: Vec<Seg>,
     pub tool_calls: Vec<Call>,
     pub tool_call_id: Option<String>,
     pub prefix: bool,
 }
 
-/// One assistant content segment (encode order preserved across merges).
+/// One content segment (order preserved across merges).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seg {
     /// Replayed as structural 34/35 around the ordinary BPE of the body.
     /// An EMPTY reasoning still renders the empty block (`[34, 35]`).
     Reasoning(String),
     Text(String),
+    /// A validated user image whose source travels separately in MmData.
+    Image,
+}
+
+impl Seg {
+    fn append_ids(
+        &self,
+        ids: &mut Vec<i32>,
+        enc: &dyn TextTokenizer,
+        trim_spaces: bool,
+    ) -> Result<(), String> {
+        match self {
+            Seg::Reasoning(text) => {
+                ids.push(special::BEGIN_THINK);
+                ids.extend(raw(enc, text)?);
+                ids.push(special::END_THINK);
+            }
+            Seg::Text(text) => {
+                let text = if trim_spaces {
+                    text.trim_end_matches(' ')
+                } else {
+                    text
+                };
+                ids.extend(raw(enc, text)?);
+            }
+            Seg::Image => ids.push(special::IMG),
+        }
+        Ok(())
+    }
 }
 
 /// One assistant tool call. The OpenAI `id` is dropped from the v15 encoding
@@ -148,7 +172,7 @@ impl Msg {
     #[cfg(test)]
     fn new(role: Role, content: Option<String>) -> Self {
         let segments = match (role, &content) {
-            (Role::Assistant, Some(text)) => vec![Seg::Text(text.clone())],
+            (Role::Assistant | Role::User, Some(text)) => vec![Seg::Text(text.clone())],
             _ => vec![],
         };
         Self {
@@ -162,8 +186,8 @@ impl Msg {
     }
 }
 
-/// Parse the OpenAI request's `messages` JSON array into [`Msg`]s. Media parts
-/// are rejected (first boot is text prefill+decode).
+/// Parse normalized OpenAI messages into [`Msg`]s. The chat route validates
+/// image sources before parsing; only user `image_url` parts create slots.
 pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
     let rows = messages
         .as_array()
@@ -178,7 +202,12 @@ pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
             Some(other) => return Err(format!("unsupported role `{other}` in Mistral5 template")),
             None => return Err("message without a role".into()),
         };
-        let content = content_text(row.get("content"))?;
+        let value = row.get("content");
+        let (content, mut segments) = if role == Role::User {
+            (None, user_segments(value)?)
+        } else {
+            (content_text(value)?, Vec::new())
+        };
         let mut tool_calls = Vec::new();
         if let Some(calls) = row.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -230,7 +259,6 @@ pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
         // explicit empty reasoning is a real (empty) ThinkChunk -> [34, 35].
         let content =
             content.filter(|text| !text.is_empty() || matches!(role, Role::Tool | Role::System));
-        let mut segments = Vec::new();
         if role == Role::Assistant {
             if let Some(Value::String(text)) = row
                 .get("reasoning_content")
@@ -273,7 +301,7 @@ fn same_role_merge(msgs: Vec<Msg>) -> Vec<Msg> {
         match out.last_mut() {
             Some(prev) if prev.role == m.role && mergeable(m.role) => {
                 prev.content = join(&prev.content, &m.content);
-                // Assistant turns merge their CHUNK stream. The blank-line
+                // User and assistant turns merge their chunk streams. The blank-line
                 // joiner belongs only to a text|text boundary — and it is
                 // folded into ONE text segment, because the reference joins
                 // the strings before encoding (one BPE run, not two).
@@ -304,6 +332,46 @@ fn same_role_merge(msgs: Vec<Msg>) -> Vec<Msg> {
     out
 }
 
+fn user_segments(value: Option<&Value>) -> Result<Vec<Seg>, String> {
+    let Some(Value::Array(parts)) = value else {
+        return Ok(content_text(value)?
+            .filter(|text| !text.is_empty())
+            .map(Seg::Text)
+            .into_iter()
+            .collect());
+    };
+    let mut segments = Vec::new();
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("image_url") {
+            segments.push(Seg::Image);
+        } else {
+            let text = content_part_text(part)?;
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(Seg::Text(run)) = segments.last_mut() {
+                // Adjacent text within one message is one BPE run. An image
+                // ends that run, and the text after it starts a new one.
+                run.push_str(text);
+            } else {
+                segments.push(Seg::Text(text.to_owned()));
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn content_part_text(part: &Value) -> Result<&str, String> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("text") | Some("input_text") | None => {
+            Ok(part.get("text").and_then(Value::as_str).unwrap_or_default())
+        }
+        Some(other) => Err(format!(
+            "{other} content is not supported by the Mistral5 template"
+        )),
+    }
+}
+
 fn content_text(value: Option<&Value>) -> Result<Option<String>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -311,16 +379,7 @@ fn content_text(value: Option<&Value>) -> Result<Option<String>, String> {
         Some(Value::Array(parts)) => {
             let mut text = String::new();
             for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text") | Some("input_text") | None => {
-                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
-                    }
-                    Some(other) => {
-                        return Err(format!(
-                            "{other} content is not supported by the Mistral5 template"
-                        ));
-                    }
-                }
+                text.push_str(content_part_text(part)?);
             }
             Ok(Some(text))
         }
@@ -382,7 +441,17 @@ pub fn render_prompt_ids(
                     }
                 }
                 ids.push(special::BEGIN_INST);
-                ids.extend(raw(enc, m.content.as_deref().unwrap_or(""))?);
+                let mut segments = m.segments.as_slice();
+                // mistral-common's force_img_first moves a single trailing
+                // image ahead of a text-only prefix after normalization.
+                // All other interleavings retain the order of their chunks.
+                if matches!(segments, [Seg::Text(_), Seg::Image]) {
+                    ids.push(special::IMG);
+                    segments = &segments[..1];
+                }
+                for seg in segments {
+                    seg.append_ids(&mut ids, enc, false)?;
+                }
                 ids.push(special::END_INST);
             }
             Role::Assistant => {
@@ -407,21 +476,7 @@ pub fn render_prompt_ids(
                     .iter()
                     .rposition(|seg| matches!(seg, Seg::Text(_)));
                 for (pos, seg) in m.segments.iter().enumerate() {
-                    match seg {
-                        Seg::Reasoning(text) => {
-                            ids.push(special::BEGIN_THINK);
-                            ids.extend(raw(enc, text)?);
-                            ids.push(special::END_THINK);
-                        }
-                        Seg::Text(text) => {
-                            let text = if !verbatim && Some(pos) == last_text {
-                                text.trim_end_matches(' ')
-                            } else {
-                                text.as_str()
-                            };
-                            ids.extend(raw(enc, text)?);
-                        }
-                    }
+                    seg.append_ids(&mut ids, enc, !verbatim && Some(pos) == last_text)?;
                 }
                 if m.segments.is_empty()
                     && let Some(content) = &m.content
@@ -1033,6 +1088,59 @@ mod tests {
         // The whole prompt is exactly one role-delimited turn: END_INST appears
         // once, as the last id, never in the middle (a rescan would inject it).
         assert_eq!(ids.iter().filter(|&&id| id == special::END_INST).count(), 1);
+    }
+
+    #[test]
+    fn user_image_chunks_follow_native_turn_normalization() {
+        use serde_json::json;
+
+        let t = tek();
+        let image =
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+        let he = json!({"type": "text", "text": "he"});
+        let empty = json!({"type": "text", "text": ""});
+        let llo = json!({"type": "text", "text": "llo"});
+        let cases = [
+            (
+                json!([{"role": "user", "content": [he, empty, llo, image]}]),
+                vec![Seg::Text("hello".into()), Seg::Image],
+                [vec![special::IMG], t.encode_text("hello")].concat(),
+            ),
+            (
+                json!([
+                    {"role": "user", "content": [he, image]},
+                    {"role": "user", "content": "llo"}
+                ]),
+                vec![Seg::Text("he".into()), Seg::Image, Seg::Text("llo".into())],
+                [
+                    t.encode_text("he"),
+                    vec![special::IMG],
+                    t.encode_text("llo"),
+                ]
+                .concat(),
+            ),
+            (
+                json!([
+                    {"role": "user", "content": [he, llo]},
+                    {"role": "user", "content": [empty]},
+                    {"role": "user", "content": "there"}
+                ]),
+                vec![Seg::Text("hello\n\nthere".into())],
+                t.encode_text("hello\n\nthere"),
+            ),
+        ];
+        for (rows, segments, content_ids) in cases {
+            let msgs = parse_messages(&rows).unwrap();
+            assert_eq!(msgs.len(), 1, "adjacent user messages form one turn");
+            assert_eq!(msgs[0].segments, segments);
+            let mut expected = vec![special::BOS, special::BEGIN_INST];
+            expected.extend(content_ids);
+            expected.push(special::END_INST);
+            assert_eq!(
+                render_prompt_ids(&msgs, None, Effort::None, &t).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

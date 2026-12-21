@@ -10,6 +10,7 @@ pub mod cache;
 pub mod common;
 pub mod driver;
 pub mod inkling;
+pub mod mistral5;
 pub mod pipeline;
 pub mod qwen_vl;
 pub mod registry;

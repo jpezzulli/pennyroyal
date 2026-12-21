@@ -16,6 +16,8 @@ import logging
 import os
 from array import array
 from itertools import chain
+from math import prod
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Tuple
 
 import msgspec
@@ -30,6 +32,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.runtime_context import (
     get_mm,
+    get_model,
     get_observability,
     get_parallel,
     get_serving,
@@ -52,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 
 class NativeMmSpec(msgspec.Struct, frozen=True, kw_only=True):
-    """Resolved parameters of the native Rust MM pipeline for one model,
+    """Resolved parameters of the Qwen-VL native Rust MM pipeline,
     consumed by the Rust worker pool (as the typed extension ``MmSpec``, see
     :meth:`RustServer._build_mm_spec`), the ``_multimodal`` parity API
     (:meth:`rust_json`) and the drain adapter
@@ -90,11 +93,20 @@ class NativeMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode({f: getattr(self, f) for f in fields}).decode()
 
 
+class NativeMistral5MmSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Image geometry and structural tokens shared by Tekken v15 and its tower."""
+
+    feature_shm: bool
+    image_token_id: int
+    image_break_token_id: int
+    image_end_token_id: int
+    patch_size: int
+    merge_size: int
+    max_image_size: int
+
+
 class NativeMmFamily(msgspec.Struct, frozen=True, kw_only=True):
-    """The Python half of one Rust MM family (an arm of
-    `sglang_mm::registry::pipeline_from_spec`): which models it serves.
-    Supporting a new model family = one entry in :data:`NATIVE_MM_FAMILIES`
-    plus its Rust arm — the launch gate is data-driven."""
+    """Which registered HF image processors a Rust MM pipeline replaces."""
 
     name: str
     # The registered Python mm-processor the native pipeline replaces, as
@@ -190,8 +202,8 @@ class NativeMmHost:
             import_processors(mm_process_pkg, overwrite=True)
         self._processor = processor or get_processor_wrapper(self.server_args)
 
-    def resolve_native_spec(self) -> Optional[NativeMmSpec]:
-        """The :class:`NativeMmSpec` for this model, or ``None`` when it has no
+    def resolve_native_spec(self) -> NativeMmSpec | NativeMistral5MmSpec | None:
+        """The native spec for this model, or ``None`` when it has no
         native pipeline (the launch gate turns that into a hard error).
 
         Carries only resolved settings — patch geometry, pixel limits,
@@ -204,6 +216,10 @@ class NativeMmHost:
         mm_processor_cls = get_mm_processor_cls(
             hf_config, self.server_args, model_config=self.model_config
         )
+        if getattr(hf_config, "model_type", None) == "mistral5":
+            # Tekken v15 owns its image encoder. There is no HF processor to
+            # replace, and an external override must keep ownership of the path.
+            return self._resolve_mistral5_spec() if mm_processor_cls is None else None
         family = native_mm_family_for(
             mm_processor_cls, getattr(hf_config, "model_type", None)
         )
@@ -257,6 +273,80 @@ class NativeMmHost:
         logger.info("rust server: native MM pipeline enabled (family=%s)", family.name)
         return spec
 
+    def _resolve_mistral5_spec(self) -> NativeMistral5MmSpec | None:
+        from transformers.tokenization_mistral_common import MistralCommonTokenizer
+
+        from sglang.srt.configs.mistral5 import VLM_ARCH, Mistral5Config
+        from sglang.srt.utils.hf_transformers.mistral_utils import (
+            is_bare_tekken_checkpoint,
+        )
+
+        hf_config = self.model_config.hf_config
+        if (
+            not isinstance(hf_config, Mistral5Config)
+            or hf_config.architectures != [VLM_ARCH]
+            or getattr(hf_config, "language_model_only", False)
+            or self.model_config.model_config_parser not in ("auto", "mistral")
+            or get_model().load_format != "mistral"
+            or get_mm().mm_process_config
+            or resolving_view(self.server_args).chat_template is not None
+            or self.server_args.skip_tokenizer_init
+            or type(self._processor) is not MistralCommonTokenizer
+        ):
+            return None
+
+        # The Rust formatter also selects v15 from a local bare Tekken source.
+        source = Path(get_serving().tokenizer_path)
+        tokenizer_dir = source if source.is_dir() else source.parent
+        if not tokenizer_dir.is_dir() or not is_bare_tekken_checkpoint(tokenizer_dir):
+            return None
+
+        try:
+            instruct = self._processor.tokenizer.instruct_tokenizer
+            if instruct.tokenizer.version != "v15":
+                return None
+            encoder = instruct.image_encoder
+            config = encoder.image_config
+            markers = encoder.special_ids
+            image_ids = (markers.img, markers.img_break, markers.img_end)
+            geometry = (
+                config.image_patch_size,
+                config.spatial_merge_size,
+                config.max_image_size,
+            )
+            vision = hf_config.vision_config
+            # Match the structural tokens emitted by the native v15 renderer.
+            if (
+                image_ids != (10, 12, 13)
+                or image_ids
+                != (
+                    hf_config.image_token_id,
+                    hf_config.image_break_token_id,
+                    hf_config.image_end_token_id,
+                )
+                or geometry
+                != (vision.patch_size, vision.spatial_merge_size, vision.image_size)
+                or vision.num_channels != 3
+                or vision.mm_projector_id != "patch_merge"
+            ):
+                return None
+        except AttributeError:
+            return None
+
+        if any(type(value) is not int or value <= 0 for value in geometry):
+            return None
+
+        logger.info("rust server: native MM pipeline enabled (family=mistral5)")
+        return NativeMistral5MmSpec(
+            feature_shm=self._use_feature_shm(),
+            image_token_id=image_ids[0],
+            image_break_token_id=image_ids[1],
+            image_end_token_id=image_ids[2],
+            patch_size=geometry[0],
+            merge_size=geometry[1],
+            max_image_size=geometry[2],
+        )
+
     def _use_feature_shm(self) -> bool:
         """Whether to park feature buffers in POSIX shm rather than inline.
 
@@ -282,10 +372,10 @@ class NativeMmHost:
         )
 
     @staticmethod
-    def build_native_mm(spec: NativeMmSpec, entry):
+    def build_native_mm(spec: NativeMmSpec | NativeMistral5MmSpec, entry):
         """Drain-time adapter: wrap the Rust-produced buffers of one ``MmEncodeResult``
         into the scheduler's ``MultimodalProcessorOutput``. Wrapping only — load,
-        resize, patchify, token expansion and M-RoPE all ran in Rust.
+        resize, token expansion and any family-specific position work ran in Rust.
 
         Runs on the scheduler loop, so it must stay copy-free *and* hash-free:
         ``take_mm``'s numpy arrays own the Rust buffers, ``torch.from_numpy`` just
@@ -302,17 +392,58 @@ class NativeMmHost:
             MultimodalProcessorOutput,
         )
 
+        if isinstance(spec, NativeMistral5MmSpec):
+            # The tower derives patch dimensions from each resized CHW tensor.
+            # The separate image_sizes metadata records the original H/W.
+            item_specs = (
+                (
+                    shape,
+                    item_hash,
+                    offsets,
+                    {"image_sizes": torch.tensor([size], dtype=torch.long)},
+                )
+                for shape, item_hash, offsets, size in zip(
+                    entry.grids,
+                    entry.hashes,
+                    entry.row_offsets,
+                    entry.image_sizes,
+                    strict=True,
+                )
+            )
+            position_fields = {}
+        else:
+            item_specs = (
+                (
+                    (t * h * w, spec.feature_dim),
+                    item_hash,
+                    [offset],
+                    {"image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)},
+                )
+                for (t, h, w), item_hash, offset in zip(
+                    entry.grids, entry.hashes, entry.offsets
+                )
+            )
+            position_fields = dict(
+                im_start_id=spec.vision_start_token_id,
+                im_end_id=spec.vision_end_token_id,
+                video_token_id=spec.video_token_id,
+                mrope_positions=torch.from_numpy(entry.mrope.reshape(3, -1)),
+                mrope_position_delta=torch.tensor(
+                    [[entry.mrope_delta]], dtype=torch.long
+                ),
+            )
+
         shm_names = entry.shm_names
         if shm_names is None:
-            features = torch.from_numpy(entry.features.reshape(-1, spec.feature_dim))
+            features = torch.from_numpy(entry.features.reshape(-1))
         items = []
-        row = 0
-        for index, ((t, h, w), item_hash, offset) in enumerate(
-            zip(entry.grids, entry.hashes, entry.offsets)
+        start = 0
+        for index, (shape, item_hash, offsets, model_specific_data) in enumerate(
+            item_specs
         ):
-            n = t * h * w
+            end = start + prod(shape)
             if shm_names is None:
-                feature = features[row : row + n]
+                feature = features[start:end].view(shape)
             else:
                 # The worker parked this item's buffer in a named POSIX
                 # segment (see `_use_feature_shm`). Build the stub in its
@@ -323,7 +454,7 @@ class NativeMmHost:
                 feature.__setstate__(
                     {
                         "shm_name": shm_names[index],
-                        "shape": (n, spec.feature_dim),
+                        "shape": shape,
                         "dtype": torch.float32,
                         "precomputed_hash": item_hash,
                     }
@@ -333,24 +464,18 @@ class NativeMmHost:
                     modality=Modality.IMAGE,
                     feature=feature,
                     hash=item_hash,
-                    offsets=[tuple(offset)],
-                    model_specific_data={
-                        "image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)
-                    },
+                    offsets=[tuple(offset) for offset in offsets],
+                    model_specific_data=model_specific_data,
                 )
             )
-            row += n
+            start = end
         if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
             for item in items:
                 item.set_pad_value()
         return MultimodalProcessorOutput(
             mm_items=items,
             im_token_id=spec.image_token_id,
-            im_start_id=spec.vision_start_token_id,
-            im_end_id=spec.vision_end_token_id,
-            video_token_id=spec.video_token_id,
-            mrope_positions=torch.from_numpy(entry.mrope.reshape(3, -1)),
-            mrope_position_delta=torch.tensor([[entry.mrope_delta]], dtype=torch.long),
+            **position_fields,
         )
 
 
@@ -373,7 +498,7 @@ class RustServer:
     def __init__(
         self,
         server: Server,
-        mm_spec: Optional[NativeMmSpec] = None,
+        mm_spec: NativeMmSpec | NativeMistral5MmSpec | None = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -479,7 +604,9 @@ class RustServer:
             mm_spec = mm_host.resolve_native_spec()
             if mm_spec is None:
                 supported = sorted(
-                    set(chain.from_iterable(f.model_types for f in NATIVE_MM_FAMILIES))
+                    {"mistral5"}.union(
+                        chain.from_iterable(f.model_types for f in NATIVE_MM_FAMILIES)
+                    )
                 )
                 raise RuntimeError(
                     "SGLANG_RUST_SERVER=1: no native Rust MM pipeline for "
@@ -779,15 +906,25 @@ class RustServer:
             )
 
     @staticmethod
-    def _build_mm_spec(spec: NativeMmSpec) -> MmSpec:
-        """The typed MM handoff for ``Server.start_mm_workers``: the
-        :class:`NativeMmSpec` fields the Rust pipeline consumes, as the Rust
-        extension's own ``MmSpec`` class (same required-keyword contract as
-        :meth:`_build_server_args`; ``family`` / ``resample`` become the
-        extension's ``MmFamily`` / ``MmResample`` enums)."""
+    def _build_mm_spec(spec: NativeMmSpec | NativeMistral5MmSpec) -> MmSpec:
+        """Pass the resolved family settings to ``Server.start_mm_workers``.
+
+        The extension's ``MmSpec`` constructors take family-specific keyword
+        arguments. Only the Qwen constructor uses ``MmFamily`` and ``MmResample``.
+        """
         from sglang.srt.rust_extensions import load_rust_extension
 
         ext = load_rust_extension("sglang.srt.rust_extensions._server")
+        if isinstance(spec, NativeMistral5MmSpec):
+            return ext.MmSpec.mistral5(
+                feature_shm=spec.feature_shm,
+                image_token_id=spec.image_token_id,
+                image_break_token_id=spec.image_break_token_id,
+                image_end_token_id=spec.image_end_token_id,
+                patch_size=spec.patch_size,
+                merge_size=spec.merge_size,
+                max_image_size=spec.max_image_size,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample
