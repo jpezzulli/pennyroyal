@@ -212,7 +212,9 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 
 ## Startup checks
 
-- Look for **Penny Royal 3.3.1** and the source revision in the banner.
+- Check the banner and its short source revision. Expect **Penny Royal DEV**
+  for the [native preview](BUILD.md#development-checkouts) or **Penny Royal 3.3.1**
+  for the stable release.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
