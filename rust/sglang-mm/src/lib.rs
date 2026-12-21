@@ -3,13 +3,14 @@
 //! Built two ways:
 //! * PyO3 extension `sglang.srt.rust_extensions._multimodal` (feature `python`),
 //!   used by Python processors (e.g. Inkling) and by parity tests.
-//! * Pure-Rust `rlib` (`default-features = false`), linked by `sglang-server`'s
+//! * Native `rlib` (`default-features = false`), linked by `sglang-server`'s
 //!   MM worker path — no pyo3 in that dependency graph.
 
 pub mod cache;
 pub mod common;
 pub mod driver;
 pub mod inkling;
+pub mod mistral5;
 pub mod pipeline;
 pub mod qwen_vl;
 pub mod registry;

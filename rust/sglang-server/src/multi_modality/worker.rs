@@ -52,6 +52,8 @@ pub(crate) type ContextSlot = Arc<OnceLock<Weak<Context>>>;
 /// Shared state of the mm path, built once at `start_mm_workers`.
 pub struct Context {
     pub family: Box<dyn sglang_mm::pipeline::MmFamilyProcessor>,
+    /// Native v15 drains CHW pixels and row spans, not a Qwen M-RoPE grid.
+    pub(crate) mistral5: Option<sglang_mm::mistral5::Mistral5Spec>,
     /// `None` under `skip_tokenizer_init` (requests must carry `input_ids`).
     pub tokenizer: Option<Arc<dyn TextTokenizer>>,
     pub sidecar: Sidecar,
@@ -87,7 +89,24 @@ impl Context {
         tokenizer: Option<Arc<dyn TextTokenizer>>,
         sidecar: Sidecar,
     ) -> Result<Self, String> {
+        use crate::tokenizer_manager::tekken::special;
+        use sglang_mm::registry::PipelineSpec;
+        let mistral5 = match &spec.pipeline {
+            PipelineSpec::QwenVl(_) => None,
+            PipelineSpec::Mistral5(v) => {
+                if (
+                    v.image_token_id,
+                    v.image_break_token_id,
+                    v.image_end_token_id,
+                ) != (special::IMG, special::IMG_BREAK, special::IMG_END)
+                {
+                    return Err("mistral5: image markers disagree with the native renderer".into());
+                }
+                Some(*v)
+            }
+        };
         Ok(Self {
+            mistral5,
             family: sglang_mm::registry::build_pipeline(spec.pipeline)?,
             tokenizer,
             sidecar,
@@ -104,6 +123,9 @@ impl Context {
     ) -> Result<sglang_mm::driver::Output, String> {
         let image_slots = work.image_slots.take();
         let input = super::payload::to_mm_input(work)?;
+        if self.mistral5.is_some() && input.input_ids.as_ref().is_none_or(Vec::is_empty) {
+            return Err("mistral5 images require native prompt IDs".into());
+        }
         sglang_mm::driver::process_cached_with_slots(
             self.family.as_ref(),
             input,
@@ -125,25 +147,47 @@ impl Context {
 fn process(ctx: &Context, rid: &Rid, mut work: MmWorkItem) -> Result<Vec<i32>, String> {
     let caller_hashes = std::mem::take(&mut work.mm_hashes);
     let output = ctx.preprocess(work)?;
-    let mut drain = sglang_mm::qwen_vl::pack_drain(output)?;
-    apply_caller_hashes(&mut drain.hashes, &caller_hashes);
-    let features = if ctx.feature_shm {
-        park_features_in_shm(&drain.features, &drain.grids)
-    } else {
-        FeatureStore::Inline(drain.features)
+    let store = |features: Vec<f32>, shapes: &[[u32; 3]]| {
+        if ctx.feature_shm {
+            park_features_in_shm(&features, shapes)
+        } else {
+            FeatureStore::Inline(features)
+        }
     };
-    ctx.sidecar.park(
-        rid.as_str().to_owned(),
-        MmSidecarEntry {
-            features,
-            grids: drain.grids,
-            hashes: drain.hashes,
-            offsets: drain.offsets,
-            mrope: drain.mrope,
-            mrope_delta: drain.mrope_delta,
-        },
-    );
-    Ok(drain.input_ids)
+    let (input_ids, mut entry) = if let Some(spec) = ctx.mistral5 {
+        let drain = sglang_mm::mistral5::pack_drain(spec, output)?;
+        (
+            drain.input_ids,
+            MmSidecarEntry {
+                features: store(drain.features, &drain.shapes),
+                grids: drain.shapes,
+                hashes: drain.hashes,
+                row_offsets: drain.row_offsets,
+                image_sizes: drain.image_sizes,
+                offsets: vec![],
+                mrope: vec![],
+                mrope_delta: 0,
+            },
+        )
+    } else {
+        let drain = sglang_mm::qwen_vl::pack_drain(output)?;
+        (
+            drain.input_ids,
+            MmSidecarEntry {
+                features: store(drain.features, &drain.grids),
+                grids: drain.grids,
+                hashes: drain.hashes,
+                offsets: drain.offsets,
+                row_offsets: vec![],
+                image_sizes: vec![],
+                mrope: drain.mrope,
+                mrope_delta: drain.mrope_delta,
+            },
+        )
+    };
+    apply_caller_hashes(&mut entry.hashes, &caller_hashes);
+    ctx.sidecar.park(rid.as_str().to_owned(), entry);
+    Ok(input_ids)
 }
 
 /// One MM worker, spawned via `Runtime::spawn_mm_pool` (which owns the

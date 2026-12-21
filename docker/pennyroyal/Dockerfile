@@ -39,7 +39,7 @@ ARG SOURCE_REPOSITORY=https://github.com/jpezzulli/pennyroyal.git
 # wheels and reader, uv to create the venv below, the protobuf compiler and
 # findutils. OpenSSL headers are also needed in the runtime for HiCache JIT.
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs \
-      cmake meson pkgconf-pkg-config openssl-devel protobuf-compiler \
+      cmake meson nasm pkgconf-pkg-config openssl-devel protobuf-compiler \
       rust cargo uv findutils \
     && dnf clean all
 # The checkout precedes the install so the pins come from the source being built.

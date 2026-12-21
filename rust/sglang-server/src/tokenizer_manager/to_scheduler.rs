@@ -1637,6 +1637,8 @@ mod tests {
                 grids: vec![],
                 hashes: vec![],
                 offsets: vec![],
+                image_sizes: vec![],
+                row_offsets: vec![],
                 mrope: vec![],
                 mrope_delta: 0,
             },

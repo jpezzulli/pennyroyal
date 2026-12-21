@@ -548,9 +548,7 @@ pub struct MmSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Existing Qwen-VL handoff, including its family-specific resize options.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -598,10 +596,37 @@ impl MmSpec {
             pipeline,
         }
     }
+
+    /// The native v15 tokenizer defines the merged image grid and three
+    /// structural tokens. It has no temporal patches or Qwen pixel budgets.
+    #[staticmethod]
+    #[pyo3(signature = (*, feature_shm, image_token_id, image_break_token_id, image_end_token_id, patch_size, merge_size, max_image_size))]
+    pub(crate) fn mistral5(
+        feature_shm: bool,
+        image_token_id: i32,
+        image_break_token_id: i32,
+        image_end_token_id: i32,
+        patch_size: usize,
+        merge_size: usize,
+        max_image_size: usize,
+    ) -> Self {
+        Self {
+            feature_shm,
+            pipeline: sglang_mm::registry::PipelineSpec::Mistral5(
+                sglang_mm::mistral5::Mistral5Spec {
+                    image_token_id,
+                    image_break_token_id,
+                    image_end_token_id,
+                    patch_size,
+                    merge_size,
+                    max_image_size,
+                },
+            ),
+        }
+    }
 }
 
-/// Which `sglang_mm` family pipeline serves the model — one variant per
-/// [`sglang_mm::registry::PipelineSpec`] arm. Exposed to Python as an enum
+/// Family served by the original patch-based constructor. Exposed to Python as an enum
 /// (`MmFamily.QwenVl`); `NativeMmFamily.name` maps onto it at handoff.
 #[pyo3::pyclass(
     eq,

@@ -109,6 +109,12 @@ pub enum PositionOutput {
 /// runtime spec JSON (resolved from the HF config on the Python side);
 /// nothing is hardcoded per model.
 pub trait MmFamilyProcessor: Send + Sync {
+    /// Convert encoded input to HWC RGB. A family with a different alpha
+    /// or sample-depth convention must apply it before information is lost.
+    fn decode_image(&self, bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        crate::common::decode_rgb(bytes)
+    }
+
     /// Modalities beyond images this family accepts. Default: images only.
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()

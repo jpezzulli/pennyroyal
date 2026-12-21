@@ -215,6 +215,15 @@ async fn generate(
             return native_error(code, &e.to_string(), stream);
         }
     };
+    // Only Chat Completions binds v15 image slots to validated user parts.
+    // Raw IDs plus image_data must not opt into that path or trigger a fetch.
+    if state.mistral5 && payloads.iter().any(GenerateRequest::has_multimodal) {
+        return native_error(
+            StatusCode::BAD_REQUEST,
+            "Mistral5 image inputs require Chat Completions",
+            stream,
+        );
+    }
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
     // equivalent boundary: into_requests() has normalized the body, while prefetch
