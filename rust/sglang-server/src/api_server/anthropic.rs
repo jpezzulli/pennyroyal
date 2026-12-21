@@ -789,6 +789,13 @@ fn thinking_kwargs(
                     "thinking.budget_tokens is not allowed when thinking.type is 'disabled'",
                 ));
             }
+            // Native v15 has no reasoning-off prompt. Reject before either
+            // Messages or count_tokens silently renders the default effort.
+            if state.mistral5 {
+                return Err(Failure::invalid(
+                    "thinking.type 'disabled' is not supported by Mistral5 (NemoChonk): reasoning is always on",
+                ));
+            }
             false
         }
         other => {

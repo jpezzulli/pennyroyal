@@ -714,6 +714,37 @@ mod v15_routes {
     }
 
     #[tokio::test]
+    async fn v15_rejects_disabled_thinking_before_submission_or_counting() {
+        for (path, stream) in [
+            ("/v1/messages/count_tokens", false),
+            ("/v1/messages", false),
+            ("/v1/messages", true),
+        ] {
+            let (senders, mock) = mock_scheduler();
+            let mut body =
+                json!({"model":"model","messages":prompt(),"thinking":{"type":"disabled"}});
+            if path == "/v1/messages" {
+                body["max_tokens"] = json!(64);
+                body["stream"] = json!(stream);
+            }
+            let response = tokio::select! {
+                response = post_json(app(senders), path, body) => response,
+                Ok(_) = mock.intake.recv_async() => panic!("unexpected submission on {path}"),
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let error = body_json(response).await;
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("disabled")
+            );
+            assert!(mock.intake.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn count_tokens_counts_native_ids_including_bos() {
         let ids = reference().await;
         let (senders, mock) = mock_scheduler();
