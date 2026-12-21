@@ -266,6 +266,19 @@ mod tests {
     }
 
     #[test]
+    fn rgb_png_with_color_key_keeps_rgb_pixels() {
+        // PIL opens this 1x1 red PNG as RGB with a tRNS key. The native
+        // encoder takes the RGB fast path even when red is the key.
+        let png = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAABnRSTlMA",
+            "/wAAAACkwsAdAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        );
+        let output = process(&[10], vec![ImageSource::String(png.into())]).unwrap();
+        let d = pack_drain(SPEC, output).unwrap();
+        assert!(d.features[0] > 1. && d.features[28 * 28] < 0. && d.features[2 * 28 * 28] < 0.);
+    }
+
+    #[test]
     fn alpha_over_white_is_specific_to_mistral() {
         let ImageSource::Bytes(rgba) = png(1, 1, [255, 0, 0, 128]) else {
             unreachable!()

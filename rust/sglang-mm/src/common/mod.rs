@@ -71,7 +71,11 @@ pub(crate) fn decode_rgb_with_background(
     ) {
         return Err(format!("image decode: unsupported color {:?}", img.color()));
     }
-    if white_background && img.color().has_alpha() {
+    // The PNG decoder expands tRNS into alpha. PIL retains mode RGB for a
+    // truecolor PNG (IHDR color type 2), so mistral-common keeps its RGB
+    // values verbatim. An actual RGBA image must still be composited.
+    let rgb_png = data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(25) == Some(&2);
+    if white_background && img.color().has_alpha() && !rgb_png {
         // Mistral's PIL conversion pastes RGBA over white before resizing.
         // Round the blend to the nearest byte, as PIL does.
         let rgba = img.into_rgba8();

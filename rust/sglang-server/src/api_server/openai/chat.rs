@@ -7330,6 +7330,30 @@ Hello.<|im_end|>
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[tokio::test]
+    async fn v15_raw_ids_cannot_bypass_chat_image_intake() {
+        for stream in [false, true] {
+            let (senders, mock) = mock_scheduler();
+            let _keep_intake_open = senders.tok_manager_tx.clone();
+            let app =
+                crate::api_server::native_api::routes().with_state(v15_image_state(senders, true));
+            let request = json!({"input_ids":[1,3,10,4], "image_data": PNG_1X1, "stream":stream});
+            let response = tokio::select! {
+                response = post_json(app,"/generate",request) => response,
+                _ = mock.intake.recv_async() => panic!("raw image request reached intake"),
+            };
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                wire.contains("Chat Completions") && wire.contains("400"),
+                "{wire}"
+            );
+            assert!(mock.intake.is_empty());
+        }
+    }
+
     /// Decode id frames EXACTLY as the tekken detokenizer would (the shared
     /// `TekkenStream` engine), one response delta per id frame, minus the
     /// terminal flush which folds into the last frame.
