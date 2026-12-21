@@ -1,8 +1,16 @@
 <!-- For Penny Royal contributions, select jpezzulli/pennyroyal as the base repository and dev as the base branch. -->
 
+## 🐒 Smelly Monkey Explanation
+
+<!--
+In a few plain sentences, explain this to someone who uses Penny Royal.
+What happened before? What changes for them? What do they gain?
+What could break or cost more? Distinguish measured results from expected benefits.
+-->
+
 ## Purpose
 
-<!-- What problem does this solve, and why does it belong in Penny Royal? -->
+<!-- Explain the technical cause and why this approach fits Penny Royal. -->
 
 ## Changes
 
