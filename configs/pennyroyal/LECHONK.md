@@ -18,14 +18,49 @@ Choose one recipe at startup. Use the Flash-Next recipe again to switch back.
   `mistralai/NemoChonk-Nano-95B-A7B-Preview` has the same tensor layout.
   GPU testing of the official weights remains open.
 
-Run from the checkout with the beta environment activated. Set `TARGET_MODEL`
-to the checkpoint directory and `CACHE_BASE` to a writable compiler cache.
+## Launch options
+
+Activate the beta environment and run either command from the checkout.
+The first uses existing environment settings. The second supplies the
+checkpoint and compiler cache paths directly. Adjust the paths for your host.
 
 ```bash
 SGLANG_EXE="$VIRTUAL_ENV/bin/sglang" PYTHON="$VIRTUAL_ENV/bin/python" \
   TARGET_MODEL="$TARGET_MODEL" CACHE_BASE="$CACHE_BASE" \
   configs/pennyroyal/serve-lechonk.sh
+
+SGLANG_EXE="$VIRTUAL_ENV/bin/sglang" PYTHON="$VIRTUAL_ENV/bin/python" \
+  configs/pennyroyal/serve-lechonk.sh \
+    --model-path /models/NemoChonk-Nano-95B-A7B-Preview --cache-base /cache
 ```
+
+Run `configs/pennyroyal/serve-lechonk.sh --help` to see the options without
+loading a checkpoint. Use `--option VALUE` or `--option=VALUE`. Command-line
+values override the corresponding environment settings. The launcher rejects
+unknown or repeated options, positional arguments, empty values and values
+starting with a dash. Prefix a relative path starting with a dash with `./`.
+
+| Option | Environment setting | Default |
+| --- | --- | --- |
+| `--model-path` | `TARGET_MODEL` | required |
+| `--cache-base` | `CACHE_BASE` (this recipe only) | required |
+| `--served-model-name` | `SERVED_MODEL_NAME` | `pennyroyal` |
+| `--context-length` | `CONTEXT_LENGTH` | 8,192 |
+| `--max-running-requests` | `MAX_RUNNING_REQUESTS` | 2 |
+| `--max-total-tokens` | `MAX_TOTAL_TOKENS` | sized from the memory left after the weights |
+| `--chunked-prefill-size` | `PREFILL_CHUNK_SIZE` | 2,048 |
+| `--mem-fraction-static` | None | sized by the runtime |
+| `--kv-cache-dtype` | None | `auto` (BF16) |
+
+Use positive integers for counts. Both `--max-total-tokens` and
+`--chunked-prefill-size` must be multiples of 64. To size the KV pool
+automatically, omit `--max-total-tokens` and leave `MAX_TOTAL_TOKENS`
+unset or empty. A memory fraction such as `--mem-fraction-static 0.9`
+sets the memory budget and leaves any explicit token cap in place.
+
+Use `--kv-cache-dtype fp8_e4m3` for [FP8 KV caching](#optional-fp8-kv-cache).
+`WATCHDOG_TIMEOUT`, `SGLANG_MAMBA_CONV_DTYPE` and `TP_SIZE` remain
+environment settings.
 
 The recipe binds to `0.0.0.0:8001` and serves `pennyroyal` by default.
 It exposes the Rust API and Prometheus metrics without authentication.
@@ -44,7 +79,8 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
   outside this beta.
 - Defaults are 8,192 tokens per request, two simultaneous requests and
   2,048-token prefill chunks. Longer prompts exercise sparse attention across
-  chunks. The cache uses BF16 keys and values. Leave `MAX_TOTAL_TOKENS`
+  chunks. The KV cache defaults to BF16 keys and values, and
+  `--kv-cache-dtype fp8_e4m3` selects FP8. Leave `MAX_TOTAL_TOKENS`
   unset or empty to size the pool from available memory. The launcher prints
   `total tokens auto`. To limit the pool, set a multiple of 64 that can hold
   at least one full request.
@@ -73,11 +109,12 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
 
 ## Optional FP8 KV cache
 
-The beta recipe still uses BF16. For a direct single-GPU SM120 launch with
-`sglang serve`, select `--kv-cache-dtype fp8_e4m3` to store attention keys
-and values in FP8. The backend computes four scales per token in each full
-attention layer and includes their storage in the cache budget. The separate
-index keys already use FP8. This setting leaves checkpoint weights unchanged.
+The recipe defaults to BF16 keys and values. Select `--kv-cache-dtype fp8_e4m3`,
+on this launcher or on a direct single-GPU SM120 launch with `sglang serve`, to
+store attention keys and values in FP8. The backend computes four scales per
+token in each full attention layer and includes their storage in the cache
+budget. The separate index keys already use FP8. This setting leaves checkpoint
+weights unchanged.
 
 ## Credits
 

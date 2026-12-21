@@ -10,10 +10,13 @@ happen before the CLI is reached at all.
 Every check runs the real recipe in a throwaway workspace against a stand-in
 install: a `sglang` that records the environment it was exec'd with and the argv
 it was handed, and a `python` that answers only the consolidated-index probe, so
-an extra interpreter step anywhere else in the launch is a failure. The
-environment is built rather than inherited, so nothing a developer's shell
-exports can decide what a check sees, and every success-path fixture path carries
-a space to prove the quoting.
+an extra interpreter step anywhere else in the launch is a failure. The recipe is
+run both with a bare environment and with real argv, because the operator's
+controls are long options as well as settings, and an argument the recipe does
+not understand has to be refused rather than dropped. The environment is built
+rather than inherited, so nothing a developer's shell exports can decide what a
+check sees, and every success-path fixture path carries a space to prove the
+quoting.
 """
 
 import json
@@ -67,12 +70,23 @@ REPORTED_ENV = tuple(
 )
 
 
-def expected_argv(checkpoint: str, cap: str = "", context: str = "8192") -> list[str]:
+def expected_argv(
+    checkpoint: str,
+    cap: str = "",
+    context: str = "8192",
+    served: str = "pennyroyal",
+    requests: str = "2",
+    chunk: str = "2048",
+    kv_dtype: str = "auto",
+    fraction: str = "",
+) -> list[str]:
     """The one launch line this recipe is allowed to produce, in order.
 
     The KV pool carries no preset, so ``--max-total-tokens`` appears only when a
     check exports a cap: unset or blank MAX_TOTAL_TOKENS leaves the flag off the
-    line entirely and the runtime sizes the pool from the memory it has.
+    line entirely and the runtime sizes the pool from the memory it has. The
+    memory fraction is the same kind of opt-in, and an opted-in fraction is only
+    ever the fraction.
     """
     return [
         "serve",
@@ -87,7 +101,7 @@ def expected_argv(checkpoint: str, cap: str = "", context: str = "8192") -> list
         "--json-model-override-args",
         '{"language_model_only":true}',
         "--served-model-name",
-        "pennyroyal",
+        served,
         "--host",
         "0.0.0.0",
         "--port",
@@ -107,7 +121,7 @@ def expected_argv(checkpoint: str, cap: str = "", context: str = "8192") -> list
         "--page-size",
         "64",
         "--kv-cache-dtype",
-        "auto",
+        kv_dtype,
         "--mamba-ssm-dtype",
         "float32",
         "--reasoning-parser",
@@ -117,10 +131,11 @@ def expected_argv(checkpoint: str, cap: str = "", context: str = "8192") -> list
         "--context-length",
         context,
         "--max-running-requests",
-        "2",
+        requests,
         *(["--max-total-tokens", cap] if cap else []),
+        *(["--mem-fraction-static", fraction] if fraction else []),
         "--chunked-prefill-size",
-        "2048",
+        chunk,
         "--disable-radix-cache",
         "--disable-overlap-schedule",
         "--disable-prefill-cuda-graph",
@@ -168,6 +183,8 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         presets: dict[str, str] = {},
         unset: tuple[str, ...] = (),
         model: Path | None = None,
+        args: tuple[str, ...] = (),
+        cwd: Path | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[str], list[str]]:
         """Run the recipe in one workspace, and report what the server was given.
 
@@ -220,8 +237,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         for name in unset:
             environment.pop(name, None)
         run = subprocess.run(
-            ["bash", str(RECIPE)],
+            ["bash", str(RECIPE), *args],
             env=environment,
+            cwd=cwd,
             capture_output=True,
             text=True,
             check=False,
@@ -256,8 +274,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         presets: dict[str, str] = {},
         unset: tuple[str, ...] = (),
         model: Path | None = None,
+        args: tuple[str, ...] = (),
     ) -> str:
-        run, _, argv, _ = self._launch(temp, presets, unset, model)
+        run, _, argv, _ = self._launch(temp, presets, unset, model, args)
         self.assertNotEqual(run.returncode, 0, label)
         self.assertEqual(argv, [], f"{label} reached the CLI anyway")
         self.assertTrue(run.stderr.strip(), run.stdout)
@@ -405,6 +424,317 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             ):
                 self.assertEqual(self._flag(argv, flag), value, flag)
 
+    def test_the_operator_controls_are_long_options_and_the_command_line_wins(self):
+        # Every control the environment can name is a long option too, in the
+        # spelling sglang serve uses, and the command line is the later answer for
+        # the setting it names. What is exported here is the carry-over a service
+        # unit would have, down to the fraction and the cache format the other
+        # launch paths select for themselves.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp, "second checkpoint (nvme)")
+            cache_base = temp / "cache root (tiered)"
+            run, _, argv, probes = self._launch(
+                temp,
+                {
+                    "TARGET_MODEL": str(temp / "an exported checkpoint (beta)"),
+                    "CACHE_BASE": str(temp / "cache from the environment"),
+                    "CONTEXT_LENGTH": "4096",
+                    "MAX_RUNNING_REQUESTS": "8",
+                    "MAX_TOTAL_TOKENS": "131072",
+                    "PREFILL_CHUNK_SIZE": "1024",
+                    "SERVED_MODEL_NAME": "from the environment",
+                    "PENNY_MEM_FRACTION_STATIC": "0.97",
+                    "MEM_FRACTION_STATIC": "0.97",
+                    "KV_CACHE_DTYPE": "fp8_e5m2",
+                },
+                model=model,
+                args=(
+                    "--model-path",
+                    str(model),
+                    f"--cache-base={cache_base}",
+                    "--served-model-name=lechonk test",
+                    "--context-length",
+                    "32768",
+                    "--max-running-requests=4",
+                    "--max-total-tokens",
+                    "65536",
+                    "--chunked-prefill-size=4096",
+                    "--mem-fraction-static",
+                    "0.9",
+                    "--kv-cache-dtype",
+                    "fp8_e4m3",
+                ),
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(probes, [], "the launch ran an extra interpreter step")
+            self.assertEqual(
+                argv,
+                expected_argv(
+                    str(model),
+                    cap="65536",
+                    context="32768",
+                    served="lechonk test",
+                    requests="4",
+                    chunk="4096",
+                    kv_dtype="fp8_e4m3",
+                    fraction="0.9",
+                ),
+                "\n".join(shlex.quote(argument) for argument in argv),
+            )
+            # One value per option, and the option this recipe keeps for itself
+            # never reaches the CLI at all.
+            for option in (
+                "--model-path",
+                "--served-model-name",
+                "--context-length",
+                "--max-running-requests",
+                "--max-total-tokens",
+                "--chunked-prefill-size",
+                "--mem-fraction-static",
+                "--kv-cache-dtype",
+            ):
+                self.assertEqual(argv.count(option), 1, option)
+            self.assertNotIn("--cache-base", argv, argv)
+            # The tokenizer is the checkpoint, from whichever source named it.
+            self.assertEqual(self._flag(argv, "--tokenizer-path"), str(model))
+            # The report says what this boot asked for, in the same words.
+            for phrase in (
+                "KV dtype fp8_e4m3",
+                "context 32768",
+                "total tokens 65536",
+                "memory fraction 0.9",
+                "requests 4",
+                "chunked prefill 4096",
+                "served as lechonk test",
+            ):
+                self.assertIn(phrase, run.stdout, run.stdout)
+
+    def test_the_model_and_the_cache_root_can_be_named_without_exporting_them(self):
+        # The two settings that were only ever environment variables, with the
+        # quoting and the trailing separators of the path handled the same way the
+        # exported spelling always was.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            model = self._fixture(temp, "lechonk checkpoint (nvme)")
+            cache_base = temp / "cache root (tiered)"
+            run, served, argv, _ = self._launch(
+                temp,
+                {},
+                unset=("TARGET_MODEL", "CACHE_BASE"),
+                model=model,
+                args=(
+                    "--model-path",
+                    f"{model}///",
+                    "--cache-base",
+                    str(cache_base),
+                ),
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(self._flag(argv, "--model-path"), str(model))
+            self.assertEqual(self._flag(argv, "--tokenizer-path"), str(model))
+            self.assertIn(f"{model} (4 shards)", run.stdout, run.stdout)
+            self.assertIn(str(cache_base), run.stdout, run.stdout)
+            for name, suffix in CACHE_DIRS:
+                self.assertEqual(served[name], f"{cache_base}/{suffix}", name)
+                self.assertTrue((cache_base / suffix).is_dir(), suffix)
+
+    def test_a_memory_fraction_stays_a_fraction_and_the_cache_formats_stay_two(self):
+        # An opted-in fraction is the fraction and nothing else: it never becomes a
+        # token ceiling, so the pool is still the runtime's to size. The fraction
+        # the other launch paths export is not a choice this launch can inherit --
+        # the option is the only way to name it, and it has no environment spelling.
+        with tempfile.TemporaryDirectory() as raw:
+            run, _, argv, _ = self._launch(
+                Path(raw), args=("--mem-fraction-static=0.94",)
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(
+                argv,
+                expected_argv(self._flag(argv, "--model-path"), fraction="0.94"),
+            )
+            self.assertNotIn("--max-total-tokens", argv, argv)
+            self.assertIn("memory fraction 0.94", run.stdout, run.stdout)
+            self.assertIn("total tokens auto", run.stdout, run.stdout)
+        for exported in ("PENNY_MEM_FRACTION_STATIC", "MEM_FRACTION_STATIC"):
+            with self.subTest(setting=exported):
+                with tempfile.TemporaryDirectory() as raw:
+                    run, _, argv, _ = self._launch(Path(raw), {exported: "0.94"})
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertNotIn("--mem-fraction-static", argv, argv)
+                    self.assertIn("memory fraction auto", run.stdout, run.stdout)
+        # The two cache formats this bring-up is measured on, weights unchanged.
+        for kv_dtype in ("auto", "fp8_e4m3"):
+            with self.subTest(kv_cache_dtype=kv_dtype):
+                with tempfile.TemporaryDirectory() as raw:
+                    run, _, argv, _ = self._launch(
+                        Path(raw), args=("--kv-cache-dtype", kv_dtype)
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(
+                        argv,
+                        expected_argv(
+                            self._flag(argv, "--model-path"), kv_dtype=kv_dtype
+                        ),
+                    )
+                    self.assertIn(f"KV dtype {kv_dtype}", run.stdout, run.stdout)
+
+    def test_help_names_every_option_without_a_model_or_a_cache(self):
+        # An operator's first call has to answer "what can I set?" before any of it
+        # is set, so usage needs no checkpoint, no cache root and no server.
+        for spelling in ("--help", "-h"):
+            with self.subTest(option=spelling):
+                with tempfile.TemporaryDirectory() as raw:
+                    run, _, argv, _ = self._launch(
+                        Path(raw),
+                        unset=("TARGET_MODEL", "CACHE_BASE"),
+                        args=(spelling,),
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(argv, [], f"{spelling} started a server")
+                    for option in (
+                        "--model-path",
+                        "--cache-base",
+                        "--served-model-name",
+                        "--context-length",
+                        "--max-running-requests",
+                        "--max-total-tokens",
+                        "--chunked-prefill-size",
+                        "--mem-fraction-static",
+                        "--kv-cache-dtype",
+                        "fp8_e4m3",
+                    ):
+                        self.assertIn(option, run.stdout, run.stdout)
+
+    def test_a_command_line_this_recipe_cannot_honor_is_refused_before_the_cli(self):
+        # An argument that is not understood is an error, not a hint: nothing is
+        # forwarded to the server unfiltered, a value that cannot be honored is
+        # refused by the same guard that has always refused it from the
+        # environment, and a value that names nothing at all is refused rather
+        # than quietly replaced by the export behind it.
+        for label, args, phrase in (
+            ("a typo", ("--contxt-length", "4096"), "not an option"),
+            ("a flag of the server alone", ("--tp-size=2",), "not an option"),
+            ("an argument that is not an option", ("serve",), "Unexpected argument"),
+            ("nothing after the option", ("--context-length",), "needs a value"),
+            (
+                "an option where a value belongs",
+                ("--context-length", "--max-running-requests", "4"),
+                "needs a value",
+            ),
+            (
+                "the same option twice",
+                ("--context-length", "4096", "--context-length", "8192"),
+                "more than once",
+            ),
+            ("a count, not a number", ("--context-length", "abc"), "CONTEXT_LENGTH"),
+            (
+                "requests below one",
+                ("--max-running-requests", "0"),
+                "MAX_RUNNING_REQUESTS",
+            ),
+            (
+                "a ceiling off the page grid",
+                ("--max-total-tokens", "16032"),
+                "page size",
+            ),
+            (
+                "a ceiling that cannot hold a request",
+                ("--context-length", "32768", "--max-total-tokens", "16384"),
+                "CONTEXT_LENGTH",
+            ),
+            (
+                "a chunk off the page grid",
+                ("--chunked-prefill-size", "2049"),
+                "PREFILL_CHUNK_SIZE",
+            ),
+            (
+                "a percent rather than a fraction",
+                ("--mem-fraction-static", "94"),
+                "0.N",
+            ),
+            ("the whole card", ("--mem-fraction-static", "1"), "0.N"),
+            (
+                "a format nobody measured here",
+                ("--kv-cache-dtype", "fp8_e5m2"),
+                "auto or fp8_e4m3",
+            ),
+        ):
+            with self.subTest(refusal=label):
+                with tempfile.TemporaryDirectory() as raw:
+                    stderr = self._refused(Path(raw), label, args=args)
+                self.assertIn(phrase, stderr)
+        # The checkpoint path is refused for the glob characters the loader cannot
+        # escape, whichever line it was named on.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            stderr = self._refused(
+                temp,
+                "glob magic",
+                model=self._fixture(temp, "lechonk checkpoint [baseline]"),
+                args=("--model-path", str(temp / "lechonk checkpoint [baseline]")),
+            )
+            self.assertIn("TARGET_MODEL", stderr)
+            self.assertIn("glob", stderr)
+        # An explicit empty value names nothing, and a value that starts with a
+        # dash is the next option: both are refused for every option, in both
+        # spellings, even where a valid export sits behind them -- which is what
+        # an operator who writes --model-path= next to a real TARGET_MODEL means,
+        # and why --served-model-name=--help and --cache-base=-x/never are too.
+        for option in (
+            "--model-path",
+            "--cache-base",
+            "--served-model-name",
+            "--context-length",
+            "--max-running-requests",
+            "--max-total-tokens",
+            "--chunked-prefill-size",
+            "--mem-fraction-static",
+            "--kv-cache-dtype",
+        ):
+            for label, args in (
+                ("empty", (f"{option}=",)),
+                ("blank", (option, "")),
+                ("a following option", (f"{option}=--help",)),
+                ("a dash-leading value", (option, "-x/nested")),
+            ):
+                with self.subTest(option=option, value=label):
+                    with tempfile.TemporaryDirectory() as raw:
+                        stderr = self._refused(
+                            Path(raw),
+                            option,
+                            {
+                                "CONTEXT_LENGTH": "16384",
+                                "MAX_TOTAL_TOKENS": "32768",
+                                "MEM_FRACTION_STATIC": "0.94",
+                                "KV_CACHE_DTYPE": "fp8_e4m3",
+                            },
+                            args=args,
+                        )
+                    self.assertIn("needs a value", stderr)
+
+    def test_a_relative_path_named_on_the_command_line_is_used_as_it_says(self):
+        # A value that starts with a dot is a value: the loader gets the spelling
+        # it was handed, with no realpath and no rename, from this line as from
+        # the export.
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            run, _, argv, _ = self._launch(
+                temp,
+                cwd=temp,
+                args=(
+                    "--model-path",
+                    f"./{CHECKPOINT_NAME}",
+                    "--cache-base",
+                    "./cache root",
+                ),
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(self._flag(argv, "--model-path"), f"./{CHECKPOINT_NAME}")
+            self.assertEqual(
+                self._flag(argv, "--tokenizer-path"), f"./{CHECKPOINT_NAME}"
+            )
+
     def test_an_explicit_kv_cap_is_an_opt_in_ceiling_and_a_blank_one_is_auto(self):
         # Every spelling of "no cap" reaches the same launch line as no cap at
         # all, and an exported one is still the only thing that can put the flag
@@ -462,6 +792,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         # And the flag the recipe deliberately does not pass exists, so the JSON
         # override is a choice rather than a workaround for a missing name.
         self.assertIn("\n    language_model_only: ", source)
+        # And the one option this recipe takes for itself is not a server argument:
+        # --cache-base is the launcher's own setting, never a pass-through.
+        self.assertNotIn("\n    cache_base: ", source)
 
     def test_a_missing_native_asset_is_refused_before_the_cli(self):
         with tempfile.TemporaryDirectory() as raw:
