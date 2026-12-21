@@ -40,6 +40,7 @@ from sglang.srt.layers.attention import mistral5_dsa_backend as B
 from sglang.srt.layers.attention import mistral5_dsa_kernels as K
 from sglang.srt.layers.attention import mistral5_fp8_kv as KV
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     MISTRAL5_DSA_INDEX_PAGE as INDEX_PAGE,
 )
@@ -218,6 +219,32 @@ def _nano_config(text):
     )
 
 
+def _host_side_stores(pool):
+    """Bind one host-side pool's writer so a CUDA runner does not steal it.
+
+    ``memory_pool._set_kv_buffer_impl`` picks ``sglang::store_cache`` from the
+    process-wide platform detection, not from the tensors it is handed, so where CUDA
+    is visible every store this module makes -- including the ones into a pool built
+    with ``device="cpu"`` -- goes to the CUDA-only JIT kernel and dies on the device
+    mismatch before anything about where the row landed gets asserted. These pools
+    therefore run that same production writer with only its accelerator branch off:
+    the row views, the CPU custom op where the platform has one, and the scatter a
+    CPU runner already takes all stay as they are, slot bound included -- the cache
+    has exactly the ``size_limit`` rows, so an out-of-range slot still fails on the
+    assignment. ``patch.multiple`` restores the detection even when a store raises,
+    and a pool built on a real device is left alone, so the kernel path is still what
+    the device-side fixture tests.
+    """
+    backing = pool.full_kv_pool
+    write = backing._store_kv_layer
+
+    def store(*args, **kwargs):
+        with patch.multiple(memory_pool, _is_cuda=False, _is_hip=False):
+            return write(*args, **kwargs)
+
+    backing._store_kv_layer = store
+
+
 def _pool(
     dtype=torch.float8_e4m3fn,
     layers=DSA_LAYERS,
@@ -227,7 +254,7 @@ def _pool(
     size=POOL_SIZE,
     device="cpu",
 ):
-    return Mistral5DsaTokenToKVPool(
+    pool = Mistral5DsaTokenToKVPool(
         size=size,
         dtype=dtype,
         page_size=page_size,
@@ -238,6 +265,9 @@ def _pool(
         mamba_pool=None,
         mistral5_index_head_dim=INDEX_HEAD_DIM,
     )
+    if torch.device(device).type == "cpu":
+        _host_side_stores(pool)
+    return pool
 
 
 def _req_to_token(rows=TABLE_ROWS, width=TABLE_WIDTH):
@@ -354,6 +384,12 @@ class _HostlessLens:
 
     def max(self):
         raise AssertionError("synced the batch inside a captured graph")
+
+    @property
+    def shape(self):
+        """Metadata only: the causal bound can size-check the lengths it was handed
+        without reading any of them, which is the whole point of this mirror."""
+        return self.values.shape
 
     def to(self, dtype):
         return self.values.to(dtype)
@@ -1123,6 +1159,7 @@ class TestDecodeGraphReplay(unittest.TestCase):
 
     def test_replay_reads_the_live_length_not_the_capture_dummy(self):
         batch = self._captured([SMALL_TOPK + 1])
+        captured = batch.seq_lens.values
         with patch.object(torch.cuda, "is_current_stream_capturing", lambda: True):
             self.backend.init_forward_metadata_out_graph(batch, in_capture=True)
             self.assertTrue(self.backend.is_sparse)
@@ -1137,7 +1174,7 @@ class TestDecodeGraphReplay(unittest.TestCase):
             )
             # Replay shortens the live sequence in the buffer the graph already
             # captured -- it never hands the backend a new tensor to find.
-            batch.seq_lens.values = torch.tensor([17], dtype=torch.int64)
+            captured.fill_(17)
             self.backend.init_forward_metadata_in_graph(batch)
             second = self.backend.forward_decode(
                 torch.zeros(1, Q_HEADS * KV_HEAD_DIM, dtype=torch.bfloat16),
@@ -1150,6 +1187,7 @@ class TestDecodeGraphReplay(unittest.TestCase):
             )
         self.assertEqual(tuple(first.shape), (1, Q_HEADS * KV_HEAD_DIM))
         self.assertFalse(torch.equal(first, second))
+        self.assertIs(self.backend.rows.context_lens.values, captured)
         self.assertEqual(int(self.backend.rows.context_lens[0]), 17)
 
 
