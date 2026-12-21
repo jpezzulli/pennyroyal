@@ -66,6 +66,14 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
   scheduler still checks stop IDs and can decode a suffix for stop strings.
   The global `--skip-tokenizer-init` flag also disables Rust text handling.
 
+## Optional FP8 KV cache
+
+The beta recipe still uses BF16. For a direct single-GPU SM120 launch with
+`sglang serve`, select `--kv-cache-dtype fp8_e4m3` to store attention keys
+and values in FP8. The backend computes four scales per token in each full
+attention layer and includes their storage in the cache budget. The separate
+index keys already use FP8. This setting leaves checkpoint weights unchanged.
+
 ## Credits
 
 LeChonk adapts [JustinTong0323’s Mistral 5 implementation for SGLang](https://github.com/sgl-project/sglang/pull/59465)
