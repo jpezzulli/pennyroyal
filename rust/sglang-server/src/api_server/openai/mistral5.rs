@@ -91,8 +91,13 @@ pub(super) fn tool_grammar(
     } else {
         calls
     };
+    // Only this internal payload needs the native-control vocabulary.
+    // The Python grammar backend consumes the marker before compilation.
     Ok(Some(
-        json!({"type":"structural_tag", "format":format}).to_string(),
+        json!({
+            "type":"structural_tag", "format":format, "sglang_v15_tools":true
+        })
+        .to_string(),
     ))
 }
 

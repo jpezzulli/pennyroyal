@@ -1,5 +1,6 @@
 {
   "type": "structural_tag",
+  "sglang_v15_tools": true,
   "format": {
     "type": "sequence",
     "elements": [

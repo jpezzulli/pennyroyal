@@ -112,17 +112,29 @@ def test_returns_none_when_vocab_extraction_fails():
 
 def test_v15_native_tool_grammar():
     from mistral_common.tokens.tokenizers.tekken import Tekkenizer
-    from xgrammar import GrammarCompiler, GrammarMatcher, allocate_token_bitmask
+    from xgrammar import GrammarMatcher, allocate_token_bitmask
+
+    from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 
     server = Path(__file__).resolve().parents[4] / "rust" / "sglang-server" / "src"
     tokenizer = Tekkenizer.from_file(
         str(server / "tokenizer_manager" / "tekken_fixture.json")
     )
-    info, _ = _patched(tokenizer).init_xgrammar()
+    backend = XGrammarGrammarBackend(_patched(tokenizer), tokenizer.n_words)
+    mask = allocate_token_bitmask(1, tokenizer.n_words)
+
+    def check_plain_regex():
+        for regex in (".", r"\x00"):
+            matcher = GrammarMatcher(backend.dispatch_regex(regex).ctx)
+            matcher.fill_next_token_bitmask(mask)
+            for token in (9, 32, 34, 35):
+                assert not _is_allowed(mask, token)
+
+    check_plain_regex()
     # Same grammar as the Rust HTTP route tests. Only a real TOOL_CALLS ID
     # starts a call, and the name must be followed by the native ARGS ID.
     tag = (server / "api_server/openai/v15_tool_grammar.json").read_text()
-    grammar = GrammarCompiler(info).compile_structural_tag(tag)
+    grammar = backend.dispatch_structural_tag(tag).ctx
 
     def encode(text):
         return tokenizer.encode(text, bos=False, eos=False)
@@ -145,13 +157,12 @@ def test_v15_native_tool_grammar():
     matcher = GrammarMatcher(grammar)
     for token in head + encode('{"city":"'):
         assert matcher.accept_token(token)
-    mask = allocate_token_bitmask(1, info.vocab_size)
     matcher.fill_next_token_bitmask(mask)
     for token in (9, 32, 33, 34, 35):
         assert not _is_allowed(mask, token)
 
     named = (server / "api_server/openai/v15_named_tool_grammar.json").read_text()
-    grammar = GrammarCompiler(info).compile_structural_tag(named)
+    grammar = backend.dispatch_structural_tag(named).ctx
     assert accepts(valid)
     assert accepts([34, *encode("plan"), 35, *valid])
     assert accepts([34, *encode("plan"), *valid])
@@ -169,11 +180,14 @@ def test_v15_native_tool_grammar():
         "type": "object",
         "additionalProperties": True,
     }
-    grammar = GrammarCompiler(info).compile_structural_tag(json.dumps(loose))
+    grammar = backend.dispatch_structural_tag(json.dumps(loose)).ctx
     assert accepts(head + encode("{}"))
     assert accepts(head + encode('{"other":1}'))
     for invalid in ("null", "[]", '"text"'):
         assert not accepts(head + encode(invalid))
+    check_plain_regex()
+    backend.reset()
+    backend.executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

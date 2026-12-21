@@ -16,6 +16,7 @@
 import dataclasses
 import json
 import logging
+import threading
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
@@ -238,6 +239,9 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 )
 
         self.grammar_compiler = GrammarCompiler(tokenizer_info=tokenizer_info)
+        self._init_v15_tools = getattr(tokenizer, "init_v15_tool_xgrammar", None)
+        self._v15_tool_compiler = None
+        self._v15_tool_lock = threading.Lock()
         self.vocab_size = vocab_size
         self.override_stop_tokens = override_stop_tokens
         self.any_whitespace = any_whitespace
@@ -365,6 +369,21 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="regex"))
 
+    def _native_tool_compiler(self):
+        # Different requests can compile concurrently. Keep the ordinary
+        # compiler intact for regex, schema, and non-tool tag requests.
+        with self._v15_tool_lock:
+            if self._v15_tool_compiler is None:
+                if self._init_v15_tools is None:
+                    raise RuntimeError("Native v15 tools require a Tekken tokenizer")
+                info, _ = self._init_v15_tools()
+                if info is None:
+                    raise RuntimeError(
+                        "Cannot initialize the native v15 tool vocabulary"
+                    )
+                self._v15_tool_compiler = GrammarCompiler(tokenizer_info=info)
+            return self._v15_tool_compiler
+
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         try:
             # TODO(dark): it's REALLY stupid to construct object from string and decode it again
@@ -385,12 +404,15 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 new_tag.format.at_least_one = structural_tag.get("at_least_one", False)
                 ctx = self.grammar_compiler.compile_structural_tag(new_tag)
             else:
+                compiler = self.grammar_compiler
+                if structural_tag.pop("sglang_v15_tools", False) is True:
+                    compiler = self._native_tool_compiler()
                 format_dict = structural_tag.get("format")
                 if isinstance(format_dict, dict):
                     self._sanitize_structural_format(format_dict)
                     structural_tag["format"] = format_dict
                     key_string = json.dumps(structural_tag)
-                ctx = self.grammar_compiler.compile_structural_tag(key_string)
+                ctx = compiler.compile_structural_tag(key_string)
         except (RuntimeError, json.decoder.JSONDecodeError) as e:
             logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))
@@ -401,6 +423,9 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
     def reset(self):
         super().reset()
         self.grammar_compiler.clear_cache()
+        with self._v15_tool_lock:
+            if self._v15_tool_compiler is not None:
+                self._v15_tool_compiler.clear_cache()
 
 
 def demo_test():

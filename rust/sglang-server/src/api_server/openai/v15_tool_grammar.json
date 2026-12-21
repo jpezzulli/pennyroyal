@@ -1,5 +1,6 @@
 {
   "type": "structural_tag",
+  "sglang_v15_tools": true,
   "format": {
     "type": "token_triggered_tags",
     "trigger_tokens": [9],
