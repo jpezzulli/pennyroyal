@@ -371,6 +371,23 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_ignores_an_incomplete_color_profile_but_not_incomplete_pixels() {
+        let jpeg = include_bytes!("../../tests/fixtures/mistral5/gradient.jpg");
+        // One of two ICC APP2 chunks. This cannot change raw RGB conversion.
+        let mut partial = jpeg[..2].to_vec();
+        let marker = b"ICC_PROFILE\0\x01\x02metadata";
+        partial.extend_from_slice(&[0xff, 0xe2]);
+        partial.extend_from_slice(&((marker.len() + 2) as u16).to_be_bytes());
+        partial.extend_from_slice(marker);
+        partial.extend_from_slice(&jpeg[2..]);
+        assert_eq!(
+            pixels::decode_rgb(&partial).unwrap(),
+            pixels::decode_rgb(jpeg).unwrap()
+        );
+        assert!(pixels::decode_rgb(&partial[..partial.len() - 30]).is_err());
+    }
+
+    #[test]
     fn jpeg_rejects_truncation_and_oversized_frame_before_pixel_allocation() {
         let jpeg = include_bytes!("../../tests/fixtures/mistral5/gradient.jpg");
         assert!(pixels::decode_rgb(&jpeg[..16]).is_err());
@@ -382,7 +399,11 @@ mod tests {
             .unwrap();
         // 20,000 x 20,000 RGB exceeds the existing image crate allocation limit.
         oversized[sof + 5..sof + 9].copy_from_slice(&[0x4e, 0x20, 0x4e, 0x20]);
-        assert!(pixels::decode_rgb(&oversized).is_err());
+        assert!(
+            pixels::decode_rgb(&oversized)
+                .unwrap_err()
+                .contains("JPEG allocation limit")
+        );
     }
 
     #[test]

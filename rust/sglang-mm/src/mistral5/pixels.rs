@@ -36,6 +36,10 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     decoder
         .set_max_memory(limits.max_alloc.map(|n| n as usize))
         .map_err(error)?;
+    // Header parsing also assembles optional ICC metadata. Pillow ignores an
+    // incomplete profile. TurboJPEG repeats this read inside decompress(), so
+    // check the pixel decode's own warning separately before consuming output.
+    decoder.set_accept_warnings(true);
     let header = decoder.read_header(bytes).map_err(error)?;
     let (width, height) = (header.width, header.height);
     let cmyk = matches!(header.colorspace, Colorspace::CMYK | Colorspace::YCCK);
@@ -52,7 +56,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
         .ok_or("image decode: image too large")?;
     limits
         .reserve_usize(size)
-        .map_err(|e| format!("image decode: {e}"))?;
+        .map_err(|e| format!("image decode: JPEG allocation limit: {e}"))?;
     let mut pixels = vec![0; size];
     decoder
         .decompress(
@@ -66,6 +70,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
             },
         )
         .map_err(error)?;
+    if let Some(warning) = decoder.warning() {
+        return Err(format!("image decode: {warning}"));
+    }
     if cmyk {
         // Pillow requests inverted CMYK (CMYK;I) and converts without an
         // ICC transform. The decoder's inverted samples are already 255-C
