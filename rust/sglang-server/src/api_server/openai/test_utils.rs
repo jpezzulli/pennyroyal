@@ -741,6 +741,24 @@ mod v15_routes {
     }
 
     #[tokio::test]
+    async fn responses_none_omits_inline_and_initial_declarations() {
+        let path = "/v1/responses";
+        let mut body = tool_request(path, false, false);
+        let inline =
+            json!({"type":"additional_tools","tools":[{"type":"function","name":"search"}]});
+        body["input"].as_array_mut().unwrap().insert(0, inline);
+        let (req, _) = turn(path, body.clone(), vec![tekken().encode_text("yes")]).await;
+        assert_eq!(req.input_ids.unwrap(), reference().await);
+
+        body["tool_choice"] = json!("auto");
+        let (req, _) = turn(path, body, vec![tekken().encode_text("yes")]).await;
+        let ids = req.input_ids.unwrap();
+        assert!(ids.contains(&special::BEGIN_TOOLS));
+        let name = tekken().encode_text("search");
+        assert!(ids.windows(name.len()).any(|ids| ids == name));
+    }
+
+    #[tokio::test]
     async fn adapter_tools_and_thinking_use_structural_ids_only() {
         let tokenizer = tekken();
         let thought = tokenizer.encode_text("check [THINK]");

@@ -50,7 +50,7 @@ use crate::utils::error::Error;
 
 /// The route's own failure carries no `Debug`, so unwrap through its message.
 fn messages(request: Value) -> Vec<Value> {
-    chat_messages(&request, &identities(&request))
+    chat_messages(&request, &identities(&request), true)
         .unwrap_or_else(|failure| panic!("{}", failure.message))
 }
 
@@ -1887,7 +1887,8 @@ fn standalone_context_requires_a_named_output_and_its_own_id() {
     ] {
         let mut item = page.clone();
         item[key] = value;
-        let error = chat_messages(&json!({"input":[item]}), &identities(&json!({}))).unwrap_err();
+        let error =
+            chat_messages(&json!({"input":[item]}), &identities(&json!({})), true).unwrap_err();
         assert_eq!(error.param.as_deref(), Some("input"));
     }
 }

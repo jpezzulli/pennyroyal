@@ -532,7 +532,10 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     } else {
         None
     };
-    let messages = chat_messages(request, &identities)?;
+    // Inline inventories were already validated above. Do not synthesize
+    // system messages advertising tools the native prompt must omit.
+    let include_inline_tools = !(state.mistral5 && request["tool_choice"] == "none");
+    let messages = chat_messages(request, &identities, include_inline_tools)?;
     let max_output_tokens = match request.get("max_output_tokens") {
         None | Some(Value::Null) => None,
         Some(Value::Number(limit)) => match limit.as_u64() {
@@ -771,7 +774,11 @@ fn inline_tools(inventory: Option<&Value>) -> Result<Vec<tools::Declaration>, Fa
 }
 
 /// Replay declarations where they appeared so the earlier prefix remains stable.
-fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Value>, Failure> {
+fn chat_messages(
+    request: &Value,
+    identities: &ToolIdentities,
+    include_inline_tools: bool,
+) -> Result<Vec<Value>, Failure> {
     let mut messages = Vec::new();
     match request.get("instructions") {
         None | Some(Value::Null) => {}
@@ -799,6 +806,9 @@ fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Val
         }
         Some(Value::Array(items)) => {
             for item in items {
+                if !include_inline_tools && item["type"] == "additional_tools" {
+                    continue;
+                }
                 messages.extend(input_item(item, identities)?);
             }
         }
@@ -813,7 +823,7 @@ fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Val
         return Err(Failure::bad("input cannot be empty", Some("input")));
     }
     let mut turns = merge_assistant_turns(messages);
-    if inline_inventories(request).next().is_some() {
+    if include_inline_tools && inline_inventories(request).next().is_some() {
         if filled(request, "tools") && turns.first().is_some_and(|m| m.get("tools").is_some()) {
             turns.insert(0, json!({"role":"system","content":""}));
         }
