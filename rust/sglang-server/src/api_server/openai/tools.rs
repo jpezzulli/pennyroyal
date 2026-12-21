@@ -115,11 +115,22 @@ pub(super) fn apply_tool_constraint(
     let Some(parser) = parser else {
         return Ok(());
     };
-    // A Nano-v15 server (internal `mistral5` sentinel) is model-native (trained
-    // to emit `[TOOL_CALLS]name[ARGS]{}`), so no Dynamo grammar is imposed —
-    // validation above already ran. Older Mistrals (real `mistral` name) fall
-    // through to Dynamo unchanged.
     if parser == MISTRAL5_PARSER {
+        if let Some(tag) = mistral5::tool_grammar(tool_choice, tools, parallel_tool_calls)? {
+            // An output grammar takes precedence in the scheduler. Never
+            // silently discard the client's strict tool schema.
+            if sampling.json_schema.is_some()
+                || sampling.ebnf.is_some()
+                || sampling.regex.is_some()
+                || sampling.structural_tag.is_some()
+            {
+                return Err(
+                    "Cannot combine a second output constraint with constrained Mistral5 tools."
+                        .into(),
+                );
+            }
+            sampling.structural_tag = Some(tag);
+        }
         return Ok(());
     }
     let parser = dynamo_parser_name(parser);
@@ -1063,21 +1074,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn mistral5_parser_names_stay_unconstrained() {
-        // A v15 launch sets --tool-call-parser mistral5 with required/named tools;
-        // the model is trained to emit the format, so no grammar is imposed.
+    #[test]
+    fn mistral5_unconstrained_auto_and_disabled_tools() {
         let mut sampling = SamplingParams::default();
-        apply_tool_constraint(
-            &mut sampling,
-            Some("mistral5"),
-            &DynamoToolChoice::Required,
-            &[tool("get_weather", false)],
-            None,
-        )
-        .unwrap();
-        assert!(sampling.json_schema.is_none());
-        assert!(sampling.structural_tag.is_none());
+        for (choice, strict) in [
+            (DynamoToolChoice::Auto, false),
+            (DynamoToolChoice::None, true),
+        ] {
+            apply_tool_constraint(
+                &mut sampling,
+                Some("mistral5"),
+                &choice,
+                &[tool("weather", strict)],
+                None,
+            )
+            .unwrap();
+            assert!(sampling.json_schema.is_none() && sampling.structural_tag.is_none());
+        }
         // A required choice with no tools is still rejected before submission.
         apply_tool_constraint(
             &mut sampling,
@@ -1087,6 +1100,58 @@ mod tests {
             None,
         )
         .unwrap_err();
+    }
+
+    #[test]
+    fn v15_mixed_inventory_uses_only_the_requested_schemas() {
+        let mut sampling = SamplingParams::default();
+        let tools = [tool("weather", true), tool("lookup", false)];
+        for choice in [
+            DynamoToolChoice::Auto,
+            DynamoToolChoice::Named("weather".into()),
+        ] {
+            apply_tool_constraint(
+                &mut sampling,
+                Some("mistral5"),
+                &choice,
+                &tools,
+                Some(false),
+            )
+            .unwrap();
+            let tag: serde_json::Value =
+                serde_json::from_str(&sampling.structural_tag.take().unwrap()).unwrap();
+            let auto = choice == DynamoToolChoice::Auto;
+            let format = if auto {
+                &tag["format"]
+            } else {
+                &tag["format"]["elements"][1]
+            };
+            let calls = format["tags"][0]["content"]["elements"].as_array().unwrap();
+            assert_eq!(calls.len(), if auto { 2 } else { 1 });
+            assert_eq!(calls[0]["elements"][0]["value"], "weather");
+            assert_eq!(
+                calls[0]["elements"][2]["json_schema"]["required"][0],
+                "city"
+            );
+            if auto {
+                assert_eq!(calls[1]["elements"][2]["json_schema"], true);
+            }
+        }
+        for choice in [
+            DynamoToolChoice::Auto,
+            DynamoToolChoice::Named("absent".into()),
+        ] {
+            assert!(
+                apply_tool_constraint(
+                    &mut sampling,
+                    Some("mistral5"),
+                    &choice,
+                    &[tool("a", true), tool("a", false)],
+                    None
+                )
+                .is_err()
+            );
+        }
     }
 
     /// `[TOOL_CALLS]`/`[ARGS]` control pairs (what the tekken detokenizer

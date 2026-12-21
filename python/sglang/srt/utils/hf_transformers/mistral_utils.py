@@ -976,19 +976,29 @@ def patch_mistral_common_tokenizer(tokenizer):
 
         try:
             placeholder = "<|xg_special_token_{}|>"
+            v15 = getattr(tekken, "version", None) == "v15"
+            eos_token_id = getattr(tokenizer, "eos_token_id", None)
+            grammar_controls = {"[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]"}
             encoded_vocab = []
             for token_id in range(tekken.n_words):
-                piece = (
-                    tekken.id_to_piece(token_id)
-                    if token_id < tekken.num_special_tokens
-                    else tekken.id_to_byte_piece(token_id)
-                )
-                # XGrammar reserves b"\x00"-prefixed tokens as special markers.
-                if isinstance(piece, bytes) and piece.startswith(b"\x00"):
-                    piece = placeholder.format(f"nul{token_id}")
+                if token_id < tekken.num_special_tokens:
+                    piece = tekken.id_to_piece(token_id)
+                    if v15 and token_id != eos_token_id:
+                        # XGrammar excludes empty entries even at explicit token
+                        # terminals. Keep v15 grammar controls addressable by ID
+                        # with a nonempty byte forbidden in JSON strings. Giving
+                        # them printable names would admit control IDs as data.
+                        piece = b"\x00" if piece in grammar_controls else b""
+                else:
+                    piece = tekken.id_to_byte_piece(token_id)
+                    if (
+                        not v15
+                        and isinstance(piece, bytes)
+                        and piece.startswith(b"\x00")
+                    ):
+                        piece = placeholder.format(f"nul{token_id}")
                 encoded_vocab.append(piece)
 
-            eos_token_id = getattr(tokenizer, "eos_token_id", None)
             override_stop_tokens = [eos_token_id] if eos_token_id is not None else None
             tokenizer_info = TokenizerInfo(
                 encoded_vocab, stop_token_ids=override_stop_tokens

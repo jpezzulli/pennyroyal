@@ -461,15 +461,6 @@ async fn chat_completions(
     }
 
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
-    // The v15 baseline has no tool grammar, so `required`/named (MUST-call)
-    // choices cannot be guaranteed: reject them before scheduling instead of
-    // silently executing a different tool (review #3). `auto`/`none` are
-    // fully supported.
-    if state.mistral5
-        && let Some(message) = mistral5_tool_choice_rejection(&tool_choice)
-    {
-        return openai_error(StatusCode::BAD_REQUEST, message, false);
-    }
     // `tool_choice: none` on v15 must omit the declarations from the prompt and
     // leave nothing executable (a hallucinated call re-enters as content text).
     let v15_no_tools = state.mistral5 && tool_choice == DynamoToolChoice::None;
@@ -925,9 +916,6 @@ pub(in crate::api_server) fn prepare_chat_with_media(
 ) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
     if state.mistral5 {
         let choice = dynamo_tool_choice(&request.tool_choice);
-        if let Some(message) = mistral5_tool_choice_rejection(&choice) {
-            return Err(openai_error(StatusCode::BAD_REQUEST, message, false));
-        }
         if choice == DynamoToolChoice::None {
             request.tools = None;
             raw_tools = None;
@@ -1171,25 +1159,6 @@ fn mistral5_effort(value: Value) -> Result<super::mistral5::Effort, String> {
         }),
         Value::Null => Ok(Effort::None),
         other => Err(format!("invalid reasoning_effort {other}")),
-    }
-}
-
-/// The v15 baseline cannot honor MUST-call tool choices (no grammar constraint
-/// yet); `auto`/`none` are supported. Returns the 400 message when the choice
-/// must be refused before scheduling.
-fn mistral5_tool_choice_rejection(choice: &DynamoToolChoice) -> Option<&'static str> {
-    match choice {
-        DynamoToolChoice::Required => Some(
-            "tool_choice 'required' is not supported by the Mistral5 v15 baseline \
-             (no constrained decoding; refusing to silently run a different tool); \
-             use 'auto' or 'none'",
-        ),
-        DynamoToolChoice::Named(_) => Some(
-            "a named tool_choice is not supported by the Mistral5 v15 baseline \
-             (no constrained decoding; refusing to silently run a different tool); \
-             use 'auto' or 'none'",
-        ),
-        _ => None,
     }
 }
 
@@ -1968,7 +1937,9 @@ fn finish_chat_sampling(
 ) -> Result<SamplingParams, String> {
     // Resolve a tool constraint separately when the client supplied a regex.
     // This also preserves any client JSON schema for normal mutual-exclusion validation.
-    let mut tool_sampling = sampling.regex.is_some().then(SamplingParams::default);
+    let mut tool_sampling = (sampling.regex.is_some()
+        && parser != Some(super::tools::MISTRAL5_PARSER))
+    .then(SamplingParams::default);
     apply_tool_constraint(
         tool_sampling.as_mut().unwrap_or(&mut sampling),
         parser,
@@ -7106,16 +7077,6 @@ Hello.<|im_end|>
         assert!(mistral5_effort(Value::String("ultra".into())).is_err());
         assert!(mistral5_effort(Value::from(3)).is_err());
         assert!(mistral5_effort(Value::Bool(true)).is_err());
-    }
-
-    #[test]
-    fn v15_must_call_choices_are_rejected_before_scheduling() {
-        use super::mistral5_tool_choice_rejection;
-        use dynamo_parsers::ToolChoice as DynamoToolChoice;
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Auto).is_none());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::None).is_none());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Required).is_some());
-        assert!(mistral5_tool_choice_rejection(&DynamoToolChoice::Named("f".into())).is_some());
     }
 
     // ---- Mistral5 v15 route probes (review round 4) ------------------------------------

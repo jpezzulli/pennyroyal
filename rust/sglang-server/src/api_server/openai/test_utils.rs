@@ -764,10 +764,107 @@ mod v15_routes {
             json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
         let choice = if enabled { "auto" } else { "none" };
         match path {
+            "/v1/chat/completions" => json!({"model":"model","messages":prompt(),"stream":stream,
+                "tools":[{"type":"function","function":{"name":"weather","parameters":schema}}],"tool_choice":choice}),
             "/v1/responses" => json!({"model":"model", "input":prompt(), "stream":stream,
                 "tools":[{"type":"function","name":"weather","parameters":schema}], "tool_choice":choice}),
             _ => json!({"model":"model","messages":prompt(),"max_tokens":64,"stream":stream,
                 "tools":[{"name":"weather","input_schema":schema}],"tool_choice":{"type":choice}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_strict_tools_reach_the_same_grammar_on_all_routes() {
+        // The Python matcher regression compiles this exact scheduler payload.
+        let expected: Value = serde_json::from_str(include_str!("v15_tool_grammar.json")).unwrap();
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for stream in [false, true] {
+                for enabled in [true, false] {
+                    let mut body = tool_request(path, stream, enabled);
+                    let mut tool = &mut body["tools"][0];
+                    if path == "/v1/chat/completions" {
+                        tool = &mut tool["function"];
+                    }
+                    tool["strict"] = json!(true);
+                    let (req, _) = turn(path, body, vec![tekken().encode_text("yes")]).await;
+                    let grammar = req
+                        .sampling_params
+                        .structural_tag
+                        .as_deref()
+                        .map(|tag| serde_json::from_str::<Value>(tag).unwrap());
+                    assert_eq!(
+                        grammar.as_ref(),
+                        enabled.then_some(&expected),
+                        "{path}, stream={stream}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_required_and_named_tools_constrain_native_calls() {
+        let expected: Value =
+            serde_json::from_str(include_str!("v15_named_tool_grammar.json")).unwrap();
+        let tokenizer = tekken();
+        let frames = vec![
+            vec![special::TOOL_CALLS],
+            tokenizer.encode_text("weather"),
+            vec![special::ARGS],
+            tokenizer.encode_text(r#"{"city":"Rome"}"#),
+        ];
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for named in [false, true] {
+                let mut body = tool_request(path, false, true);
+                if path == "/v1/chat/completions" {
+                    body["tools"][0]["function"]["strict"] = json!(true);
+                } else {
+                    body["tools"][0]["strict"] = json!(true);
+                }
+                if path == "/v1/messages" {
+                    body["tool_choice"] = if named {
+                        json!({"type":"tool","name":"weather","disable_parallel_tool_use":true})
+                    } else {
+                        json!({"type":"any","disable_parallel_tool_use":true})
+                    };
+                } else {
+                    body["parallel_tool_calls"] = json!(false);
+                    body["tool_choice"] = if !named {
+                        json!("required")
+                    } else if path == "/v1/responses" {
+                        json!({"type":"function","name":"weather"})
+                    } else {
+                        json!({"type":"function","function":{"name":"weather"}})
+                    };
+                }
+                let (req, events) = turn(path, body, frames.clone()).await;
+                let grammar: Value =
+                    serde_json::from_str(req.sampling_params.structural_tag.as_deref().unwrap())
+                        .unwrap();
+                assert_eq!(grammar, expected, "{path}, named={named}");
+                assert!(events[0].to_string().contains("Rome"), "{events:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_strict_tools_refuse_competing_constraints_before_submission() {
+        for (key, value) in [
+            ("regex", json!("abc")),
+            ("response_format", json!({"type":"json_object"})),
+        ] {
+            let path = "/v1/chat/completions";
+            let mut body = tool_request(path, false, true);
+            body["tools"][0]["function"]["strict"] = json!(true);
+            body[key] = value;
+            let response = post_json(app(senders_closed()), path, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+            assert!(
+                body_json(response).await["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("constraint")
+            );
         }
     }
 

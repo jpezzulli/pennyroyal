@@ -18,7 +18,8 @@
 //! (V15→V13→V7→V2), Apache-2.0/MIT (Mistral AI), verified against mistral-common
 //! v1.13.0's `InstructTokenizerV13/V15` encoders.
 
-use serde_json::{Map, Value};
+use dynamo_parsers::{ToolChoice, ToolDefinition};
+use serde_json::{Map, Value, json};
 
 use crate::tokenizer_manager::tekken::{ctrl, special};
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
@@ -30,6 +31,75 @@ pub const ARGS_OPEN: &str = "[ARGS]";
 /// Reasoning delimiters (`[THINK]` / `[/THINK]`).
 pub const THINK_OPEN: &str = "[THINK]";
 pub const THINK_CLOSE: &str = "[/THINK]";
+
+/// Match by token ID, so typing the spelling of a control in prose or a
+/// string argument never opens a tool call. The entire call is one tag,
+/// with a separate name + [ARGS] + JSON alternative per selected function.
+pub(super) fn tool_grammar(
+    choice: &ToolChoice,
+    tools: &[ToolDefinition],
+    parallel: Option<bool>,
+) -> Result<Option<String>, String> {
+    let required = matches!(choice, ToolChoice::Required | ToolChoice::Named(_));
+    if *choice == ToolChoice::None || (!required && !tools.iter().any(|t| t.strict == Some(true))) {
+        return Ok(None);
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut alternatives = Vec::new();
+    for tool in tools {
+        if matches!(choice, ToolChoice::Named(name) if name != &tool.name) {
+            continue;
+        }
+        if tool.name.trim().is_empty() || !names.insert(tool.name.as_str()) {
+            return Err("Constrained Mistral5 tools need distinct, nonempty names.".into());
+        }
+        // Non-strict siblings retain the freedom to choose their arguments.
+        let schema = if tool.strict == Some(true) {
+            tool.parameters.clone().unwrap_or_else(|| {
+                json!({
+                    "type":"object", "properties":{}, "additionalProperties":false
+                })
+            })
+        } else {
+            Value::Bool(true)
+        };
+        alternatives.push(json!({"type":"sequence", "elements":[
+            {"type":"const_string", "value":tool.name},
+            {"type":"token", "token":special::ARGS},
+            {"type":"json_schema", "json_schema":schema}
+        ]}));
+    }
+    let calls = json!({
+        "type":"token_triggered_tags",
+        "trigger_tokens":[special::TOOL_CALLS],
+        "tags":[{
+            "type":"tag",
+            "begin":{"type":"token", "token":special::TOOL_CALLS},
+            "content":{"type":"or", "elements":alternatives},
+            "end":""
+        }],
+        "at_least_one":required,
+        "stop_after_first":parallel == Some(false)
+    });
+    // Required mode starts at the first call. Permit native reasoning before
+    // it, including the implicit close at TOOL_CALLS understood by the splitter.
+    // Auto already permits free text and reasoning before a call.
+    let format = if required {
+        let thought = json!({"type":"sequence", "elements":[
+            {"type":"token", "token":special::BEGIN_THINK},
+            {"type":"any_tokens", "exclude_tokens":[
+                special::BEGIN_THINK, special::END_THINK, special::TOOL_CALLS, special::ARGS
+            ]},
+            {"type":"optional", "content":{"type":"token", "token":special::END_THINK}}
+        ]});
+        json!({"type":"sequence","elements":[{"type":"optional","content":thought},calls]})
+    } else {
+        calls
+    };
+    Ok(Some(
+        json!({"type":"structural_tag", "format":format}).to_string(),
+    ))
+}
 
 /// A reasoning-effort tier the v15 model settings accept (`low | high | max`),
 /// with the model default (`high`) and an explicit "off" (no settings block).

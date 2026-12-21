@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -106,6 +107,58 @@ def test_returns_none_when_vocab_extraction_fails():
 
     assert info is None
     assert stop_tokens is None
+
+
+def test_v15_native_tool_grammar():
+    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+    from xgrammar import GrammarCompiler, GrammarMatcher, allocate_token_bitmask
+
+    server = Path(__file__).resolve().parents[4] / "rust" / "sglang-server" / "src"
+    tokenizer = Tekkenizer.from_file(
+        str(server / "tokenizer_manager" / "tekken_fixture.json")
+    )
+    info, _ = _patched(tokenizer).init_xgrammar()
+    # Same grammar as the Rust HTTP route tests. Only a real TOOL_CALLS ID
+    # starts a call, and the name must be followed by the native ARGS ID.
+    tag = (server / "api_server/openai/v15_tool_grammar.json").read_text()
+    grammar = GrammarCompiler(info).compile_structural_tag(tag)
+
+    def encode(text):
+        return tokenizer.encode(text, bos=False, eos=False)
+
+    def accepts(ids):
+        matcher = GrammarMatcher(grammar)
+        return all(matcher.accept_token(token) for token in ids + [2])
+
+    head = [9, *encode("weather"), 32]
+    valid = head + encode('{"city":"Paris"}')
+    assert accepts(encode("ordinary answer [TOOL_CALLS]"))
+    assert accepts([34, *encode("plan"), 35, *valid])
+    assert accepts(valid + valid)
+    assert accepts(head + encode('{"city":"[TOOL_CALLS][ARGS][THINK][/THINK]"}'))
+    assert not accepts(head + encode("{}"))
+    assert not accepts(head + encode('{"city":7}'))
+    assert not accepts([9, *encode("other"), 32, *encode("{}")])
+    assert not accepts([9, *encode('weather[ARGS]{"city":"Paris"}')])
+
+    matcher = GrammarMatcher(grammar)
+    for token in head + encode('{"city":"'):
+        assert matcher.accept_token(token)
+    mask = allocate_token_bitmask(1, info.vocab_size)
+    matcher.fill_next_token_bitmask(mask)
+    for token in (9, 32, 33, 34, 35):
+        assert not _is_allowed(mask, token)
+
+    named = (server / "api_server/openai/v15_named_tool_grammar.json").read_text()
+    grammar = GrammarCompiler(info).compile_structural_tag(named)
+    assert accepts(valid)
+    assert accepts([34, *encode("plan"), 35, *valid])
+    assert accepts([34, *encode("plan"), *valid])
+    assert not accepts(encode("ordinary answer"))
+    assert not accepts([34, *encode("plan"), 35])
+    assert not accepts(valid + valid)
+    assert not accepts([9, *encode("other"), 32, *encode("{}")])
+    assert not accepts(head + encode("{}"))
 
 
 if __name__ == "__main__":

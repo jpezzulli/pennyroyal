@@ -1,0 +1,29 @@
+{
+  "type": "structural_tag",
+  "format": {
+    "type": "token_triggered_tags",
+    "trigger_tokens": [9],
+    "tags": [{
+      "type": "tag",
+      "begin": {"type": "token", "token": 9},
+      "content": {
+        "type": "or",
+        "elements": [{
+          "type": "sequence",
+          "elements": [
+            {"type": "const_string", "value": "weather"},
+            {"type": "token", "token": 32},
+            {"type": "json_schema", "json_schema": {
+              "type": "object",
+              "properties": {"city": {"type": "string"}},
+              "required": ["city"]
+            }}
+          ]
+        }]
+      },
+      "end": ""
+    }],
+    "at_least_one": false,
+    "stop_after_first": false
+  }
+}
