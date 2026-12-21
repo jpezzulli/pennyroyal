@@ -21,6 +21,23 @@ for optional in PENNY_REASONING_EFFORT TP_SIZE NCCL_P2P_DISABLE PENNY_MTP_POLICY
   if [[ -z ${!optional:-} ]]; then unset "$optional"; fi
 done
 
+# The optional compatibility marker belongs to the image. Resolve recipe
+# switches before deriving cache paths or checking mounts. Only the named
+# Flash-Next recipe understands these switches; leave utility commands alone.
+profile="${1:-next}"
+if (( $# )); then shift; fi
+moe_scale_selector_required=""
+if [[ "$profile" == next ]]; then
+  if [[ "${1:-}" == --moe-scale-selector ]]; then
+    moe_scale_selector_required=1
+    shift
+  fi
+  if (( $# )); then
+    source "$REPO_ROOT/configs/pennyroyal/flash-next-options.sh"
+    pennyroyal_flash_next_options "$@"
+  fi
+fi
+
 # TileLang keeps its compiled kernels under $HOME unless told otherwise, and
 # runc gives a UID with no passwd entry HOME=/, so its default lands on an
 # unwritable /.tilelang and the import aborts (#65). Route it onto the durable
@@ -29,6 +46,11 @@ done
 # untouched image still keeps its kernels on the /cache mount. Nothing bakes a
 # value into the image: an explicit operator path must always be the operator's,
 # and a baked default could not be told apart from one.
+# A mounted startup can still move CACHE_BASE via a switch. Let it
+# distinguish our derived path from an explicitly supplied directory.
+if [[ "$profile" == exec && "${1:-}" == bash && $# -gt 2 && -z "${TILELANG_CACHE_DIR:-}" ]]; then
+  export PENNYROYAL_DERIVED_TILELANG_DIR="$CACHE_BASE/tilelang"
+fi
 export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-$CACHE_BASE/tilelang}"
 
 # Set before dispatch so SGLang imports prometheus_client against it: the
@@ -44,8 +66,6 @@ if [[ -z ${PROMETHEUS_MULTIPROC_DIR:-} ]]; then
   fi
 fi
 
-profile="${1:-next}"
-if (( $# )); then shift; fi
 case "$profile" in
   --help|-h)
     printf '%s\n' \
@@ -53,7 +73,7 @@ case "$profile" in
       '  next      Flash-Next NVFP4 + FR-Spec/native NEXTN MTP (default)' \
       '  --check   Check installed packages and POSIX plugin without a GPU' \
       '  exec CMD  Run an explicit utility command inside the image' \
-      'Set TARGET_MODEL to your Flash-Next ModelOpt NVFP4 checkpoint.' \
+      'Use next --help for Flash-Next options, including --model-path.' \
       'Mount models read-only and give the container write access to /cache' \
       'and /nixl. Use the startup files that match your image version.'
     exit 0 ;;
@@ -68,25 +88,6 @@ case "$profile" in
     exit 2 ;;
   *) echo "Unknown profile: $profile (use --help)" >&2; exit 2 ;;
 esac
-# One argument is not a recipe setting: `--moe-scale-selector` is the marker a launcher
-# adds when it was handed an explicit expert-scale selector, so the image is asked to
-# prove it can carry one instead of resolving the topology default over the request. An
-# image published before the selector has no case for it and fails above, on the rule it
-# already had for arguments it does not take; an image that has it is checked here against
-# its own helper, so the promise is about behaviour and not about a version string.
-moe_scale_selector_required=""
-for argument in "$@"; do
-  case "$argument" in
-    --moe-scale-selector)
-      if [[ -n "$moe_scale_selector_required" ]]; then
-        echo '--moe-scale-selector given twice' >&2; exit 2
-      fi
-      moe_scale_selector_required=1 ;;
-    *)
-      echo "Unexpected argument: $argument (recipes take settings from the environment;" >&2
-      echo ' see --help).' >&2; exit 2 ;;
-  esac
-done
 if [[ -n "$moe_scale_selector_required" ]]; then
   grep -q 'flashinfer_sm12x_nvfp4_penny' "$REPO_ROOT/configs/pennyroyal/qfn-execution.sh" 2>/dev/null || {
     echo 'This image was asked to carry an MoE expert-scale selector and cannot: its' >&2
@@ -96,7 +97,9 @@ if [[ -n "$moe_scale_selector_required" ]]; then
     exit 1
   }
 fi
-for directory in "$CACHE_BASE" "$NIXL_STORAGE_BASE"; do
+writable_dirs=("$CACHE_BASE")
+if [[ "${NIXL:-on}" != off ]]; then writable_dirs+=("$NIXL_STORAGE_BASE"); fi
+for directory in "${writable_dirs[@]}"; do
   if [[ ! -d "$directory" || ! -w "$directory" ]]; then
     echo "Mount a writable directory at $directory for container UID $(id -u)." >&2
     exit 1
@@ -112,4 +115,4 @@ mkdir -p "$TILELANG_CACHE_DIR"
 # counts the grant through the same torch view the server gets, in the process
 # that then serves. A container granted no GPU at all is reported there, so this
 # exec path pays no separate interpreter for an answer the launch takes anyway.
-exec bash "$REPO_ROOT/configs/pennyroyal/$recipe"
+exec bash "$REPO_ROOT/configs/pennyroyal/$recipe" "$@"

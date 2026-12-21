@@ -13,8 +13,11 @@ configure_max_total_tokens() {
   if [[ -z "$token_cap" ]]; then
     return
   fi
-  if [[ ! "$token_cap" =~ ^[0-9]+$ ]] || (( 10#$token_cap <= 0 )); then
-    echo "MAX_TOTAL_TOKENS must be a positive integer" >&2
+  # The page check below uses Bash integers. Refuse a wrapped conversion
+  # before checking alignment, while still accepting decimal zero padding.
+  if [[ ! "$token_cap" =~ ^0*([1-9][0-9]*)$ ]] ||
+     [[ "$((10#$token_cap))" != "${BASH_REMATCH[1]}" ]]; then
+    echo "MAX_TOTAL_TOKENS must be a positive integer fitting in signed 64 bits" >&2
     return 1
   fi
   if (( 10#$token_cap % PAGE_SIZE != 0 )); then

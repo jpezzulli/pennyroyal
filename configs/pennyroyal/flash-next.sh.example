@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Set your model path. If you copy this outside the checkout, set REPO_ROOT.
+# TP determines request and Mamba capacity. Leave MAX_TOTAL_TOKENS unset
+# for automatic KV sizing. Run with --help for all switches and defaults.
+set -euo pipefail
+repo="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+
+exec bash "$repo/configs/pennyroyal/serve-flash-next-frspec.sh" \
+  --model-path /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --served-model-name pennyroyal \
+  --tp-size 1 \
+  --reasoning-effort medium \
+  --ple-backend ram \
+  --hicache-size 32 \
+  --hicache-mamba-extra-gb 0 \
+  --nixl on \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl" \
+  --mm-preprocess-device cpu \
+  --rust-mm-cache-size-mb 0 \
+  --qsa-stall-diagnostics off \
+  "$@"
