@@ -71,6 +71,7 @@ from torch import nn
 
 from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
 from sglang.srt.layers.attention import mistral5_fp8_kv
+from sglang.srt.layers.attention import mistral5_fp8_prefill as fp8_prefill
 from sglang.srt.layers.attention import mistral5_lechonk_index as lechonk
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -1173,6 +1174,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         index_weights: torch.Tensor,
         rows: _Mistral5DsaRows,
         width: int,
+        *,
+        extend: bool = False,
     ) -> torch.Tensor:
         num_heads, head_dim = layer.tp_q_head_num, layer.head_dim
         num_rows = q.shape[0]
@@ -1181,7 +1184,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         slots, valid_lens = self._select_slots(
             layer, forward_batch, index_q_fp8, index_weights, rows, width
         )
-        return self._attend(q, layer, slots, valid_lens)
+        return self._attend(q, layer, slots, valid_lens, extend=extend)
 
     def _attend(
         self,
@@ -1189,13 +1192,21 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         layer: RadixAttention,
         slots: torch.Tensor,
         kv_lens: torch.Tensor,
+        *,
+        extend: bool = False,
     ) -> torch.Tensor:
         """Softmax ``q`` over ``slots`` of the attention cache (``[rows, heads*dim]``).
 
         The one read path for both cache layouts, so what a run of the candidate and a
         run of the control disagree on is the quantization, not the reader: the BF16
         cache goes to the sparse-MQA helper as it always did, the E4M3 one through the
-        gather that multiplies each block by its own power of two first.
+        gather that multiplies each block by its own power of two first. On EXTEND the
+        E4M3 cache goes to the direct tile reader -- which applies those powers of two
+        as it loads, instead of materializing the expansion once per query row, and
+        delegates to this module's own gather-and-workspace reader whenever its guard
+        says the device or the geometry is not its claim. Decode keeps the workspace
+        reader: its selection is one row per request and the captured graph is priced
+        against that kernel.
         """
         num_rows, num_heads, head_dim = q.shape[0], layer.tp_q_head_num, layer.head_dim
         if num_rows == 0:
@@ -1203,16 +1214,28 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         k_cache, v_cache = self._kv_pool.get_kv_buffer(layer.layer_id)
         rows = q.reshape(num_rows, num_heads, head_dim)
         if self.is_fp8_kv:
-            out = mistral5_fp8_kv.sparse_mqa_attention_fp8(
-                rows,
-                k_cache,
-                v_cache,
-                self._kv_pool.get_kv_scale_rows(layer.layer_id),
-                slots,
-                sm_scale=layer.scaling,
-                kv_lens=kv_lens,
-                page_size=self._kv_pool.page_size,
-            )
+            if extend:
+                out = fp8_prefill.sparse_mqa_attention_fp8_extend(
+                    rows,
+                    k_cache,
+                    v_cache,
+                    self._kv_pool.get_kv_scale_rows(layer.layer_id),
+                    slots,
+                    sm_scale=layer.scaling,
+                    kv_lens=kv_lens,
+                    page_size=self._kv_pool.page_size,
+                )
+            else:
+                out = mistral5_fp8_kv.sparse_mqa_attention_fp8(
+                    rows,
+                    k_cache,
+                    v_cache,
+                    self._kv_pool.get_kv_scale_rows(layer.layer_id),
+                    slots,
+                    sm_scale=layer.scaling,
+                    kv_lens=kv_lens,
+                    page_size=self._kv_pool.page_size,
+                )
         else:
             out = dsa_kernels.sparse_mqa_attention(
                 rows,
@@ -1248,7 +1271,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             page_size=self._kv_pool.page_size,
             num_slots=k_cache.shape[0],
         )
-        return self._attend(q, layer, slots, rows.context_lens)
+        return self._attend(q, layer, slots, rows.context_lens, extend=True)
 
     # ----------------------------------------------------------------- forwards
 
@@ -1382,6 +1405,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             dsa_index_weights,
             self.rows,
             self.score_width_step,
+            extend=True,
         )
 
 
