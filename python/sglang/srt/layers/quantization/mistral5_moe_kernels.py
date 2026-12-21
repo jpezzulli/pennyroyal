@@ -29,6 +29,30 @@ Every MX value (E2M1 {0,+-0.5,+-1,+-1.5,+-2,+-3,+-4,+-6}, E4M3, UE8M0
 powers of two) is exact in FP32/BF16, products are exact in FP32, and
 accumulation is FP32, so these kernels compute the MX reference, not an
 approximation of it.
+
+The grouped prefill kernels take a ``BF16_DOT`` constexpr. ``False`` is the
+FP32-operand control shipped before. ``True`` casts the dequantized weight
+tile to BF16 -- no value scan needed: an E2M1 x UE8M0 product has a
+significand of 1 or 1.5, so no finite FP32 weight lands in BF16's overflow
+window and the cast is bit-exact, or inf for both paths, across the whole
+UE8M0 byte domain (all 256 bytes x 16 payloads checked in
+``test_mistral5_grouped_prefill``) -- and feeds the full-rate BF16 tensor
+core with the same FP32 accumulator and the same epilogue. The one edge the
+CPU proof cannot pin is the tensor core's BF16-subnormal handling at scale
+bytes 0/1 (weights there are BF16 subnormals: kept exactly or flushed, never
+rounded wrong -- the device probe measures which; the checkpoint's observed
+range [61, 125] contains no such byte, and the FP32 control keeps those
+operands in any case). Operand values are then bit-exact on both paths; only
+the FP32 accumulation order inside
+the dot can differ. No universal ulp bound is claimed for a reduction;
+``test_mistral5_grouped_prefill`` measures the combined error against the
+torch oracle and the FP32 control on its named shapes and row bands. The
+launcher gate (``nano_gemv_decode_step`` proof of an ordinary EXTEND plus
+Nano's exact geometry and BF16 activations) keeps every other shape on the
+control. The unpack-to-BF16-operand pattern is the one the adapted Strata
+SM120 decode kernels already use for the same reason
+(``mistral5_nano_mxfp4_gemv.cuh``, ``dot8_e2m1_bf16``: "all E2M1 values are
+exact there"); this is that pattern moved onto ``tl.dot``.
 """
 
 import triton
@@ -124,6 +148,7 @@ def _m5_fc1_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -156,7 +181,7 @@ def _m5_fc1_kernel(
             X_ptr + tok[:, None].to(tl.int64) * stride_xm + offs_k[None, :],
             mask=row_ok[:, None],
             other=0.0,
-        ).to(tl.float32)
+        )
         w = _m5_dequant_fp4_tile(
             W_ptr,
             S_ptr,
@@ -168,7 +193,13 @@ def _m5_fc1_kernel(
             stride_se,
             stride_sn,
         )
-        acc = tl.dot(x, w.T, acc)
+        if BF16_DOT:
+            # X is BF16 in memory (gate); the weight cast is exact on the
+            # whole E2M1 x UE8M0 grid; FP32 accumulator, clamp/round/square
+            # order and every store boundary are unchanged.
+            acc = tl.dot(x, w.to(tl.bfloat16).T, acc)
+        else:
+            acc = tl.dot(x.to(tl.float32), w.T, acc)
     if CLAMP > 0.0:
         u = acc / CLAMP
         # Stable FP32 tanh: the exp quotient (e^{2u}-1)/(e^{2u}+1) cancels
@@ -222,6 +253,7 @@ def _m5_fc2_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -253,7 +285,7 @@ def _m5_fc2_kernel(
             + offs_k[None, :],
             mask=row_ok[:, None],
             other=0.0,
-        ).to(tl.float32)
+        )
         w = _m5_dequant_fp4_tile(
             W_ptr,
             S_ptr,
@@ -265,7 +297,13 @@ def _m5_fc2_kernel(
             stride_se,
             stride_sn,
         )
-        acc = tl.dot(a, w.T, acc)
+        if BF16_DOT:
+            # A is the FC1 output in x.dtype (BF16 under the gate); the
+            # weight cast is exact; the FP32 combine and the router
+            # weights stay exactly as shipped.
+            acc = tl.dot(a, w.to(tl.bfloat16).T, acc)
+        else:
+            acc = tl.dot(a.to(tl.float32), w.T, acc)
     rw = tl.load(WTS_ptr + offs_token, mask=row_ok, other=0.0).to(tl.float32)
     acc = acc * (rw * SCALE_MUL)[:, None]
     tl.store(
