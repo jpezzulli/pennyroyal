@@ -38,22 +38,21 @@ remain available for the retired `next-plain`, `27b` and `next-dflash2` launcher
 
 ## Common setup
 
-Set the checkout and cache paths. Pick directories the server can write to.
+Select the checkout and the devices visible to CUDA. Choose writable cache
+directories in the launch command below.
 
 ```bash
 export REPO_ROOT=/path/to/pennyroyal
-export CACHE_BASE="$HOME/.cache/pennyroyal"
-export NIXL_STORAGE_BASE="$HOME/.local/share/pennyroyal/nixl"
 export CUDA_VISIBLE_DEVICES=0
 cd "$REPO_ROOT"
 ```
 
 On one GPU, the FR-Spec launcher keeps its startup caches in `bulk_plan` and
-`packed_scales` under `$CACHE_BASE/sglang`. `CACHE_BASE` must be writable, with
-or without NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
+`packed_scales` in the `sglang` directory under `--cache-base`. That root
+must be writable with or without NIXL. [Startup caching](CONFIGURATION.md#startup-caching)
 
-For native use without disk-backed conversation caching, export `NIXL=off` and
-omit `NIXL_STORAGE_BASE`. Keep `CACHE_BASE` writable.
+For native use without disk-backed conversation caching, use `--nixl off` and
+omit `--nixl-storage-base`. Keep `CACHE_BASE` writable.
 [Docker uses two settings](docker/pennyroyal/README.md#optional-disk-caching).
 
 The native FR-Spec launcher uses `$REPO_ROOT/.venv/bin/python`. If your
@@ -75,22 +74,39 @@ configured O_DIRECT/io_uring path.
 
 ## Launch Flash-Next with FR-Spec
 
-The prediction head is part of the target checkpoint. Point `TARGET_MODEL`
-at the [model directory](BUILD.md#reference-and-measured-checkpoints).
+On `dev`, put the settings in one command or copy the
+[editable launcher](configs/pennyroyal/flash-next.sh.example).
+The [model directory](BUILD.md#reference-and-measured-checkpoints)
+includes the prediction head.
 
 ```bash
-export TARGET_MODEL=/path/to/RadixArk-Qwen3.8-Flash-Next-NVFP4
-bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
+bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh" \
+  --model-path /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --tp-size 1 \
+  --reasoning-effort medium \
+  --ple-backend ram \
+  --hicache-size 32 \
+  --nixl on \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl"
 ```
 
-The default launch listens on port 8001 as `pennyroyal`. To change the
-model name, export `SERVED_MODEL_NAME` before launch. The bundled
+Run `bash configs/pennyroyal/serve-flash-next-frspec.sh --help` for the full
+list, defaults and equivalent environment names. Help needs no model or GPU.
+Give each option once. An explicit switch wins over its legacy variable.
+An omitted switch keeps the variable or the recipe default. Omit
+`--max-total-tokens` **and** leave `MAX_TOTAL_TOKENS` unset or empty for
+automatic sizing. Existing `./run-penny --config` files work as before.
+For a 3.3.1 checkout use the [3.3.1 launch instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.1/RUN.md#launch-flash-next-with-fr-spec).
+
+The default launch listens on port 8001 as `pennyroyal`. Use
+`--served-model-name` to change the API name. The bundled
 [Froggeric v22.5 template](configs/pennyroyal/templates/README.md)
 sets the chat format. Strict thinking filters tool-call markers while
 the model reasons on both one and two GPUs.
 
-For two GPUs, set `CUDA_VISIBLE_DEVICES=0,1` and `TP_SIZE=2` **before** running
-the command. `TP_SIZE` does not grant GPU access. In Docker, use
+For two GPUs, export `CUDA_VISIBLE_DEVICES=0,1` and change the command to
+`--tp-size 2`. The rank count does not grant GPU access. In Docker, use
 `--gpu 0,1` or set `device_ids: ["0", "1"]` in the Compose device reservation.
 The two-GPU launch keeps the FlashInfer SM12x backend, uses the model’s default FP8 expert scales
 and uses a 0.94 static memory fraction. CUTLASS remains selectable. On the `3.2.0-tp2-test` image, one tester ran out of memory
@@ -229,7 +245,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 
 ### Choose HiCache RAM size
 
-`PENNY_HICACHE_SIZE_GB` sets the host pool in whole decimal GB. The default
+`--hicache-size` (`PENNY_HICACHE_SIZE_GB`) sets the host pool in whole decimal GB. The default
 is 32. A smaller pool holds less conversation history. GPU KV sizing,
 the PLE embedding table and the disk budget are separate.
 
@@ -302,7 +318,7 @@ details.
 ## Request capacity and GPU cache
 
 Leave `MAX_TOTAL_TOKENS` unset for automatic sizing. A manual cap must be a
-positive multiple of 64. For example, `MAX_TOTAL_TOKENS=1000000` caps the
+positive multiple of 64. For example, `--max-total-tokens 1000000` caps the
 shared pool at one million tokens. It cannot raise the per-request context
 limit or create extra GPU memory.
 
@@ -320,6 +336,22 @@ worker processes images on the CPU. [Image formats, download limits and allowed 
 · [Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code)
 
 ## Optional host and launcher controls
+
+Keep process setup above the command. The shell needs `PATH` to locate tools.
+Python reads `PYTHONPATH`, `PYTHONNOUSERSITE` and `PYTHONDONTWRITEBYTECODE`
+during startup. The dynamic loader needs `LD_LIBRARY_PATH` before loading
+native modules. CUDA reads device visibility on initialization. Set an
+alternate `CUDA_HOME` before the launcher chooses its compiler and libraries.
+OpenMP and MKL can initialize thread pools during imports.
+
+The launcher passes some switches through the environment internally.
+The scheduler reads `--auto-numa-bind` (use `off` with external CPU placement).
+The host pool reads `--hicache-mamba-extra-gb` to move memory from KV and
+sparse attention to Mamba within the same budget. The Rust image worker
+reads `--rust-mm-cache-size-mb` in bytes after conversion. The independent
+`--mm-preprocess-cache-size-mb` budget applies to Python preprocessing.
+For Grafana Live use a credential-free `--grafana-live-url` and an absolute
+`--grafana-live-token-file`. The publisher reads the file. Never pass a token.
 
 The launcher defaults `OMP_NUM_THREADS` and `MKL_NUM_THREADS` to 4. To use
 16 threads for both, set them before launch.
@@ -343,7 +375,7 @@ huge pages.
 
 The default reasoning effort is `medium`. A request can override it with
 `reasoning_effort` in Chat Completions or `reasoning.effort` in Responses.
-Set `PENNY_REASONING_EFFORT` before launch to change the default. Accepted
+Use `--reasoning-effort` or set `PENNY_REASONING_EFFORT` to change the default. Accepted
 values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
 
 Prometheus metrics are available at `/metrics`. For the optional dashboard,

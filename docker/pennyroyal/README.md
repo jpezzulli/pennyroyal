@@ -173,6 +173,32 @@ in `run.sh`, `--image` or `PENNYROYAL_IMAGE`. If you use the
 launch folder. Keep the original folder with its matching image if you
 still need a [3.2.2 launcher](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/docker/pennyroyal/README.md).
 
+### Development launcher switches
+
+With matching development launch files and an image built from the same
+source, `next --help` lists the [Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec).
+The released 3.3.1 image uses the saved settings above.
+
+```bash
+./run.sh \
+  --image "$DEV_IMAGE" \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --no-nixl \
+  -- \
+  --model-path /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
+  --tp-size 1 \
+  --reasoning-effort medium \
+  --hicache-size 32 \
+  --nixl off
+```
+
+Set `DEV_IMAGE` to your matching image. Before `--`, choose host mounts,
+devices and permissions. After `--`, use paths inside the container.
+These switches override the mounted startup file. Without them the file
+retains its saved choices and existing environment handling. The built-in
+`next` command also takes the recipe switches directly.
+
 ## Optional disk caching
 
 NIXL is **on by default**. To turn it off:

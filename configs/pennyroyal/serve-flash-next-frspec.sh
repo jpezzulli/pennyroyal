@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Flash-Next FR-Spec with 524K context and HiCache/NIXL.
 #
-# Disk tier: on (the qualified default) adds the NIXL FILE backend under
-# $NIXL_STORAGE_BASE. off keeps the GPU radix cache and the host-RAM HiCache
-# tier and drops only the disk tier: no NIXL root, config, namespace
-# derivation or storage-backend arguments.
+# Run with --help for settings or copy flash-next.sh.example for a service.
+# Source credit: https://github.com/gabrielolympie/sglang-flashnext-sm120
+set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
+source "$SCRIPT_DIR/flash-next-options.sh"
+pennyroyal_flash_next_options "$@"
+
 NIXL="${NIXL:-on}"
 case "$NIXL" in
   on|off) ;;
   *) echo "NIXL must be on or off; got '$NIXL'" >&2; exit 1 ;;
 esac
-# Source credit: https://github.com/gabrielolympie/sglang-flashnext-sm120
-set -euo pipefail
 # Avoid synchronous RAM compaction for transient NumPy image arrays.
 # Operators can opt back into NumPy huge-page advice; this is not a kernel policy.
 export NUMPY_MADVISE_HUGEPAGE="${NUMPY_MADVISE_HUGEPAGE:-0}"
@@ -22,32 +24,9 @@ case "$SGLANG_MM_PREPROCESS_DEVICE" in
   cuda:*) IMAGE_PROCESSOR_BACKEND=torchvision ;;
   *) echo "Choose SGLANG_MM_PREPROCESS_DEVICE=cpu or cuda:N" >&2; exit 1 ;;
 esac
-# Expert block scales of the SM12x NVFP4 target MoE: packed scales on TP1, the model’s default scales on TP2.
-# The choice is the runner name, one selection at startup:
-# --moe-runner-backend flashinfer_sm12x_nvfp4 keeps each Flash-Next layer's E4M3 block
-# scales in their default format, and --moe-runner-backend
-# flashinfer_sm12x_nvfp4_penny keeps them in a 4-bit range-plus-literal container --
-# tile-ordered gate and up beside a physically ordered down -- which the decode kernel
-# decodes in place, so no layer holds its scales twice.
-# The modular prefill chain reads uncompressed scales only where its own producers cannot stage
-# the container, and every launch of the qualified TP1 policy stages it in the kernel: the
-# canonical scratch the packed bytes are verified against is therefore sized and reported
-# during the weight load and handed back before the KV pool is profiled. A launch that
-# forces the native chain (explicit PDL, or a clamped SwiGLU) could still reach a dispatch
-# that expands, and keeps that scratch resident instead.
-# The representation changes; the numbers do not: a packed layer's staged scale tiles and
-# expanded bytes are the incumbent bytes, so the cache namespace names nothing new.
-# Startup-only, and a packed launch that cannot keep one scratch consistent (TP above 1, a
-# quantized draft, pdmux or batch overlap, the CUDA-IPC weight cache, CPU offload) is
-# refused rather than left quietly uncompressed; every hot weight update is refused too.
-# The unquantized FR-Spec draft and every other profile are unaffected. See
-# python/sglang/srt/layers/moe/moe_runner/sm12x_csf.py.
-# The helper below resolves the selector, so the recipe and its mounted copy cannot drift.
-# Export PENNY_MOE_RUNNER_BACKEND before the helper below runs to choose by name; unset or
-# empty at TP1 selects the packed default, naming flashinfer_sm12x_nvfp4 keeps the model’s default
-# scales there, and an image built before the selector has no case for the packed name, and
-# the check below reports when the image cannot honor an explicit request for packed scales.
-
+# qfn-execution.sh selects packed expert scales on TP1 and the original
+# FP8 scales on TP2. Their expanded bytes match, so they share the cache
+# identity for a given topology. See the packing constraints in sm12x_csf.py.
 # Accepted FlashInfer GDN fix: run the patched SM12x delta-rule prefill kernels
 # in FP16-accumulate MMA mode. This is the qualified default of the Flash-Next
 # profiles, exported before Python imports FlashInfer. Change it to 0 (or export
@@ -61,13 +40,11 @@ export FLASHINFER_GDN_FP16_ACCUM_MMA="${FLASHINFER_GDN_FP16_ACCUM_MMA:-1}"
 GDN_FP16_ACCUM_MMA=off
 if [[ "$FLASHINFER_GDN_FP16_ACCUM_MMA" == 1 ]]; then GDN_FP16_ACCUM_MMA=on; fi
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
 PYTHON="${PYTHON:-$REPO_ROOT/.venv/bin/python}"
-TARGET_MODEL="${TARGET_MODEL:?Set TARGET_MODEL to the Flash-Next checkpoint}"
-CACHE_BASE="${CACHE_BASE:?Set CACHE_BASE to the durable compiler-cache root}"
+TARGET_MODEL="${TARGET_MODEL:?Set TARGET_MODEL or use --model-path for the Flash-Next checkpoint}"
+CACHE_BASE="${CACHE_BASE:?Set CACHE_BASE or use --cache-base for the durable compiler-cache root}"
 if [[ "$NIXL" == on ]]; then
-  NIXL_STORAGE_BASE="${NIXL_STORAGE_BASE:?Set NIXL_STORAGE_BASE to the FILE cache root}"
+  NIXL_STORAGE_BASE="${NIXL_STORAGE_BASE:?Set NIXL_STORAGE_BASE or use --nixl-storage-base for the FILE cache root}"
   NIXL_CONFIG="${NIXL_CONFIG:-$SCRIPT_DIR/nixl-posix-frspec.toml}"
 fi
 FRSPEC_LAUNCHER="$REPO_ROOT/scripts/pennyroyal/frspec_launch.py"
@@ -260,8 +237,10 @@ pennyroyal_frspec_qualified_load "$TP_SIZE" "$PENNY_PLE_BACKEND"
 configure_max_total_tokens
 
 TARGET_OVERRIDES='{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":2.0,"original_max_position_embeddings":262144}}}'
+nixl_root=off
+if [[ "$NIXL" == on ]]; then nixl_root="$NIXL_STORAGE_BASE"; fi
 printf 'Pennyroyal profile: Flash-Next FR-Spec\n  runtime: %s\n  target: %s\n  token map: %s\n  cache root: %s\n  NIXL root: %s\n' \
-  "$PYTHON $FRSPEC_LAUNCHER" "$TARGET_MODEL" "$TOKEN_MAP" "$CACHE_BASE" "${NIXL_STORAGE_BASE:-none}"
+  "$PYTHON $FRSPEC_LAUNCHER" "$TARGET_MODEL" "$TOKEN_MAP" "$CACHE_BASE" "$nixl_root"
 # The bundled map is the supported map, so this file does not compare it to a
 # digest of its own: the launcher hashes the file it is handed and names that
 # digest in the namespace, which turns a different map into a different cache
@@ -330,52 +309,62 @@ else
     --hicache-storage-backend-extra-config "@$NIXL_CONFIG")
 fi
 
+# The command passed to the server. The arrays expand only the optional
+# arguments selected above, including an explicit KV cap when supplied.
 launch_args=(serve \
   --model-path "$TARGET_MODEL" \
-  # The qualified native server loads the checkpoint with FastSafetensors (the
-  # accepted loader): the host-staged qualification reads the host-RAM PLE /
-  # n-gram shards with the buffered CPU reader and the header-selected NEXTN
-  # shards separately. Selecting it here means a distinct install on the supported
-  # platform gets the accepted loader with no host-specific wrapper appending it.
   --load-format fastsafetensors \
   --served-model-name "${SERVED_MODEL_NAME:-pennyroyal}" \
-  --host 0.0.0.0 --port 8001 --tp "$TP_SIZE" \
-  --dtype "$COMPUTE_DTYPE" --quantization modelopt_fp4 --kv-cache-dtype "$KV_DTYPE" \
+  --host 0.0.0.0 \
+  --port 8001 \
+  --tp "$TP_SIZE" \
+  --dtype "$COMPUTE_DTYPE" \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype "$KV_DTYPE" \
   --mem-fraction-static "$PENNY_MEM_FRACTION_STATIC" \
-  "${TOKEN_CAP_ARGS[@]}" --warmups=structured_output \
-  --context-length "$CONTEXT_LENGTH" --json-model-override-args "$TARGET_OVERRIDES" \
-  --page-size "$PAGE_SIZE" --max-running-requests "$MAX_RUNNING_REQUESTS" --sleep-on-idle \
+  "${TOKEN_CAP_ARGS[@]}" \
+  --warmups=structured_output \
+  --context-length "$CONTEXT_LENGTH" \
+  --json-model-override-args "$TARGET_OVERRIDES" \
+  --page-size "$PAGE_SIZE" \
+  --max-running-requests "$MAX_RUNNING_REQUESTS" \
+  --sleep-on-idle \
   --chunked-prefill-size "$PREFILL_CHUNK_SIZE" \
-  --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype "$MAMBA_SSM_DTYPE" \
-  --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" --gdn-mtp-cache-mode none \
-  --linear-attn-decode-backend flashinfer --linear-attn-prefill-backend flashinfer \
-  # The target MoE runner is chosen once from TP_SIZE by the helper above: the
-  # SM12x NVFP4 CuTe-DSL kernel on the single qualified device and on the two-rank
-  # launch the field report covers, and the incumbent CUTLASS kernel above TP2 or
-  # when explicitly selected at TP2. The static fraction
-  # comes from the same helper: 0.94 on the two-rank launch, the recipe's 0.97
-  # candidate default on the single device and 0.97 on every wider topology. The unquantized
-  # NEXTN draft keeps flashinfer_cutlass through
-  # the runtime's own default. Exactly one --moe-runner-backend reaches the server.
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-ssm-dtype "$MAMBA_SSM_DTYPE" \
+  --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" \
+  --gdn-mtp-cache-mode none \
+  --linear-attn-decode-backend flashinfer \
+  --linear-attn-prefill-backend flashinfer \
   --moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND" \
   --mamba-track-interval "$MAMBA_TRACK_INTERVAL" \
-  --enable-hierarchical-cache --hicache-size "$HICACHE_SIZE_GB" --hicache-host-memory-mode cache \
-  --hicache-write-policy write_through --hicache-io-backend kernel \
-  --hicache-mem-layout page_first "${HICACHE_STORAGE_ARGS[@]}" \
-  "${PLE_ARGS[@]}" --trust-remote-code \
-  --chat-template "$CHAT_TEMPLATE" --image-processor-backend "$IMAGE_PROCESSOR_BACKEND" \
+  --enable-hierarchical-cache \
+  --hicache-size "$HICACHE_SIZE_GB" \
+  --hicache-host-memory-mode cache \
+  --hicache-write-policy write_through \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  "${HICACHE_STORAGE_ARGS[@]}" \
+  "${PLE_ARGS[@]}" \
+  --trust-remote-code \
+  --chat-template "$CHAT_TEMPLATE" \
+  --image-processor-backend "$IMAGE_PROCESSOR_BACKEND" \
   "${PENNY_MM_PREPROCESS_CACHE_ARGS[@]}" \
-  --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
-  # The thinking filter this recipe always carries, and the cache-report
-  # argument of the tested selection only.
+  --reasoning-parser qwen3 \
+  --tool-call-parser qwen3_coder \
   "${PENNY_FRSPEC_TESTED_ARGS[@]}" \
-  --enable-request-time-stats-logging --enable-metrics \
+  --enable-request-time-stats-logging \
+  --enable-metrics \
   --default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS" \
-  --speculative-algorithm NEXTN --speculative-num-steps "$PENNY_MTP_SPEC_STEPS" \
-  --speculative-eagle-topk 1 --speculative-num-draft-tokens "$PENNY_MTP_DRAFT_TOKENS" \
-  --speculative-adaptive --speculative-adaptive-config "$ADAPTIVE_CONFIG" \
+  --speculative-algorithm NEXTN \
+  --speculative-num-steps "$PENNY_MTP_SPEC_STEPS" \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens "$PENNY_MTP_DRAFT_TOKENS" \
+  --speculative-adaptive \
+  --speculative-adaptive-config "$ADAPTIVE_CONFIG" \
   --speculative-draft-model-quantization unquant \
-  --speculative-token-map "$TOKEN_MAP" --watchdog-timeout 1800)
+  --speculative-token-map "$TOKEN_MAP" \
+  --watchdog-timeout 1800)
 pennyroyal_startup_summary "${launch_args[@]}"
 # One interpreter from here: the launcher counts the granted devices, prepares
 # the namespace the fields above select, exports the path its worker ranks will

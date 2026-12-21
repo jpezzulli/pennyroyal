@@ -37,7 +37,7 @@ pennyroyal_startup_summary() {
     arg="$1"
     case "$arg" in
       --*=*) key="${arg%%=*}"; value="${arg#*=}" ;;
-      --model-path|--speculative-draft-model-path|--speculative-algorithm|--speculative-token-map|--context-length|--max-total-tokens|--max-running-requests|--max-mamba-cache-size|--kv-cache-dtype|--speculative-draft-kv-cache-dtype|--hicache-size|--hicache-storage-backend|--image-processor-backend|--mm-preprocess-cache-dir|--mm-preprocess-cache-size-mb|--moe-runner-backend|--tp|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens|--speculative-adaptive-config)
+      --model-path|--served-model-name|--mem-fraction-static|--chunked-prefill-size|--speculative-draft-model-path|--speculative-algorithm|--speculative-token-map|--context-length|--max-total-tokens|--max-running-requests|--max-mamba-cache-size|--kv-cache-dtype|--speculative-draft-kv-cache-dtype|--hicache-size|--hicache-storage-backend|--image-processor-backend|--mm-preprocess-cache-dir|--mm-preprocess-cache-size-mb|--moe-runner-backend|--tp|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens|--speculative-adaptive-config)
         key="$arg"; value="${2:-unspecified}"; if (( $# > 1 )); then shift; fi ;;
       --ple-offload-embedding|--enable-hierarchical-cache|--speculative-adaptive) key="$arg"; value=true ;;
       *) shift; continue ;;
@@ -103,6 +103,26 @@ pennyroyal_startup_summary() {
   if [[ -n ${setting[--speculative-draft-model-path]:-} ]]; then
     printf '  Draft model: %s\n' "${setting[--speculative-draft-model-path]}"
   fi
+  if [[ "$frspec" == on && "${setting[--speculative-algorithm]:-}" == NEXTN ]]; then
+    printf '  Served name: %s | Reasoning effort: %s\n' \
+      "${setting[--served-model-name]:-pennyroyal}" "${PENNY_REASONING_EFFORT_NORMALIZED:-medium}"
+    printf '  Static memory fraction: %s | Prefill chunk: %s tokens\n' \
+      "${setting[--mem-fraction-static]:-automatic}" "${setting[--chunked-prefill-size]:-automatic}"
+    printf '  Extra Mamba share within host budget: %s GB | Torch pinned allocation: %s\n' \
+      "${SGLANG_HICACHE_MAMBA_EXTRA_GB:-0}" "${SGLANG_HICACHE_TORCH_PINNED_ALLOC:-off}"
+    local grafana=off
+    if [[ -n "${PENNY_GRAFANA_LIVE_URL:-}" && -n "${PENNY_GRAFANA_LIVE_TOKEN_FILE:-}" ]]; then
+      grafana='configured (token file)'
+    fi
+    printf '  Auto NUMA binding: %s | QSA stall diagnostics: %s | Grafana Live: %s\n' \
+      "${SGLANG_AUTO_NUMA_BIND:-on}" "${SGLANG_QSA_STALL_DIAGNOSTICS:-off}" "$grafana"
+    printf '  Rust image cache: %s bytes | Python forward unknown tools: %s\n' \
+      "${SGL_MM_RS_CACHE_BYTES:-0}" "${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}"
+    if [[ "${setting[--hicache-storage-backend]:-}" == nixl ]]; then
+      printf '  NIXL config: %s | Disk quota input: %s GiB (0 = unlimited, config takes priority)\n' \
+        "${NIXL_CONFIG:-bundled}" "${SGLANG_HICACHE_NIXL_MAX_CACHE_GB:-0}"
+    fi
+  fi
   printf '  FR-Spec: %s | Online FP8: %s | KV dtype: %s\n' \
     "$frspec" "$online" "${setting[--kv-cache-dtype]:-automatic}"
   # The MoE expert-scale representation is one startup selector, so report the selector
@@ -161,21 +181,26 @@ pennyroyal_startup_summary() {
   # SGLang sizes the host pool at size * 1e9 bytes (decimal GB, not GiB).
   printf '  PLE: %s | HiCache: %s | Host tier: %s GB\n' \
     "$ple" "${setting[--enable-hierarchical-cache]:-false}" "${setting[--hicache-size]:-automatic}"
+  local nixl_location='not set'
+  if [[ "${setting[--hicache-storage-backend]:-}" == nixl ]]; then
+    nixl_location="${SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR:-resolved by the launcher}"
+  fi
   printf '  Storage backend: %s | NIXL location: %s\n' \
-    "${setting[--hicache-storage-backend]:-none}" "${SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR:-not set}"
+    "${setting[--hicache-storage-backend]:-none}" "$nixl_location"
   printf '  Media preprocessing: %s (%s); vision encoder stays on model GPU\n' \
     "$media_label" "${setting[--image-processor-backend]:-automatic}"
   # The optional image preprocessing cache is one directory and one MiB budget;
   # report what this launch actually asked for, in the unit the flag states.
+  printf '  Python processor | '
   if [[ -n ${setting[--mm-preprocess-cache-dir]:-} ]]; then
-    printf '  Image preprocessing cache: shared at %s | %s MiB (1 MiB = 1048576 bytes, one budget for the whole directory)\n' \
+    printf 'Image preprocessing cache: shared at %s | %s MiB (1 MiB = 1048576 bytes, one budget for the whole directory)\n' \
       "${setting[--mm-preprocess-cache-dir]}" \
       "${setting[--mm-preprocess-cache-size-mb]:-not set}"
   elif [[ -n ${setting[--mm-preprocess-cache-size-mb]:-} ]]; then
-    printf '  Image preprocessing cache: no shared directory | %s MiB across the tokenizer workers (0 = off)\n' \
+    printf 'Image preprocessing cache: no shared directory | %s MiB across the tokenizer workers (0 = off)\n' \
       "${setting[--mm-preprocess-cache-size-mb]}"
   else
-    printf '  Image preprocessing cache: off (no shared directory and no saved budget)\n'
+    printf 'Image preprocessing cache: off (no shared directory and no saved budget)\n'
   fi
   printf '  Actual KV capacity and request admission are reported by SGLang after profiling.\n\n'
 }
