@@ -1000,14 +1000,57 @@ def _m5_grouped_moe_forward(
     topk_weights: torch.Tensor,
     clamp_value: float,
     routed_scaling_factor: float,
+    *,
+    block_m: Optional[int] = None,
+    bf16_dot: Optional[bool] = None,
 ) -> torch.Tensor:
+    """Grouped FC1/FC2 over the resident packed banks.
+
+    ``block_m``/``bf16_dot`` pin the two prefill knobs (a device comparison
+    runs both implementations through these overrides); left unset, the
+    Nano-gated policy below picks them from the resident geometry and the
+    activation dtype.
+    """
     import triton
 
     fc1, fc2, _, _ = _get_triton_kernels()
     m, top_k = topk_ids.shape
     e, n, _ = layer.w13_weight.shape
     k = layer.w2_weight.shape[1]
-    block_m = 32 if m <= 256 else 64
+    if bf16_dot is None:
+        # Prefill-only and Nano-only: only a live, positively identified
+        # ordinary EXTEND (recorded by nano_gemv_decode_step, which the
+        # model block already enters per forward) counts as prefill --
+        # grouped decode past the packed fast path's row cap, speculative
+        # verify, MIXED chunks, IDLE, an absent mode, a call outside any
+        # proof scope, and any other geometry or activation dtype all keep
+        # the shipped FP32-operand control. No data scan: an E2M1 x UE8M0
+        # product has a significand of 1 or 1.5, so no finite FP32 weight
+        # lands in BF16's overflow window -- the f32->bf16 operand cast
+        # inside the kernel is bit-exact, or inf for both paths, across the
+        # whole UE8M0 byte domain (all 256 bytes x 16 payloads are checked
+        # in test_mistral5_grouped_prefill; scale bytes 0/1 additionally
+        # hit the tensor core's BF16-subnormal rule -- exact or flushed,
+        # never wrong, measured by the device probe, and absent from the
+        # checkpoint's [61, 125] scale range).
+        bf16_dot = (
+            x.dtype == torch.bfloat16
+            and (e, k, n, top_k) == _NANO_GEMV_GEOMETRY
+            and _M5_GROUPED_EXTEND.get()
+        )
+    if block_m is None:
+        if bf16_dot:
+            # Tile by routing density: Nano prefill spreads m * top_k pairs
+            # over 512 experts (a 513-token prompt averages ~10 routes per
+            # expert), so the shipped 64-row tile mostly computes padding --
+            # an E-route expert needs ceil(c / block_m) tiles however small
+            # the tile, and every tile costs a full weight read. Average
+            # routes/expert picks 16/32/64; every unproven shape keeps the
+            # shipped 32/64 rule exactly.
+            d = -(-(m * top_k) // e)
+            block_m = 16 if d <= 16 else 32 if d <= 32 else 64
+        else:
+            block_m = 32 if m <= 256 else 64
     sorted_ids, expert_ids, num_post = _moe_align(topk_ids, block_m, e)
     inter = torch.empty((m * top_k, n), dtype=x.dtype, device=x.device)
     part = torch.empty((m, top_k, k), dtype=torch.float32, device=x.device)
@@ -1054,6 +1097,7 @@ def _m5_grouped_moe_forward(
         BLOCK_M=block_m,
         BLOCK_N=64,
         BLOCK_K=block_k,
+        BF16_DOT=bf16_dot,
         num_warps=4,
         num_stages=3,
     )
@@ -1080,6 +1124,7 @@ def _m5_grouped_moe_forward(
         BLOCK_M=block_m,
         BLOCK_N=64,
         BLOCK_K=block_k2,
+        BF16_DOT=bf16_dot,
         num_warps=4,
         num_stages=3,
     )
@@ -1114,6 +1159,7 @@ _NANO_GEMV_MODE_FREE_M = 2
 _NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
 
 _NANO_GEMV_DECODE = contextvars.ContextVar("mistral5_nano_gemv_decode", default=False)
+_M5_GROUPED_EXTEND = contextvars.ContextVar("mistral5_grouped_extend", default=False)
 
 
 @contextlib.contextmanager
@@ -1121,19 +1167,34 @@ def nano_gemv_decode_step(forward_mode):
     """Prove a live ``forward_batch.forward_mode`` (or ``None``) to this call's
     routed-expert dispatch, for rows past the baseline band.
 
-    Per-invocation, never stale: the ContextVar token is reset in a finally,
-    so an exception mid-forward unwinds it, nesting restores the outer scope,
-    and concurrent worker contexts never share the proof. CUDA graph capture
-    evaluates the gate host-side, so the decision is baked into what is
-    captured and replay never re-reads this. The mode object is duck-typed on
-    purpose -- nothing scheduler-side may enter the quantization module's
+    Per-invocation, never stale: the ContextVar tokens are reset in a finally,
+    so an exception mid-forward unwinds them, nesting restores the outer
+    scope, and concurrent worker contexts never share the proof. CUDA graph
+    capture evaluates the gate host-side, so the decision is baked into what
+    is captured and replay never re-reads this. The mode object is duck-typed
+    on purpose -- nothing scheduler-side may enter the quantization module's
     imports -- and an absent mode is simply unproven, which keeps the grouped
-    path."""
+    path.
+
+    The same scope also records the grouped prefill proof, without changing
+    the decode decision it was built for: ``_M5_GROUPED_EXTEND`` is true only
+    for a positively identified ordinary EXTEND (``is_extend`` alone admits
+    MIXED, TARGET_VERIFY, SPLIT_PREFILL and DLLM_EXTEND, and a row count is
+    no proof of prefill -- grouped decode lives past the packed fast path's
+    row cap and the CLI allows wider concurrency), so speculative, mixed,
+    idle and every decode step keep the shipped grouped mode."""
     proven = forward_mode is not None and bool(forward_mode.is_decode())
+    extend = (
+        forward_mode is not None
+        and getattr(forward_mode, "name", None) == "EXTEND"
+        and bool(forward_mode.is_extend())
+    )
     token = _NANO_GEMV_DECODE.set(proven)
+    etoken = _M5_GROUPED_EXTEND.set(extend)
     try:
         yield
     finally:
+        _M5_GROUPED_EXTEND.reset(etoken)
         _NANO_GEMV_DECODE.reset(token)
 
 
