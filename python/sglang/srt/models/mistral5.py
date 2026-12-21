@@ -35,6 +35,7 @@ projection) of every parameter they read, before any derived buffer is built.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import re
@@ -316,7 +317,15 @@ class Mistral5SingleBranchLayer(nn.Module):
 # and the eligibility gate is ``_routed_side_stream`` plus the per-call check in
 # ``Mistral5ShortcutMoELayer._routed_overlap_stream``.
 
-_ROUTED_OVERLAP_MAX_TOKENS = 2
+# Same row ceiling as the SM120 packed-MXFP4 fast path (_NANO_GEMV_MAX_M /
+# NANO_MAX_M / kMaxDecodeRows; pinned together by the CPU tests), and this
+# gate already requires ordinary decode, so the two widen together. Overlap
+# does not imply the fast kernel: the bank, build and per-layer flag checks
+# independently fall this branch back to the grouped kernels. M>=8 keeps the
+# serial order as the control band. The fork/join itself is row-count
+# agnostic: one fence pair per branch, the whole routed tensor crossing
+# together.
+_ROUTED_OVERLAP_MAX_TOKENS = 7
 
 
 def _routed_side_stream(config: PretrainedConfig) -> Optional[torch.cuda.Stream]:
@@ -379,6 +388,25 @@ def _join_routed(
     this partial while the main stream still reads it."""
     routed_local.record_stream(main_stream)
     main_stream.wait_stream(side_stream)
+
+
+@contextlib.contextmanager
+def _nano_gemv_decode_scope(forward_batch: Optional[ForwardBatch]):
+    """Prove this call's live ``forward_batch.forward_mode`` to the packed-
+    MXFP4 wide-row gate (rows 3..7) around a block's routed branch; rows 1/2
+    keep the baseline row-count-only dispatch either way. Per-invocation and
+    host-side: the quantization module resets the proof on exit (also when
+    the body raises), and graph capture bakes the decision in rather than
+    re-reading it on replay. The quantization module is imported here, not
+    at file scope: registry discovery imports every models.* module.
+    """
+    from sglang.srt.layers.quantization.mistral5_quant import (
+        nano_gemv_decode_step,
+    )
+
+    mode = forward_batch.forward_mode if forward_batch is not None else None
+    with nano_gemv_decode_step(mode):
+        yield
 
 
 class Mistral5ShortcutMoELayer(nn.Module):
@@ -448,35 +476,42 @@ class Mistral5ShortcutMoELayer(nn.Module):
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        # Pre-mixer read: routed experts see the residual as it was before this
-        # block's mixer ran, which is what makes the shortcut MoE "shortcut".
-        routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
-        mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
-        mixer = self.mixer if self.uses_gdp else self.self_attn
-        side_stream = self._routed_overlap_stream(routed_input, forward_batch)
-        overlapped = side_stream is not None
-        if overlapped:
-            routed_local, main_stream = _fork_routed(
-                self.moe, routed_input, side_stream
+        # The whole routed branch of this call -- serial or side-streamed,
+        # either way it runs in this thread -- carries the live decode proof
+        # for the wide fast-path band; see _nano_gemv_decode_scope.
+        with _nano_gemv_decode_scope(forward_batch):
+            # Pre-mixer read: routed experts see the residual as it was before
+            # this block's mixer ran, which is what makes the shortcut MoE
+            # "shortcut".
+            routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
+            mixer_input = self.input_layernorm(
+                self.mixer_residual_connection.read(streams)
             )
-        if not forward_batch.forward_mode.is_idle():
-            streams = self.mixer_residual_connection.write(
-                streams, mixer(mixer_input, forward_batch)
+            mixer = self.mixer if self.uses_gdp else self.self_attn
+            side_stream = self._routed_overlap_stream(routed_input, forward_batch)
+            overlapped = side_stream is not None
+            if overlapped:
+                routed_local, main_stream = _fork_routed(
+                    self.moe, routed_input, side_stream
+                )
+            if not forward_batch.forward_mode.is_idle():
+                streams = self.mixer_residual_connection.write(
+                    streams, mixer(mixer_input, forward_batch)
+                )
+            shared_input = self.pre_moe_layernorm(
+                self.moe_residual_connection.read(streams)
             )
-        shared_input = self.pre_moe_layernorm(
-            self.moe_residual_connection.read(streams)
-        )
-        if not overlapped:
-            update = self.moe.finish_routed(
-                self.moe.forward_routed_local(routed_input)
-            ) + self.moe.shared_experts(shared_input)
-        else:
-            # Launch the shared MLP before joining, so it runs while the routed
-            # experts do; the two are independent by construction.
-            shared_partial = self.moe.shared_experts(shared_input)
-            _join_routed(routed_local, main_stream, side_stream)
-            update = self.moe.finish_routed(routed_local) + shared_partial
-        return self.moe_residual_connection.write(streams, update)
+            if not overlapped:
+                update = self.moe.finish_routed(
+                    self.moe.forward_routed_local(routed_input)
+                ) + self.moe.shared_experts(shared_input)
+            else:
+                # Launch the shared MLP before joining, so it runs while the
+                # routed experts do; the two are independent by construction.
+                shared_partial = self.moe.shared_experts(shared_input)
+                _join_routed(routed_local, main_stream, side_stream)
+                update = self.moe.finish_routed(routed_local) + shared_partial
+            return self.moe_residual_connection.write(streams, update)
 
     def _routed_overlap_stream(
         self, routed_input: torch.Tensor, forward_batch: ForwardBatch
@@ -541,21 +576,25 @@ class Mistral5MTPDecoderLayer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        routed_input = (
-            self.shortcut_input_layernorm(hidden_states) if self.shortcut_moe else None
-        )
-        if not forward_batch.forward_mode.is_idle():
-            hidden_states = hidden_states + self.self_attn(
-                self.input_layernorm(hidden_states), forward_batch
+        # Same per-call decode proof as the shortcut block's routed branch.
+        with _nano_gemv_decode_scope(forward_batch):
+            routed_input = (
+                self.shortcut_input_layernorm(hidden_states)
+                if self.shortcut_moe
+                else None
             )
-        shared_input = self.pre_moe_layernorm(hidden_states)
-        if routed_input is None:
-            routed_input = shared_input
-        return (
-            hidden_states
-            + self.moe.finish_routed(self.moe.forward_routed_local(routed_input))
-            + self.moe.shared_experts(shared_input)
-        )
+            if not forward_batch.forward_mode.is_idle():
+                hidden_states = hidden_states + self.self_attn(
+                    self.input_layernorm(hidden_states), forward_batch
+                )
+            shared_input = self.pre_moe_layernorm(hidden_states)
+            if routed_input is None:
+                routed_input = shared_input
+            return (
+                hidden_states
+                + self.moe.finish_routed(self.moe.forward_routed_local(routed_input))
+                + self.moe.shared_experts(shared_input)
+            )
 
 
 # ---------------------------------------------------------------------------

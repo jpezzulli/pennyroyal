@@ -1,5 +1,5 @@
 // Mistral 5 Nano ("LeChonk") packed-MXFP4 routed-expert decode fast path for
-// SM120: the M=1/2, top-10, TP1 case, run directly on the native resident
+// SM120: the M=1..7, top-10, TP1 case, run directly on the native resident
 // expert banks (U8 E2M1 + U8 UE8M0 block-32 scales, non-gated).
 //
 // Provenance: the register E2M1 decode, its 32-weight block dot, the
@@ -316,9 +316,11 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(
 
 }  // namespace m5nano
 
-/// LeChonk-only M=1/2 decode entry point. One call = three launches on the
+/// LeChonk-only M=1..7 decode entry point. One call = three launches on the
 /// tensors' own device and the active FFI stream (CUDA-graph capturable):
-/// W1+act, W2 into FP32 slot partials, ordered combine.
+/// W1+act, W2 into FP32 slot partials, ordered combine. The kernels tile by
+/// (rows, pair) with pair == m * kTopK, so nothing inside them reads m; the
+/// only row-count rule is the guard below.
 ///
 /// All shapes, dtypes, strides (hence contiguity) and devices are verified,
 /// and the pointers that feed 16B vector loads are checked for 16B alignment;
@@ -357,8 +359,21 @@ struct NanoMxfp4DecodeKernel {
     TensorMatcher({M_, KT}).with_dtype<fp32_t>().with_device(device).verify(wts);
 
     const int64_t m = M_.unwrap();
-    RuntimeCheck(m == 1 || m == 2, "the Nano MXFP4 decode fast path is M=1/2 only, got M=", m);
+    // One row-count ceiling for the whole path: mirrors NANO_MAX_M (Python
+    // wrapper), _NANO_GEMV_MAX_M (quant eligibility gate) and
+    // _ROUTED_OVERLAP_MAX_TOKENS (model-side fork gate); the CPU test
+    // extracts this literal and pins all four together. Rows past the 1/2
+    // baseline reach here only with the caller's scoped decode-mode proof;
+    // wider than this, the caller was supposed to route to the grouped
+    // Triton control -- a failure here is a dispatch bug, not an unsupported
+    // batch.
+    static constexpr int64_t kMaxDecodeRows = 7;
+    RuntimeCheck(m >= 1 && m <= kMaxDecodeRows, "the Nano MXFP4 decode fast path is M=1..7 only, got M=", m);
     const int64_t pairs = m * KT;
+    // The W1/W2 launches put the pairs in gridDim.y, which caps at 65535.
+    // kMaxDecodeRows * kTopK is far below it today; the bound belongs to the
+    // launcher, not to a comment, so a future raise cannot cross it silently.
+    RuntimeCheck(pairs <= 65535, "the Nano MXFP4 decode fast path gridDim.y would overflow for M=", m);
     TensorMatcher({P_, N}).with_dtype<bf16_t>().with_device(device).verify(inter);
     RuntimeCheck(P_.unwrap() == pairs, "inter scratch must hold one row per (token, slot) pair");
     TensorMatcher({P_, L}).with_dtype<fp32_t>().with_device(device).verify(part);
