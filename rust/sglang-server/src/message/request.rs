@@ -409,6 +409,7 @@ impl GenerateBody {
                 // Native text prompts keep the post-processor specials; the
                 // chat flow sets this explicitly.
                 skip_special_tokens: false,
+                tekken_output_controls: false,
                 sampling_params,
                 stream,
                 // Python `GenerateReqInput` defaults.
@@ -651,6 +652,10 @@ pub struct GenerateRequest {
     /// chat-template encode site (`serving_chat._encode_messages`). Consumed
     /// by the pool before the header is built; never reaches the scheduler wire.
     pub skip_special_tokens: bool,
+    /// The response is consumed by the v15 reasoning and tool parsers, which
+    /// need token-ID-derived markers. Plain text routes leave this off and
+    /// use the sampling parameter's output-side `skip_special_tokens` instead.
+    pub tekken_output_controls: bool,
     /// Sampling params (defaults when the client sent none, as in Python);
     /// normalized + verified, then serialized into the header.
     pub sampling_params: SamplingParams,

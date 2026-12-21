@@ -77,8 +77,8 @@ use self::tools::{
     decode_custom_tool_input_prefix, encode_custom_tool_input, replayed_identities,
 };
 use super::chat::{
-    SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, prepare_chat_with_media,
-    reasoning_for_prompt,
+    SamplingDefaults, chat_event_stream, chat_parser, chat_sampling, chat_tools,
+    prepare_chat_with_media,
 };
 use super::reasoning::split_reasoning_unary;
 use super::tools::{dynamo_tool_choice, parse_chat_tool_calls};
@@ -219,25 +219,22 @@ async fn create_response(
 async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response {
     let mut chat = std::mem::take(&mut plan.chat);
     chat.stream = Some(stream);
-    let tools = chat_tools(&chat);
     let tool_choice = dynamo_tool_choice(&chat.tool_choice);
-    let tools_enabled = tools.as_ref().is_some_and(|tools| !tools.is_empty())
+    let tools_enabled = chat.tools.as_ref().is_some_and(|tools| !tools.is_empty())
         && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
-        .then(|| state.server_args.tool_call_parser.clone())
-        .flatten();
-    if tools_enabled && parser.is_none() {
-        return Failure::bad("tool calls require --tool-call-parser", Some("tools")).respond();
-    }
-    let tools_slice = tools.as_deref().unwrap_or_default();
-
+    let parser = match chat_parser(&state, tools_enabled) {
+        Ok(parser) => parser,
+        Err(message) => return Failure::bad(message, Some("tools")).respond(),
+    };
     let (chat, prompt, mut mm) =
         match prepare_chat_with_media(&state, chat, None, plan.initial_tools.take()) {
             Ok(prepared) => prepared,
             Err(response) => return response,
         };
+    let tools = chat_tools(&chat);
+    let tools_slice = tools.as_deref().unwrap_or_default();
     let (reasoning_parser, require_reasoning) =
-        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+        prompt.reasoning(state.server_args.reasoning_parser.as_deref());
     let sampling = match chat_sampling(
         &chat,
         SamplingDefaults::RESPONSES,
@@ -267,9 +264,12 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
     // One turn, one request: Responses has no `n`, and the store-free
     // sequence has nothing to fan out over.
     let rid = Rid::from_client(&format!("{}-0", plan.response_id));
+    let (text, input_ids) = prompt.into_inputs();
     let native = GenerateRequest {
         rid: rid.clone(),
-        text: Some(prompt),
+        text,
+        input_ids,
+        tekken_output_controls: state.mistral5,
         mm,
         // The rendered template owns its special tokens (chat's rule).
         skip_special_tokens: true,
@@ -520,10 +520,15 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         }
     }
     let identities = ToolIdentities::new(&declarations, replayed_identities(request.get("input")));
+    let chat_tools = Value::Array(identities.chat_tools(&declarations));
     let initial_tools = if has_updates {
         Some(Value::Array(
             identities.chat_tools(&declared_tools(request.get("tools"))?),
         ))
+    } else if state.mistral5 && !declarations.is_empty() {
+        // Tekken renders the native inventory directly, without the text
+        // template's fallback to the typed request.
+        Some(chat_tools.clone())
     } else {
         None
     };
@@ -668,7 +673,6 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         text = json!({"format": format});
     }
 
-    let chat_tools = Value::Array(identities.chat_tools(&declarations));
     let mut tool_choice = json!("auto");
     let mut echoed_tool_choice = json!("auto");
     if filled(request, "tool_choice") {

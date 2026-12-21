@@ -22,8 +22,8 @@ pub(super) use template::ChatFormatter;
 // The Anthropic route composes the chat path through these; they stay private
 // to `api_server`, and `chat`/`tools` themselves stay module-private.
 pub(super) use chat::{
-    SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, is_http_image_url,
-    prepare_chat_with_media, reasoning_for_prompt, unary_chat,
+    ChatPrompt, SamplingDefaults, chat_event_stream, chat_parser, chat_sampling, chat_tools,
+    is_http_image_url, prepare_chat_with_media, unary_chat,
 };
 pub(super) use tools::dynamo_tool_choice;
 

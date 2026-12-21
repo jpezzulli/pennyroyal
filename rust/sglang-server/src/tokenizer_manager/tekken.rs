@@ -28,6 +28,7 @@ use std::path::Path;
 use serde::Deserialize;
 use tiktoken_rs::CoreBPE;
 
+use crate::message::detok::TekkenDecodeMode;
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::tokenizer::TextTokenizer;
 use crate::utils::error::Error;
@@ -412,35 +413,56 @@ fn escape_into(out: &mut String, s: &str) {
     }
 }
 
-/// Incremental tekken output decoder producing the control-marked stream the v15
-/// reasoning/tool parsers consume. Python parity: an invalid byte is replaced
+/// Incremental tekken decoder for plain text or the control-marked output the
+/// v15 reasoning/tool parsers consume. An invalid byte is replaced
 /// where it sits, and an *incomplete* multi-byte sequence — even one that
 /// follows an invalid byte in the same frame — is kept for the next frame so
 /// regrouping is frame-boundary invariant; [`finish`](Self::finish) flushes a
 /// still-incomplete tail as replacements (a truncated-by-length EOS must not
-/// silently drop bytes). A control id always ENDS the pending byte segment:
+/// silently drop bytes). In parser mode a control id ENDS the pending byte segment:
 /// bytes never regroup across a control boundary — whatever is still incomplete
 /// is flushed as replacements before the marker is emitted, so the marker can
 /// never overtake (or be overtaken by) the text it cut off.
 pub struct TekkenStream {
     tekken: std::sync::Arc<Tekkenizer>,
+    mode: TekkenDecodeMode,
     /// Undelivered bytes whose UTF-8 sequence is not yet complete.
     pending: Vec<u8>,
 }
 
 impl TekkenStream {
+    #[cfg(test)]
     pub fn new(tekken: std::sync::Arc<Tekkenizer>) -> Self {
+        Self::with_mode(tekken, TekkenDecodeMode::Parser)
+    }
+
+    pub fn with_mode(tekken: std::sync::Arc<Tekkenizer>, mode: TekkenDecodeMode) -> Self {
         Self {
             tekken,
+            mode,
             pending: Vec::new(),
         }
     }
 
-    /// Decode one frame's ids into the delta of control-marked text.
+    /// Decode one frame's ids into a text delta.
     pub fn push(&mut self, ids: &[i32]) -> String {
         let mut out = String::new();
         for &id in ids {
-            if let Some(marker) = self.tekken.control_marker(id) {
+            if matches!(
+                self.mode,
+                TekkenDecodeMode::Text {
+                    skip_special_tokens: true
+                }
+            ) && self.tekken.is_special(id)
+            {
+                // Mistral's decoder treats runs of ordinary tokens on either
+                // side of a skipped special as separate UTF-8 byte segments.
+                self.flush_pending(&mut out);
+                continue;
+            }
+            if matches!(self.mode, TekkenDecodeMode::Parser)
+                && let Some(marker) = self.tekken.control_marker(id)
+            {
                 // A control token ENDS the current byte segment: what is still
                 // incomplete can no longer complete (bytes never join across a
                 // control boundary), so it is flushed as replacements HERE,
@@ -458,6 +480,13 @@ impl TekkenStream {
         out
     }
 
+    fn append_text(&self, out: &mut String, text: &str) {
+        match self.mode {
+            TekkenDecodeMode::Parser => escape_into(out, text),
+            TekkenDecodeMode::Text { .. } => out.push_str(text),
+        }
+    }
+
     /// Terminal flush: the pending tail (invalid or truncated bytes → U+FFFD,
     /// Python's error handler parity) — a stream cut by the length cap or a
     /// trimmed EOS still surfaces every byte it received.
@@ -473,24 +502,24 @@ impl TekkenStream {
         if !self.pending.is_empty() {
             let tail = String::from_utf8_lossy(&self.pending).into_owned();
             self.pending.clear();
-            escape_into(out, &tail);
+            self.append_text(out, &tail);
         }
     }
 
-    /// Release every decodable byte: valid runs escaped, each *complete* invalid
-    /// sequence as one U+FFFD; a trailing incomplete sequence stays pending.
+    /// Release valid runs and one U+FFFD per *complete* invalid sequence. A
+    /// trailing incomplete sequence stays pending.
     fn drain(&mut self, out: &mut String) {
         while !self.pending.is_empty() {
             match std::str::from_utf8(&self.pending) {
                 Ok(text) => {
-                    escape_into(out, text);
+                    self.append_text(out, text);
                     self.pending.clear();
                     break;
                 }
                 Err(err) => {
                     let valid = err.valid_up_to();
                     if valid > 0 {
-                        escape_into(
+                        self.append_text(
                             out,
                             std::str::from_utf8(&self.pending[..valid])
                                 .expect("valid_up_to prefix"),

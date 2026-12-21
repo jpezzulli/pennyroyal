@@ -873,6 +873,45 @@ mod tests {
         assert_eq!(specs, [PromptSpec::TokenIds(vec![1, 2])]);
     }
 
+    #[tokio::test]
+    async fn tekken_completion_submits_plain_text_for_streaming_and_unary() {
+        use super::super::test_utils::{app_state, mock_scheduler, post_json, take_generate};
+        use std::sync::Arc;
+
+        let literal = "[TOOL_CALLS]🇯🇵\u{e000}T";
+        for stream in [false, true] {
+            let (senders, mock) = mock_scheduler();
+            let mut state = app_state(senders);
+            Arc::get_mut(&mut state).unwrap().mistral5 = true;
+            let submit = tokio::spawn(async move {
+                let (rid, sink, request) = take_generate(&mock).await;
+                assert_eq!(request.stream, stream);
+                assert!(!request.tekken_output_controls);
+                assert!(request.sampling_params.skip_special_tokens);
+                sink.try_send(chunk(rid.as_str(), literal, true)).unwrap();
+            });
+            let response = post_json(
+                super::routes().with_state(state),
+                "/v1/completions",
+                serde_json::json!({"model": "model", "prompt": "hello", "stream": stream}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            let data = if stream {
+                wire.lines().next().unwrap().strip_prefix("data: ").unwrap()
+            } else {
+                wire
+            };
+            let value: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(value["choices"][0]["text"], literal);
+            submit.await.unwrap();
+        }
+    }
+
     #[test]
     fn zero_top_logprobs_keeps_selected_token_and_empty_top_map() {
         let extras = ChunkExtras {
