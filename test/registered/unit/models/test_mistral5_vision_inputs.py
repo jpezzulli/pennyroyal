@@ -832,9 +832,22 @@ class TestMistral5VisionCuda(unittest.TestCase):
         the same pixels still on the host, which is what ``embed_mm_inputs`` gets
         from the scheduler. Unverified until a device exists: also whether the
         LM-head all-reduce and any cuda-graph capture of this tower tolerate a
-        gloo one-rank group in a unit test rather than a launched server."""
+        gloo one-rank group in a unit test rather than a launched server.
+
+        The model is constructed under the serving compute dtype, the way
+        ``ModelRunner`` builds a BF16 checkpoint, and for the same reason: the
+        CUDA kernels behind the tower's RMSNorms are FP16/BF16 only
+        (``kernels/ops/layernorm/__init__.py`` ``_NORM_DTYPES``), so at this
+        file's FP32 default the build dies in kernel dispatch before any check
+        below runs. The prior default is restored as soon as the model exists,
+        so the host pixels stay the float32 the processor hands over."""
         device = torch.device("cuda", 0)
-        model = _build(_vlm_config()).to(device)
+        prior_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            model = _build(_vlm_config()).to(device)
+        finally:
+            torch.set_default_dtype(prior_dtype)
         _fill(model)
         pixels = torch.randn(3, 56, 56)
 
