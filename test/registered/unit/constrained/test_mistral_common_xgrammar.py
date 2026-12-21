@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -159,6 +160,20 @@ def test_v15_native_tool_grammar():
     assert not accepts(valid + valid)
     assert not accepts([9, *encode("other"), 32, *encode("{}")])
     assert not accepts(head + encode("{}"))
+
+    # Required/named tools without strict may take any object, but a scalar
+    # would be emitted as plain text by the native call parser.
+    loose = json.loads(named)
+    calls = loose["format"]["elements"][1]["tags"][0]["content"]["elements"]
+    calls[0]["elements"][2]["json_schema"] = {
+        "type": "object",
+        "additionalProperties": True,
+    }
+    grammar = GrammarCompiler(info).compile_structural_tag(json.dumps(loose))
+    assert accepts(head + encode("{}"))
+    assert accepts(head + encode('{"other":1}'))
+    for invalid in ("null", "[]", '"text"'):
+        assert not accepts(head + encode(invalid))
 
 
 if __name__ == "__main__":

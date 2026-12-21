@@ -1134,7 +1134,10 @@ mod tests {
                 "city"
             );
             if auto {
-                assert_eq!(calls[1]["elements"][2]["json_schema"], true);
+                assert_eq!(
+                    calls[1]["elements"][2]["json_schema"],
+                    serde_json::json!({"type":"object","additionalProperties":true})
+                );
             }
         }
         for choice in [
@@ -1151,6 +1154,27 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn v15_strict_calls_require_an_object_root() {
+        for parameters in [
+            serde_json::json!({"type":"array"}),
+            serde_json::json!({"type":"object","anyOf":[{"type":"object"},{"type":"null"}]}),
+            serde_json::json!({"$ref":"#/$defs/args","$defs":{"args":{"type":"null"}}}),
+        ] {
+            let mut declaration = tool("weather", true);
+            declaration.parameters = Some(parameters);
+            let error = apply_tool_constraint(
+                &mut SamplingParams::default(),
+                Some("mistral5"),
+                &DynamoToolChoice::Auto,
+                &[declaration],
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("object schema"));
         }
     }
 

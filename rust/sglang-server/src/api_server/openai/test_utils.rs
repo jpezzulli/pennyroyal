@@ -848,6 +848,37 @@ mod v15_routes {
     }
 
     #[tokio::test]
+    async fn v15_forced_tools_without_strict_still_execute_with_object_arguments() {
+        let path = "/v1/chat/completions";
+        let mut expected: Value =
+            serde_json::from_str(include_str!("v15_named_tool_grammar.json")).unwrap();
+        expected["format"]["elements"][1]["tags"][0]["content"]["elements"][0]["elements"][2]["json_schema"] =
+            json!({"type":"object","additionalProperties":true});
+        let frames = vec![
+            vec![special::TOOL_CALLS],
+            tekken().encode_text("weather"),
+            vec![special::ARGS],
+            tekken().encode_text("{}"),
+        ];
+        for choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"weather"}}),
+        ] {
+            let mut body = tool_request(path, false, true);
+            body["tool_choice"] = choice;
+            body["parallel_tool_calls"] = json!(false);
+            let (req, events) = turn(path, body, frames.clone()).await;
+            let grammar: Value =
+                serde_json::from_str(req.sampling_params.structural_tag.as_deref().unwrap())
+                    .unwrap();
+            assert_eq!(grammar, expected);
+            let function = &events[0]["choices"][0]["message"]["tool_calls"][0]["function"];
+            assert_eq!(function["name"], "weather");
+            assert_eq!(function["arguments"], "{}");
+        }
+    }
+
+    #[tokio::test]
     async fn v15_strict_tools_refuse_competing_constraints_before_submission() {
         for (key, value) in [
             ("regex", json!("abc")),

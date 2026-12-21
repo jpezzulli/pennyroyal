@@ -50,19 +50,14 @@ pub(super) fn tool_grammar(
         if matches!(choice, ToolChoice::Named(name) if name != &tool.name) {
             continue;
         }
-        if tool.name.trim().is_empty() || !names.insert(tool.name.as_str()) {
-            return Err("Constrained Mistral5 tools need distinct, nonempty names.".into());
+        if tool.name.is_empty()
+            || tool.name.trim() != tool.name
+            || tool.name.chars().any(char::is_control)
+            || !names.insert(tool.name.as_str())
+        {
+            return Err("Constrained Mistral5 tools need distinct, nonempty names without control characters or surrounding whitespace.".into());
         }
-        // Non-strict siblings retain the freedom to choose their arguments.
-        let schema = if tool.strict == Some(true) {
-            tool.parameters.clone().unwrap_or_else(|| {
-                json!({
-                    "type":"object", "properties":{}, "additionalProperties":false
-                })
-            })
-        } else {
-            Value::Bool(true)
-        };
+        let schema = tool_arguments_schema(tool)?;
         alternatives.push(json!({"type":"sequence", "elements":[
             {"type":"const_string", "value":tool.name},
             {"type":"token", "token":special::ARGS},
@@ -99,6 +94,30 @@ pub(super) fn tool_grammar(
     Ok(Some(
         json!({"type":"structural_tag", "format":format}).to_string(),
     ))
+}
+
+// complete_arg only promotes JSON objects to executable calls. A grammar
+// allowing any JSON value could satisfy a required call with a scalar.
+fn tool_arguments_schema(tool: &ToolDefinition) -> Result<Value, String> {
+    if tool.strict != Some(true) {
+        return Ok(json!({"type":"object","additionalProperties":true}));
+    }
+    let Some(mut schema) = tool.parameters.clone() else {
+        return Ok(json!({"type":"object","properties":{},"additionalProperties":false}));
+    };
+    // XGrammar 0.2.1 can follow a root union or reference instead of a
+    // sibling type constraint. Only accept a direct object at the root.
+    // Property schemas, including nested references, pass through intact.
+    let direct = schema.is_object()
+        && schema.get("type").is_none_or(|kind| kind == "object")
+        && !["$ref", "anyOf", "oneOf", "allOf", "const", "enum"]
+            .iter()
+            .any(|key| schema.get(*key).is_some());
+    if !direct {
+        return Err("Strict Mistral5 tools require a direct object schema for their arguments. Put references and alternatives inside properties.".into());
+    }
+    schema["type"] = json!("object");
+    Ok(schema)
 }
 
 /// A reasoning-effort tier the v15 model settings accept (`low | high | max`),
