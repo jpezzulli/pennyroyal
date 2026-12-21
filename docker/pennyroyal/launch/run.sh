@@ -37,6 +37,8 @@
 #   -- OPTIONS                 pass Flash-Next switches to a matching startup
 #                              file and image. Use paths inside the container.
 #                              The released v3.3.1 image uses saved settings only.
+#   -- --help                  show the matching image's recipe options without
+#                              requesting GPUs or mounting data
 #   --help, -h                 this text
 #
 # ./configure-penny --container saves recipe choices in the startup file
@@ -105,6 +107,10 @@ while (( $# )); do
 done
 
 command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
+# Both startup paths use the same helper inside the selected image.
+if [[ "${recipe_args[0]:-}" == --help || "${recipe_args[0]:-}" == -h ]]; then
+  exec docker run --rm --user "$RUN_AS" "$IMAGE" next --help
+fi
 # Fail here, on the host, instead of letting the container fall back to the
 # image's default profile with a startup file the operator never chose.
 [[ -f "$STARTUP" && -r "$STARTUP" ]] || {

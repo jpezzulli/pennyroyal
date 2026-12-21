@@ -2164,6 +2164,7 @@ def test_flash_next_switches_override_saved_inputs_before_launch(tmp_path):
     cache.mkdir()
     url = "ws://localhost:3300/subpath/api/live/push/test"
     token_file = str(tmp_path / "private credential")
+    Path(token_file).write_text("placeholder-token")
     options = (
         "--model-path",
         str(target),
@@ -2255,7 +2256,7 @@ def test_flash_next_switches_override_saved_inputs_before_launch(tmp_path):
         assert server["SGLANG_QSA_STALL_DIAGNOSTICS"] == "true"
         assert server["PENNY_GRAFANA_LIVE_URL"] == url
         assert server["PENNY_GRAFANA_LIVE_TOKEN_FILE"] == token_file
-        for private in (url, token_file):
+        for private in (url, token_file, "placeholder-token"):
             assert private not in result.stdout + result.stderr
             assert private not in argv
         for setting in (
@@ -2336,6 +2337,11 @@ def test_flash_next_cap_topology_and_storage_switches(tmp_path):
 
 
 def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
+    grafana = (
+        "--grafana-live-url",
+        "ws://localhost/api/live/push/test",
+        "--grafana-live-token-file",
+    )
     for route in flash_next_routes(tmp_path):
         result, argv, _, _ = launch(tmp_path, **route, recipe_args=("--help",))
         assert result.returncode == 0 and argv is None, result.stderr
@@ -2356,6 +2362,8 @@ def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
             ("--nixl", "maybe"),
             ("--moe-runner-backend", "unknown"),
             ("--grafana-live-token-file", "/secret"),
+            (*grafana, str(tmp_path / "absent secret")),
+            (*grafana, str(tmp_path)),
             ("--grafana-live-url", "ws://user:secret@host/api/live/push/x"),
             ("--grafana-live-token=secret",),
             ("--reasoning-effort",),
@@ -2402,6 +2410,22 @@ def test_flash_next_mounted_switches_require_an_image_that_reads_them(tmp_path):
     )
     assert result.returncode != 0 and argv is None
     assert "matching image" in result.stderr
+
+
+def test_flash_next_host_recipe_help_needs_no_mounts_or_devices(tmp_path):
+    for flag in ("-h", "--help"):
+        result, argv = run_launcher(
+            tmp_path,
+            "--models",
+            str(tmp_path / "absent"),
+            "--image",
+            "test-image",
+            "--",
+            flag,
+        )
+        assert result.returncode == 0, result.stderr
+        assert argv[-3:] == ["test-image", "next", "--help"]
+        assert not {"--gpus", "--volume", "--publish"}.intersection(argv)
 
 
 def test_flash_next_host_passes_one_quoted_recipe_command(tmp_path):

@@ -65,7 +65,8 @@ Monitoring
   --qsa-stall-diagnostics on|off   SGLANG_QSA_STALL_DIAGNOSTICS (off)
   --grafana-live-url URL           ws(s)://HOST/api/live/push/CHANNEL
                                    (PENNY_GRAFANA_LIVE_URL, default off)
-  --grafana-live-token-file PATH   absolute path (PENNY_GRAFANA_LIVE_TOKEN_FILE)
+  --grafana-live-token-file PATH   absolute path to a readable regular file
+                                   (PENNY_GRAFANA_LIVE_TOKEN_FILE)
                                    Give both settings. Never pass the token.
   -h, --help                   show this help without loading a model or CUDA
 
@@ -190,8 +191,11 @@ pennyroyal_flash_next_options() {
       echo '--grafana-live-url needs a ws(s)://host/api/live/push/channel URL without credentials, query or fragment' >&2
       return 2
     fi
-    [[ "${PENNY_GRAFANA_LIVE_TOKEN_FILE:-}" == /* ]] || {
-      echo '--grafana-live-token-file needs an absolute file path' >&2; return 2
+    # Check metadata only. The publisher owns opening and parsing the secret.
+    local token_file="${PENNY_GRAFANA_LIVE_TOKEN_FILE:-}"
+    [[ "$token_file" == /* && -f "$token_file" && -r "$token_file" ]] || {
+      echo '--grafana-live-token-file needs an absolute path to a readable regular file' >&2
+      return 2
     }
   fi
 }

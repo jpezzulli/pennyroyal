@@ -176,7 +176,9 @@ still need a [3.2.2 launcher](https://github.com/jpezzulli/pennyroyal/blob/penny
 ### Development launcher switches
 
 With matching development launch files and an image built from the same
-source, `next --help` lists the [Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec).
+source, `./run.sh --image "$DEV_IMAGE" -- --help` lists the
+[Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec) without
+requesting GPUs or mounting data.
 The released 3.3.1 image uses the saved settings above.
 
 ```bash
