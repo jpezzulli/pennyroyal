@@ -50,6 +50,16 @@ fixtures that is ~1e-2; 3e-2 is the number the sibling suite already holds the
 current Triton kernel to for exactly this reason — this file holds the new one to
 the same bar, not a lower one.
 
+One term is missing from that list, and no looser bar absorbs it: both tiles fold
+``sm_scale * log2e`` into the query and round the product to BF16 before the dot,
+which on a peaked row is worth more than the tolerance (0.060355 for the stress
+case's widest row on SM120, and it moved the old reader's answer by the same
+amount). So a kernel is held to an oracle that models that rounding, and the raw
+FP32 mathematics gets its own case — where every live score is the same number,
+the softmax is exactly uniform, and the answer is fixed by the stored bytes alone.
+Comparing a kernel to the raw oracle with a bound paid for by the contract check is
+the triangle inequality of the latter, not a second check.
+
 Nano's shape throughout: 16 Q heads / 1 KV head / head_dim 256, 4 x 128 block
 scales per slot in K0 K1 V0 V1 order, reserved padding page [0, page_size).
 """
@@ -134,8 +144,11 @@ def _oracle(pool, layer_id, slots, query, sm_scale, device, model="raw"):
     kernel to differ from this oracle by is the documented BF16 rounding of the
     softmax probabilities and FP32 accumulation order. Keys/values stay decoded in
     FP32 in both modes, so the delta between the two oracles is exactly the query
-    rounding — measurable, and used below as a derived bound rather than a tuned
-    threshold.
+    rounding: it scales with the score magnitudes, so a peaked row can be moved
+    further than the tolerance by that term alone and only one of the two models
+    can bound a kernel there. The raw model is what the uniform-score case
+    ``test_a_row_of_identical_keys_is_pinned_to_its_bytes_whatever_the_query`` is
+    held to, the modelled one everywhere else.
     """
     k_cache, v_cache = pool.get_kv_buffer(layer_id)
     scales = pool.get_kv_scale_rows(layer_id)
@@ -978,23 +991,20 @@ class TestTileReaderNumerics(unittest.TestCase):
                 # Two requests in one step; a short row, a threshold row (the whole
                 # live width) and a row with a stale *positive* tail.
                 #
-                # The comparison is to each answer's OWN implementation contract.
-                # Both Triton tiles — the tree's qsa kernel and the direct reader —
-                # fold sm_scale * log2e into the query and round the product to BF16
-                # before the dot; a raw-FP32 oracle that skips that query rounding
-                # pays an error of the same size in every score, amplified by the
-                # score magnitudes and by the number of live keys, and it lands on
-                # both kernels alike (the old reader's qsa kernel included). So each
-                # device answer is held to 3e-2 — unchanged — against an oracle that
-                # models that rounding (the only kernel-side losses left being the
-                # documented BF16 probabilities and FP32 accumulation order), and
-                # the raw-FP32 oracle is kept as a real second check with a DERIVED
-                # bound: whatever the modelled rounding itself moves the answer
-                # (measured distance between the two oracles, computed here, not a
-                # borrowed number) plus the same 3e-2. On CPU the served
-                # implementation is the tree's FP32 torch oracle — its contract is
-                # the raw model, and the BF16-query oracle rides along only inside
-                # the derived bound.
+                # The comparison is to each answer's OWN implementation contract,
+                # at 3e-2 — the same bar as before, unchanged. Both Triton tiles —
+                # the tree's qsa kernel and the direct reader — fold sm_scale *
+                # log2e into the query and round the product to BF16 before the
+                # dot, so on these rows the only oracle a kernel can be held to is
+                # one that models that rounding (what is left for a kernel to miss
+                # it by is the documented BF16 probabilities and FP32 accumulation
+                # order). On CPU the served implementation is the tree's FP32 torch
+                # oracle, whose contract is the raw model. There is no second,
+                # raw-oracle comparison here on purpose: a bound of "measured
+                # distance between the two oracles plus 3e-2" is satisfied by the
+                # contract check alone (the triangle inequality), so it could never
+                # fail on its own. The raw mathematics is checked on a fixture that
+                # removes the query-rounding term instead of absorbing it, below.
                 width = self.COMMITTED
                 slots = torch.full((4, width), -1, dtype=torch.int64, device=device)
                 slots[0, :124] = table[0, :124]
@@ -1020,28 +1030,19 @@ class TestTileReaderNumerics(unittest.TestCase):
                     page_size=INDEX_PAGE,
                 )
                 # ...and both against the oracle decoded from the stored bytes.
+                contract = "bf16_query" if device == "cuda" else "raw"
                 for row, length in enumerate((124, 4, width, 4)):
-                    oracles = {
-                        model: _oracle(
-                            pool,
-                            DSA_LAYERS[0],
-                            slots[row, :length],
-                            queries[row],
-                            layer.scaling,
-                            device,
-                            model=model,
-                        )
-                        for model in ("raw", "bf16_query")
-                    }
-                    contract = "bf16_query" if device == "cuda" else "raw"
-                    # The measured distance between the two oracles IS the query
-                    # rounding; the raw comparison below may not be looser than it
-                    # plus the tolerance the contract comparison already demands.
-                    rounding = (
-                        (oracles["bf16_query"] - oracles["raw"]).abs().max().item()
+                    oracle = _oracle(
+                        pool,
+                        DSA_LAYERS[0],
+                        slots[row, :length],
+                        queries[row],
+                        layer.scaling,
+                        device,
+                        model=contract,
                     )
                     for name, answer in (("tile", got), ("workspace", expected)):
-                        gap = (answer[row] - oracles[contract]).abs().max().item()
+                        gap = (answer[row] - oracle).abs().max().item()
                         self.assertLess(
                             gap,
                             TOLERANCE,
@@ -1049,17 +1050,153 @@ class TestTileReaderNumerics(unittest.TestCase):
                             f"{contract}-contract oracle: beyond BF16-probability "
                             "rounding and accumulation order",
                         )
-                        raw_gap = (answer[row] - oracles["raw"]).abs().max().item()
-                        self.assertLess(
-                            raw_gap,
-                            rounding + TOLERANCE,
-                            f"{name} row {row} is {raw_gap} from the raw-FP32 "
-                            f"oracle, past the {rounding} the modelled query "
-                            "rounding itself accounts for plus the tolerance",
-                        )
                 self.assertLess(
                     (got.float() - expected.float()).abs().max().item(), TOLERANCE
                 )
+
+    def test_a_row_of_identical_keys_is_pinned_to_its_bytes_whatever_the_query(self):
+        """The raw-FP32 check, with a bound nothing measured from the answer pays for.
+
+        The stress case above cannot also carry the raw oracle: on a peaked row the
+        shared BF16 rounding of the scaled query is exactly the term that moves the
+        answer, so a bound wide enough to absorb it is bought with the contract
+        check. This fixture removes the term instead of absorbing it. Every live key
+        of the row is one and the same stored K row — the same E4M3 codes and the
+        same pair of K exponents in all eight slots — so every live score is the
+        same FP32 number whatever the query holds and however large it is, the
+        softmax is exactly uniform, and the answer is the arithmetic mean of the
+        decoded V rows: a quantity in which the query, ``sm_scale`` and the log2e
+        folding do not appear, because whatever the query rounding costs a score it
+        costs all of them alike. Both oracle models are then the same number, so
+        both readers are held to the raw mathematics at the file's fixed 3e-2; the
+        only loss left inside that bar is BF16 rounding of an output whose
+        coordinates are means of |V| <= 4 values.
+
+        Nor is it a soft target: the same eight slots read without their block
+        scales, and the same row with its stale *positive* tail attended, are each
+        asserted further from the reference than the bar is. On CPU both readers
+        here are the prior reader; on the claimed device the entry is refused its
+        fallback, so the numbers can only come from the tile.
+
+        The other way out — a query whose scaled image BF16 could hold exactly, so
+        that the rounding had nothing to do — is not open: the FP32 image of the
+        ``1.4426950408`` the tiles fold in has an odd significand (12102203), so it
+        times any non-zero BF16 query needs more mantissa than BF16's 8 bits hold
+        and only an all-zero query rounds to nothing, which is a row that cannot
+        score its keys and so would pin nothing down.
+        """
+        for device in self.devices():
+            with self.subTest(device=device):
+                pool, table, _backend, layer = self._build(device)
+                keys = _kv(9, seed=41, device=device)
+                values = _kv(9, seed=43, device=device)
+                keys[:8] = keys[0]  # one K row, eight times
+                values[8] = values[8] * 8.0  # the tail is not easy to miss
+                written = table[0, :9]
+                _write(pool, DSA_LAYERS[0], written, keys, values)
+                k_cache, v_cache = pool.get_kv_buffer(DSA_LAYERS[0])
+                scales = pool.get_kv_scale_rows(DSA_LAYERS[0])
+                stored = [
+                    (
+                        k_cache[s, 0].view(torch.uint8).cpu().tolist(),
+                        v_cache[s, 0].view(torch.uint8).cpu().tolist(),
+                        scales[s].cpu().tolist(),
+                    )
+                    for s in written.tolist()
+                ]
+                # What the case argues about is stored, and checked as stored: one
+                # byte-identical K row and one byte-identical pair of K exponents
+                # across the live slots, and something else in the tail.
+                self.assertEqual(
+                    len({tuple(k) for k, _, _ in stored[:8]}),
+                    1,
+                    "the eight live keys are not one set of stored K bytes",
+                )
+                self.assertEqual(
+                    len({tuple(s[:2]) for _, _, s in stored[:8]}),
+                    1,
+                    "the eight live keys do not share their K exponents",
+                )
+                self.assertNotEqual(
+                    stored[8][0],
+                    stored[0][0],
+                    "the tail key is not a different row, so attending it would "
+                    "prove nothing here",
+                )
+                decoded = [_decode_stored_row(k, v, s) for k, v, s in stored]
+                # The reference is the query-free mean of the stored V rows, decoded
+                # from the bytes rather than from anything a reader returned.
+                reference = torch.stack([side[1] for side in decoded[:8]]).mean(0)
+                # ...and it is not somewhere a wrong read also lands.
+                unscaled = torch.stack(
+                    [_decode_stored_row(k, v, [1.0] * 4)[1] for k, v, _ in stored[:8]]
+                ).mean(0)
+                with_tail = torch.stack([side[1] for side in decoded]).mean(0)
+                reference, unscaled, with_tail = (
+                    value.to(device) for value in (reference, unscaled, with_tail)
+                )
+                for wrong, why in (
+                    (unscaled, "ignored the checkpoint's block scales"),
+                    (with_tail, "attended the stale positive tail"),
+                ):
+                    self.assertGreater(
+                        (reference - wrong).abs().max().item(),
+                        TOLERANCE,
+                        f"a reader that {why} would pass the check below anyway",
+                    )
+                # Two queries 64x apart (exact in BF16) over the same selection.
+                queries = _kv(2 * Q_HEADS, seed=11, device=device).reshape(
+                    2, Q_HEADS, KV_HEAD_DIM
+                )
+                queries[1] = queries[1] * 64.0
+                slots = torch.full((2, 16), -1, dtype=torch.int64, device=device)
+                slots[:, :8] = table[0, :8]
+                slots[:, 8] = table[0, 8]
+                kv_lens = torch.tensor([8, 8], dtype=torch.int32, device=device)
+                got = self._row(pool, queries, slots, kv_lens, layer.scaling, device)
+                expected = KV.sparse_mqa_attention_fp8(
+                    queries,
+                    k_cache,
+                    v_cache,
+                    scales,
+                    slots,
+                    sm_scale=layer.scaling,
+                    kv_lens=kv_lens,
+                    page_size=INDEX_PAGE,
+                )
+                for row in (0, 1):
+                    for model in ("raw", "bf16_query"):
+                        oracle = _oracle(
+                            pool,
+                            DSA_LAYERS[0],
+                            slots[row, :8],
+                            queries[row],
+                            layer.scaling,
+                            device,
+                            model=model,
+                        )
+                        drift = (oracle - reference).abs().max().item()
+                        # The oracle lands on the query-free mean at both query
+                        # magnitudes: that is the claim that the raw model needs no
+                        # term measured from a reader to be a bar here.
+                        self.assertLess(
+                            drift,
+                            TOLERANCE,
+                            f"the {model} oracle is {drift} off the mean of the "
+                            "stored V rows: this is not the uniform row it was "
+                            "built to be",
+                        )
+                        for name, answer in (("tile", got), ("workspace", expected)):
+                            gap = (answer[row] - oracle).abs().max().item()
+                            self.assertLess(
+                                gap,
+                                TOLERANCE,
+                                f"{name} row {row} is {gap} from the {model} oracle "
+                                "decoded from the bytes it read. On this fixture "
+                                "that oracle is the raw FP32 mean of those bytes, "
+                                "at the file's own bar, whatever the query rounded "
+                                "to",
+                            )
 
     def test_a_poisoned_or_masked_slot_is_nothing_not_a_wrong_number(self):
         """The reviewer's split, through whichever reader serves the device.
