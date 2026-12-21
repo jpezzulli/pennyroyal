@@ -813,8 +813,19 @@ class Mistral5DsaAttnBackend(AttentionBackend):
 
         Grouped by request, then chunked over query rows, so the dequantized gather and
         the FP32 score matrix stay bounded and a request never scores another request's
-        keys. Every chunk scores the full ``width`` columns and trims them causally
-        afterwards, so the selection does not depend on where the chunk boundaries fall.
+        keys. On an eager EXTEND step each group gathers and scores up to its own
+        page-rounded sequence length (the host bound this step plan already trusts)
+        instead of the batch's, so a batch mixing a short prompt with a long
+        continuation does not price the long one's context for every request. The
+        selection itself always runs at the baseline width: columns past a group's
+        bound are causally masked for that group's rows whatever they hold, so the
+        narrowed scores are right-padded with -inf to the width full scoring would
+        have ranked at. The selector, ``torch.topk``'s physical resolution of exact
+        ties at the top-k boundary, and the position-to-slot mapping are then
+        identical to full-width scoring, not merely equivalent; the work that
+        shrinks is the dequantized gather and the score GEMM. Captured steps, a
+        missing host mirror and decode keep the conservative full width, and the
+        narrowed path reads no device state.
         """
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
         window = self._request_slot_window(forward_batch, width)
@@ -830,6 +841,33 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # requests share only the table's width, never each other's slots (which
             # is what the width-page of zeroed padding is for).
             key_slots = window[b]
+            rank_width = key_slots.shape[0]
+            group_width = rank_width
+            # No row of this request has a causal set past the request's own
+            # length (extend positions run prefix..prefix+extend-1 and seq_lens is
+            # prefix+extend), so a batch that mixes a short prompt with a long
+            # continuation is free to gather and score the short group on the
+            # host bound the plan already trusts. Eager EXTEND only: a captured
+            # width is baked while replay carries the live lengths, a batch
+            # without the host mirror cannot prove the bound, and decode belongs
+            # to its own step plan -- all three keep the conservative full width.
+            # The bound only narrows the scoring; ranking stays at rank_width
+            # below, so physical tie resolution cannot move.
+            if (
+                forward_batch.forward_mode.is_extend()
+                and forward_batch.seq_lens_cpu is not None
+                and not (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                group_width = min(
+                    rank_width,
+                    score_width(
+                        int(forward_batch.seq_lens_cpu[b]), MISTRAL5_DSA_INDEX_PAGE
+                    ),
+                )
+            key_slots = key_slots[:group_width]
             keys, key_scales = gather_index_k(
                 packed, key_slots, index_head_dim=self.index_head_dim
             )
@@ -841,6 +879,18 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     keys,
                     key_scales,
                 )
+                if group_width < rank_width:
+                    # Every column past the bound sits outside every row's causal
+                    # set (the bound is at least the sequence length), where the
+                    # baseline's mask leaves -inf too: right-padding to the width
+                    # full scoring ranked at hands ``causal_topk`` the same array
+                    # it would have ranked, slot for slot and tie for tie. The
+                    # chunk budget priced at the full width above covers this
+                    # padded matrix exactly as it covered the unpadded baseline;
+                    # only the gather and the score GEMM shrank.
+                    scores = F.pad(
+                        scores, (0, rank_width - group_width), value=-float("inf")
+                    )
                 context_lens = rows.context_lens[start:end]
                 positions = causal_topk(scores, context_lens, self.index_topk)
                 selected = (
