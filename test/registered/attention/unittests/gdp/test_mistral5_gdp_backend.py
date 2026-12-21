@@ -32,7 +32,11 @@ What is held here:
   single decode steps match the same reference token by token, and independent
   sequences in one batch do not bleed into each other's slots;
 * extra-buffer radix tracking snapshots state and conv window at the aligned
-  cut for all three plan shapes (zero cut, mid-prompt cut, cut at the end);
+  cut for all three plan shapes (zero cut, mid-prompt cut, cut at the end), and
+  that snapshot is then CONSUMED: two children restored out of it into their own
+  live slots continue exactly as one fresh prefill of prefix+suffix does, in both
+  halves of the checkpoint and with the checkpoint itself left intact
+  (``TestTrackedPrefixFork``);
 * target verify writes the per-draft-token state snapshots the shared MTP commit
   reads, and refuses tree drafts;
 * the conv packing is ``[V_0..V_{n-1}, K_0..K_{n-1}, Q]`` (zeroing the Q block
@@ -799,6 +803,25 @@ class Fixture:
         )
 
 
+def _appended(prefix, suffix_tokens, seed):
+    """``prefix`` followed by a fresh suffix, as one sequence through one GDP layer.
+
+    Only the raw projections are concatenated, then re-derived, so the prefix rows
+    keep their values and the suffix is a different continuation of the SAME
+    cached prefix; ``reference()`` of the result is the fresh prefix+suffix
+    computation a continuation from a prefix checkpoint has to reproduce.
+    """
+    suffix = Fixture(suffix_tokens, seed, same_layer_as=prefix.layer_params())
+    joined = object.__new__(Fixture)
+    for name, value in prefix.__dict__.items():
+        setattr(joined, name, value)
+    for name in ("raw", "a", "b"):
+        setattr(joined, name, torch.cat([getattr(prefix, name), getattr(suffix, name)]))
+    joined.window = None
+    joined._derive()
+    return joined
+
+
 class FakePool:
     """The pool rows a GDP layer sees: BF16 conv window, FP32 recurrent state
     (the real conv row is the activation dtype, the state row --mamba-ssm-dtype)."""
@@ -1273,6 +1296,319 @@ class TestTrackPlan(GDPTestCase):
         self.assertEqual(plan.split_dst.tolist(), [9])
         self.assertIsNone(plan.pre_src)
         self.assertIsNone(plan.post_src)
+
+
+class TestTrackedPrefixFork(GDPTestCase):
+    """The extra-buffer snapshot is CONSUMED: a reused prefix keeps the exact
+    continuation, for every child that forks off it.
+
+    ``TestTrackPlan`` stops where storing ends. A radix hit is only worth
+    anything if the pair the cache hands back -- recurrent state AND the conv
+    window ending at the tracked seqlen -- continues exactly as one fresh prefill
+    of prefix+suffix does. So one producer extend tracks an aligned boundary
+    inside itself (the split pass copies the checkpoint out between its two
+    prefill passes) and two children with DIFFERENT suffixes are then restored
+    out of it into their own live slots: the slot copy a COW performs
+    (we mirror the conv and temporal copies in ``MambaPool.copy_from`` here).
+    The scheduler and slot allocation are outside this test.
+
+    Rows and slots are deliberately unrelated to each other (producer row 0 in
+    live slot 3, its checkpoint in 9, a sibling row 1 in live slot 5 checkpointing
+    a SHORTER aligned prefix in 12, the children in 6 and 1, the first child's own
+    checkpoint in 10, a valid-but-untracked track buffer at 11, the fresh runs in
+    13 and 14) so one role's write cannot satisfy another's.
+    """
+
+    PREFIX = 8  # the tracked aligned boundary == the cached prefix length
+    PRODUCER = 3
+    SIBLING = 5
+    CHECKPOINT = 9
+    CHILDREN = [6, 1]
+    CHILD_CHECKPOINT = 10
+    UNTRACKED_BUFFER = 11  # a real track slot owned by a row this forward ignores
+    STALE = 12  # checkpoint of a shorter aligned prefix
+    FRESH = [13, 14]
+
+    def _extend(self, backend, prompts, slots, prefix_lens, track=None):
+        """One extend of ``prompts`` flattened over ``slots``; ``track`` is the
+        ``(mamba_track_mask, mamba_track_seqlens, mamba_track_indices)`` triple
+        (absolute aligned boundary per row, -1 where the row is not tracked)."""
+        lens = [prompt.raw.shape[0] for prompt in prompts]
+        bounds = [0]
+        for length in lens:
+            bounds.append(bounds[-1] + length)
+        meta = metadata_of(slots, bounds)
+        attrs = dict(
+            extend_prefix_lens=torch.tensor(prefix_lens),
+            extend_prefix_lens_cpu=list(prefix_lens),
+            extend_seq_lens_cpu=lens,
+        )
+        if track is not None:
+            mask, seqlens, dst = track
+            rows = [row for row, tracked in enumerate(mask) if tracked]
+            meta.has_mamba_track_mask = True
+            # ONE row of flattened-extend positions per TRACKED row, as
+            # _init_track_conv_indices keeps them (start_indices[
+            # forward_batch.mamba_track_mask], hybrid_linear_attn_backend.py:324).
+            meta.track_conv_indices = track_conv_indices(
+                [bounds[row] for row in rows] + [bounds[-1]],
+                [seqlens[row] for row in rows],
+                [prefix_lens[row] for row in rows],
+                [lens[row] for row in rows],
+            )
+            attrs.update(
+                mamba_track_mask=torch.tensor(mask, dtype=torch.bool),
+                mamba_track_seqlens=torch.tensor(seqlens),
+                mamba_track_indices=torch.tensor(dst, dtype=torch.int32),
+            )
+        forward_batch = batch_of(meta, "extend", **attrs)
+        backend.init_forward_metadata(forward_batch)
+        out = backend.forward_extend(
+            prompts[0].layer(),
+            forward_batch,
+            torch.cat([prompt.conv_in for prompt in prompts]),
+            torch.cat([prompt.a_in for prompt in prompts]),
+            torch.cat([prompt.b_in for prompt in prompts]),
+        )[0]
+        return out, bounds
+
+    def _children(self, prompt):
+        """Two continuations of the SAME tracked prefix, differing in length and
+        in tokens, so neither can pass on the other's leftover state."""
+        prefix = prompt.sliced(0, self.PREFIX)
+        return _appended(prefix, 6, 7002), _appended(prefix, 3, 7003)
+
+    def _track_checkpoints(self, backend, pool, prompt):
+        """Track the aligned boundary inside the producer's extend (split pass)
+        and the end of a shorter one (post pass), and return the whole pool as it
+        stands once both checkpoints are stored."""
+        sibling = prompt.sliced(0, 4)
+        out, _ = self._extend(
+            backend,
+            [prompt, sibling],
+            [self.PRODUCER, self.SIBLING],
+            [0, 0],
+            track=([True, True], [self.PREFIX, 4], [self.CHECKPOINT, self.STALE]),
+        )
+        torch.testing.assert_close(
+            out.float(),
+            torch.cat([prompt.reference()[1], sibling.reference()[1]]),
+            rtol=1e-2,
+            atol=1e-2,
+            msg="a tracked extend still answers every token it was given",
+        )
+        # The premises of everything below, pinned so a failure here is not read
+        # as a failure of the consumer.
+        self.assertEqual(backend.track_plan.split_src.tolist(), [self.PRODUCER])
+        self.assertEqual(backend.track_plan.post_src.tolist(), [self.SIBLING])
+        for slot, boundary in (
+            (self.CHECKPOINT, prompt.sliced(0, self.PREFIX)),
+            (self.STALE, sibling),
+        ):
+            torch.testing.assert_close(
+                pool.cache.temporal[slot],
+                boundary.reference()[0],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"checkpoint {slot}: recurrent state at its own boundary",
+            )
+            torch.testing.assert_close(
+                pool.cache.conv[0][slot],
+                boundary.window_left().to(pool.cache.conv[0].dtype),
+                rtol=0,
+                atol=0,
+                msg=f"checkpoint {slot}: conv window at its own boundary",
+            )
+        return {
+            "temporal": pool.cache.temporal.clone(),
+            "conv": pool.cache.conv[0].clone(),
+        }
+
+    def _restore(self, pool, src, dst, halves=("temporal", "conv")):
+        """The slot copy a COW on a cache hit performs; ``halves`` hands back only
+        part of a checkpoint, which is what a one-sided restore looks like."""
+        if "temporal" in halves:
+            pool.cache.temporal[dst] = pool.cache.temporal[src]
+        if "conv" in halves:
+            pool.cache.conv[0][dst] = pool.cache.conv[0][src]
+
+    def _moved_rows(self, pool, before):
+        return {
+            row
+            for row in range(len(pool.cache.temporal))
+            if not torch.equal(pool.cache.temporal[row], before["temporal"][row])
+            or not torch.equal(pool.cache.conv[0][row], before["conv"][row])
+        }
+
+    def test_two_children_fork_one_checkpoint_exactly(self):
+        """Both children land on the algebraic reference of their whole prompt,
+        the first one snapshots its own further boundary out of the state it
+        reached, and the checkpoint they were copied out of is byte-identical."""
+        prompt = Fixture(12, 7001)
+        backend, pool = make_backend(16)
+        # A track buffer this forward must leave alone: its row is untracked, so
+        # neither half of any state may land in it.
+        pool.cache.temporal[self.UNTRACKED_BUFFER] = 0.5
+        pool.cache.conv[0][self.UNTRACKED_BUFFER] = 0.25
+        before = self._track_checkpoints(backend, pool, prompt)
+        long_child, short_child = self._children(prompt)
+        self._restore(pool, self.CHECKPOINT, self.CHILDREN[0])
+        self._restore(pool, self.CHECKPOINT, self.CHILDREN[1])
+
+        forked, bounds = self._extend(
+            backend,
+            [long_child.sliced(self.PREFIX, 14), short_child.sliced(self.PREFIX, 11)],
+            self.CHILDREN,
+            [self.PREFIX, self.PREFIX],
+            track=(
+                [True, False],
+                [12, -1],
+                [self.CHILD_CHECKPOINT, self.UNTRACKED_BUFFER],
+            ),
+        )
+        self.assertEqual(bounds, [0, 6, 9])
+        # Row 0 splits at its own aligned boundary INSIDE the continuation, out of
+        # the restored slot, and only row 0: the plan must ignore the untracked
+        # row's track buffer entirely.
+        plan = backend.track_plan
+        self.assertEqual(plan.split_src.tolist(), [self.CHILDREN[0]])
+        self.assertEqual(plan.split_dst.tolist(), [self.CHILD_CHECKPOINT])
+        self.assertIsNone(plan.pre_src)
+        self.assertIsNone(plan.post_src)
+        self.assertEqual(plan.first_cu_seqlens.tolist(), [0, 4 * N, 7 * N])
+        self.assertEqual(plan.second_cu_seqlens.tolist(), [0, 2 * N])
+        for row, (child, slot) in enumerate(
+            ((long_child, self.CHILDREN[0]), (short_child, self.CHILDREN[1]))
+        ):
+            ref_state, ref_out = child.reference()
+            torch.testing.assert_close(
+                forked[bounds[row] : bounds[row + 1]].float(),
+                ref_out[self.PREFIX :],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"child {row}: continuing a reused prefix",
+            )
+            torch.testing.assert_close(
+                pool.cache.temporal[slot],
+                ref_state,
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"child {row}: its live slot holds the continued state",
+            )
+        tracked = long_child.sliced(0, 12)
+        torch.testing.assert_close(
+            pool.cache.temporal[self.CHILD_CHECKPOINT],
+            tracked.reference()[0],
+            rtol=1e-2,
+            atol=1e-2,
+            msg="a fork's own checkpoint is the state it REACHED, not the one it"
+            " arrived with",
+        )
+        torch.testing.assert_close(
+            pool.cache.conv[0][self.CHILD_CHECKPOINT],
+            tracked.window_left().to(pool.cache.conv[0].dtype),
+            rtol=0,
+            atol=0,
+            msg="and it carries the conv window of the tokens it generated",
+        )
+        self.assertEqual(
+            self._moved_rows(pool, before),
+            set(self.CHILDREN) | {self.CHILD_CHECKPOINT},
+            msg="the children moved their own rows and their checkpoint survived",
+        )
+
+    def test_reuse_matches_the_no_hit_path(self):
+        """A forked continuation and a no-hit run of the same two prompts answer
+        identically out of the same backend, so the reuse path is not merely
+        self-consistent and the untracked path is unchanged."""
+        prompt = Fixture(12, 7001)
+        backend, pool = make_backend(16)
+        before = self._track_checkpoints(backend, pool, prompt)
+        long_child, short_child = self._children(prompt)
+        for slot in self.CHILDREN:
+            self._restore(pool, self.CHECKPOINT, slot)
+        forked, bounds = self._extend(
+            backend,
+            [long_child.sliced(self.PREFIX, 14), short_child.sliced(self.PREFIX, 11)],
+            self.CHILDREN,
+            [self.PREFIX, self.PREFIX],
+        )
+        fresh, fresh_bounds = self._extend(
+            backend, [long_child, short_child], self.FRESH, [0, 0]
+        )
+        self.assertEqual(fresh_bounds, [0, 14, 25])
+        for row, child in enumerate((long_child, short_child)):
+            torch.testing.assert_close(
+                forked[bounds[row] : bounds[row + 1]].float(),
+                fresh[fresh_bounds[row] + self.PREFIX : fresh_bounds[row + 1]].float(),
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"child {row}: a reused prefix answers as one fresh prefill does",
+            )
+            torch.testing.assert_close(
+                pool.cache.temporal[self.CHILDREN[row]],
+                pool.cache.temporal[self.FRESH[row]],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"child {row}: and leaves the same state behind",
+            )
+        self.assertEqual(
+            self._moved_rows(pool, before) - set(self.FRESH) - set(self.CHILDREN),
+            set(),
+            msg="neither the checkpoint nor any other row was touched",
+        )
+
+    def test_half_or_stale_checkpoint_is_not_the_prefix(self):
+        """The checks above are not vacuous: each half of the checkpoint is load
+        bearing, and a checkpoint of a different aligned prefix is not it either."""
+        prompt = Fixture(12, 7001)
+        backend, pool = make_backend(16)
+        self._track_checkpoints(backend, pool, prompt)
+        long_child, short_child = self._children(prompt)
+        suffixes = [
+            long_child.sliced(self.PREFIX, 14),
+            short_child.sliced(self.PREFIX, 11),
+        ]
+        refs = [
+            child.reference()[1][self.PREFIX :] for child in (long_child, short_child)
+        ]
+        # Child 0 arrives with the recurrent state but NO conv window (its pool row
+        # is still zero, as an unrestored slot is); child 1 arrives with the window
+        # and the checkpoint of the 4-token prefix in place of the 8-token one.
+        self._restore(pool, self.CHECKPOINT, self.CHILDREN[0], halves=("temporal",))
+        self._restore(pool, self.STALE, self.CHILDREN[1], halves=("temporal",))
+        self._restore(pool, self.CHECKPOINT, self.CHILDREN[1], halves=("conv",))
+        broken, bounds = self._extend(
+            backend, suffixes, self.CHILDREN, [self.PREFIX, self.PREFIX]
+        )
+        for row, missing in enumerate(("conv window", "recurrent state")):
+            gap = (
+                (broken[bounds[row] : bounds[row + 1]].float() - refs[row])
+                .abs()
+                .max()
+                .item()
+            )
+            self.assertGreater(
+                gap,
+                1e-2,
+                msg=f"a one-sided checkpoint must not pass for the prefix "
+                f"(no {missing}, gap {gap})",
+            )
+        # The same slots, handed the complete checkpoint, do match: the gap came
+        # from the checkpoint and not from the fixture.
+        for slot in self.CHILDREN:
+            self._restore(pool, self.CHECKPOINT, slot)
+        whole, _ = self._extend(
+            backend, suffixes, self.CHILDREN, [self.PREFIX, self.PREFIX]
+        )
+        for row in range(2):
+            torch.testing.assert_close(
+                whole[bounds[row] : bounds[row + 1]].float(),
+                refs[row],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"child {row} handed both halves",
+            )
 
 
 class TestVerify(GDPTestCase):
