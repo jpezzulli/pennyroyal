@@ -35,7 +35,9 @@ row and its exponents cannot disagree; see
 The sidecar is priced per token (``mistral5_dsa_bytes_per_token``) and added to
 ``get_kv_size_bytes()``, so the memory profiler sizes the token budget with the
 index cache in mind -- nothing here reserves memory the pool does not account
-for.
+for. Under ``--kv-cache-dtype fp8_e4m3`` the same call prices the pool's other
+per-token buffer, the 4-float FP32 KV scales, because a price that covered only
+the index cache would grant pages the allocation cannot fit.
 
 Two units matter and are not the same. ``--page-size`` may be 64 or any multiple
 of it, so the *backup* unit is the token: ``get_cpu_copy`` / ``load_cpu_copy`` carry
@@ -72,11 +74,20 @@ from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 # is not Mistral 5 can be sized by this module without importing them.
 MISTRAL5_DSA_INDEX_PAGE = 64
 MISTRAL5_DSA_INDEX_SCALE_BYTES = 4
+# The pool's other per-token buffer, allocated only when the KV dtype is
+# torch.float8_e4m3fn (what ``--kv-cache-dtype fp8_e4m3``, and mxfp8 off HIP,
+# resolve to): one UE8M0 power-of-two FP32 scale per 128-element block, so
+# [sk0, sk1, sv0, sv1] -- 4 floats -- for the 256 K + 256 V row that index
+# keys. Pricing and allocation both read these two numbers.
+MISTRAL5_DSA_KV_SCALE_FLOATS = 4
+MISTRAL5_DSA_KV_SCALE_BYTES = MISTRAL5_DSA_KV_SCALE_FLOATS * 4
 
 __all__ = [
     "Mistral5DsaTokenToKVPool",
     "MISTRAL5_DSA_INDEX_PAGE",
     "MISTRAL5_DSA_INDEX_SCALE_BYTES",
+    "MISTRAL5_DSA_KV_SCALE_FLOATS",
+    "MISTRAL5_DSA_KV_SCALE_BYTES",
 ]
 
 
@@ -92,9 +103,36 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
     cpu_copy_carries_mamba = True
 
     @staticmethod
-    def mistral5_dsa_bytes_per_token(*, index_head_dim: int, num_layers: int) -> int:
-        """Index-cache bytes per token across ``num_layers`` DSA layers."""
-        return (int(index_head_dim) + MISTRAL5_DSA_INDEX_SCALE_BYTES) * int(num_layers)
+    def allocates_kv_scales(kv_dtype: Optional[torch.dtype]) -> bool:
+        """Whether a pool with this KV dtype allocates :attr:`kv_scales`.
+
+        The one test the allocation below and the price in
+        :meth:`mistral5_dsa_bytes_per_token` share, so a dtype that gets no
+        scale buffer is never charged for one and a dtype that does is never
+        left unpriced.
+        """
+        return kv_dtype == torch.float8_e4m3fn
+
+    @staticmethod
+    def mistral5_dsa_bytes_per_token(
+        *,
+        index_head_dim: int,
+        num_layers: int,
+        kv_dtype: Optional[torch.dtype] = None,
+    ) -> int:
+        """Sidecar bytes per token across ``num_layers`` DSA layers.
+
+        The packed index cache (``index_head_dim`` key bytes + the FP32 scale)
+        is always there. The FP32 KV scales are there only when ``kv_dtype`` is
+        the dtype that allocates them -- see :meth:`allocates_kv_scales` -- so a
+        BF16 run is not charged for a buffer it never allocates. Left as the
+        index cache alone when ``kv_dtype`` is not given, which is what the
+        kernels' own packed-row width prices.
+        """
+        per_layer = int(index_head_dim) + MISTRAL5_DSA_INDEX_SCALE_BYTES
+        if Mistral5DsaTokenToKVPool.allocates_kv_scales(kv_dtype):
+            per_layer += MISTRAL5_DSA_KV_SCALE_BYTES
+        return per_layer * int(num_layers)
 
     def __init__(
         self,
@@ -187,14 +225,19 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
             # Per-token block-128 UE8M0 power-of-two FP32 KV scales
             # [sk0, sk1, sv0, sv1] for the --kv-cache-dtype fp8_e4m3 layout.
             # Kept page-aligned so a layer views cleanly as
-            # [num_kv_pages, page_size * 16] uint8 for HiCache / PD transfer.
+            # [num_kv_pages, page_size * MISTRAL5_DSA_KV_SCALE_BYTES] uint8 for
+            # HiCache / PD transfer.
             self.kv_scales = (
                 torch.zeros(
-                    (len(full_attention_layer_ids), num_kv_pages * page_size, 4),
+                    (
+                        len(full_attention_layer_ids),
+                        num_kv_pages * page_size,
+                        MISTRAL5_DSA_KV_SCALE_FLOATS,
+                    ),
                     dtype=torch.float32,
                     device=device,
                 )
-                if dtype == torch.float8_e4m3fn
+                if self.allocates_kv_scales(dtype)
                 else None
             )
             if self.kv_scales is not None:
@@ -210,7 +253,9 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
         self.index_k_buffer_pool = tuple(self.index_k_packed.unbind(0))
         self.kv_scales_page_pool = (
             tuple(
-                layer_scales.view(torch.uint8).view(num_kv_pages, page_size * 16)
+                layer_scales.view(torch.uint8).view(
+                    num_kv_pages, page_size * MISTRAL5_DSA_KV_SCALE_BYTES
+                )
                 for layer_scales in self.kv_scales.unbind(0)
             )
             if self.kv_scales is not None

@@ -482,12 +482,19 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_text_config, num_layers=num_layers
         )
         cell_size += self._compute_mistral5_dsa_cell_size(
-            hf_config=model_config.hf_config, num_layers=num_layers
+            hf_config=model_config.hf_config,
+            num_layers=num_layers,
+            kv_cache_dtype=kv_cache_dtype,
         )
         return cell_size
 
     @staticmethod
-    def _compute_mistral5_dsa_cell_size(*, hf_config, num_layers: int) -> int:
+    def _compute_mistral5_dsa_cell_size(
+        *,
+        hf_config,
+        num_layers: int,
+        kv_cache_dtype: Optional[torch.dtype] = None,
+    ) -> int:
         """Per-token cost of Mistral 5's paged FP8 DSA index-key cache.
 
         One FP8 index key (``index_head_dim`` bytes) plus one FP32 UE8M0 scale
@@ -497,6 +504,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         takes its ~1 KB/token out of memory the run already promised elsewhere.
         The pool's spare padding page is left out, as it is for the MHA KV pool
         this sidecar sits next to.
+
+        ``kv_cache_dtype`` is the resolved dtype the pool itself is built with,
+        and is part of the price: under ``fp8_e4m3`` that pool also allocates 4
+        FP32 block scales per token per layer (16 bytes), so a BF16 run and an
+        FP8 run of one shape do not cost the same. The pool owns which dtypes
+        that is (``allocates_kv_scales``), so the charge cannot disagree with the
+        allocation and no other model path is touched.
         """
         from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
 
@@ -506,7 +520,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if index_head_dim is None:
             return 0
         return Mistral5DsaTokenToKVPool.mistral5_dsa_bytes_per_token(
-            index_head_dim=index_head_dim, num_layers=num_layers
+            index_head_dim=index_head_dim,
+            num_layers=num_layers,
+            kv_dtype=kv_cache_dtype,
         )
 
     @staticmethod
