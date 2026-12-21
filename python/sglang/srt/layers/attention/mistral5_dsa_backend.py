@@ -86,6 +86,7 @@ from sglang.srt.layers.attention.mistral5_dsa_kernels import (
     quantize_fp8_pow2,
     score_row_chunk,
     score_width,
+    slots_from_positions,
 )
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import LayerNorm
@@ -152,6 +153,54 @@ def _text_config_of(hf_config) -> PretrainedConfig:
         if hasattr(hf_config, "get_text_config")
         else hf_config
     )
+
+
+def _sm120_device(device) -> bool:
+    """Whether ``device`` is the consumer-Blackwell (SM120) card this path is for.
+
+    The b12x donor ships kernels only for SM120, so it is the one device the new
+    path may take over; every other device -- a CPU oracle build included --
+    keeps the stock selection. A host-side query that never touches torch.cuda on
+    a non-CUDA build, and the peer factory re-checks the device it is handed.
+    """
+    if not str(device).startswith("cuda"):
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except (RuntimeError, ValueError):
+        return False
+    return (major, minor) == (12, 0)
+
+
+def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
+    """The b12x index selection for this build, or ``None`` to keep the baseline.
+
+    Eligible only for the shape the new kernels are written for and priced for:
+    a single-GPU (TP1) consumer-Blackwell Nano whose index is 4 heads x 128 wide
+    with top-2048, served on the real 64-token packed index page. The optional
+    donor module and its factory are imported lazily here so a build without the
+    peer patch -- and every CPU-only mapping test that injects a fake indexer
+    straight into the backend -- never imports it. A factory that returns
+    ``None`` (unsupported device, absent or too-old donor) keeps the baseline;
+    nothing here swallows a runtime error from the import or the call.
+    """
+    single_gpu = (
+        get_parallel().attn_tp_size == 1
+        and getattr(get_parallel(), "world_size", 1) == 1
+    )
+    nano_shape = (
+        int(getattr(text_config, "index_n_heads", 0)) == 4
+        and int(getattr(text_config, "index_head_dim", 0)) == 128
+        and int(getattr(text_config, "index_topk", 0)) == 2048
+    )
+    real_page = int(runner.page_size) % MISTRAL5_DSA_INDEX_PAGE == 0 and _sm120_device(
+        runner.device
+    )
+    if not (single_gpu and nano_shape and real_page):
+        return None
+    from sglang.srt.layers.attention import mistral5_b12x_index
+
+    return mistral5_b12x_index.create_indexer(runner.device)
 
 
 def _resolve_kv_cache_layout(runner: ModelRunner) -> bool:
@@ -614,6 +663,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._paged_decode_step = False
         self._index_scratch: Optional[torch.Tensor] = None
         self._index_scratch_blocks: List[torch.Tensor] = []
+        # The b12x paged index selection, built once for the shapes its kernels
+        # are written for (see ``_new_b12x_indexer``); ``None`` keeps every step
+        # on the stock selection. Injected directly by the CPU mapping tests, so
+        # the dispatch reads this attribute and nothing else decides it.
+        self._b12x = _new_b12x_indexer(model_runner, text_config)
 
     # ---------------------------------------------------------------- delegation
 
@@ -733,9 +787,13 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # row at the live length it reads out of the buffers replay updates,
             # so a short request in a megabyte-wide table scores its own keys.
             self._paged_decode_step = True
-            self._index_score_scratch(
-                forward_batch.batch_size, self._paged_score_width()
-            )
+            # The b12x path ranks inside the indexer and maps the returned
+            # positions through the page table, so the FP32 score scratch the
+            # paged kernel writes into is never touched -- do not price it.
+            if self._b12x is None:
+                self._index_score_scratch(
+                    forward_batch.batch_size, self._paged_score_width()
+                )
         elif forward_batch.seq_lens_cpu is not None:
             max_len = int(forward_batch.seq_lens_cpu.max())
         elif not torch.cuda.is_current_stream_capturing():
@@ -979,6 +1037,10 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         Ranking still spans the captured width and resolves physical slots
         through the live request table.
         """
+        if self._b12x_take_over(forward_batch):
+            return self._select_slots_b12x(
+                layer, forward_batch, index_q_fp8, index_weights, rows, width
+            )
         if self._paged_decode_step:
             return self._select_slots_paged(
                 layer, forward_batch, index_q_fp8, index_weights, rows, width
@@ -1064,6 +1126,197 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 valid[start:end] = context_lens.clamp(max=self.index_topk).to(
                     torch.int32
                 )
+            offset = group_end
+        if offset != num_rows:
+            raise ValueError(
+                f"row spans cover {offset} rows but {num_rows} were scored"
+            )
+        return out, valid
+
+    # ---------------------------------------------------- b12x paged selection
+
+    def _b12x_take_over(self, forward_batch: ForwardBatch) -> bool:
+        """Whether the b12x indexer runs this step instead of the stock scoring.
+
+        The one rule the captured graph cannot bend is that *which* selection ran
+        is decided outside the graph: a step that reached the paged b12x path
+        cannot switch to the gathered FP32 path (or back) at replay. Decode --
+        eager or captured -- and eager (non-captured) EXTEND go b12x; a captured
+        EXTEND keeps the existing gathered path (the donor's prefill kernel is
+        not built for a piecewise-graph segment and the gathered window already
+        prices it exactly), and target-verify is refused in the plan, before the
+        selection ever runs.
+        """
+        if self._b12x is None:
+            return False
+        mode = forward_batch.forward_mode
+        if mode.is_extend():
+            return not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+        return True
+
+    def _b12x_page_table(
+        self,
+        table_rows: torch.Tensor,
+        width: int,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """The ``[rows, ceil(width / page)]`` physical page map of these request rows.
+
+        Read from the *actual* ``req_to_token`` table at every page's first
+        logical position (``slots[:, ::page] // page``), so a noncontiguous
+        cached prefix, a retracted request restored onto other pages and a
+        permuted batch all map through the rows that are live now, page by page
+        -- no continuity is assumed across pages, only the within-page run the
+        KV allocator's own page granularity guarantees (``--page-size`` is a
+        multiple of the index page, checked in ``__init__``).
+
+        A row keeps ``ceil(length / page)`` pages: the final page of a sequence
+        that does not end on a page boundary is live and must survive, which is
+        why the bound is a ceiling and not a floor -- a request table whose width
+        is itself not a page multiple (``context_len`` rounded up by the runner)
+        would otherwise lose its last partial page precisely when the sequence is
+        long enough for that page to matter. Entries past the bound -- a short
+        row's tail, the stale slots a retracted request left behind in the row --
+        are zeroed to the reserved padding page, so the indexer can never read a
+        page this step does not own. The bound is read from ``lengths`` on the
+        device (never a host scalar), so the same code runs eagerly, in a capture
+        and at replay, and the caller can pass one row per request (decode) or one
+        row per group with the group's longest causal length (prefill, whose
+        ``[1,N]`` the interface expands stride-zero).
+        """
+        width = min(int(width), self.req_to_token.shape[1])
+        first = self.req_to_token[
+            table_rows.to(torch.long), :width:MISTRAL5_DSA_INDEX_PAGE
+        ]
+        page_table = (first // MISTRAL5_DSA_INDEX_PAGE).to(torch.int32)
+        pages = torch.arange(page_table.shape[1], device=first.device)[None, :]
+        live_pages = (
+            (lengths.to(torch.int64) + MISTRAL5_DSA_INDEX_PAGE - 1)
+            .div(MISTRAL5_DSA_INDEX_PAGE, rounding_mode="floor")
+            .reshape(-1, 1)
+        )
+        return torch.where(pages < live_pages, page_table, torch.zeros_like(page_table))
+
+    def _select_slots_b12x(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        index_q_fp8: torch.Tensor,
+        index_weights: torch.Tensor,
+        rows: _Mistral5DsaRows,
+        width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select the step's top-k through the b12x index, then map it to slots.
+
+        The indexer is handed a physical page map and the live causal lengths and
+        returns logical token positions -- the same causal, -1-padded, valid-
+        first list the stock ``causal_topk`` produces -- so the position-to-slot
+        mapping, the per-row valid counts and the attention stage downstream are
+        the existing ones. Nothing about the selection is approximated: keys come
+        from the real packed cache (``get_index_k_packed_buffer``, no relayout),
+        the causal bound is read per row and never widened, and every width here
+        is the page-rounded live length of the row (or the clamped captured table),
+        not the model context. The page map and the lengths are read from the
+        runner's own ``req_to_token`` / ``seq_lens`` buffers, so a replay scores
+        the live request mapping rather than the dummy the capture saw. A group's
+        rows share one page table (one request, stride-zero across its rows), and
+        a decode step carries one row per request. ``index_topk`` short rows keep
+        every causal token; a wider row keeps the indexer's top-k of its own
+        causal set -- no full query x context window is materialized here.
+        """
+        num_rows = index_q_fp8.shape[0]
+        if num_rows == 0:
+            return (
+                index_q_fp8.new_empty((0, self.index_topk), dtype=torch.int32),
+                torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
+            )
+        packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
+        q_fp8 = index_q_fp8.contiguous()
+        weights = index_weights.contiguous()
+        if not forward_batch.forward_mode.is_extend():
+            if (
+                not rows.batch_order
+                or rows.requests.shape[0] != num_rows
+                or forward_batch.req_pool_indices.shape[0] < num_rows
+            ):
+                raise NotImplementedError(
+                    "the b12x decode selection addresses the request-row buffer by "
+                    f"row position; this plan has {len(rows.spans)} requests for "
+                    f"{num_rows} queries, batch_order={rows.batch_order}, and the "
+                    f"batch carries {forward_batch.req_pool_indices.shape[0]} rows"
+                )
+            table_rows = forward_batch.req_pool_indices[:num_rows]
+            lengths = rows.context_lens[:num_rows].to(torch.int32)
+            # Clamp like the existing paged path: a captured decode's width is the
+            # whole table, but no step reaches past the cache or the table, and the
+            # same host-derived width is used at warmup and at capture.
+            width = min(width, self._paged_score_width())
+            page_table = self._b12x_page_table(table_rows, width, lengths)
+            positions = self._b12x.select(
+                q_fp8=q_fp8,
+                weights=weights,
+                packed=packed,
+                page_table=page_table,
+                lengths=lengths,
+                mode="decode",
+            )
+            return (
+                slots_from_positions(page_table, positions),
+                lengths.clamp(max=self.index_topk).to(torch.int32),
+            )
+        # Request-grouped prefill: one [1,N] page table per request, its rows
+        # sharing that stride-zero row (the interface's expansion), one call
+        # per request; the indexer bounds each row by its own causal length.
+        out = index_q_fp8.new_empty((num_rows, self.index_topk), dtype=torch.int32)
+        valid = torch.zeros(num_rows, dtype=torch.int32, device=index_q_fp8.device)
+        req_rows = forward_batch.req_pool_indices
+        # Eager host-bound narrowing (see ``_select_slots``): price a group at its
+        # own page-rounded length, not the batch's. A captured width or a batch
+        # without the host mirror keeps the conservative bound; either way the
+        # live page bound is taken from the lengths on the device, so no group
+        # costs a host scalar read per layer.
+        host_bound = forward_batch.seq_lens_cpu is not None and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        offset = 0
+        for b, group_start, group_end in rows.groups:
+            lengths = rows.context_lens[group_start:group_end]
+            if group_end == group_start:  # a request with no rows this step
+                offset = group_end
+                continue
+            group_width = width
+            if host_bound:
+                group_width = min(
+                    group_width,
+                    score_width(
+                        int(forward_batch.seq_lens_cpu[b]), MISTRAL5_DSA_INDEX_PAGE
+                    ),
+                )
+            # One row per request, bounded on-device by the group's longest causal
+            # row (= the request's own length): the partial final page survives and
+            # every page past the sequence goes to the reserved page. Read through
+            # ``req_to_token`` directly, so no [batch, width] slot window is
+            # materialized to address a page map that is 64x smaller.
+            page_table = self._b12x_page_table(
+                req_rows[b : b + 1],
+                group_width,
+                lengths.max(dim=0, keepdim=True).values,
+            ).contiguous()
+            lengths = lengths.to(torch.int32)
+            positions = self._b12x.select(
+                q_fp8=q_fp8[group_start:group_end].contiguous(),
+                weights=weights[group_start:group_end].contiguous(),
+                packed=packed,
+                page_table=page_table,
+                lengths=lengths,
+                mode="prefill",
+            )
+            out[group_start:group_end] = slots_from_positions(
+                page_table.expand(group_end - group_start, -1), positions
+            )
+            valid[group_start:group_end] = lengths.clamp(max=self.index_topk)
             offset = group_end
         if offset != num_rows:
             raise ValueError(
