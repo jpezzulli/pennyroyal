@@ -7,8 +7,7 @@ head on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 Install Penny Royal 3.3.1 from the `pennyroyal-v3.3.1` ref used below.
 [Release notes](RELEASE_NOTES_3.3.1.md) · [Release record](release-3.3.1.json)
 
-For a development checkout, see the [tokenizer dependency update](#development-checkouts)
-before using the release instructions.
+For the native preview, start with [Development checkouts](#development-checkouts).
 
 Penny Royal 3.3.1 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to
@@ -36,28 +35,55 @@ host-RAM HiCache tier need no NIXL packages.
 
 ## Development checkouts
 
-Keep the development revision checked out in place of the release tag in
-the commands below. On Linux x86-64 with Python 3.12, a fresh editable
-install selects `mistral-common==1.13.0` for both Flash-Next and the opt-in
-LeChonk beta. LeChonk needs it to read the v15 settings in `tekken.json`.
-
-For an upgrade, stop the server and activate the existing environment
-first. Run this once before rebuilding the editable package. The rebuild
-uses `--no-deps` and would otherwise leave the old version installed.
+The [development branch](https://github.com/jpezzulli/pennyroyal/tree/dev)
+is a native-only preview with no container image or full release qualification.
+Check the [prerequisites](#prerequisites), then clone it into a separate
+directory so you can keep your stable installation.
 
 ```bash
-uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
+git clone --branch dev https://github.com/jpezzulli/pennyroyal.git pennyroyal-dev
+cd pennyroyal-dev
+git rev-parse HEAD
 ```
 
-When moving from 3.3.1 to this checkout, use the same
-[editable rebuild command as for 3.3.0](#from-330) after this step.
-Native qualification and image verification are pending. Skip this step
-when installing the published 3.3.1 tag.
+**Continue directly to [Native build steps](#native-build-steps)** in this
+shell. Skip the release checkout below. To try a particular revision,
+run `git switch --detach <commit>` before building.
+
+Use the [Flash-Next launch guide](RUN.md#configure-and-run) for the default
+recipe. For the [opt-in LeChonk text beta](configs/pennyroyal/LECHONK.md),
+use its direct launcher and check its model requirements and limits.
+The preview prints `Penny Royal DEV` and the short source revision at startup.
+Include the full output of `git rev-parse HEAD` in bug reports and mention
+any local modifications.
+
+### Existing native environments
+
+A fresh preview build installs `mistral-common==1.13.0` on Linux x86-64
+with Python 3.12. LeChonk needs it to read the v15 settings in `tekken.json`.
+To switch an existing 3.3.1 installation to the preview, stop the server
+and save any local edits first. Run these commands from that checkout with
+the public remote named `origin`. The tokenizer update is explicit because
+the editable rebuild skips dependencies.
+
+```bash
+git fetch origin dev
+git switch --detach FETCH_HEAD
+git rev-parse HEAD
+source .venv/bin/activate
+source scripts/pennyroyal/build-env.sh
+export SGLANG_BUILD_RUST_EXTS=_server
+uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
+uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e python
+```
+
+Run [build verification](#build-verification) before restarting. For a new
+environment, use the [native build steps](#native-build-steps) instead.
 
 ## Fresh install
 
-Run this sequence in Bash. It creates a new checkout and Python environment,
-installs the build tools, then installs SGLang and its dependencies once:
+For the **stable release**, check out the release tag in Bash, then continue
+with the native build steps in the same shell.
 
 ```bash
 RELEASE_REF='pennyroyal-v3.3.1'
@@ -65,7 +91,14 @@ git clone https://github.com/jpezzulli/pennyroyal.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
+```
 
+### Native build steps
+
+Start in the directory you just cloned for the release or preview. These
+commands build the checked-out revision in its own Python environment.
+
+```bash
 uv python install 3.12.13
 uv venv --python 3.12.13 .venv
 source .venv/bin/activate
@@ -105,7 +138,10 @@ The last two commands build the Rust tree core and the W4 sampler pair; see
 they are and how to verify all four modules. A fresh install has run them once
 by now, so do not build them again.
 
-Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
+For the development preview’s [opt-in LeChonk text beta](configs/pennyroyal/LECHONK.md),
+continue with its checkpoint and launch instructions.
+
+For Flash-Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
 already installed, [download your checkpoints](#reference-and-measured-checkpoints),
 then follow [RUN.md](RUN.md#configure-and-run) to save your settings and start the
 server. Skip NIXL when you launch with `NIXL=off`. The build helper uses four
@@ -115,10 +151,10 @@ that; compiler paths can also be overridden.
 ## Update an existing install
 
 Stop the server using this checkout and save any local edits. The commands
-assume your public remote is named `origin`. Run these common steps, then
-follow the section for your installed version. If targeting a
-[development checkout](#development-checkouts), keep that revision and
-apply the tokenizer update before the rebuild. For releases older than 3.1.7,
+assume your public remote is named `origin`. For the preview, use
+[Development checkouts](#development-checkouts) instead. To upgrade to
+the stable release, run these common steps, then follow the section for
+your installed version. For releases older than 3.1.7,
 [start with a fresh environment](#fresh-install).
 
 ```bash

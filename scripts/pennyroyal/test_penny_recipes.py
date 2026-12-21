@@ -885,6 +885,7 @@ class ServedModelAliasTest(unittest.TestCase):
 
 class ContainerDefaultsTest(unittest.TestCase):
     def test_the_default_image_targets_the_current_release(self):
+        self.assertRegex(RELEASED_IMAGE, r":v[1-9][0-9]*\.[0-9]+\.[0-9]+$")
         self.assertEqual(pc.DEFAULT_IMAGE, RELEASED_IMAGE)
         # Every public container entry point agrees on the release: the
         # manual launcher and the manual Compose pair (a v2.5.3 image under
@@ -900,12 +901,12 @@ class ContainerDefaultsTest(unittest.TestCase):
                 self.assertIn(RELEASED_IMAGE, text)
                 self.assertNotIn("v2.5.3", text)
 
-    def test_the_release_asset_names_the_same_release(self):
-        # The startup banner reads the version asset and the launch files read
-        # the image default: one release line, or a v3.0.x image boots under a
-        # banner naming something else.
-        version = (ROOT / "configs" / "pennyroyal" / "pennyroyal.version").read_text()
-        self.assertEqual(version.strip(), RELEASED_IMAGE.rsplit(":v", 1)[1])
+    def test_startup_identity_matches_the_image_unless_native_preview(self):
+        # DEV is native-only. Once stamped, even a detached candidate must
+        # match the release selected by every container entry point above.
+        version = (CONFIGS / "pennyroyal.version").read_text()
+        release = RELEASED_IMAGE.rsplit(":v", 1)[1]
+        self.assertIn(version, ("DEV\n", f"{release}\n"))
 
     def test_generated_run_sh_carries_the_default_image(self):
         source = self.text(ROOT / "scripts" / "pennyroyal" / "penny_config.py")

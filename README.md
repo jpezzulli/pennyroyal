@@ -15,6 +15,12 @@ Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RT
 
 **We don’t recommend using 3.3.0.** [Penny Royal 3.3.1](RELEASE_NOTES_3.3.1.md) fixes failed Codex conversations, Claude Code tool results and images, and Chat Completions settings that 3.3.0 ignored. We tested with Codex, Claude Code, Open WebUI and Pi. To upgrade from 3.3.0, [rebuild the Rust HTTP server](BUILD.md#update-an-existing-install) or [update the container](docker/pennyroyal/README.md#start-and-verify).
 
+## Development preview
+
+[Latest source on `dev`](https://github.com/jpezzulli/pennyroyal/tree/dev) · [Native installation](https://github.com/jpezzulli/pennyroyal/blob/dev/BUILD.md#development-checkouts) · [Changes since 3.3.1](https://github.com/jpezzulli/pennyroyal/compare/pennyroyal-v3.3.1...dev)
+
+The preview is **native only**. It has no container image and hasn’t completed full release qualification. At startup, look for `Penny Royal DEV` and the short commit ID. When reporting a bug, include the full output of `git rev-parse HEAD` from your checkout.
+
 ## What's new in 3.3
 
 - **Rust serving and cache management.** Chat Completions, Responses and Anthropic Messages now run through an embedded Rust server. When an agent sends its history back after a tool call, Penny can reuse token IDs and cached model state.
