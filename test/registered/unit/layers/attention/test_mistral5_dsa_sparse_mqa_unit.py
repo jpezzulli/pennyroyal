@@ -122,6 +122,7 @@ def _pool(
     layers=None,
     dtype=torch.bfloat16,
     head_dim=256,
+    device="cpu",
 ):
     return Mistral5DsaTokenToKVPool(
         size=size,
@@ -130,7 +131,7 @@ def _pool(
         head_num=1,
         head_dim=head_dim,
         full_attention_layer_ids=layers if layers is not None else DSA_LAYERS,
-        device="cpu",
+        device=device,
         mamba_pool=None,
         mistral5_index_head_dim=HEAD_DIM,
     )
@@ -1366,16 +1367,38 @@ class TestBackendFactory(unittest.TestCase):
         )
         self.assertIsInstance(backend, B.Mistral5DsaAttnBackend)
 
-    def test_fp8_kv_is_refused_by_name_not_ignored(self):
+    def test_fp8_kv_layout_is_resolved_by_name_not_ignored(self):
+        """E4M3 selects the scale-aware backend; any other quantized cache raises.
+
+        The BF16-bring-up refusal of --kv-cache-dtype fp8_e4m3 is retired (the E4M3
+        K/V cache is served here now, see ``mistral5_fp8_kv``); what still has to
+        refuse is a quantized cache whose exponents this reader does not have.
+        """
         runner = _runner(
             _pool(dtype=torch.float8_e4m3fn),
             _req_to_token(),
             context_len=8192,
             kv_cache_dtype=torch.float8_e4m3fn,
         )
-        with self.assertRaises(NotImplementedError) as ctx:
-            B.create_mistral5_dsa_backend(runner, _FakeDense())
-        self.assertIn("--kv-cache-dtype", str(ctx.exception))
+        backend = B.create_mistral5_dsa_backend(runner, _FakeDense())
+        self.assertIsInstance(backend, B.Mistral5DsaAttnBackend)
+        self.assertTrue(backend.is_fp8_kv)
+        for kv_dtype, kv_str in (
+            (torch.float8_e4m3fn, "mxfp8"),
+            (torch.float8_e5m2, "fp8_e5m2"),
+            (torch.float16, "auto"),
+        ):
+            with self.subTest(kv_cache_dtype_str=kv_str):
+                runner = _runner(
+                    _pool(dtype=torch.float8_e4m3fn),
+                    _req_to_token(),
+                    context_len=8192,
+                    kv_cache_dtype=kv_dtype,
+                )
+                runner.kv_cache_dtype_str = kv_str
+                with self.assertRaises(NotImplementedError) as ctx:
+                    B.create_mistral5_dsa_backend(runner, _FakeDense())
+                self.assertIn("--kv-cache-dtype", str(ctx.exception))
 
     def test_page_size_not_a_multiple_of_the_index_block_raises(self):
         with self.assertRaises(ValueError) as ctx:
@@ -1888,6 +1911,273 @@ class TestPoolSizing(unittest.TestCase):
             0,
         )
 
+    # ---- the E4M3 pool's other per-token buffer: FP32 K/V block scales ------
+    #
+    # Four of them per token per full-attention layer (16 bytes), on the price.
+    # Everything below is measured against the real allocation, so the numbers
+    # are the pool's rather than a formula restated next to the formula.
+
+    SCALE_BYTES = 16  # 4 FP32 block scales per token per layer
+
+    def _charged_sidecar(self, dtype, layers):
+        return DefaultPoolConfigurator._compute_mistral5_dsa_cell_size(
+            hf_config=_nano_config(), num_layers=len(layers), kv_cache_dtype=dtype
+        )
+
+    def _cell_size(
+        self, dtype, layers=DSA_LAYERS, config=None, kv_cache_dtype_str=None
+    ):
+        """Nano TP1 per-token price, straight out of ``_compute_cell_size``.
+
+        ``kv_cache_dtype_str`` defaults to the flag that resolves to ``dtype`` on
+        CUDA; pass it to price a spelling whose resolved dtype is shared (HIP's
+        fnuz, ``mxfp8`` -> e4m3) because the charge is gated on the dtype.
+        """
+        config = _nano_config() if config is None else config
+        text = config.text_config
+        kvc = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=config,
+                hf_text_config=text,
+                head_dim=256,
+                v_head_dim=256,
+                get_num_kv_heads=lambda *a: 1,
+            ),
+            kv_cache_dtype=dtype,
+            layer_info=SimpleNamespace(
+                start_layer=0, end_layer=48, num_effective_layers=len(layers)
+            ),
+            is_draft_worker=False,
+            use_mla_backend=False,
+        )
+        parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=1,
+            attn_cp_size=1,
+            config=SimpleNamespace(enable_dsa_cache_layer_split=False),
+        )
+        if kv_cache_dtype_str is None:
+            kv_cache_dtype_str = {
+                torch.bfloat16: "auto",
+                torch.float8_e4m3fn: "fp8_e4m3",
+            }[dtype]
+        configurator = object.__new__(DefaultPoolConfigurator)
+        configurator.kv_cache_dtype_str = kv_cache_dtype_str
+        with (
+            patch(
+                "sglang.srt.model_executor.pool_configurator.get_parallel",
+                lambda: parallel,
+            ),
+            patch("sglang.srt.layers.cp.utils.get_parallel", lambda: parallel),
+            patch(
+                "sglang.srt.model_executor.pool_configurator.mambaish_config",
+                lambda mc: None,
+            ),
+        ):
+            return configurator._compute_cell_size(kvc, len(layers))
+
+    def _grants(self, cell_size, budget, page_size=INDEX_PAGE):
+        """``calculate_pool_sizes`` on a pinned cell size: budget -> tokens."""
+        configurator = object.__new__(DefaultPoolConfigurator)
+        configurator._cell_size = cell_size
+        configurator._draft_fixed_bytes = 0
+        configurator._draft_window = None
+        return configurator.calculate_pool_sizes(budget, page_size).max_total_num_tokens
+
+    def _assert_priced_like_it_allocates(self, dtype, layers, device, size=128):
+        """Charge the pool equals the sidecar the pool allocated, per slot.
+
+        Every slot costs the same, so subtracting the reserved padding page's
+        share and dividing by the real token count is the per-token footprint --
+        the padding page is left out of the price convention for the MHA pool
+        this sidecar sits next to, so leaving it in here would compare the wrong
+        two numbers.
+        """
+        scales = self.SCALE_BYTES if dtype == torch.float8_e4m3fn else 0
+        pool = _pool(size=size, dtype=dtype, layers=layers, device=device)
+        charged = self._charged_sidecar(dtype, layers)
+        slots = size + INDEX_PAGE
+        self.assertEqual(
+            charged,
+            (HEAD_DIM + 4 + scales) * len(layers),
+            "the charge moved off the layout it is supposed to price",
+        )
+        k_size, v_size = pool.get_kv_size_bytes()
+        base_k, base_v = pool.full_kv_pool.get_kv_size_bytes()
+        sidecar = k_size + v_size - base_k - base_v
+        self.assertEqual(
+            sidecar,
+            charged * slots,
+            "the pool allocated a sidecar the pricing does not describe",
+        )
+        self.assertEqual(
+            (sidecar - charged * INDEX_PAGE) // size,
+            charged,
+            "excluding only the padding page, the real bytes are not the price",
+        )
+        self.assertIs(pool.kv_scales is not None, dtype == torch.float8_e4m3fn)
+        self.assertEqual(
+            pool.kv_scales.nbytes if pool.kv_scales is not None else 0,
+            scales * len(layers) * slots,
+            "the scale buffer is not 4 FP32 per token per layer",
+        )
+        if pool.kv_scales_page_pool:
+            # The transfer view is the same bytes under the same names: one row
+            # of page_size * 16 uint8 per KV page, totalling the buffer. PD
+            # disagg hands these widths to the wire, so they are not free to
+            # move just because the price now mentions the scales.
+            self.assertEqual(
+                sum(int(b.nbytes) for b in pool.kv_scales_page_pool),
+                pool.kv_scales.nbytes,
+            )
+            self.assertEqual(
+                {tuple(b.shape) for b in pool.kv_scales_page_pool},
+                {(slots // INDEX_PAGE, INDEX_PAGE * 16)},
+            )
+
+    def test_the_price_covers_the_kv_scales_the_pool_allocates(self):
+        """The sidecar the pool allocates is the sidecar the profiler charges.
+
+        Before this the price stopped at the index cache, so an E4M3 run was
+        charged 5152 B/token against a pool that occupies 5280, and the missing
+        128 B/token came out of memory the run had already promised elsewhere.
+        """
+        for label, dtype in (("bf16", torch.bfloat16), ("e4m3", torch.float8_e4m3fn)):
+            for layers in (DSA_LAYERS, DSA_LAYERS[:3]):
+                with self.subTest(
+                    f"{label}, {len(layers)} of {len(DSA_LAYERS)} layers"
+                ):
+                    self._assert_priced_like_it_allocates(dtype, layers, "cpu")
+
+    @unittest.skipUnless(
+        torch.cuda.is_available(), "the GPU case sizes a pool on the device"
+    )
+    def test_a_device_pool_is_priced_the_same_way(self):
+        """Same invariant on the hardware this release runs on (SM120, TP1).
+
+        Not evidence from this box, which has no GPU: it is the CPU measurement
+        above re-run against a device allocation, where the memory-saver region
+        and the caching allocator are in the path. Skips on a CPU runner.
+        """
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            with self.subTest(str(dtype)):
+                self._assert_priced_like_it_allocates(dtype, DSA_LAYERS, "cuda")
+
+    def test_only_the_fp8_dtype_pays_for_scales(self):
+        """A dtype with no scale buffer gets no scale charge, at any layer count.
+
+        The gate is the dtype the pool allocates on, not the ``--kv-cache-dtype``
+        flag spelling: on HIP the flag resolves to ``float8_e4m3fnuz``, the pool
+        allocates no scale buffer for it, and so neither does the price.
+        """
+        for n_layers in (0, 1, len(DSA_LAYERS)):
+            for label, dtype in (
+                ("bf16", torch.bfloat16),
+                ("e4m3fnuz", getattr(torch, "float8_e4m3fnuz", torch.bfloat16)),
+            ):
+                with self.subTest(f"{label}, {n_layers} layers"):
+                    self.assertEqual(
+                        self._charged_sidecar(dtype, DSA_LAYERS[:n_layers]),
+                        (HEAD_DIM + 4) * n_layers,
+                    )
+            with self.subTest(f"e4m3, {n_layers} layers"):
+                self.assertEqual(
+                    self._charged_sidecar(torch.float8_e4m3fn, DSA_LAYERS[:n_layers])
+                    - (HEAD_DIM + 4) * n_layers,
+                    self.SCALE_BYTES * n_layers,
+                )
+
+    def test_the_cell_size_prices_the_scales_too(self):
+        """End to end through ``_compute_cell_size``, not just the sidecar hook."""
+        bf16 = self._cell_size(torch.bfloat16)
+        e4m3 = self._cell_size(torch.float8_e4m3fn)
+        # KV (8 x 512 x 2) + index cache (8 x 132); no scale buffer allocated.
+        self.assertEqual(bf16, 9248)
+        # Same shape at 1 B/element, and 8 x 16 of scales the E4M3 pool allocates.
+        self.assertEqual(e4m3, 5280)
+        self.assertEqual(
+            e4m3 - (256 + 256) * len(DSA_LAYERS) - (HEAD_DIM + 4) * len(DSA_LAYERS),
+            self.SCALE_BYTES * len(DSA_LAYERS),
+            "the FP8 scale charge is not one per attention layer",
+        )
+        self.assertEqual(self._cell_size(torch.float8_e4m3fn, []), 0)
+        self.assertEqual(
+            self._cell_size(torch.float8_e4m3fn, DSA_LAYERS[:3]),
+            (512 + HEAD_DIM + 4 + self.SCALE_BYTES) * 3,
+        )
+        with self.subTest("the gate is the resolved dtype, not the flag spelling"):
+            # On HIP, --kv-cache-dtype fp8_e4m3 resolves to float8_e4m3fnuz, for
+            # which the pool allocates no scale buffer, so the price stops at the
+            # index cache there even under the same flag.
+            fnuz = getattr(torch, "float8_e4m3fnuz", None)
+            if fnuz is not None:
+                self.assertEqual(
+                    self._cell_size(fnuz, kv_cache_dtype_str="fp8_e4m3"),
+                    5152,
+                )
+        with self.subTest("non-Mistral KV is not re-priced by this charge"):
+            # QFN's shape: the same E4M3 KV, no Mistral 5 index cache, so no
+            # sidecar bytes at all -- the charge stays 0 and Flash-Next sizing
+            # is exactly what it was.
+            qfn = self._cell_size(
+                torch.float8_e4m3fn,
+                config=_nano_config(
+                    text=SimpleNamespace(
+                        model_type="qwen3_next", index_head_dim=HEAD_DIM
+                    )
+                ),
+            )
+            self.assertEqual(qfn, 512 * len(DSA_LAYERS))
+            self.assertEqual(
+                self._cell_size(
+                    torch.float8_e4m3fn,
+                    config=_nano_config(arch="Mistral5ForCausalLMMTP"),
+                ),
+                512 * len(DSA_LAYERS),
+                "the MTP draft has no index cache to price either",
+            )
+
+    def test_the_unpriced_scales_would_have_granted_pages_that_do_not_exist(self):
+        """The boundary the missing charge caused: too many tokens, too few pages.
+
+        A budget that holds exactly 1,179,648 real E4M3 tokens (144 MiB more than
+        the index-cache-only price accounts for) priced 1,208,896 tokens, and a
+        pool that big needs more memory than the budget is.
+        """
+        tokens = 1_179_648
+        # 16 B / token / attention layer -> exactly Nano's 8 full layers.
+        self.assertEqual(self.SCALE_BYTES * len(DSA_LAYERS), 128)
+        self.assertEqual(self.SCALE_BYTES * len(DSA_LAYERS) * tokens, 144 * 2**20)
+        # 5280 stays the budget's independent footing: it is the per-token
+        # footprint measured off the real CPU pool, not this task's price. The
+        # grant is priced by _compute_cell_size, and 5152 is the historical
+        # control -- the price as it stood before the scales were accounted for.
+        budget = 5280 * tokens
+        cell_size = self._cell_size(torch.float8_e4m3fn)
+        self.assertEqual(self._grants(cell_size, budget), tokens)
+        over_granted = self._grants(5152, budget)
+        self.assertGreater(over_granted, tokens)
+        self.assertGreater(over_granted * 5280, budget, "the over-grant actually fits")
+        self.assertEqual(
+            (over_granted - tokens) % INDEX_PAGE,
+            0,
+            "a page-rounded grant is off by whole pages",
+        )
+        self.assertEqual(over_granted - tokens, 457 * INDEX_PAGE)
+        # An explicit token budget is the other entry point, and it is a
+        # constraint rather than a price: the corrected cell size must not
+        # shrink a usable request, only the auto-sized one.
+        configurator = object.__new__(DefaultPoolConfigurator)
+        configurator._cell_size = cell_size
+        configurator._draft_fixed_bytes = 0
+        configurator._draft_window = None
+        self.assertEqual(
+            configurator.calculate_pool_sizes_from_max_tokens(
+                tokens + 32, INDEX_PAGE
+            ).max_total_num_tokens,
+            tokens,
+        )
+
     def test_cpu_copy_carries_index_keys(self):
         pool = _pool()
         packed = pool.get_index_k_packed_buffer(DSA_LAYERS[0])
@@ -2209,10 +2499,22 @@ class TestQfnImportIsolation(unittest.TestCase):
         self.assertEqual(
             self._blocked(
                 lambda: DefaultPoolConfigurator._compute_mistral5_dsa_cell_size(
+                    hf_config=_nano_config(),
+                    num_layers=len(DSA_LAYERS),
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                )
+            ),
+            (HEAD_DIM + 4 + 16) * len(DSA_LAYERS),
+            "pricing the FP8 scales must not reach for the FP8 kernels",
+        )
+        self.assertEqual(
+            self._blocked(
+                lambda: DefaultPoolConfigurator._compute_mistral5_dsa_cell_size(
                     hf_config=_nano_config(
                         text=SimpleNamespace(model_type="qwen3_next")
                     ),
                     num_layers=len(DSA_LAYERS),
+                    kv_cache_dtype=torch.float8_e4m3fn,
                 )
             ),
             0,
@@ -2258,6 +2560,27 @@ class TestSourceContract(unittest.TestCase):
         body = body.split("def calculate_pool_sizes", 1)[0]
         self.assertIn("_compute_mistral5_dsa_cell_size(", body)
         self.assertIn("cell_size +=", body)
+        # The resolved dtype rides along, so the scale charge is the pool's own
+        # dtype test rather than a second opinion on which dtypes have scales.
+        self.assertIn("kv_cache_dtype=kv_cache_dtype", body)
+
+    def test_the_scale_width_is_defined_once(self):
+        """Pricing reads the pool's layout constants instead of restating them."""
+        pool_src = POOL_SOURCE.read_text()
+        self.assertIn("MISTRAL5_DSA_KV_SCALE_FLOATS", pool_src)
+        self.assertIn("MISTRAL5_DSA_KV_SCALE_BYTES", pool_src)
+        self.assertIn(
+            "page_size * MISTRAL5_DSA_KV_SCALE_BYTES",
+            pool_src,
+            "the scale page view went back to a bare width",
+        )
+        pricing = self.read("model_executor", "pool_configurator.py")
+        pricing = pricing.split("def _compute_mistral5_dsa_cell_size", 1)[1].split(
+            "def _compute_qsa_cell_size", 1
+        )[0]
+        self.assertIn("kv_dtype=kv_cache_dtype", pricing)
+        for stray in ("* 16", "16 *", "* 4)"):
+            self.assertNotIn(stray, pricing, "the sidecar width got restated here")
 
     def test_nano_backends_are_not_imported_eagerly(self):
         src = self.read("layers", "attention", "attention_registry.py")
