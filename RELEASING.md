@@ -9,6 +9,28 @@ An explicitly accepted reuse or exception satisfies the relevant item when
 its scope and date are recorded. This checklist does not reopen completed
 qualification or reverse John's decision to reuse the 27B checks for 3.0.
 
+## Stamp the release candidate
+
+- [ ] Cut `release/<version>` from the agreed `dev` commit. On that branch
+  only, replace `DEV` in `configs/pennyroyal/pennyroyal.version` with the
+  three-part version (no `v` prefix). Align the configurator, launcher,
+  Compose and environment image defaults and the `RELEASED_IMAGE` test pin.
+  Commit the stamp before qualification and record the candidate SHA.
+- [ ] From the candidate checkout, set `RELEASE_REF` to the intended tag
+  (for example, `pennyroyal-v3.3.1`) and run this Bash check before building.
+  It must reject an unstamped candidate even on detached HEAD.
+
+```bash
+[[ "$RELEASE_REF" =~ ^pennyroyal-v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]] &&
+  test "$(cat configs/pennyroyal/pennyroyal.version)" = "${RELEASE_REF#pennyroyal-v}" &&
+  python3 -m unittest scripts.pennyroyal.test_penny_recipes.ContainerDefaultsTest
+```
+
+- [ ] When carrying fixes back to `dev`, keep its version file at `DEV`.
+  After publication, update the released image defaults and the development
+  preview comparison links on both branches to the new stable tag. Verify
+  that the native preview still prints `Penny Royal DEV` with its source SHA.
+
 ## Validation
 
 Penny Royal 3.3 ships one profile, `next`, for Flash-Next ModelOpt NVFP4

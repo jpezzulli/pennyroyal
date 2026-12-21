@@ -1,6 +1,6 @@
-"""CPU-only checks for the Penny Royal release identity printed at startup.
+"""CPU-only checks for the Penny Royal identity printed at startup.
 
-The startup banner has to name the Penny Royal release and the exact source it
+The startup banner has to name DEV or the Penny Royal release and the source it
 runs, in every launch route. Nothing here can come from Git tags -- the published
 container is a shallow single-commit checkout with no tags at all -- and nothing
 may borrow SGLang's own package version, whose 0.5.x number (and 0.0.0.dev0
@@ -23,24 +23,30 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 REPO = Path(__file__).resolve().parents[4]
 CONFIGS = REPO / "configs" / "pennyroyal"
 SUMMARY = CONFIGS / "startup-summary.sh"
-LAUNCH_PATHS = (
+NATIVE_RECIPES = (
     CONFIGS / "serve-flash-next-frspec.sh",
+    CONFIGS / "serve-lechonk.sh",
+)
+LAUNCH_PATHS = (
+    *NATIVE_RECIPES,
     REPO / "docker" / "pennyroyal" / "launch" / "config" / "start-flash-next-frspec.sh",
 )
 VERSION = (CONFIGS / "pennyroyal.version").read_text().strip()
 
 
-def checkout(tmp_path: Path, tags: tuple[str, ...] = ()) -> Path:
-    """A throwaway tagless single-commit source tree using the real configs."""
+def checkout(
+    tmp_path: Path, tags: tuple[str, ...] = (), version: str = VERSION
+) -> Path:
+    """Use a private stamp so release and preview cases can run in either tree."""
     root = tmp_path / "opt pennyroyal"
-    (root / "configs").mkdir(parents=True)
-    (root / "configs" / "pennyroyal").symlink_to(CONFIGS)
-    (root / "VERSION").write_text("stand-in source\n")
+    configs = root / "configs" / "pennyroyal"
+    configs.mkdir(parents=True)
+    (configs / "pennyroyal.version").write_text(f"{version}\n")
     for command in (
         ["git", "init", "-q", str(root)],
         ["git", "-C", str(root), "config", "user.email", "t@example.com"],
         ["git", "-C", str(root), "config", "user.name", "T"],
-        ["git", "-C", str(root), "add", "VERSION"],
+        ["git", "-C", str(root), "add", "configs/pennyroyal/pennyroyal.version"],
         ["git", "-C", str(root), "commit", "-qm", "one commit, no tags"],
     ):
         subprocess.run(command, check=True, capture_output=True, text=True)
@@ -63,12 +69,38 @@ def banner(root: Path | None) -> str:
     )
 
 
-def test_the_version_asset_is_a_penny_royal_release():
-    assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION), VERSION
-    # A three-part release line, and specifically not the SGLang package
-    # version (0.5.x upstream, 0.0.0.dev0 when setuptools-scm sees no tags).
-    assert not VERSION.startswith("0.")
-    assert (CONFIGS / "pennyroyal.version").read_text().endswith("\n")
+def test_the_version_asset_is_dev_or_a_penny_royal_release():
+    asset = (CONFIGS / "pennyroyal.version").read_text()
+    assert re.fullmatch(r"(?:DEV|[1-9][0-9]*\.[0-9]+\.[0-9]+)\n", asset), asset
+
+
+@pytest.mark.parametrize("version", ["DEV", "3.3.1"])
+def test_native_recipes_on_detached_head(tmp_path, version):
+    root = checkout(tmp_path, version=version)
+    subprocess.run(["git", "-C", root, "switch", "--detach", "-q"], check=True)
+    revision = subprocess.check_output(
+        ["git", "-C", root, "rev-parse", "--short=10", "HEAD"], text=True
+    ).strip()
+    # Exercise the actual preflight without loading a model or starting a server.
+    missing = str(root / "missing")
+    for recipe in NATIVE_RECIPES:
+        run = subprocess.run(
+            ["bash", recipe],
+            env={
+                "PATH": os.environ["PATH"],
+                "REPO_ROOT": str(root),
+                "TARGET_MODEL": missing,
+                "CACHE_BASE": str(root / "cache"),
+                "NIXL": "off",
+                "PYTHON": missing,
+                "SGLANG_EXE": missing,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert run.returncode == 1
+        assert f"Required executable missing: {missing}" in run.stderr
+        assert run.stdout == f"Penny Royal {version} | source {revision}\n"
 
 
 def test_a_tagless_shaped_checkout_names_release_and_commit(tmp_path):
@@ -97,10 +129,11 @@ def test_a_stray_tag_does_not_become_the_release(tmp_path):
 
 
 def test_local_modifications_are_named_rather_than_hidden(tmp_path):
-    root = checkout(tmp_path)
-    (root / "VERSION").write_text("someone edited the image source\n")
-    assert "locally modified" in banner(root)
-    assert "clean" not in banner(root)
+    root = checkout(tmp_path, version="3.3.1")
+    (root / "configs" / "pennyroyal" / "pennyroyal.version").write_text("DEV\n")
+    assert re.fullmatch(
+        r"Penny Royal DEV \| source [0-9a-f]{10,}, locally modified\n", banner(root)
+    )
 
 
 def test_a_source_without_git_still_names_the_release(tmp_path):
