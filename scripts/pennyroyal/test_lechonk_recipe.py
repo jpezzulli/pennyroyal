@@ -67,8 +67,13 @@ REPORTED_ENV = tuple(
 )
 
 
-def expected_argv(checkpoint: str) -> list[str]:
-    """The one launch line this recipe is allowed to produce, in order."""
+def expected_argv(checkpoint: str, cap: str = "", context: str = "8192") -> list[str]:
+    """The one launch line this recipe is allowed to produce, in order.
+
+    The KV pool carries no preset, so ``--max-total-tokens`` appears only when a
+    check exports a cap: unset or blank MAX_TOTAL_TOKENS leaves the flag off the
+    line entirely and the runtime sizes the pool from the memory it has.
+    """
     return [
         "serve",
         "--model-path",
@@ -110,11 +115,10 @@ def expected_argv(checkpoint: str) -> list[str]:
         "--tool-call-parser",
         "mistral",
         "--context-length",
-        "8192",
+        context,
         "--max-running-requests",
         "2",
-        "--max-total-tokens",
-        "16384",
+        *(["--max-total-tokens", cap] if cap else []),
         "--chunked-prefill-size",
         "2048",
         "--disable-radix-cache",
@@ -300,6 +304,11 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 expected_argv(checkpoint),
                 "\n".join(shlex.quote(argument) for argument in argv),
             )
+            # No KV pool preset: the sizing the runtime profiles from the free
+            # memory is in charge, and the report says so rather than a number
+            # this launch never passed.
+            self.assertNotIn("--max-total-tokens", argv, argv)
+            self.assertIn("total tokens auto", run.stdout, run.stdout)
             # One selected model, local, text-only, one device.
             self.assertEqual(self._flag(argv, "--tokenizer-path"), checkpoint)
             self.assertNotIn("--language-model-only", argv, argv)
@@ -395,6 +404,49 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 ("--dtype", "bfloat16"),
             ):
                 self.assertEqual(self._flag(argv, flag), value, flag)
+
+    def test_an_explicit_kv_cap_is_an_opt_in_ceiling_and_a_blank_one_is_auto(self):
+        # Every spelling of "no cap" reaches the same launch line as no cap at
+        # all, and an exported one is still the only thing that can put the flag
+        # on the line or decide the number in the report.
+        for label, presets, cap in (
+            ("unset", {}, ""),
+            ("blank", {"MAX_TOTAL_TOKENS": ""}, ""),
+            ("1,048,576 tokens of context, no cap", {"CONTEXT_LENGTH": "1048576"}, ""),
+            ("explicit nondefault", {"MAX_TOTAL_TOKENS": "1048576"}, "1048576"),
+        ):
+            with self.subTest(cap=label):
+                with tempfile.TemporaryDirectory() as raw:
+                    run, _, argv, _ = self._launch(Path(raw), presets)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    expected = expected_argv(
+                        self._flag(argv, "--model-path"),
+                        cap,
+                        presets.get("CONTEXT_LENGTH", "8192"),
+                    )
+                    self.assertEqual(argv, expected, expected)
+                    reported = cap if cap else "auto"
+                    self.assertIn(f"total tokens {reported}", run.stdout, run.stdout)
+        # A cap that is there but cannot be what the server divides by the page
+        # size, cannot hold one request, or is not a count at all is refused
+        # before the CLI, with the setting the operator set named in the message.
+        for label, presets, phrase in (
+            ("not a count", {"MAX_TOTAL_TOKENS": "16k"}, "positive integer"),
+            ("negative", {"MAX_TOTAL_TOKENS": "-131072"}, "positive integer"),
+            ("zero", {"MAX_TOTAL_TOKENS": "0"}, "positive integer"),
+            ("not page aligned", {"MAX_TOTAL_TOKENS": "1048600"}, "page size"),
+            (
+                "below one request",
+                {"CONTEXT_LENGTH": "1048576", "MAX_TOTAL_TOKENS": "524288"},
+                "CONTEXT_LENGTH",
+            ),
+            # And the prefill chunk is checked on its own, with no cap in sight.
+            ("prefill alone", {"PREFILL_CHUNK_SIZE": "100"}, "PREFILL_CHUNK_SIZE"),
+        ):
+            with self.subTest(refusal=label):
+                with tempfile.TemporaryDirectory() as raw:
+                    stderr = self._refused(Path(raw), label, presets)
+                self.assertIn(phrase, stderr)
 
     def test_every_flag_the_recipe_passes_is_a_server_argument_of_this_source(self):
         # Every long option is the dashed form of a ServerArgs field, so the launch

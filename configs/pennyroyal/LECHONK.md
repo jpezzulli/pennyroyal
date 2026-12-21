@@ -42,9 +42,12 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions \
 - Text only. The tested path covers ordinary and streaming Chat Completions,
   reasoning text and function calls. Image input and multi-GPU execution are
   outside this beta.
-- Defaults are 8,192 tokens per request, two simultaneous requests, 16,384
-  total cache tokens and 2,048-token prefill chunks. Longer prompts exercise
-  sparse attention across chunks. The cache uses BF16 keys and values.
+- Defaults are 8,192 tokens per request, two simultaneous requests and
+  2,048-token prefill chunks. Longer prompts exercise sparse attention across
+  chunks. The cache uses BF16 keys and values. Leave `MAX_TOTAL_TOKENS`
+  unset or empty to size the pool from available memory. The launcher prints
+  `total tokens auto`. To limit the pool, set a multiple of 64 that can hold
+  at least one full request.
 - The recipe uses eager execution. CUDA graphs, scheduler overlap, prefix
   reuse, HiCache and speculative decoding are off. First use of a shape can
   pause for Triton compilation.

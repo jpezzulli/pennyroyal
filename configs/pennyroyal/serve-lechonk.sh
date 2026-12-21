@@ -98,10 +98,13 @@ fi
 # name the other launch paths already use, so the service can pick its own
 # capacity without editing this file; the page size is part of the baseline
 # (64, with the radix cache off below) rather than a knob.
+#
+# Omit --max-total-tokens when the setting is empty so the runtime can
+# size the KV pool from available memory after loading weights.
 PAGE_SIZE=64
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-8192}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-2}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-16384}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"
 PREFILL_CHUNK_SIZE="${PREFILL_CHUNK_SIZE:-2048}"
 WATCHDOG_TIMEOUT="${WATCHDOG_TIMEOUT:-1800}"
 # The recurrent conv state stays BF16 (the runtime's own default) while the SSM
@@ -120,21 +123,26 @@ for limit_name in CONTEXT_LENGTH MAX_RUNNING_REQUESTS PREFILL_CHUNK_SIZE WATCHDO
     exit 1
   fi
 done
-if [[ ! "$MAX_TOTAL_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "MAX_TOTAL_TOKENS must be a positive integer, got '$MAX_TOTAL_TOKENS'" >&2
-  exit 1
-fi
-# The server divides both the pool and every prefill chunk by the page size, and
-# refuses the launch itself when either does not divide; the message here names the
-# setting the operator actually set.
-for aligned_name in MAX_TOTAL_TOKENS PREFILL_CHUNK_SIZE; do
-  if (( ${!aligned_name} % PAGE_SIZE )); then
-    echo "$aligned_name must be aligned to the page size $PAGE_SIZE, got '${!aligned_name}'" >&2
+MAX_TOTAL_TOKENS_ARGS=()
+if [[ -n "$MAX_TOTAL_TOKENS" ]]; then
+  if [[ ! "$MAX_TOTAL_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "MAX_TOTAL_TOKENS must be a positive integer, got '$MAX_TOTAL_TOKENS'" >&2
     exit 1
   fi
-done
-if (( MAX_TOTAL_TOKENS < CONTEXT_LENGTH )); then
-  echo "MAX_TOTAL_TOKENS ($MAX_TOTAL_TOKENS) cannot hold one request of CONTEXT_LENGTH ($CONTEXT_LENGTH)" >&2
+  # An explicit cap must fit one full request in whole pages.
+  if (( MAX_TOTAL_TOKENS % PAGE_SIZE )); then
+    echo "MAX_TOTAL_TOKENS must be aligned to the page size $PAGE_SIZE, got '$MAX_TOTAL_TOKENS'" >&2
+    exit 1
+  fi
+  if (( MAX_TOTAL_TOKENS < CONTEXT_LENGTH )); then
+    echo "MAX_TOTAL_TOKENS ($MAX_TOTAL_TOKENS) cannot hold one request of CONTEXT_LENGTH ($CONTEXT_LENGTH)" >&2
+    exit 1
+  fi
+  MAX_TOTAL_TOKENS_ARGS=(--max-total-tokens "$MAX_TOTAL_TOKENS")
+fi
+# Prefill chunks must be page-aligned even with automatic pool sizing.
+if (( PREFILL_CHUNK_SIZE % PAGE_SIZE )); then
+  echo "PREFILL_CHUNK_SIZE must be aligned to the page size $PAGE_SIZE, got '$PREFILL_CHUNK_SIZE'" >&2
   exit 1
 fi
 
@@ -270,7 +278,7 @@ launch_args=(serve
   --mamba-ssm-dtype float32 \
   --reasoning-parser mistral --tool-call-parser mistral \
   --context-length "$CONTEXT_LENGTH" --max-running-requests "$MAX_RUNNING_REQUESTS" \
-  --max-total-tokens "$MAX_TOTAL_TOKENS" --chunked-prefill-size "$PREFILL_CHUNK_SIZE" \
+  "${MAX_TOTAL_TOKENS_ARGS[@]}" --chunked-prefill-size "$PREFILL_CHUNK_SIZE" \
   # Bring-up guards, not permanent policy: the mamba no_buffer strategy the
   # default radix cache would select accepts only page 1 and no overlap schedule,
   # so the cache is off for this launch and page 64 stands; captured graphs are
@@ -291,7 +299,7 @@ printf '  Weights: dtype bfloat16 | quantization mistral5_mxfp4 | MoE runner tri
 printf '  States: mamba SSM float32 | mamba conv %s | KV dtype auto | page size %s\n' \
   "$MAMBA_CONV_DTYPE" "$PAGE_SIZE"
 printf '  Limits: context %s | total tokens %s | requests %s | chunked prefill %s | watchdog %s\n' \
-  "$CONTEXT_LENGTH" "$MAX_TOTAL_TOKENS" "$MAX_RUNNING_REQUESTS" "$PREFILL_CHUNK_SIZE" "$WATCHDOG_TIMEOUT"
+  "$CONTEXT_LENGTH" "${MAX_TOTAL_TOKENS:-auto}" "$MAX_RUNNING_REQUESTS" "$PREFILL_CHUNK_SIZE" "$WATCHDOG_TIMEOUT"
 printf '  Cache root: %s\n' "$CACHE_BASE"
 printf '  Guards: radix cache, overlap schedule and both CUDA graphs off\n\n'
 
