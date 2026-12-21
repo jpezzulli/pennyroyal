@@ -474,8 +474,10 @@ def _m5_align_block_size(
     )
 
     block_counts = padded_counts // block_size
-    real_block_counts = block_counts.clone()
-    real_block_counts[sentinel] = 0
+    # Device-native zeroing of the sentinel bucket: ``real_block_counts[sentinel]
+    # = 0`` wraps the scalar as a CPU tensor and fails CUDA graph capture
+    # ("Cannot copy between CPU and CUDA tensors during CUDA graph capture").
+    real_block_counts = block_counts.masked_fill(expert_range == sentinel, 0)
     actual_num_blocks = real_block_counts.sum()
 
     block_offsets = torch.cumsum(real_block_counts, dim=0)
