@@ -59,6 +59,12 @@ any local modifications.
 
 ### Existing native environments
 
+The preview builds libjpeg-turbo from the source bundled in the locked
+Rust dependency. The shared server links it statically for LeChonk JPEG
+decoding. Rebuilding the server requires CMake even for Flash-Next users.
+On x86-64, install NASM before building to enable SIMD. The build also
+supports a scalar fallback. No system JPEG development package is needed.
+
 A fresh preview build installs `mistral-common==1.13.0` on Linux x86-64
 with Python 3.12. LeChonk needs it to read the v15 settings in `tekken.json`.
 To switch an existing 3.3.1 installation to the preview, stop the server

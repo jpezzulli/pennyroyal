@@ -25,8 +25,68 @@ fn grayscale_key_byte(png: &[u8]) -> Option<u8> {
     }
 }
 
+fn decode_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+    use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat};
+
+    let error = |err| format!("image decode: {err}");
+    let mut decoder = Decompressor::new().map_err(error)?;
+    // Retain the previous decoder's progressive scan and allocation limits.
+    decoder.set_scan_limit(100).map_err(error)?;
+    let mut limits = image::Limits::default();
+    decoder
+        .set_max_memory(limits.max_alloc.map(|n| n as usize))
+        .map_err(error)?;
+    let header = decoder.read_header(bytes).map_err(error)?;
+    let (width, height) = (header.width, header.height);
+    let cmyk = matches!(header.colorspace, Colorspace::CMYK | Colorspace::YCCK);
+    let format = if cmyk {
+        PixelFormat::CMYK
+    } else {
+        PixelFormat::RGB
+    };
+    let pitch = width
+        .checked_mul(format.size())
+        .ok_or("image decode: row too wide")?;
+    let size = pitch
+        .checked_mul(height)
+        .ok_or("image decode: image too large")?;
+    limits
+        .reserve_usize(size)
+        .map_err(|e| format!("image decode: {e}"))?;
+    let mut pixels = vec![0; size];
+    decoder
+        .decompress(
+            bytes,
+            Image {
+                pixels: &mut pixels[..],
+                width,
+                height,
+                pitch,
+                format,
+            },
+        )
+        .map_err(error)?;
+    if cmyk {
+        // Pillow requests inverted CMYK (CMYK;I) and converts without an
+        // ICC transform. The decoder's inverted samples are already 255-C
+        // through 255-K. Compact in place, rounding the product as Pillow does.
+        for i in 0..width * height {
+            let black = u16::from(pixels[i * 4 + 3]);
+            for channel in 0..3 {
+                let color = u16::from(pixels[i * 4 + channel]);
+                pixels[i * 3 + channel] = ((color * black + 127) / 255) as u8;
+            }
+        }
+        pixels.truncate(width * height * 3);
+    }
+    Ok((pixels, height, width))
+}
+
 pub(super) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     use image::ColorType;
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return decode_jpeg(bytes);
+    }
     let image = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
     let (h, w) = (image.height() as usize, image.width() as usize);
     // The decoder expands PNG color keys (tRNS) into alpha. The validated

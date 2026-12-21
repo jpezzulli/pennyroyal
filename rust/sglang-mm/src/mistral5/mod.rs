@@ -318,6 +318,74 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_matches_mistral_common_rgb_bytes() {
+        // Hash the full RGB output from mistral-common 1.13.0 / Pillow 12.3.0.
+        // The 28x28 case is Pillow's default JPEG of (9x, 9y, (11x+5y)%256).
+        // Its 4:2:0 chroma reconstruction differs from the common decoder.
+        for (jpeg, w, h, expected) in [
+            (
+                include_bytes!("../../tests/fixtures/mistral5/gradient.jpg").as_slice(),
+                28,
+                28,
+                "82ad669594ff02d75e9becd019545895c7849e907ddebe13ce53a741ee0cfc23",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/mistral5/progressive.jpg").as_slice(),
+                31,
+                29,
+                "bad0620a7855decc67412af37691940b5fd1f575918e86d8bd3d3ca79a759969",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/mistral5/gray.jpg").as_slice(),
+                31,
+                29,
+                "d676b23f977e784d00243a2f20fa9d832de3b65f2cf5136040b71a3244d9f6e6",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/mistral5/cmyk.jpg").as_slice(),
+                9,
+                7,
+                "f8d3f0db6c420e133f6565a07f08969494da090bc18875a92891a36f2b411b95",
+            ),
+        ] {
+            let (rgb, height, width) = Mistral5Processor::new(SPEC)
+                .unwrap()
+                .decode_image(jpeg)
+                .unwrap();
+            assert_eq!((width, height), (w, h));
+            assert_eq!(blake3::hash(&rgb).to_hex().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn jpeg_reaches_native_worker_without_changing_common_decode() {
+        let jpeg = include_bytes!("../../tests/fixtures/mistral5/gradient.jpg");
+        let output = process(&[10], vec![ImageSource::Bytes(jpeg.to_vec())]).unwrap();
+        let drain = pack_drain(SPEC, output).unwrap();
+        assert_eq!(drain.shapes, [[3, 28, 28]]);
+        let pixel = 5 * 28 + 27;
+        let blue = drain.features[2 * 28 * 28 + pixel];
+        assert!((blue - (36.0 / 255.0 - 0.40821073) / 0.27577711).abs() < 1e-6);
+        let (common, _, _) = crate::common::decode_rgb(jpeg).unwrap();
+        assert_eq!(common[pixel * 3 + 2], 49);
+    }
+
+    #[test]
+    fn jpeg_rejects_truncation_and_oversized_frame_before_pixel_allocation() {
+        let jpeg = include_bytes!("../../tests/fixtures/mistral5/gradient.jpg");
+        assert!(pixels::decode_rgb(&jpeg[..16]).is_err());
+        assert!(pixels::decode_rgb(&jpeg[..jpeg.len() / 2]).is_err());
+        let mut oversized = jpeg.to_vec();
+        let sof = oversized
+            .windows(2)
+            .position(|v| v == [0xff, 0xc0])
+            .unwrap();
+        // 20,000 x 20,000 RGB exceeds the existing image crate allocation limit.
+        oversized[sof + 5..sof + 9].copy_from_slice(&[0x4e, 0x20, 0x4e, 0x20]);
+        assert!(pixels::decode_rgb(&oversized).is_err());
+    }
+
+    #[test]
     fn grayscale16_png_uses_pillow_key() {
         use base64::{Engine, engine::general_purpose::STANDARD};
 

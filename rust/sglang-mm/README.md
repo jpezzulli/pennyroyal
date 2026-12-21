@@ -9,11 +9,15 @@ Built two ways:
 - **PyO3 extension** `sglang.srt.rust_extensions._multimodal` (features
   `python,parallel`, requested by the wheel build) via setuptools-rust when
   installing sglang — used by Python processors and parity tests.
-- **Pure-Rust `rlib`** (default features, i.e. neither) linked by
+- **Native `rlib`** (default features, i.e. neither) linked by
   `sglang-server`'s MM worker path — that copy needs no pyo3, no libpython, and
   no rayon: it spawns no threads and runs inline on the calling thread, because
   the server supplies concurrency across requests and pins its own cores.
   `tests/rlib_is_single_threaded.rs` guards that from the outside.
+
+Mistral5 JPEG decoding uses the libjpeg-turbo source bundled with
+`turbojpeg-sys`. Both builds need CMake and a C compiler. NASM enables SIMD
+on x86-64. Qwen and other families continue to use the `image` decoder.
 
 ## Architecture
 
@@ -228,7 +232,7 @@ maturin develop --release --features python
 
 ```bash
 cd rust/sglang-mm
-cargo test --no-default-features  # pure-Rust unit tests (CI: pr-test-rust-exts)
+cargo test --no-default-features  # native unit tests (CI: pr-test-rust-exts)
 python tests/generate_golden.py   # regenerate fixtures
 pytest tests/test_golden.py       # regression tests
 python bench/bench_parity.py      # parity + benchmark
