@@ -7,6 +7,26 @@ fn over_white([r, g, b, a]: [u8; 4]) -> [u8; 3] {
     [r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8)
 }
 
+// Called only after a grayscale PNG decoded with an expanded key. The
+// decoder exposes alpha but not tRNS itself. Walk chunk boundaries up to
+// the first image data, never matching bytes inside a chunk's payload.
+fn grayscale_key_byte(png: &[u8]) -> Option<u8> {
+    let mut chunks = png.get(8..)?;
+    loop {
+        let (header, rest) = chunks.split_at_checked(8)?;
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let (data, rest) = rest.split_at_checked(len)?;
+        match &header[4..] {
+            b"tRNS" => {
+                let [_, low] = data else { return None };
+                return Some(*low);
+            }
+            b"IDAT" | b"IEND" => return None,
+            _ => chunks = rest.get(4..)?, // skip CRC
+        }
+    }
+}
+
 pub(super) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
     use image::ColorType;
     let image = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
@@ -27,21 +47,33 @@ pub(super) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String
             .pixels()
             .flat_map(|p| over_white(p.0))
             .collect(),
+        ColorType::L16 | ColorType::La16 if png_type == Some(0) => {
+            // Pillow converts I;16 to RGBA by clipping to 8 bits before
+            // comparing with the low byte of tRNS. The decoder compares the
+            // original 16-bit samples, so its alpha can miss transparent pixels.
+            let key = if image.color() == ColorType::La16 {
+                Some(grayscale_key_byte(bytes).ok_or("image decode: invalid grayscale PNG key")?)
+            } else {
+                None
+            };
+            image
+                .into_luma16()
+                .into_raw()
+                .into_iter()
+                .flat_map(|sample| {
+                    let gray = sample.min(255) as u8;
+                    [if Some(gray) == key { 255 } else { gray }; 3]
+                })
+                .collect()
+        }
         ColorType::Rgb16 | ColorType::Rgba16 | ColorType::L16 | ColorType::La16 => {
-            // Pillow clips grayscale I;16 samples but takes the high byte
-            // of each channel for RGB, grayscale+alpha and RGBA PNGs.
+            // Pillow takes the high byte of real alpha and RGB channels.
             image
                 .into_rgba16()
                 .pixels()
                 .flat_map(|p| {
                     let [r, g, b, a] = p.0;
-                    let channel = |c: u16| {
-                        if png_type == Some(0) {
-                            c.min(255) as u8
-                        } else {
-                            (c >> 8) as u8
-                        }
-                    };
+                    let channel = |c: u16| (c >> 8) as u8;
                     let alpha = if png_type == Some(2) {
                         255
                     } else {

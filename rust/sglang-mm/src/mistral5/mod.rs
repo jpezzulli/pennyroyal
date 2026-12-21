@@ -318,6 +318,40 @@ mod tests {
     }
 
     #[test]
+    fn grayscale16_png_uses_pillow_key() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // mistral-common 1.13.0 / Pillow 12.3.0 composites these I;16
+        // images on white. The second key doesn't occur in the source pixels.
+        for (encoded, expected) in [
+            // Samples [0, 53, 256], transparency key 256.
+            (
+                concat!(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAABEAAAAABuG5crAAAAAnRSTlMBAG+I/HkA",
+                    "AAAPSURBVHicY2BgYDBlZAAAAKgAN4RChtwAAAAASUVORK5CYII="
+                ),
+                &[255, 53, 255][..],
+            ),
+            // Samples [0, 53, 255, 256, 65535], transparency key 309.
+            (
+                concat!(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAUAAAABEAAAAABjBedsAAAAAnRSTlMBNTk7OFoA",
+                    "AAATSURBVHicY2BgYDBl+M/I8P8/AAl6AzQIgVS5AAAAAElFTkSuQmCC"
+                ),
+                &[0, 255, 255, 255, 255][..],
+            ),
+        ] {
+            let bytes = STANDARD.decode(encoded).unwrap();
+            let (rgb, height, width) = pixels::decode_rgb(&bytes).unwrap();
+            assert_eq!((height, width), (1, expected.len()));
+            assert_eq!(
+                rgb,
+                expected.iter().flat_map(|&v| [v; 3]).collect::<Vec<u8>>()
+            );
+        }
+    }
+
+    #[test]
     fn rgb_png_with_color_key_keeps_rgb_pixels() {
         // PIL opens this 1x1 red PNG as RGB with a tRNS key. The native
         // encoder takes the RGB fast path even when red is the key.
