@@ -1753,10 +1753,23 @@ class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        images = [
-            item.feature.unsqueeze(0) if item.feature.dim() == 3 else item.feature
-            for item in items
-        ]
+        # One encoder entry per image. ``VisionTransformer`` returns
+        # ``(B, sum(patches), D)`` so its flattened rows are batch-major, while
+        # ``img_patch_dims`` below and the caller's per-item split (mm_schedule
+        # ``torch.split(..., token_counts)`` / ``get_embedding_chunk``) are
+        # item-major. A stacked ``(B, C, H, W)`` feature therefore has to be
+        # un-stacked here: otherwise the 2x2 merge cuts the wrong row boundaries
+        # (and mixed batch sizes never reach the encoder at all, because its
+        # ``torch.cat(dim=1)`` requires an equal leading dim). Costs one conv
+        # launch per image instead of per item; the attention is per image
+        # either way, since the block-diagonal mask separates them. A feature
+        # that pads images to a common size stays ambiguous -- the grid is
+        # derived from the tensor shape, as in the Pixtral port.
+        images = []
+        for item in items:
+            feature = item.feature
+            batch = feature if feature.dim() == 4 else feature.unsqueeze(0)
+            images.extend(batch[i : i + 1] for i in range(batch.shape[0]))
         image_features = self.vision_encoder(images)
         if self.pre_mm_projector_norm is not None:
             image_features = self.pre_mm_projector_norm(
@@ -1767,7 +1780,6 @@ class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
             img_patch_dims = [
                 (img.shape[-2] // patch_size, img.shape[-1] // patch_size)
                 for img in images
-                for _ in range(img.shape[0])
             ]
             image_features = self.patch_merger(
                 image_features, image_sizes=img_patch_dims
