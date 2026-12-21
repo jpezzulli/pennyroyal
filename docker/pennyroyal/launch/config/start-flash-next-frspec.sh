@@ -202,7 +202,10 @@ for path in "${required_executables[@]}"; do
   [[ -x "$path" ]] || { echo "Required executable missing: $path" >&2; exit 1; }
 done
 if [[ "$NIXL" == on ]]; then
-  [[ -r "$NIXL_CONFIG" ]] || { echo "NIXL config missing: $NIXL_CONFIG" >&2; exit 1; }
+  [[ -f "$NIXL_CONFIG" && -r "$NIXL_CONFIG" ]] || {
+    echo "NIXL config missing or not a readable regular file: $NIXL_CONFIG" >&2
+    exit 1
+  }
 fi
 [[ -f "$TARGET_MODEL/config.json" && -f "$TARGET_MODEL/model.safetensors.index.json" ]] || {
   echo "Incomplete target checkpoint: $TARGET_MODEL" >&2

@@ -2337,6 +2337,8 @@ def test_flash_next_cap_topology_and_storage_switches(tmp_path):
 
 
 def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
+    fifo = tmp_path / "not a config"
+    os.mkfifo(fifo)
     grafana = (
         "--grafana-live-url",
         "ws://localhost/api/live/push/test",
@@ -2353,6 +2355,7 @@ def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
             ("--tp", "1", "--tp-size=2"),
             ("--max-running-requests", "0"),
             ("--max-total-tokens", "65"),
+            ("--max-total-tokens", str(2**64 + 64)),
             ("--max-total-tokens=",),
             ("--hicache-size", "0"),
             ("--hicache-mamba-extra-gb", "inf"),
@@ -2360,6 +2363,8 @@ def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
             ("--auto-numa-bind", "typo"),
             ("--mm-preprocess-device", "cuda:"),
             ("--nixl", "maybe"),
+            ("--nixl-config", str(tmp_path)),
+            ("--nixl-config", str(fifo)),
             ("--moe-runner-backend", "unknown"),
             ("--grafana-live-token-file", "/secret"),
             (*grafana, str(tmp_path / "absent secret")),

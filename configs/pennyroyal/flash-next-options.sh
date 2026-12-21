@@ -24,6 +24,7 @@ Capacity and storage
   --max-running-requests N     MAX_RUNNING_REQUESTS (7 at TP1, otherwise 4)
   --max-mamba-cache-size N     MAX_MAMBA_CACHE_SIZE (36 at TP1, otherwise 24)
   --max-total-tokens N         optional KV ceiling, positive multiple of 64
+                               within the signed 64-bit integer range
                                (MAX_TOTAL_TOKENS). Omit and leave the variable
                                unset or empty for automatic sizing.
   --hicache-size GB            whole decimal GB (PENNY_HICACHE_SIZE_GB, 32)
@@ -33,7 +34,8 @@ Capacity and storage
                                SGLANG_HICACHE_TORCH_PINNED_ALLOC (off)
   --nixl on|off                disk tier (NIXL, on). Off keeps host HiCache.
   --nixl-storage-base DIR      disk root (NIXL_STORAGE_BASE, required when on)
-  --nixl-config PATH           NIXL_CONFIG (bundled nixl-posix-frspec.toml)
+  --nixl-config PATH           readable file (NIXL_CONFIG, bundled
+                               nixl-posix-frspec.toml)
   --nixl-max-cache-gb GiB      soft GiB quota (SGLANG_HICACHE_NIXL_MAX_CACHE_GB,
                                0 = unlimited, a quota in the TOML takes priority)
 

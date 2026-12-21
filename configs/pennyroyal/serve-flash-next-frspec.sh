@@ -145,7 +145,10 @@ PREFILL_CHUNK_SIZE=4096
 [[ -x "$PYTHON" ]] || { echo "Required executable missing: $PYTHON" >&2; exit 1; }
 [[ -r "$FRSPEC_LAUNCHER" ]] || { echo "FR-Spec launcher missing: $FRSPEC_LAUNCHER" >&2; exit 1; }
 if [[ "$NIXL" == on ]]; then
-  [[ -r "$NIXL_CONFIG" ]] || { echo "NIXL config missing: $NIXL_CONFIG" >&2; exit 1; }
+  [[ -f "$NIXL_CONFIG" && -r "$NIXL_CONFIG" ]] || {
+    echo "NIXL config missing or not a readable regular file: $NIXL_CONFIG" >&2
+    exit 1
+  }
 fi
 [[ -f "$TARGET_MODEL/config.json" && -f "$TARGET_MODEL/model.safetensors.index.json" ]] || {
   echo "Incomplete target checkpoint: $TARGET_MODEL" >&2
