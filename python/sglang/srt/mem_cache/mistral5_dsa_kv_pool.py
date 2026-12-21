@@ -24,6 +24,14 @@ bytes) plus one FP32 power-of-two scale (4 bytes) per KV slot, in the 64-token
 paged layout the DSA scoring kernels read:
 ``[64 x index_head_dim fp8 keys][64 x fp32 scales]``.
 
+With ``--kv-cache-dtype fp8_e4m3`` the same layer also keeps the attention cache's
+own exponents: four FP32 power-of-two scales per slot (``[sk0, sk1, sv0, sv1]``,
+one per 128 K/V values -- Mistral's native 528-byte FP8 KV row, whose payload
+halves live in the backing MHA pool and whose scales live here, 16 bytes per token
+per attention layer). ``set_kv_buffer`` is the only writer of both halves, so a K/V
+row and its exponents cannot disagree; see
+``layers/attention/mistral5_fp8_kv`` for the quantizer and the scale-aware read.
+
 The sidecar is priced per token (``mistral5_dsa_bytes_per_token``) and added to
 ``get_kv_size_bytes()``, so the memory profiler sizes the token budget with the
 index cache in mind -- nothing here reserves memory the pool does not account
@@ -189,6 +197,16 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
                 if dtype == torch.float8_e4m3fn
                 else None
             )
+            if self.kv_scales is not None:
+                self._require_supported_fp8_geometry(
+                    head_num=head_num, head_dim=head_dim
+                )
+        # ``text_config.dsa_fp8_kv_cache_scale_floor`` of the checkpoint being
+        # served, pushed in by the attention backend that read it; 0.0 is both the
+        # reference writer's default and the unquantized-cache answer. It only
+        # widens amax before the exponent is rounded, so a zero block still stores
+        # scale 0.
+        self.kv_scale_floor = 0.0
         self.index_k_buffer_pool = tuple(self.index_k_packed.unbind(0))
         self.kv_scales_page_pool = (
             tuple(
@@ -257,6 +275,126 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
         scale_size = self.kv_scales.nbytes if self.kv_scales is not None else 0
         return k_size + index_size + scale_size, v_size
 
+    # ------------------------------------------------- E4M3 attention-KV write
+
+    def _require_supported_fp8_geometry(self, *, head_num: int, head_dim: int) -> None:
+        """Fail closed on an E4M3 cache this pool cannot address.
+
+        The four exponents per slot price ``head_num * head_dim / 128 == 2`` blocks
+        of K and the same again of V (the reference row), and the read path gathers
+        per-slot rows, which only the NHD layout gives: an HND or page-granular
+        buffer holds a ``[page, :, offset, :]`` row, not a slot's.
+        """
+        from sglang.srt.layers.attention.mistral5_fp8_kv import kv_scales_per_slot
+
+        pool = self.full_kv_pool
+        kv_scales_per_slot(
+            head_num=head_num,
+            head_dim=head_dim,
+            v_head_dim=pool.v_head_dim,
+        )
+        pool = self.full_kv_pool
+        layout = getattr(pool, "kv_cache_layout", "nhd")
+        if layout != "nhd" or pool.k_buffer[0].ndim != 3:
+            raise NotImplementedError(
+                "the E4M3 Mistral 5 K/V cache addresses one row per slot; the "
+                f"backing {type(pool).__name__} keeps its KV in {layout!r} as "
+                f"{tuple(pool.k_buffer[0].shape)}. Run with the default NHD KV "
+                "layout, or keep --kv-cache-dtype auto."
+            )
+
+    def get_kv_scale_rows(self, layer_id: int) -> torch.Tensor:
+        """One layer's E4M3 KV scales as ``[num_slots, 4]`` FP32 rows."""
+        if self.kv_scales is None:
+            raise ValueError(
+                "this pool has no E4M3 KV scale buffer (launch with "
+                "--kv-cache-dtype fp8_e4m3 to get one)"
+            )
+        self._wait_for_layer(layer_id)
+        return self.kv_scales[self._transfer_full_attention_id(layer_id)]
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale=1.0,
+        v_scale=1.0,
+        dcp_kv_mask=None,
+    ):
+        """Write K/V, quantizing to E4M3 + block scales when the cache is FP8.
+
+        Every writer of the attention cache comes through here, so a slot's payload
+        and its exponents are written by one call at one set of locations. The failure
+        this replaces is the ordinary cast (``cache_k.to(fp8)``) that drops the
+        exponent and later dequantizes the row against someone else's.
+
+        An already-quantized payload is refused rather than trusted: this pool cannot
+        tell whose block it was scaled by, and a row arriving without its exponents is
+        how an FP8 KV cache goes quietly wrong.
+        """
+        if self.kv_scales is None:
+            super().set_kv_buffer(
+                layer,
+                loc,
+                cache_k,
+                cache_v,
+                k_scale,
+                v_scale,
+                dcp_kv_mask=dcp_kv_mask,
+            )
+            return
+        from sglang.srt.layers.attention.mistral5_fp8_kv import quantize_kv
+        from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+
+        if dcp_kv_mask is not None:
+            raise NotImplementedError(
+                "the E4M3 Mistral 5 K/V cache has no DCP-masked store: the mask "
+                "would have to carry the scale rows with it."
+            )
+        for name, scale in (("k_scale", k_scale), ("v_scale", v_scale)):
+            if scale is None:
+                continue
+            if not isinstance(scale, (int, float)) or float(scale) != 1.0:
+                raise NotImplementedError(
+                    f"the E4M3 Mistral 5 K/V cache scales every 128 values on its "
+                    f"own; a {name} of {scale!r} would be a second, older "
+                    "quantization applied on top of it."
+                )
+        if cache_k.dtype == torch.float8_e4m3fn:
+            raise NotImplementedError(
+                "this pool quantizes the K/V it is given so that it can write the "
+                "block scales beside it; pass the unquantized K/V (a restored cache "
+                "comes back through load_cpu_copy, which carries both halves)."
+            )
+        head_num, head_dim = self.head_num, self.head_dim
+        k_fp8, v_fp8, scales = quantize_kv(
+            cache_k.reshape(cache_k.shape[0], head_num, head_dim),
+            cache_v.reshape(cache_v.shape[0], head_num, head_dim),
+            scale_floor=self.kv_scale_floor,
+        )
+        # Payload first: the backing pool's own bounds check covers the locations the
+        # scales are about to be written at.
+        super().set_kv_buffer(layer, loc, k_fp8, v_fp8)
+        write_loc, _, full_loc = unwrap_write_loc(loc)
+        self._write_kv_scale_rows(
+            layer.layer_id,
+            (full_loc if full_loc is not None else write_loc).reshape(-1),
+            scales,
+        )
+
+    def _write_kv_scale_rows(
+        self, layer_id: int, loc: torch.Tensor, scales: torch.Tensor
+    ) -> None:
+        """Scatter ``[tokens, 4]`` exponents into one layer's scale rows."""
+        rows = self.get_kv_scale_rows(layer_id)
+        if scales.shape[0] != loc.numel():
+            raise ValueError(f"{scales.shape[0]} scale rows for {loc.numel()} KV slots")
+        rows.index_copy_(
+            0, loc.to(device=rows.device, dtype=torch.long), scales.to(rows.dtype)
+        )
+
     # ----------------------------------------------------------------- writes
 
     def set_index_k(
@@ -301,6 +439,9 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
                 index_head_dim=self.mistral5_index_head_dim,
             )
         if self.kv_scales is not None:
+            # The E4M3 payload moved with it: a K/V row relocated without its
+            # exponents dequantizes against whatever scale the destination held,
+            # which is wrong by a power of two rather than visibly absent.
             self.kv_scales[:, tgt_flat] = self.kv_scales[:, src_flat]
 
     # ------------------------------------------------------- retraction offload

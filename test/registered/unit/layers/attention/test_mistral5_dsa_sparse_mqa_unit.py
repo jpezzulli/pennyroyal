@@ -1366,16 +1366,38 @@ class TestBackendFactory(unittest.TestCase):
         )
         self.assertIsInstance(backend, B.Mistral5DsaAttnBackend)
 
-    def test_fp8_kv_is_refused_by_name_not_ignored(self):
+    def test_fp8_kv_layout_is_resolved_by_name_not_ignored(self):
+        """E4M3 selects the scale-aware backend; any other quantized cache raises.
+
+        The BF16-bring-up refusal of --kv-cache-dtype fp8_e4m3 is retired (the E4M3
+        K/V cache is served here now, see ``mistral5_fp8_kv``); what still has to
+        refuse is a quantized cache whose exponents this reader does not have.
+        """
         runner = _runner(
             _pool(dtype=torch.float8_e4m3fn),
             _req_to_token(),
             context_len=8192,
             kv_cache_dtype=torch.float8_e4m3fn,
         )
-        with self.assertRaises(NotImplementedError) as ctx:
-            B.create_mistral5_dsa_backend(runner, _FakeDense())
-        self.assertIn("--kv-cache-dtype", str(ctx.exception))
+        backend = B.create_mistral5_dsa_backend(runner, _FakeDense())
+        self.assertIsInstance(backend, B.Mistral5DsaAttnBackend)
+        self.assertTrue(backend.is_fp8_kv)
+        for kv_dtype, kv_str in (
+            (torch.float8_e4m3fn, "mxfp8"),
+            (torch.float8_e5m2, "fp8_e5m2"),
+            (torch.float16, "auto"),
+        ):
+            with self.subTest(kv_cache_dtype_str=kv_str):
+                runner = _runner(
+                    _pool(dtype=torch.float8_e4m3fn),
+                    _req_to_token(),
+                    context_len=8192,
+                    kv_cache_dtype=kv_dtype,
+                )
+                runner.kv_cache_dtype_str = kv_str
+                with self.assertRaises(NotImplementedError) as ctx:
+                    B.create_mistral5_dsa_backend(runner, _FakeDense())
+                self.assertIn("--kv-cache-dtype", str(ctx.exception))
 
     def test_page_size_not_a_multiple_of_the_index_block_raises(self):
         with self.assertRaises(ValueError) as ctx:

@@ -39,11 +39,15 @@ bound.
 
 What is deliberately NOT here (each raises, no silent degradation):
 
-* FP8 KV cache (``dsa_fp8_kv_cache``). Upstream reads it through DeepGEMM's
-  packed logit kernel plus a dequant workspace; on SM120 bring-up the full
-  attention cache stays BF16 (``--kv-cache-dtype auto``). The pool still prices
-  and allocates the block-128 scale buffer, so the FP8 path is an attention-side
-  change, not a layout change.
+* Upstream's E4M3 readers. The FP8 K/V cache (``--kv-cache-dtype fp8_e4m3``,
+  ``dsa_fp8_kv_cache``) is served, but by this tree: K/V is stored as E4M3 with one
+  power-of-two scale per 128 values — Mistral's native 528-byte KV row, split across
+  the pool's K, V and ``kv_scales`` buffers — written by the pool and read back
+  through ``mistral5_fp8_kv``, which dequantizes just the selected rows into a
+  bounded BF16 workspace and hands them to the sparse-MQA kernel the BF16 cache
+  already uses. Upstream instead reads it through DeepGEMM's packed-logit kernel
+  plus a dequant workspace, and the TRT-LLM sparse kernels, none of which ship SM120
+  builds. BF16 (``--kv-cache-dtype auto``) stays the default and the control.
 * TRT-LLM sparse prefill/decode and the ``<= index_topk`` dense-prefix split:
   optimizations, not semantics.
 * Speculative verify (``is_target_verify``): the draft KV ring is excluded from
@@ -64,6 +68,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.layers.attention import mistral5_dsa_kernels as dsa_kernels
+from sglang.srt.layers.attention import mistral5_fp8_kv
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
@@ -120,6 +125,10 @@ def launch_defaults(text_config: PretrainedConfig) -> dict:
     option in this release, and the selection width is a checkpoint fact
     (``text_config.index_topk``), not a launch choice. ``text_config`` is taken so
     the recipe cannot drift from the model, and is unused while that holds.
+
+    ``kv_cache_dtype`` stays ``auto`` -- BF16 is the control. The E4M3 K/V cache is
+    the candidate (``--kv-cache-dtype fp8_e4m3``, see ``_resolve_kv_cache_layout``),
+    which an explicit user flag selects over this recipe and nothing else enables.
     """
     del text_config  # see the docstring: top-k comes from the config, not the CLI
     return {
@@ -141,25 +150,39 @@ def _text_config_of(hf_config) -> PretrainedConfig:
     )
 
 
-def _require_bf16_kv_cache(runner: ModelRunner) -> None:
-    """Refuse any MQA KV cache dtype but the model dtype, by flag name.
+def _resolve_kv_cache_layout(runner: ModelRunner) -> bool:
+    """Which attention K/V cache this build can read, by flag name.
 
-    The FP8 index *keys* are unaffected; only the attention K/V cache is pinned,
-    because reading a block-128 FP8 KV cache means dequantizing it before the
-    sparse attention (upstream does that with a DeepGEMM packed-logit path and a
-    dequant workspace, neither of which has SM120 kernels here).
+    Returns True for the block-scaled E4M3 cache (``--kv-cache-dtype fp8_e4m3``) and
+    False for the control (the model dtype, which is what the launch recipe pins).
+    Anything else raises: the FP8 index *keys* are unaffected either way, and every
+    other KV dtype here is quantized by a contract this reader does not implement,
+    so reading it would multiply the cache by an exponent nobody stored.
+
+    E4M3 is refused unless the checkpoint says it was trained with one
+    (``text_config.dsa_fp8_kv_cache``): quantizing a cache the model never saw is a
+    numerics change, not a memory saving, and it is not this flag's job to make it.
     """
     model_dtype = runner.model_config.dtype
     kv_cache_dtype = getattr(runner, "kv_cache_dtype", model_dtype)
     kv_cache_dtype_str = getattr(runner, "kv_cache_dtype_str", None)
     if kv_cache_dtype == model_dtype and kv_cache_dtype_str != "mxfp8":
-        return
+        return False
+    is_e4m3 = kv_cache_dtype is torch.float8_e4m3fn and kv_cache_dtype_str == "fp8_e4m3"
+    if is_e4m3:
+        text_config = _text_config_of(runner.model_config.hf_config)
+        if not bool(getattr(text_config, "dsa_fp8_kv_cache", True)):
+            raise NotImplementedError(
+                "--kv-cache-dtype fp8_e4m3 asks this checkpoint for an FP8 KV cache "
+                "its config says it does not train with (dsa_fp8_kv_cache=False); "
+                "launch with --kv-cache-dtype auto."
+            )
+        return True
     raise NotImplementedError(
-        "Mistral 5 DSA on this build runs a BF16 full-attention cache "
-        f"(--kv-cache-dtype auto); got kv_cache_dtype={kv_cache_dtype} "
-        f"(kv_cache_dtype_str={kv_cache_dtype_str!r}). Launch with "
-        "--kv-cache-dtype auto, or port the FP8 KV dequant workspace into "
-        "_sparse_attention first."
+        "Mistral 5 DSA on this build reads a BF16 full-attention cache "
+        "(--kv-cache-dtype auto) or an E4M3 one with block-128 power-of-two scales "
+        f"(--kv-cache-dtype fp8_e4m3); got kv_cache_dtype={kv_cache_dtype} "
+        f"(kv_cache_dtype_str={kv_cache_dtype_str!r})."
     )
 
 
@@ -180,12 +203,22 @@ def create_mistral5_dsa_backend(runner: ModelRunner, full_attn_backend):
         # Already wrapped (split prefill/decode backends both pass through the
         # wrapper); wrapping twice would score the same rows twice.
         return full_attn_backend
-    _require_bf16_kv_cache(runner)
+    is_fp8_kv = _resolve_kv_cache_layout(runner)
     context_len = int(getattr(runner.model_config, "context_len", 0) or 0)
     backend_str = runner.prefill_attention_backend_str or getattr(
         runner, "attn_backend_str", None
     )
     if not extend_is_sparse(context_len, int(index_topk)):
+        if is_fp8_kv:
+            # The whole run would stay in the wrapped dense backend, whose kernels
+            # take one descale for a whole tensor at best and would read these E4M3
+            # rows against an exponent they never saw.
+            raise NotImplementedError(
+                "an E4M3 Mistral 5 KV cache is read by the DSA stage, which needs "
+                f"to be running: context_len={context_len} <= index_topk={index_topk} "
+                "keeps every step dense. Raise --context-length past the threshold "
+                "or launch with --kv-cache-dtype auto."
+            )
         # Exact, not a substitute: every causal key survives top-k within the
         # whole model context, so there is nothing to select.
         logger.warning(
@@ -205,12 +238,13 @@ def create_mistral5_dsa_backend(runner: ModelRunner, full_attn_backend):
         )
     logger.info(
         "Mistral 5 sparse-MQA DSA over %s (context_len=%d, index_topk=%d, "
-        "index_head_dim=%d, index_n_heads=%d, bf16_kv=True, page_size=%d).",
+        "index_head_dim=%d, index_n_heads=%d, fp8_kv=%s, page_size=%d).",
         type(full_attn_backend).__name__,
         context_len,
         index_topk,
         getattr(text_config, "index_head_dim", 0),
         getattr(text_config, "index_n_heads", 0),
+        is_fp8_kv,
         runner.page_size,
     )
     return Mistral5DsaAttnBackend(runner, full_attn_backend)
@@ -499,8 +533,12 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._dense_backend = dense_backend
         self.device = model_runner.device
         text_config = model_runner.model_config.hf_text_config
-        _require_bf16_kv_cache(model_runner)
-        self.is_fp8_kv = False
+        self.is_fp8_kv = _resolve_kv_cache_layout(model_runner)
+        # The checkpoint's own KV quantization floor, handed to the pool that writes
+        # the cache: 0.0 is the reference default and what an unquantized cache uses.
+        self.kv_scale_floor = float(
+            getattr(text_config, "dsa_fp8_kv_cache_scale_floor", 0.0)
+        )
         self.index_topk = int(text_config.index_topk)
         if self.index_topk % 4:
             raise ValueError(
@@ -528,6 +566,34 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 "fewer KV heads needs the replicated-KV path upstream uses."
             )
         self._kv_pool = kv_pool
+        if self.is_fp8_kv:
+            if kv_pool.kv_scales is None:
+                raise TypeError(
+                    "an E4M3 Mistral 5 KV cache needs the pool that carries its block "
+                    "scales; the bound Mistral5DsaTokenToKVPool allocated no "
+                    "kv_scales buffer, so nothing could dequantize what it stores."
+                )
+            kv_pool.kv_scale_floor = self.kv_scale_floor
+            # The pool publishes its scale rows as a transfer component
+            # (get_kv_scale_state_buf_infos), but the PD registration path today
+            # appends block scales only for MHATokenToKVPoolMXFP8 -- so a decoded node
+            # would receive the E4M3 payload and none of its exponents. Refuse the pair
+            # until that component is registered (see the task's Core interface note).
+            mode = getattr(
+                getattr(model_runner, "server_args", None),
+                "disaggregation_mode",
+                "null",
+            )
+            if mode not in (None, "", "null"):
+                raise NotImplementedError(
+                    "an E4M3 Mistral 5 KV cache does not survive "
+                    f"--disaggregation-mode {mode!r}: the KV scale rows are not a "
+                    "registered transfer "
+                    "component yet, so the decode node would read quantized rows with "
+                    "no exponents. Run without PD disaggregation, or register "
+                    "Mistral5DsaTokenToKVPool.get_kv_scale_state_buf_infos() as a "
+                    "StateType.BLOCK_SCALE component."
+                )
         self.full_layer_to_idx = dict(kv_pool.full_attention_layer_id_mapping)
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.score_width = score_width(
@@ -774,6 +840,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         DSA layer that reaches here without them would quietly trade selection for
         the whole context, which is the degradation this port refuses to hide.
         """
+        if self.is_fp8_kv:
+            raise NotImplementedError(
+                f"Mistral 5 layer {layer.layer_id} reached the wrapped dense backend "
+                f"on an E4M3 KV cache ({mode} step): its kernels take at most one "
+                "descale for a whole tensor and would read these rows against an "
+                "exponent they never saw. Every full-attention layer of this model "
+                "has an indexer; check that the model's "
+                f"{mode} passes dsa_index_* for this layer."
+            )
         if layer.layer_id in self.full_layer_to_idx and self.is_sparse:
             raise ValueError(
                 f"Mistral 5 DSA layer {layer.layer_id} got no index tensors on a "
@@ -882,16 +957,74 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         slots, valid_lens = self._select_slots(
             layer, forward_batch, index_q_fp8, index_weights, rows, width
         )
+        return self._attend(q, layer, slots, valid_lens)
+
+    def _attend(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        slots: torch.Tensor,
+        kv_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Softmax ``q`` over ``slots`` of the attention cache (``[rows, heads*dim]``).
+
+        The one read path for both cache layouts, so what a run of the candidate and a
+        run of the control disagree on is the quantization, not the reader: the BF16
+        cache goes to the sparse-MQA helper as it always did, the E4M3 one through the
+        gather that multiplies each block by its own power of two first.
+        """
+        num_rows, num_heads, head_dim = q.shape[0], layer.tp_q_head_num, layer.head_dim
+        if num_rows == 0:
+            return q.new_empty((0, num_heads * head_dim))
         k_cache, v_cache = self._kv_pool.get_kv_buffer(layer.layer_id)
-        out = dsa_kernels.sparse_mqa_attention(
-            q.reshape(num_rows, num_heads, head_dim),
-            k_cache,
-            v_cache,
-            slots,
-            sm_scale=layer.scaling,
-            kv_lens=valid_lens,
-        )
+        rows = q.reshape(num_rows, num_heads, head_dim)
+        if self.is_fp8_kv:
+            out = mistral5_fp8_kv.sparse_mqa_attention_fp8(
+                rows,
+                k_cache,
+                v_cache,
+                self._kv_pool.get_kv_scale_rows(layer.layer_id),
+                slots,
+                sm_scale=layer.scaling,
+                kv_lens=kv_lens,
+                page_size=self._kv_pool.page_size,
+            )
+        else:
+            out = dsa_kernels.sparse_mqa_attention(
+                rows,
+                k_cache,
+                v_cache,
+                slots,
+                sm_scale=layer.scaling,
+                kv_lens=kv_lens,
+            )
         return out.reshape(num_rows, num_heads * head_dim)
+
+    def _dense_prefix_attention(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        rows: _Mistral5DsaRows,
+        width: int,
+    ) -> torch.Tensor:
+        """The at-or-below-top-k prefix off the E4M3 cache: every causal key.
+
+        At or below the threshold top-k keeps every causal key, so this is the dense
+        attention the wrapped backend would have run -- over the same request window,
+        with each row's own causal length as its valid count, and the columns past it
+        masked to -1 (there the table holds the previous request's slot ids, not
+        sentinels, and the attention stage's read rounds up to a whole tile).
+        """
+        window = self._request_slot_window(forward_batch, width)
+        k_cache = self._kv_pool.get_kv_buffer(layer.layer_id)[0]
+        slots = mistral5_fp8_kv.causal_window_slots(
+            window[rows.requests.long()],
+            rows.context_lens,
+            page_size=self._kv_pool.page_size,
+            num_slots=k_cache.shape[0],
+        )
+        return self._attend(q, layer, slots, rows.context_lens)
 
     # ----------------------------------------------------------------- forwards
 
@@ -996,8 +1129,17 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     dsa_index_k_scale,
                     index_k_raw=dsa_index_k_raw,
                 )
-            return self._dense_backend.forward_extend(
-                q, k, v, layer, forward_batch, save_kv_cache
+            if not self.is_fp8_kv:
+                return self._dense_backend.forward_extend(
+                    q, k, v, layer, forward_batch, save_kv_cache
+                )
+            # Same keys, read with their scales. The dense backend would have written
+            # the cache correctly through the pool, but it cannot read it back, so the
+            # write and the attention both stay here -- and stay exactly once.
+            if save_kv_cache:
+                self._store_kv(layer, forward_batch, k, v)
+            return self._dense_prefix_attention(
+                q, layer, forward_batch, self.rows, self.score_width_step
             )
         if save_kv_cache:
             self._store_kv(layer, forward_batch, k, v)
