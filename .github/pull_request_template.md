@@ -3,9 +3,13 @@
 ## 🐒 Smelly Monkey Explanation
 
 <!--
-In a few plain sentences, explain this to someone who uses Penny Royal.
-What happened before? What changes for them? What do they gain?
-What could break or cost more? Distinguish measured results from expected benefits.
+Write for someone using Penny Royal six months from now. In a few plain
+sentences, explain what this part does, how it works and why it works that
+way. Which tradeoff or limit matters in use? For a fix, explain what must
+stay true and why. Explain unfamiliar terms through their effects.
+
+Make this readable on its own. Put the change history below, test results
+and gaps in Validation, and measurements in Performance.
 -->
 
 ## Purpose
