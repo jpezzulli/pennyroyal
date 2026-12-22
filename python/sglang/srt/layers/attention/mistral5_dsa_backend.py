@@ -55,6 +55,16 @@ What is deliberately NOT here (each raises, no silent degradation):
 * Speculative verify (``is_target_verify``): the draft KV ring is excluded from
   the initial text-only baseline.
 
+The top-k selection itself has two sources, chosen by the launch and not by the
+checkpoint (see ``_new_b12x_indexer``): by default the one already in this tree,
+which reaches an installed ``b12x`` donor through the ``mistral5_b12x_index``
+adapter where one is available and scores in Triton where it is not; and with
+``--dsa-indexer b12x`` on ``configs/pennyroyal/serve-lechonk.sh`` (the
+``pennyroyal_dsa_indexer`` model override) the indexer bundled in this tree.
+Neither is reached at a context length at or below ``index_topk``, where the
+dense stage is exact and there is nothing to select: the default says so in a
+log line and keeps the dense backend, an explicit choice raises.
+
 ``Mistral5Attention`` and ``Mistral5DSAIndexer`` live here (not in
 ``models/mistral5.py``) so the whole DSA side — module, selection and cache —
 is owned and tested as one unit; the model file imports them from this module.
@@ -158,7 +168,7 @@ def _text_config_of(hf_config) -> PretrainedConfig:
 def _sm120_device(device) -> bool:
     """Whether ``device`` is the consumer-Blackwell (SM120) card this path is for.
 
-    The b12x donor ships kernels only for SM120, so it is the one device the new
+    This integration targets SM120, so it is the one device the new
     path may take over; every other device -- a CPU oracle build included --
     keeps the stock selection. A host-side query that never touches torch.cuda on
     a non-CUDA build, and the peer factory re-checks the device it is handed.
@@ -172,32 +182,114 @@ def _sm120_device(device) -> bool:
     return (major, minor) == (12, 0)
 
 
+# The one model-override key this backend reads, and the one value that changes
+# what it builds. ``configs/pennyroyal/serve-lechonk.sh --dsa-indexer b12x``
+# writes it into the ``--json-model-override-args`` map the launch already
+# carries, and it is read from ``model_config.model_override_args`` -- the map
+# the operator handed this launch -- never from a checkpoint field, so a
+# params.json that happens to mention the name cannot select kernels nobody
+# priced for it. With no key (``auto``) nothing here is built and the selection
+# stays the one already in this tree.
+DSA_INDEXER_OVERRIDE = "pennyroyal_dsa_indexer"
+DSA_INDEXER_B12X = "b12x"
+
+
+def _dsa_indexer_choice(runner: ModelRunner) -> str:
+    """The indexer this launch asked for, or ``"auto"`` when it asked for nothing.
+
+    The override map is the only source, so the choice is explicit or absent; a
+    value that is neither of the two this build can honor raises rather than
+    boots as ``auto`` and leaves the operator reading a report for a selection
+    that never ran.
+    """
+    overrides = getattr(runner.model_config, "model_override_args", None) or {}
+    choice = overrides.get(DSA_INDEXER_OVERRIDE, "auto")
+    if choice not in ("auto", DSA_INDEXER_B12X):
+        raise NotImplementedError(
+            f"{DSA_INDEXER_OVERRIDE}={choice!r} names no indexer of this build: "
+            f"use {DSA_INDEXER_B12X!r} for the in-tree SM120 selection, or 'auto' "
+            "(the default) for the selection already in this tree."
+        )
+    return choice
+
+
+def _b12x_refusal(runner: ModelRunner, text_config) -> Optional[str]:
+    """Why these shapes cannot run a b12x index, or ``None`` when they can.
+
+    One gate for both routes: a single-GPU (TP1) consumer-Blackwell Nano whose
+    index is 4 heads x 128 wide with top-2048, served on the real 64-token
+    packed index page. The reasons are the text of the refusal an explicit
+    choice gets, so they name what was found rather than the rule.
+    """
+    parallel = get_parallel()
+    if parallel.attn_tp_size != 1 or getattr(parallel, "world_size", 1) != 1:
+        return "a launch with more than one GPU rank"
+    heads = int(getattr(text_config, "index_n_heads", 0))
+    head_dim = int(getattr(text_config, "index_head_dim", 0))
+    topk = int(getattr(text_config, "index_topk", 0))
+    if (heads, head_dim, topk) != (4, 128, 2048):
+        return (
+            f"an index of {heads} heads x {head_dim} wide selecting top-{topk}, "
+            "not Nano's 4 heads x 128 with top-2048"
+        )
+    sm120 = _sm120_device(runner.device)
+    if int(runner.page_size) % MISTRAL5_DSA_INDEX_PAGE or not sm120:
+        return (
+            f"device={runner.device!r} with page_size={runner.page_size} "
+            f"(SM120: {sm120}), not one SM120 device on a page multiple of "
+            f"{MISTRAL5_DSA_INDEX_PAGE}"
+        )
+    return None
+
+
+def _b12x_ineligible(reason: str) -> NotImplementedError:
+    return NotImplementedError(
+        f"the {DSA_INDEXER_B12X} index selection cannot run on this launch: it "
+        f"found {reason}. The in-tree kernels are written for one shape, and an "
+        f"explicit {DSA_INDEXER_OVERRIDE} is never dropped in favor of the "
+        "selection already in this tree; remove it (or pass "
+        "--dsa-indexer auto to configs/pennyroyal/serve-lechonk.sh) to run that "
+        "one here."
+    )
+
+
 def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
     """The b12x index selection for this build, or ``None`` to keep the baseline.
 
-    Eligible only for the shape the new kernels are written for and priced for:
-    a single-GPU (TP1) consumer-Blackwell Nano whose index is 4 heads x 128 wide
-    with top-2048, served on the real 64-token packed index page. The optional
-    donor module and its factory are imported lazily here so a build without the
-    peer patch -- and every CPU-only mapping test that injects a fake indexer
-    straight into the backend -- never imports it. A factory that returns
-    ``None`` (unsupported device, absent or too-old donor) keeps the baseline;
-    nothing here swallows a runtime error from the import or the call.
+    Two routes, one shape gate (``_b12x_refusal``):
+
+    * ``auto``, the default: the route already in this tree, the
+      ``mistral5_b12x_index`` adapter for an installed donor. A factory that
+      returns ``None`` (unsupported device, absent or too-old donor) keeps the
+      stock selection, and an ineligible shape is not even asked.
+    * ``b12x``, the explicit opt-in (``--dsa-indexer b12x`` on the recipe): the
+      indexer bundled in this tree, ``mistral5_b12x.create_indexer(device)``.
+      Refused on a shape it cannot run rather than left to the stock selection,
+      since an operator who named a selection is not served a different one.
+
+    Both peers are imported lazily here, so neither a build that carries them
+    nor a stock boot pays for them: the in-tree package is never imported unless
+    it was chosen, and every CPU-only mapping test that injects a fake indexer
+    straight into the backend never imports either. Nothing here swallows a
+    runtime error from an import or a call.
     """
-    single_gpu = (
-        get_parallel().attn_tp_size == 1
-        and getattr(get_parallel(), "world_size", 1) == 1
-    )
-    nano_shape = (
-        int(getattr(text_config, "index_n_heads", 0)) == 4
-        and int(getattr(text_config, "index_head_dim", 0)) == 128
-        and int(getattr(text_config, "index_topk", 0)) == 2048
-    )
-    real_page = int(runner.page_size) % MISTRAL5_DSA_INDEX_PAGE == 0 and _sm120_device(
-        runner.device
-    )
-    if not (single_gpu and nano_shape and real_page):
-        return None
+    explicit = _dsa_indexer_choice(runner) == DSA_INDEXER_B12X
+    refusal = _b12x_refusal(runner, text_config)
+    if refusal is not None:
+        if not explicit:
+            return None
+        raise _b12x_ineligible(refusal)
+    if explicit:
+        from sglang.srt.layers.attention import mistral5_b12x
+
+        indexer = mistral5_b12x.create_indexer(runner.device)
+        if indexer is None:
+            raise NotImplementedError(
+                f"the bundled {DSA_INDEXER_B12X} indexer declined to build for "
+                f"{runner.device}; an explicit {DSA_INDEXER_OVERRIDE} does not "
+                "fall back to the selection already in this tree."
+            )
+        return indexer
     from sglang.srt.layers.attention import mistral5_b12x_index
 
     return mistral5_b12x_index.create_indexer(runner.device)
@@ -250,7 +342,18 @@ def create_mistral5_dsa_backend(runner: ModelRunner, full_attn_backend):
     arch = (getattr(hf_config, "architectures", None) or [None])[0]
     text_config = _text_config_of(hf_config)
     index_topk = getattr(text_config, "index_topk", None)
+    choice = _dsa_indexer_choice(runner)
     if arch == MTP_ARCH or not index_topk:
+        if choice == DSA_INDEXER_B12X and arch != MTP_ARCH:
+            # No index means nothing to score, and the refusal belongs to whoever
+            # asked: the MTP draft is dense MQA by design and carries the target's
+            # override map, so it keeps the backend it was given either way.
+            raise NotImplementedError(
+                f"{DSA_INDEXER_OVERRIDE}={choice!r} asks this target to select "
+                f"through an index it does not have (architectures={arch!r}, "
+                f"index_topk={index_topk!r}): there is no DSA index here to "
+                "score, so there is no selection to opt into. Drop the choice."
+            )
         return full_attn_backend
     if isinstance(full_attn_backend, Mistral5DsaAttnBackend):
         # Already wrapped (split prefill/decode backends both pass through the
@@ -262,6 +365,18 @@ def create_mistral5_dsa_backend(runner: ModelRunner, full_attn_backend):
         runner, "attn_backend_str", None
     )
     if not extend_is_sparse(context_len, int(index_topk)):
+        if choice == DSA_INDEXER_B12X:
+            # Below the threshold there is no selection to make: every causal
+            # key of a request survives top-k, so the dense backend the runner
+            # resolved already attends exactly and the DSA stage never runs.
+            # Saying so beats booting an explicit choice that does nothing.
+            raise NotImplementedError(
+                f"{DSA_INDEXER_OVERRIDE}={choice!r} selects the sparse index "
+                f"selection, which never runs at context_len={context_len} <= "
+                f"index_topk={index_topk}: every causal key survives top-k there, "
+                "so the stage stays dense (exact, with nothing to select). Raise "
+                "--context-length past the index top-k, or drop the choice."
+            )
         if is_fp8_kv:
             # The whole run would stay in the wrapped dense backend, whose kernels
             # take one descale for a whole tensor at best and would read these E4M3
