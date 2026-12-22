@@ -67,10 +67,11 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import importlib.metadata
+import json
 import logging
 import math
 from functools import lru_cache
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 from packaging.version import InvalidVersion, Version
@@ -89,7 +90,7 @@ from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import copy_or_rebind_param
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context, get_exec, get_server_args
 from sglang.srt.utils import is_flashinfer_available, set_weight_attrs
 
 logger = logging.getLogger(__name__)
@@ -1367,6 +1368,162 @@ def _nano_gemv_decode(
     )
 
 
+# ---------------------------------------------------------------------------
+# Opt-in MXFP8-activation expert prefill (temporary SM120 Nano experiment)
+#
+# The grouped Triton kernels stay the control. This route exists only because
+# the operator named it at launch, so the selector is one launch-time request
+# plus the two halves of the decision, each evaluated exactly once: the device
+# and resident-bank half while the weights are prepared (the same place the
+# decode fast path decides), the mode and dtype half per call, from facts the
+# call already carries. Nothing here parses a string, asks the device or
+# synchronizes inside a forward.
+# ---------------------------------------------------------------------------
+
+# The launcher's expert-prefill override channel: ``pennyroyal_moe_prefill``
+# inside ``json_model_override_args``, the existing "a dictionary in JSON string
+# format used to override default model configurations" launch field (the LeChonk
+# recipe already carries ``language_model_only`` and ``pennyroyal_dsa_indexer``
+# there). The bag is read off the resolved launch record alone -- not off
+# ``hf_config``, which the same bag is applied to, and not through
+# ``get_model_config()``, because a quantization config is built *by* that
+# construction.
+_M5_MOE_PREFILL_JSON = "json_model_override_args"
+_M5_MOE_PREFILL_FIELD = "pennyroyal_moe_prefill"
+_M5_MOE_PREFILL_TRITON = "triton"
+_M5_MOE_PREFILL_MXFP8 = "mxfp8"
+_M5_MOE_PREFILL_CHOICES = (_M5_MOE_PREFILL_TRITON, _M5_MOE_PREFILL_MXFP8)
+_MXFP8_PREFILL_MODULE = "sglang.srt.layers.quantization.mistral5_mxfp8_prefill"
+
+
+def parse_moe_prefill_override(raw: Any) -> str:
+    """The expert-prefill request inside the launch record's model-override bag.
+
+    The only place that value is parsed, called once per method rather than once
+    per token. Of the bag -- a JSON string on the record, or the object a bag
+    override carries, the same rule ``modelexpress_transport_of`` uses -- only
+    ``pennyroyal_moe_prefill`` is read, and only the two exact values are
+    honoured: a bag without the key (or a null value, which is how this config
+    layer spells "not supplied") is the grouped control, and anything else the
+    operator put there raises rather than silently becoming the control on a
+    knob they named on purpose.
+    """
+    if raw is None:
+        return _M5_MOE_PREFILL_TRITON
+    if isinstance(raw, str):
+        try:
+            bag = json.loads(raw)
+        except ValueError as err:
+            raise ValueError(
+                f"{_M5_MOE_PREFILL_JSON}={raw!r} is not a JSON object ({err}), so "
+                f"the {_M5_MOE_PREFILL_FIELD} request cannot be read."
+            ) from err
+    else:
+        bag = raw
+    if not isinstance(bag, dict):
+        raise ValueError(
+            f"{_M5_MOE_PREFILL_JSON}={raw!r} is not a JSON object, so the "
+            f"{_M5_MOE_PREFILL_FIELD} request cannot be read."
+        )
+    value = bag.get(_M5_MOE_PREFILL_FIELD)
+    if value is None:
+        return _M5_MOE_PREFILL_TRITON
+    if value in _M5_MOE_PREFILL_CHOICES:
+        return value
+    raise ValueError(
+        f"{_M5_MOE_PREFILL_JSON}[{_M5_MOE_PREFILL_FIELD}]={value!r} is not "
+        f"supported; the only values are {_M5_MOE_PREFILL_TRITON!r} (the grouped "
+        f"BF16 control) and {_M5_MOE_PREFILL_MXFP8!r} (the SM120 Nano "
+        "expert-prefill experiment)."
+    )
+
+
+def mxfp8_prefill_request() -> str:
+    """What this process was launched with for expert prefill.
+
+    ``resolution_result`` is the sanctioned read of a resolved launch field: it
+    answers with a declaration when a resolver declared one and with what the
+    caller supplied otherwise. A record that was never published (a tool that
+    builds the model without a server config) is the control.
+    """
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    try:
+        server_args = get_server_args()
+    except ValueError:  # "Global server args is not set yet!"
+        return _M5_MOE_PREFILL_TRITON
+    return parse_moe_prefill_override(
+        resolution_result(server_args, _M5_MOE_PREFILL_JSON, "{}")
+    )
+
+
+def mxfp8_prefill_call_ok(
+    top_k: int, dtypes: Tuple[torch.dtype, ...], extend: bool
+) -> bool:
+    """Pure per-call half of the route: a positively identified ordinary
+    EXTEND -- the same proof :func:`nano_gemv_decode_step` records for the
+    BF16 grouped dot, so MIXED chunks, TARGET_VERIFY, DRAFT_EXTEND_V2,
+    SPLIT_PREFILL, IDLE, decode and an unscoped call all miss it -- Nano's
+    top-10, and the BF16 activation / I32 route ids / FP32 route weights the
+    kernel is written for. No device call, no host sync.
+    """
+    if not extend or top_k != _NANO_GEMV_GEOMETRY[3]:
+        return False
+    return dtypes == (torch.bfloat16, torch.int32, torch.float32)
+
+
+def _mxfp8_expert_prefill() -> Callable[..., torch.Tensor]:
+    """Import the experiment kernel, the only place that module is reached."""
+    try:
+        from sglang.srt.layers.quantization.mistral5_mxfp8_prefill import (
+            mxfp8_expert_prefill,
+        )
+    except ImportError as err:
+        raise ImportError(
+            f"{_M5_MOE_PREFILL_FIELD}={_M5_MOE_PREFILL_MXFP8} needs the Mistral 5 "
+            f"MXFP8 expert-prefill kernel, which is not importable as "
+            f"{_MXFP8_PREFILL_MODULE}.mxfp8_expert_prefill "
+            f"(the grouped control is {_M5_MOE_PREFILL_TRITON}): {err}"
+        ) from err
+    return mxfp8_expert_prefill
+
+
+def _mxfp8_prefill_supported(layer: torch.nn.Module) -> Callable[..., torch.Tensor]:
+    """Resolve the opted-in kernel for this layer, or refuse the request.
+
+    The resident-bank half is the decode path's own :func:`nano_gemv_banks_ok`:
+    SM120 plus Nano's exact non-gated bank shapes (512 experts, 768 latent,
+    4096 intermediate) is what confines the route to TP1 Nano -- a TP-sharded
+    intermediate, a gated w13 pair, another expert count or another card all
+    miss it -- so no second shape table is introduced here.
+
+    A request this layer cannot serve raises instead of quietly taking the
+    control: an experiment that never ran must not report numbers as if it
+    had, and weight preparation is where a missing kernel patch or an
+    unsupported target is still cheap to say no to.
+    """
+    refused = (
+        f"{_M5_MOE_PREFILL_FIELD}={_M5_MOE_PREFILL_MXFP8} "
+        f"(grouped control: {_M5_MOE_PREFILL_TRITON})"
+    )
+    if not _cuda_available() or not layer.w13_weight.is_cuda:
+        raise ValueError(
+            f"{refused} runs on CUDA only; this layer is CPU-resident, where "
+            "the torch reference stays in charge."
+        )
+    capability = torch.cuda.get_device_capability(layer.w13_weight.device)
+    shapes, dtypes, contiguous, aligned = _nano_gemv_bank_facts(layer)
+    if not nano_gemv_banks_ok(capability, shapes, dtypes, contiguous, aligned):
+        raise ValueError(
+            f"{refused} needs TP1 SM120 with Nano's exact packed banks "
+            f"(non-gated uint8 + UE8M0 block-32 at experts/latent/intermediate "
+            f"= {_NANO_GEMV_GEOMETRY[:3]}, contiguous and {_NANO_GEMV_ALIGN}B "
+            f"aligned); this layer is SM{capability[0]}{capability[1]} with w13 "
+            f"{tuple(shapes[0])}. Grouped Triton covers every other shape."
+        )
+    return _mxfp8_expert_prefill()
+
+
 class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     """Packed-MXFP4 non-gated experts for Mistral 5 (Nano & Flash).
 
@@ -1397,6 +1554,14 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     Triton kernels above. The fast path is decided once while the weights are
     prepared, so a step either reads a cached flag or never imports the
     extension at all.
+
+    A third, opt-in route serves the SM120 Nano expert-prefill experiment:
+    ``pennyroyal_moe_prefill: "mxfp8"`` inside ``json_model_override_args``
+    hands a proven ordinary EXTEND at that geometry to the MXFP8-activation
+    kernel of ``mistral5_mxfp8_prefill`` (a separate patch). The request is read
+    once, at method construction, from the launch record; unset, the grouped
+    kernels above are the control on every shape and that module is never
+    imported.
     """
 
     def __init__(self, quant_config: Mistral5QuantConfig, prefix: str = ""):
@@ -1405,6 +1570,9 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
         self.moe_runner_config = None
         self.runner = None
         self.topk_indices_dtype = None
+        # One launch-time read, before any weight exists, so a value the
+        # selector cannot honour fails at model construction.
+        self.moe_prefill = mxfp8_prefill_request()
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config) -> None:
         self.moe_runner_config = moe_runner_config
@@ -1494,6 +1662,11 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
         # device or reaches nvcc (the copy_ based reload cannot change a shape,
         # a stride or an alignment, so this decision cannot go stale).
         layer._mistral5_nano_gemv = _nano_gemv_supported(layer)
+        layer._mistral5_mxfp8_prefill = (
+            _mxfp8_prefill_supported(layer)
+            if self.moe_prefill == _M5_MOE_PREFILL_MXFP8
+            else False
+        )
         return None
 
     def apply(
@@ -1533,14 +1706,32 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
                 scaling,
             )
             if out is None:
-                out = _m5_grouped_moe_forward(
-                    layer,
-                    xc,
-                    topk_ids,
-                    topk_weights,
-                    float(clamp_value),
-                    scaling,
-                )
+                # The packed decode kernels keep precedence on the small
+                # shapes they are proven for; only the grouped prefill they
+                # leave behind can be opted into the MXFP8 route.
+                kernel = getattr(layer, "_mistral5_mxfp8_prefill", False)
+                if kernel and mxfp8_prefill_call_ok(
+                    topk_ids.shape[1],
+                    (xc.dtype, topk_ids.dtype, topk_weights.dtype),
+                    _M5_GROUPED_EXTEND.get(),
+                ):
+                    out = kernel(
+                        layer,
+                        xc,
+                        topk_ids,
+                        topk_weights,
+                        float(clamp_value),
+                        scaling,
+                    )
+                else:
+                    out = _m5_grouped_moe_forward(
+                        layer,
+                        xc,
+                        topk_ids,
+                        topk_weights,
+                        float(clamp_value),
+                        scaling,
+                    )
         else:
             out = mxfp4_moe_reference(
                 x,
