@@ -39,7 +39,7 @@ bound. Reading that table by the row is what the paged selection in
 ``mistral5_lechonk_index`` is for: the captured width bounds what a step *may*
 reach, and the per-request kernel bounds what it does.
 
-What is deliberately NOT here (each raises, no silent degradation):
+SM120 attention support and limits
 
 * Upstream's E4M3 readers. The FP8 K/V cache (``--kv-cache-dtype fp8_e4m3``,
   ``dsa_fp8_kv_cache``) is served, but by this tree: K/V is stored as E4M3 with one
@@ -52,8 +52,21 @@ What is deliberately NOT here (each raises, no silent degradation):
   builds. BF16 (``--kv-cache-dtype auto``) stays the default and the control.
 * TRT-LLM sparse prefill/decode and the ``<= index_topk`` dense-prefix split:
   optimizations, not semantics.
-* Speculative verify (``is_target_verify``): the draft KV ring is excluded from
-  the initial text-only baseline.
+* Target verify (``is_target_verify``) runs for the fixed top-k=1 chain at its
+  uniform width (bonus token included): request-major rows
+  ``i // draft_token_num``, a per-row causal bound of ``positions[i] + 1``
+  read from the buffers a replay updates, this step's K/V, index keys and
+  block scales stored through every spec-V2-mapped location *before*
+  selection, and a captured step ranked through the paged selection exactly
+  like a captured decode. Upstream ports this through its DeepGEMM/TRT-LLM
+  verify readers, which ship no SM120 builds, so the adaptation is to this
+  tree's own scoring, selection and cache. A tree (top-k>1) or ragged verify
+  layout, metadata that does not describe the uniform chain, and verify
+  through a ``b12x`` index all raise (see ``_init_verify_metadata``).
+* The plan-stream spec fixup (``update_verify_buffers_to_fill_after_draft``,
+  live only under ``SGLANG_ENABLE_OVERLAP_PLAN_STREAM``) keeps the base's
+  fail-loud ``NotImplementedError``: the copied verify bounds need a re-copy
+  after the draft joins that stream, which this port does not run yet.
 
 The top-k selection itself has two sources, chosen by the launch and not by the
 checkpoint (see ``_new_b12x_indexer``): by default the one already in this tree,
@@ -778,6 +791,17 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._paged_decode_step = False
         self._index_scratch: Optional[torch.Tensor] = None
         self._index_scratch_blocks: List[torch.Tensor] = []
+        # Uniform-verify plan state (see ``_init_verify_metadata``): the step
+        # flags every plan resets, and the per-bucket persistent tensors a
+        # captured verify graph records its reads against -- the row-to-request
+        # map (values fixed by the bucket's shape) and the ``positions + 1``
+        # causal bounds (refreshed out of the graph at every plan) -- each kept
+        # for the backend's life, so no replay indexes storage a later bucket
+        # took back.
+        self._verify_plan = False
+        self._verify_row_width = 0
+        self._verify_request_maps: dict = {}
+        self._verify_context_buffers: dict = {}
         # The b12x paged index selection, built once for the shapes its kernels
         # are written for (see ``_new_b12x_indexer``); ``None`` keeps every step
         # on the stock selection. Injected directly by the CPU mapping tests, so
@@ -805,15 +829,13 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # The wrapped dense backend consumes the shared batch data in its
         # metadata prep, but this backend gathers its req_to_token window in
         # forward -- after the in-graph read-done marker -- so a replayed
-        # graph decode can still be reading a shared request row when the
-        # dense backend's IN_REPLAY bound says the reads are done. Fence the
-        # graph decode no earlier than after the replay: take the LATER of
-        # the inherited bound so a dense backend that still owes an audit
-        # (UNKNOWN's coarse whole-forward wait) keeps it. Every other mode
-        # keeps the dense backend's audited bound (extend hands it the whole
-        # mode).
+        # decode or verification graph can still read a shared request row
+        # when the dense backend marks its own reads complete. Take the later
+        # of the post-replay fence and the inherited bound. This means
+        # UNKNOWN still waits for the whole forward. Other modes keep the
+        # dense backend's bound.
         declared = self._dense_backend.shared_read_ends(fm)
-        if fm.is_decode():
+        if fm.is_decode() or fm.is_target_verify():
             return SharedReadEnds.max_of([SharedReadEnds.POST_REPLAY, declared])
         return declared
 
@@ -860,11 +882,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         correctness.
 
         A capture-time plan (``in_capture``) is the exception for graph
-        *decode*: the static batch it sees carries the runner's dummy
-        ``seq_len_fill_value`` lengths, and replay updates the *buffers*, not
-        the Python objects the captured kernels read, so the captured width
-        is planned for the whole configured request table (page-rounded
-        context length, clamped to the table's width in
+        *decode* and graph *target-verify*: the static batch they see carries
+        the runner's dummy ``seq_len_fill_value`` lengths, and replay updates
+        the *buffers*, not the Python objects the captured kernels read, so
+        the captured width is planned for the whole configured request table
+        (page-rounded context length, clamped to the table's width in
         :meth:`_request_slot_window`). Correctness at replay comes from the
         live lengths the causal bound reads through the stable buffer, never
         from this width. Extend-mode capture batches keep this plan's
@@ -883,13 +905,12 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self.is_sparse = False
         self.score_width_step = self.score_width
         self._paged_decode_step = False
+        self._verify_plan = False
+        self._verify_row_width = 0
         self._reset_slot_window()
         if mode.is_target_verify():
-            raise NotImplementedError(
-                "Mistral 5 DSA target-verify selection (the draft KV ring) is not "
-                "part of the text-only baseline; run without speculation or add "
-                "the verify row mapping from upstream's DSA backend."
-            )
+            self._init_verify_metadata(forward_batch, in_capture)
+            return
         if in_capture and mode.is_decode():
             # The dummy lengths of a decode-graph capture batch are a
             # placeholder, not a bound: read no host state (none of it is
@@ -958,6 +979,141 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             context_lens=(forward_batch.positions + 1).to(torch.int32),
             spans=spans,
         )
+
+    def _init_verify_metadata(
+        self, forward_batch: ForwardBatch, in_capture: bool
+    ) -> None:
+        """Plan one target-verify step of the fixed top-k=1 uniform MTP chain.
+
+        The row mapping is the pinned upstream's (sglang PR 59465,
+        JustinTong0323/sglang@3ea0f99, ``_verify_rows``): the verify batch is
+        request-major at a uniform width, so query row ``i`` belongs to request
+        ``i // draft_token_num`` with causal bound ``positions[i] + 1``; the
+        width includes the bonus token (column 0 of every request is the token
+        the target sampled last step), so per-query bounds are what hide a
+        row's request's later chain columns -- and every other request's slots
+        -- from it. The page and top-k boundaries resolve through the same
+        ``causal_topk`` the decode and prefill plans use. This step's K/V,
+        index keys and block scales are stored through the spec-V2-mapped
+        ``out_cache_loc`` -- the locations the request's row actually points
+        at, wherever the radix cache put them -- before selection runs (see
+        ``forward_extend``), so the columns the plan writes this step are live
+        keys for the later rows of the same request.
+
+        Like a captured decode, a captured verify step plans for the whole
+        clamped table and ranks through the paged selection; its per-row bounds
+        are copied out of the graph, from the batch's ``positions`` buffer into
+        this backend's per-bucket buffer, at every plan -- capture, each
+        replay's out-of-graph init after the replay refreshed the buffers, and
+        eager alike -- so the recorded kernels read the bounds the replay wrote
+        rather than the values the warmup computed eagerly. A tree (top-k>1)
+        or ragged verify layout, a batch whose rows are not that uniform
+        product, missing verify metadata, and a launched ``b12x`` selection
+        (whose ``select`` is qualified for decode and prefill rows only, and
+        whose take-over could not flip between a capture and its replay) all
+        raise -- verify is never silently handed to the dense backend.
+        """
+        if self._b12x is not None:
+            raise NotImplementedError(
+                "Mistral 5 DSA target-verify selection does not run through the "
+                f"{DSA_INDEXER_B12X} index on this build: that selection is "
+                "qualified for decode and prefill rows only, and which "
+                "selection a step runs cannot flip between a capture and its "
+                f"replays. Remove the {DSA_INDEXER_OVERRIDE} choice to verify "
+                "with the selection this tree already runs."
+            )
+        spec = getattr(forward_batch, "spec_info", None)
+        draft_token_num = int(getattr(spec, "draft_token_num", 0) or 0)
+        if draft_token_num <= 0:
+            raise NotImplementedError(
+                "Mistral 5 DSA target-verify selection needs the uniform verify "
+                "width: forward_batch.spec_info carries no draft_token_num. The "
+                "row mapping below is the fixed-chain shape (every request "
+                "verifies the same number of tokens, bonus included); a verify "
+                "step without that metadata is refused, not scored on a "
+                "guessed layout."
+            )
+        if (
+            int(getattr(spec, "topk", 1) or 1) > 1
+            or getattr(spec, "ragged_verify_layout", None) is not None
+        ):
+            raise NotImplementedError(
+                "Mistral 5 DSA target-verify selection is uniform-width only: "
+                "a tree (top-k>1) or ragged verify layout neither row-maps "
+                "through i // draft_token_num nor keeps the chain's contiguous "
+                "per-request positions its causal bounds assume."
+            )
+        num_requests = int(forward_batch.seq_lens.shape[0])
+        num_rows = int(forward_batch.positions.shape[0])
+        if num_rows != num_requests * draft_token_num:
+            raise NotImplementedError(
+                "Mistral 5 DSA target-verify selection is uniform-width only: "
+                f"{num_rows} query rows over {num_requests} requests at width "
+                f"{draft_token_num} is not that product; a ragged or tree "
+                "verify layout reaches this shape."
+            )
+        self._verify_plan = True
+        self._verify_row_width = draft_token_num
+        self.rows = _Mistral5DsaRows(
+            requests=self._verify_request_map(num_rows, draft_token_num),
+            context_lens=self._verify_context_bounds(forward_batch, num_rows),
+            spans=[draft_token_num] * num_requests,
+        )
+        if in_capture:
+            # The captured decode's rule: read no host state (none of it is
+            # live at replay), price the whole clamped table, and take the
+            # score scratch here -- out of the graph, before the warmup
+            # forwards run -- so no allocation is recorded and the kernels
+            # capture against the address replay will write.
+            self._paged_decode_step = True
+            self._index_score_scratch(num_rows, self._paged_score_width())
+            max_len = self.score_width
+        elif forward_batch.seq_lens_cpu is not None:
+            # The committed length plus the width this step writes is the
+            # longest causal bound any row of any request can carry.
+            max_len = int(forward_batch.seq_lens_cpu.max()) + draft_token_num
+        elif not torch.cuda.is_current_stream_capturing():
+            max_len = int(forward_batch.positions.max().item()) + 1
+        else:
+            max_len = self.score_width
+        self.score_width_step = score_width(max_len, MISTRAL5_DSA_INDEX_PAGE)
+        self.is_sparse = extend_is_sparse(max_len, self.index_topk)
+
+    def _verify_request_map(self, num_rows: int, draft_token_num: int) -> torch.Tensor:
+        """The verify plan's ``[num_rows]`` row-to-request map, cached per bucket.
+
+        ``i // draft_token_num`` is a fact of the bucket's shape, so the tensor
+        is built once and kept for the backend's life: a captured graph records
+        a read through it, where every other plan's ``requests`` is a device
+        temporary the next replan replaces.
+        """
+        cached = self._verify_request_maps.get((num_rows, draft_token_num))
+        if cached is None:
+            cached = (
+                torch.arange(num_rows, dtype=torch.int32, device=self.device)
+                // draft_token_num
+            )
+            self._verify_request_maps[(num_rows, draft_token_num)] = cached
+        return cached
+
+    def _verify_context_bounds(
+        self, forward_batch: ForwardBatch, num_rows: int
+    ) -> torch.Tensor:
+        """``positions[i] + 1`` per row, copied into the plan's own buffer.
+
+        The copy is the point: every plan -- capture, replay prep, eager --
+        refreshes the *same* storage the recorded kernels read, from the
+        batch's positions buffer, which the replay path updated ahead of this
+        call. A ``positions + 1`` computed here would hold the capture-time
+        dummy forever; an out-of-graph value read from it would be the
+        warmup's, not the replay's.
+        """
+        buffer = self._verify_context_buffers.get(num_rows)
+        if buffer is None:
+            buffer = torch.empty(num_rows, dtype=torch.int32, device=self.device)
+            self._verify_context_buffers[num_rows] = buffer
+        buffer.copy_(forward_batch.positions[:num_rows].to(torch.int64) + 1)
+        return buffer
 
     def _request_slot_window(
         self, forward_batch: ForwardBatch, width: int
@@ -1148,9 +1304,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         Captured extend, eager decode and steps without a host mirror retain
         the conservative width. Narrowing uses only host metadata.
 
-        Captured decode reads each request's live keys through paged selection.
-        Ranking still spans the captured width and resolves physical slots
-        through the live request table.
+        Captured decode and captured uniform verify read each request's live
+        keys through paged selection. Ranking still spans the captured width
+        and resolves physical slots through the live request table.
         """
         if self._b12x_take_over(forward_batch):
             return self._select_slots_b12x(
@@ -1178,7 +1334,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             group_width = rank_width
             # No row of this request has a causal set past the request's own
             # length (extend positions run prefix..prefix+extend-1 and seq_lens is
-            # prefix+extend), so a batch that mixes a short prompt with a long
+            # prefix+extend; a verify step's rows read past its committed seq_lens
+            # by the width this step writes at, which the mirror does not yet
+            # include), so a batch that mixes a short prompt with a long
             # continuation is free to gather and score the short group on the
             # host bound the plan already trusts. Eager EXTEND only: a captured
             # width is baked while replay carries the live lengths, a batch
@@ -1197,7 +1355,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 group_width = min(
                     rank_width,
                     score_width(
-                        int(forward_batch.seq_lens_cpu[b]), MISTRAL5_DSA_INDEX_PAGE
+                        # The verify width this step writes at; 0 for an extend
+                        # plan. ``_init_verify_metadata`` priced the batch-wide
+                        # bound the same way, this one per request.
+                        int(forward_batch.seq_lens_cpu[b]) + self._verify_row_width,
+                        MISTRAL5_DSA_INDEX_PAGE,
                     ),
                 )
             key_slots = key_slots[:group_width]
@@ -1259,8 +1421,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         eager or captured -- and eager (non-captured) EXTEND go b12x; a captured
         EXTEND keeps the existing gathered path (the donor's prefill kernel is
         not built for a piecewise-graph segment and the gathered window already
-        prices it exactly), and target-verify is refused in the plan, before the
-        selection ever runs.
+        prices it exactly). The planner rejects target verification when the
+        bundled b12x indexer is selected.
         """
         if self._b12x is None:
             return False
@@ -1439,6 +1601,25 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             )
         return out, valid
 
+    def _verify_table_rows(
+        self, forward_batch: ForwardBatch, rows: _Mistral5DsaRows, num_rows: int
+    ) -> torch.Tensor:
+        """The request-row buffer entry behind each query row of a verify step.
+
+        ``rows.requests`` here is the backend's persistent ``i // draft_token_num``
+        map for the bucket (``_verify_request_map``): its values are the shape, its
+        storage outlives every graph captured against it, so gathering the
+        runner's live ``req_pool_indices`` through it is sound at replay and maps
+        non-contiguous, radix-reused rows through the table as it stands now.
+        """
+        if rows.requests.shape[0] != num_rows:
+            raise NotImplementedError(
+                "the captured uniform-verify selection addresses the request-row "
+                f"buffer through its persistent row map; this plan maps "
+                f"{rows.requests.shape[0]} rows for {num_rows} queries."
+            )
+        return forward_batch.req_pool_indices[rows.requests.to(torch.long)]
+
     def _select_slots_paged(
         self,
         layer: RadixAttention,
@@ -1448,7 +1629,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         rows: _Mistral5DsaRows,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score the live keys of every request of a captured decode step.
+        """Score the live keys of every row of a captured decode or uniform
+        verify step.
 
         The grouped path is correct here and costs the table: it gathers
         ``[batch, width]`` slots and dequantizes every key behind them, per DSA
@@ -1490,28 +1672,41 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 index_q_fp8.new_empty((0, self.index_topk), dtype=torch.int32),
                 torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
             )
-        if (
-            not rows.batch_order
-            or rows.requests.shape[0] != num_rows
-            or forward_batch.req_pool_indices.shape[0] < num_rows
-        ):
-            raise NotImplementedError(
-                "the captured decode index selection addresses the request-row "
-                f"buffer by row position; this plan has {len(rows.spans)} requests "
-                f"for {num_rows} queries, batch_order={rows.batch_order}, and the "
-                f"batch carries {forward_batch.req_pool_indices.shape[0]} rows"
-            )
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
         width = min(width, self._paged_score_width())
-        # The runner's own request-row buffer, sliced -- not ``rows.requests``, the
-        # plan's device temporary. ``_init_dsa_metadata`` builds that arange outside
-        # the capture and every replan replaces it, so recording a read through it
-        # leaves the replay indexing storage the allocator is free to hand to
-        # someone else, exactly the trap the causal lengths avoid by aliasing
-        # ``seq_lens``. A decode plan is one row per request in batch order (the
-        # check above), so the buffer's own order is the row mapping, and a slice is
-        # a view of storage the runner keeps alive: no copy, no second lifetime.
-        table_rows = forward_batch.req_pool_indices[:num_rows]
+        if rows.batch_order:
+            if (
+                rows.requests.shape[0] != num_rows
+                or forward_batch.req_pool_indices.shape[0] < num_rows
+            ):
+                raise NotImplementedError(
+                    "the captured decode index selection addresses the request-row "
+                    f"buffer by row position; this plan has {len(rows.spans)} requests "
+                    f"for {num_rows} queries, batch_order={rows.batch_order}, and the "
+                    f"batch carries {forward_batch.req_pool_indices.shape[0]} rows"
+                )
+            # The runner's own request-row buffer, sliced -- not ``rows.requests``,
+            # the plan's device temporary. ``_init_dsa_metadata`` builds that
+            # arange outside the capture and every replan replaces it, so
+            # recording a read through it leaves the replay indexing storage the
+            # allocator is free to hand to someone else, exactly the trap the
+            # causal lengths avoid by aliasing ``seq_lens``. A decode plan is one
+            # row per request in batch order (the check above), so the buffer's
+            # own order is the row mapping, and a slice is a view of storage the
+            # runner keeps alive: no copy, no second lifetime.
+            table_rows = forward_batch.req_pool_indices[:num_rows]
+        elif self._verify_plan and rows.requests.shape[0] == num_rows:
+            # A uniform-verify plan: query row i belongs to request
+            # ``i // draft_token_num`` through the backend's own persistent
+            # per-bucket map -- see ``_verify_table_rows``.
+            table_rows = self._verify_table_rows(forward_batch, rows, num_rows)
+        else:
+            raise NotImplementedError(
+                "the captured step's index selection addresses the request-row "
+                f"buffer by row position; this plan has {len(rows.spans)} requests "
+                f"for {num_rows} queries, batch_order={rows.batch_order}: only a "
+                "decode plan or a uniform-verify plan owns a row map here."
+            )
         scores = self._index_score_scratch(num_rows, width)
         lechonk.paged_index_key_scores(
             packed,
@@ -1731,6 +1926,34 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             dsa_index_k_fp8,
             dsa_index_k_scale,
         )
+        if forward_batch.forward_mode.is_target_verify():
+            # A uniform MTP chain verifies through this module's own sparse
+            # stage -- never through the wrapped dense backend's prefill, which
+            # has no idea which top-k of the causal set the model attends. The
+            # K/V, index keys and block scales of every location spec V2 mapped
+            # for this step land in the caches *before* the selection scores
+            # them, so the later rows of a request see the earlier rows of the
+            # same chain (the row plan, the graph rules and the refusals are in
+            # ``_init_verify_metadata``).
+            if save_kv_cache:
+                self._store_kv(layer, forward_batch, k, v)
+                self._store_index_k(
+                    layer,
+                    forward_batch.out_cache_loc,
+                    dsa_index_k_fp8,
+                    dsa_index_k_scale,
+                    index_k_raw=dsa_index_k_raw,
+                )
+            return self._sparse_attention(
+                q,
+                layer,
+                forward_batch,
+                dsa_index_q_fp8,
+                dsa_index_weights,
+                self.rows,
+                self.score_width_step,
+                extend=True,
+            )
         if not self.is_sparse:
             # Exact, not a substitute: at or below the threshold every causal key
             # survives top-k, so the dense kernel's answer is DSA's answer. The index
@@ -1792,6 +2015,12 @@ class _Mistral5DsaRows:
     because ``requests`` is a device temporary the plan builds outside the capture
     and every replan replaces -- recording a read of it would leave the replay
     indexing storage the allocator is free to hand to someone else.
+
+    The uniform-verify plan is neither: its ``requests`` is the backend's own
+    persistent ``i // draft_token_num`` map and its ``context_lens`` the
+    backend's persistent ``positions + 1`` buffer, both read through the graph a
+    captured verify step records and refreshed out of the graph at every plan
+    (see ``_init_verify_metadata``).
     """
 
     __slots__ = ("requests", "context_lens", "spans", "batch_order")
