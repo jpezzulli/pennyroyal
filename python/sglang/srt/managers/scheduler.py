@@ -187,6 +187,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
+    decide_defer_seq_lens_host_copy,
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
     resolve_forward_inputs,
@@ -1549,6 +1550,14 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+        # Cached once for the whole launch, on the Scheduler: an ineligible or
+        # foreign future map never sees the split API. The helper reaches the draft
+        # worker only after its own static checks, and non-overlap never defers.
+        self._defer_seq_lens_host_copy = False
+        if self.enable_overlap:
+            self._defer_seq_lens_host_copy = decide_defer_seq_lens_host_copy(
+                self.future_map, self.model_config, self.draft_worker
+            )
 
         self._confidence_budget_prepare = None
         if (
@@ -3940,88 +3949,110 @@ class Scheduler(
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
-                self.future_map.resolve_seq_lens_cpu(batch)
+                # Eligible native NEXTN decode starts the accepted-length mirror copy
+                # here and waits for it below, so the D2H overlaps the draft-extras
+                # enqueue; every other model, shape and platform resolves here.
+                deferred_seq_lens = False
+                if self._defer_seq_lens_host_copy:
+                    deferred_seq_lens = self.future_map.begin_seq_lens_host_copy(batch)
+                if not deferred_seq_lens:
+                    self.future_map.resolve_seq_lens_cpu(batch)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
-                with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
-                    # resolve consumes SB staging (prefill_input_ids_cpu /
-                    # mix_running_indices). Run OUTSIDE isolation so the
-                    # snapshot captures the post-consume state — restoring
-                    # post-forward must not un-consume staging.
-                    resolve_forward_inputs(batch, self.future_map)
+                try:
+                    with self.forward_stream_ctx:
+                        self.forward_stream.wait_stream(self.schedule_stream)
+                        # resolve consumes SB staging (prefill_input_ids_cpu /
+                        # mix_running_indices). Run OUTSIDE isolation so the
+                        # snapshot captures the post-consume state — restoring
+                        # post-forward must not un-consume staging.
+                        resolve_forward_inputs(batch, self.future_map)
+                        if deferred_seq_lens:
+                            deferred_seq_lens = False
+                            # Settled here so the snapshot, the forward and the
+                            # result queue all read a finished CPU mirror.
+                            self.future_map.finish_seq_lens_host_copy(batch)
 
-                    with self._forward_isolation(batch, overlap=True):
-                        future_indices = batch.req_pool_indices
+                        with self._forward_isolation(batch, overlap=True):
+                            future_indices = batch.req_pool_indices
 
-                        # Spec_v2 fires on_publish mid-worker (between verify and
-                        # draft_extend) so schedule prep can overlap with draft_extend.
-                        # Non-spec has no later work — scheduler publishes after return.
-                        fwd_kwargs = {}
-                        if not batch.spec_algorithm.is_none():
-                            fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
-                            )
-                            # Grammar-overlap-capable workers advance the grammar FSM
-                            # inside verify() before building the bitmask; hand them the
-                            # barrier that resolves the previous batch's committed
-                            # tokens (overlapping the target forward).
-                            if batch.spec_algorithm.supports_grammar_overlap():
-                                fwd_kwargs["grammar_barrier"] = (
-                                    self._advance_pending_grammar
+                            # Spec_v2 fires on_publish mid-worker (between verify and
+                            # draft_extend) so schedule prep can overlap with draft_extend.
+                            # Non-spec has no later work — scheduler publishes after return.
+                            fwd_kwargs = {}
+                            if not batch.spec_algorithm.is_none():
+                                fwd_kwargs["on_publish"] = partial(
+                                    self.future_map.publish, future_indices
                                 )
+                                # Grammar-overlap-capable workers advance the grammar FSM
+                                # inside verify() before building the bitmask; hand them the
+                                # barrier that resolves the previous batch's committed
+                                # tokens (overlapping the target forward).
+                                if batch.spec_algorithm.supports_grammar_overlap():
+                                    fwd_kwargs["grammar_barrier"] = (
+                                        self._advance_pending_grammar
+                                    )
 
-                        # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
-                        if batch.spec_algorithm.is_none():
-                            self.future_map.publish(future_indices, batch.seq_lens + 1)
-                        # Park any refs the worker wants kept alive 2 iters
-                        # (cross-stream tensor lifetime; pinned in the same
-                        # ring slot as the SB attr snapshot).
-                        if batch_result.extra_keep_alive_refs:
-                            self.batch_record_buf[self.batch_record_ct].extend(
-                                batch_result.extra_keep_alive_refs
+                            # FIXME: pp is not compatible with overlap
+                            batch_result = self.model_worker.forward_batch_generation(
+                                batch, **fwd_kwargs
                             )
-                        if self.enable_unified_memory:
-                            # Record a `forward_done` event after the forward (before
-                            # copy_to_cpu); lazy-compaction `_flush` gates src reuse on
-                            # it. Only the unified pool's allocator exposes these hooks.
-                            allocator = self.token_to_kv_pool_allocator
-                            forward_done = self.device_module.Event()
-                            forward_done.record(stream=self.forward_stream)
-                            allocator.set_latest_forward_done_event(forward_done)
-                            # Write-set classification: hand the allocator this
-                            # forward's virtual out_cache_loc as a tensor ref (no GPU work).
-                            allocator.set_inflight_forward(
-                                forward_done,
-                                batch.out_cache_loc,
-                            )
-                        # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
-                        if batch_result.delay_sample_func is None:
-                            self._relay_forward_payload(future_indices, batch_result)
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
+                            if batch.spec_algorithm.is_none():
+                                self.future_map.publish(
+                                    future_indices, batch.seq_lens + 1
                                 )
-                            else:
-                                # Result D2H on copy_stream overlaps the next forward
-                                # instead of serializing on forward_stream; it's a leaf
-                                # gated by copy_done, so nothing on forward_stream waits.
-                                self.copy_stream.wait_stream(self.forward_stream)
-                                with self.copy_stream_ctx:
+                            # Park any refs the worker wants kept alive 2 iters
+                            # (cross-stream tensor lifetime; pinned in the same
+                            # ring slot as the SB attr snapshot).
+                            if batch_result.extra_keep_alive_refs:
+                                self.batch_record_buf[self.batch_record_ct].extend(
+                                    batch_result.extra_keep_alive_refs
+                                )
+                            if self.enable_unified_memory:
+                                # Record a `forward_done` event after the forward (before
+                                # copy_to_cpu); lazy-compaction `_flush` gates src reuse on
+                                # it. Only the unified pool's allocator exposes these hooks.
+                                allocator = self.token_to_kv_pool_allocator
+                                forward_done = self.device_module.Event()
+                                forward_done.record(stream=self.forward_stream)
+                                allocator.set_latest_forward_done_event(forward_done)
+                                # Write-set classification: hand the allocator this
+                                # forward's virtual out_cache_loc as a tensor ref (no GPU work).
+                                allocator.set_inflight_forward(
+                                    forward_done,
+                                    batch.out_cache_loc,
+                                )
+                            # FIXME(lsyin): maybe move this to forward_batch_generation
+                            batch_result.copy_done = self.device_module.Event()
+                            if batch_result.delay_sample_func is None:
+                                self._relay_forward_payload(
+                                    future_indices, batch_result
+                                )
+                                if _is_hip:
+                                    # Cross-stream sync costs more than the tiny D2H it
+                                    # overlaps.
                                     batch_result.copy_to_cpu(
                                         return_logprob=batch.return_logprob,
                                         return_hidden_states=batch.return_hidden_states,
                                     )
-                        else:
-                            batch_result.future_indices = future_indices
+                                else:
+                                    # Result D2H on copy_stream overlaps the next forward
+                                    # instead of serializing on forward_stream; it's a leaf
+                                    # gated by copy_done, so nothing on forward_stream waits.
+                                    self.copy_stream.wait_stream(self.forward_stream)
+                                    with self.copy_stream_ctx:
+                                        batch_result.copy_to_cpu(
+                                            return_logprob=batch.return_logprob,
+                                            return_hidden_states=batch.return_hidden_states,
+                                        )
+                            else:
+                                batch_result.future_indices = future_indices
+                finally:
+                    if deferred_seq_lens:
+                        # The copy is retired exactly once per issue and never past
+                        # this batch: covers a raising __enter__ or input relay.
+                        self.future_map.finish_seq_lens_host_copy(batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
