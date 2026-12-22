@@ -590,11 +590,15 @@ class Mistral5MTPDecoderLayer(nn.Module):
             shared_input = self.pre_moe_layernorm(hidden_states)
             if routed_input is None:
                 routed_input = shared_input
-            return (
-                hidden_states
-                + self.moe.finish_routed(self.moe.forward_routed_local(routed_input))
-                + self.moe.shared_experts(shared_input)
-            )
+            # Grouped the way this file's own shortcut block groups it (see
+            # ``Mistral5ShortcutMoELayer.forward``) and the way donor #59465 does:
+            # its MTP layer adds ``self.moe(...)``, whose ``_forward`` returns
+            # ``routed_out + shared_out``. Adding the residual first rounds the
+            # routed branch away in BF16 when the shared expert cancels it.
+            update = self.moe.finish_routed(
+                self.moe.forward_routed_local(routed_input)
+            ) + self.moe.shared_experts(shared_input)
+            return hidden_states + update
 
 
 # ---------------------------------------------------------------------------
