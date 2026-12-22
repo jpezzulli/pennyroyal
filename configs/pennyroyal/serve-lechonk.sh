@@ -61,6 +61,18 @@ set --mem-fraction-static.
                               (no environment setting, default: sized by the runtime)
   --kv-cache-dtype TYPE       auto (BF16, the default) or fp8_e4m3
                               (no environment setting)
+  --dsa-indexer CHOICE        sparse index selection: auto (the default, the
+                              selection already in this tree) or b12x (the
+                              indexer bundled in this source, TP1 Nano only,
+                              see configs/pennyroyal/LECHONK.md)
+                              (no environment setting)
+  --moe-prefill-backend CHOICE
+                              grouped expert prefill compute: triton (the
+                              default, the packed MXFP4 path this beta was
+                              measured on) or mxfp8 (native dynamic MXFP8
+                              activations, SM120 TP1 Nano only, opt-in, see
+                              configs/pennyroyal/LECHONK.md)
+                              (no environment setting)
 
 WATCHDOG_TIMEOUT, SGLANG_MAMBA_CONV_DTYPE and TP_SIZE remain environment
 settings. This beta uses one device, 64-token pages, BF16 with MXFP4 experts,
@@ -83,7 +95,8 @@ pennyroyal_take_option() {
   case "$name" in
     --model-path | --cache-base | --served-model-name | --context-length \
       | --max-running-requests | --max-total-tokens | --chunked-prefill-size \
-      | --mem-fraction-static | --kv-cache-dtype) ;;
+      | --mem-fraction-static | --kv-cache-dtype | --dsa-indexer \
+      | --moe-prefill-backend) ;;
     *)
       printf '%s is not an option of this recipe.\n\n' "$name" >&2
       pennyroyal_usage >&2
@@ -282,6 +295,39 @@ case "$KV_CACHE_DTYPE" in
     exit 1
     ;;
 esac
+# Which sparse index selection this boot runs. `auto` is the selection already in
+# this tree -- the stock scoring, or the external b12x donor where one is
+# installed; `b12x` names the indexer bundled in this source instead, and the
+# runtime refuses it for any shape its kernels are not written for. The
+# choice is a launch line, not a checkpoint fact, so it travels in the model
+# override map below rather than in a new server argument: an out-of-range
+# selection is refused here, before the CLI is reached, like every other value
+# this file cannot honor.
+DSA_INDEXER="${cli_option[--dsa-indexer]:-auto}"
+case "$DSA_INDEXER" in
+  auto | b12x) ;;
+  *)
+    echo "--dsa-indexer must be auto or b12x, got '$DSA_INDEXER'" >&2
+    exit 1
+    ;;
+esac
+# Which compute the grouped routed-expert prefill runs on. `triton` is the
+# default, the packed MXFP4 path this beta was measured on; `mxfp8` asks for the
+# native expert kernel, which quantizes the activations to MXFP8 as they arrive
+# and keeps the BF16 control path around them, and is refused by the runtime for
+# any shape it is not written for. The MoE runner backend stays triton either
+# way, and only the grouped ordinary prefill moves: the small Strata fast path,
+# decode and the packed checkpoint weights are untouched. Like the indexer
+# selection this is a launch line and not a checkpoint fact, so it travels in the
+# model override map below rather than in a new server argument.
+MOE_PREFILL_BACKEND="${cli_option[--moe-prefill-backend]:-triton}"
+case "$MOE_PREFILL_BACKEND" in
+  triton | mxfp8) ;;
+  *)
+    echo "--moe-prefill-backend must be triton or mxfp8, got '$MOE_PREFILL_BACKEND'" >&2
+    exit 1
+    ;;
+esac
 # Prefill chunks must be page-aligned even with automatic pool sizing.
 if (( PREFILL_CHUNK_SIZE % PAGE_SIZE )); then
   echo "PREFILL_CHUNK_SIZE must be aligned to the page size $PAGE_SIZE, got '$PREFILL_CHUNK_SIZE'" >&2
@@ -397,8 +443,21 @@ PORT=8001
 SERVED_MODEL="${cli_option[--served-model-name]:-${SERVED_MODEL_NAME:-pennyroyal}}"
 # --language-model-only is admitted by the runtime for one composite architecture
 # only, so for this checkpoint the same switch reaches the config through the JSON
-# override, which the mistral parser applies after it has parsed params.json.
+# override, which the mistral parser applies after it has parsed params.json. The
+# indexer selection rides the same map, and with the default `auto` the key is
+# absent from it rather than spelled out, so the default launch line stays the
+# line this beta already boots.
 MODEL_OVERRIDES='{"language_model_only":true}'
+if [[ "$DSA_INDEXER" == b12x ]]; then
+  MODEL_OVERRIDES='{"language_model_only":true,"pennyroyal_dsa_indexer":"b12x"}'
+fi
+# The expert prefill selection is one more key of that one map, added to whatever
+# the indexer choice left behind rather than written as a third line: the map the
+# CLI is handed keeps both keys when both were opted into, in whichever order the
+# two options were named, and neither choice can drop the other.
+if [[ "$MOE_PREFILL_BACKEND" == mxfp8 ]]; then
+  MODEL_OVERRIDES="${MODEL_OVERRIDES%\}},\"pennyroyal_moe_prefill\":\"mxfp8\"}"
+fi
 printf 'Pennyroyal profile: LeChonk text bring-up\n  runtime: %s\n  target: %s (%s shards)\n  cache root: %s\n' \
   "$SGLANG_EXE" "$TARGET_MODEL" "$shard_count" "$CACHE_BASE"
 
@@ -438,7 +497,8 @@ printf '  Model: %s (served as %s) | TP: 1 | eager, text only\n' \
   "$TARGET_MODEL" "$SERVED_MODEL"
 printf '  Endpoint: http://%s:%s | runtime: %s | Rust server: on, prebuilt only\n' \
   "$HOST" "$PORT" "$SGLANG_EXE"
-printf '  Weights: dtype bfloat16 | quantization mistral5_mxfp4 | MoE runner triton | attention flashinfer\n'
+printf '  Weights: dtype bfloat16 | quantization mistral5_mxfp4 | MoE runner triton | expert prefill %s\n' "$MOE_PREFILL_BACKEND"
+printf '  Attention: flashinfer | DSA indexer %s\n' "$DSA_INDEXER"
 printf '  States: mamba SSM float32 | mamba conv %s | KV dtype %s | page size %s\n' \
   "$MAMBA_CONV_DTYPE" "$KV_CACHE_DTYPE" "$PAGE_SIZE"
 printf '  Limits: context %s | total tokens %s | memory fraction %s | requests %s | chunked prefill %s | watchdog %s\n' \
