@@ -1033,6 +1033,22 @@ class ServerArgs:
         "The interval to poll requests in scheduler. Can be set to >1 to reduce the overhead of this.",
         NS("schedule"),
     ] = 1
+    scheduler_launch_cores: A[
+        Optional[int],
+        Arg(
+            help=(
+                "Logical CPUs from this rank's allowed CPU mask to reserve for "
+                "the scheduler's single launch thread, so the embedded Rust "
+                "server's thread pools stay off them. A CPU count, not a thread "
+                "count or a parallelism limit. Embedded Rust server only "
+                "(SGLANG_RUST_SERVER=1); an error elsewhere. Unset: 1-2 CPUs "
+                "when at least 4 are allowed, and no pinning on a smaller or "
+                "affinity-less host. A count the mask cannot cover fails at "
+                "startup instead of being clamped."
+            ),
+        ),
+        NS("schedule"),
+    ] = None
     enable_mixed_chunk: A[
         bool,
         "Enabling mixing prefill and decode in a batch when using chunked prefill.",
@@ -3906,6 +3922,7 @@ class ServerArgs:
         self._handle_hicache_ratio_default()
         self._handle_offload_compatibility()
         self._validate_prefill_decode_interval()
+        self._validate_scheduler_launch_cores()
 
         # Reject an explicitly enabled but incompatible hardware runtime before
         # model path resolution, downloads, or the dummy-model short circuit.
@@ -9446,6 +9463,47 @@ class ServerArgs:
         cfg = resolving_view(self)
         if cfg.prefill_decode_interval < 0:
             raise ValueError("--prefill-decode-interval must be non-negative.")
+
+    def _validate_scheduler_launch_cores(self):
+        """`--scheduler-launch-cores`: its shape, and the servers that read it.
+
+        Every gate here runs before the dummy-model short circuit and before
+        deprecated-alias normalization, because the flag has no other effect:
+        accepted and unused, it advertises a core reservation no process makes.
+        Whether the count fits this rank's CPU mask is a host fact, judged where
+        the mask is read (`RustServer._partition_cores`) and enforced by
+        `RustServer.launch` before the server starts.
+        """
+        cfg = resolving_view(self)
+        if cfg.scheduler_launch_cores is None:
+            return
+        if cfg.scheduler_launch_cores < 1:
+            raise ValueError(
+                f"--scheduler-launch-cores must be a positive integer "
+                f"(got {cfg.scheduler_launch_cores})."
+            )
+        if not envs.SGLANG_RUST_SERVER.get():
+            raise ValueError(
+                "--scheduler-launch-cores reserves CPUs for the embedded Rust "
+                "server's core partition, which nothing else reads: launch with "
+                "SGLANG_RUST_SERVER=1, or drop the flag."
+            )
+        # `launch_server.run_server` dispatches these before the embedded Rust
+        # HTTP server is ever reached. `--grpc-mode` is checked as the alias it
+        # still is, since the fold into `smg_grpc_mode` happens later here. Not
+        # `--grpc-port`: that is the native gRPC server beside the Rust HTTP one.
+        for flag, name in (
+            (cfg.encoder_only, "--encoder-only"),
+            (cfg.use_ray, "--use-ray"),
+            (cfg.smg_grpc_mode, "--smg-grpc-mode"),
+            (cfg.grpc_mode, "--grpc-mode"),
+        ):
+            if flag:
+                raise ValueError(
+                    f"--scheduler-launch-cores reserves CPUs inside the embedded "
+                    f"Rust server, which {name} never reaches: drop one of the "
+                    "two."
+                )
 
     def _handle_other_validations(self):
         cfg = resolving_view(self)
