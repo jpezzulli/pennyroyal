@@ -323,6 +323,12 @@ class EagleDraftExtendInput(SpecInput):
     # rebuilding plain metadata from seq_lens when this is None.
     kv_indptr: torch.Tensor = None
 
+    # Host row of the unfinished chunked-prefill request in the prefill batch,
+    # or None for final/idle batches and requests parked outside the batch.
+    # This is independent of chunked_req_next_prompt_token, which can be None
+    # at an image boundary because the next prompt item is a placeholder.
+    prefill_nonfinal_chunk_index: Optional[int] = None
+
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_DRAFT_EXTEND)
 
