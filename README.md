@@ -1,7 +1,7 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/pennyroyal`. Launch: **2026-08-24**.
-Collected: **2026-12-22T06:43:02Z**. Coverage through **2026-12-21** (UTC).
+Collected: **2026-12-23T05:59:36Z**. Coverage through **2026-12-21** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
@@ -21,7 +21,7 @@ Counts are exact sums of GitHub-reported daily counts for the covered dates; the
 **No exact lifetime unique-person count is available.** Daily unique values and rolling-window unique values are GitHub metrics. Summing daily uniques does not deduplicate people across days or windows.
 
 Missing dates through latest exposed date: none.
-Not yet exposed: 2026-12-22.
+Not yet exposed: 2026-12-22, 2026-12-23.
 
 ## Daily history
 
@@ -178,7 +178,7 @@ Not yet exposed: 2026-12-22.
 | /jpezzulli/pennyroyal/issues | 39 | 14 |
 | /jpezzulli/sglang-rtxpro6000/discussions/215 | 39 | 11 |
 
-[Latest full snapshot](snapshots/2026-12-22/2026-12-22T064302Z-50992895489-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2026-12-23/2026-12-23T055936Z-51261273113-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
