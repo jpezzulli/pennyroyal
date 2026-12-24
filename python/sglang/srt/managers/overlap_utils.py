@@ -134,9 +134,13 @@ def decide_defer_seq_lens_host_copy(
     # Effective, not textual: both ModelConfigs resolved their own path, and a local
     # launch carries revision None on either side (a match). A config missing either
     # field is not a recognized same-checkpoint draft and declines.
-    return all(
-        getattr(model_config, field, None) == getattr(draft_config, field, None)
-        for field in ("model_path", "revision")
+    path = getattr(model_config, "model_path", None)
+    return (
+        bool(path)
+        and path == getattr(draft_config, "model_path", None)
+        and hasattr(model_config, "revision")
+        and hasattr(draft_config, "revision")
+        and model_config.revision == draft_config.revision
     )
 
 
