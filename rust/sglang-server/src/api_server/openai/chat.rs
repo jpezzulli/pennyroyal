@@ -7969,6 +7969,64 @@ Hello.<|im_end|>
         );
     }
 
+    #[tokio::test]
+    async fn v15_tool_call_ids_differ_across_fresh_requests() {
+        use crate::tokenizer_manager::tekken::special;
+
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            v15_tekken().encode_text("{\"city\":"),
+            v15_tekken().encode_text("\"Paris\"}"),
+        ]);
+        let tools = json!([{"type": "function", "function": {"name": "echo", "parameters": {}}}]);
+        for stream in [true, false] {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let (frames, _, status) = v15_response(
+                    json!({"stream": stream, "tools": tools.clone()}),
+                    &parts,
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{frames:?}");
+                let calls: Vec<&Value> = if stream {
+                    frames
+                        .iter()
+                        .flat_map(|frame| {
+                            frame["choices"][0]["delta"]["tool_calls"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                        })
+                        .collect()
+                } else {
+                    frames[0]["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                assert_eq!(calls.len(), 1, "stream={stream}: {frames:?}");
+                let call = calls[0];
+                assert_eq!(call["function"]["name"], "echo");
+                let arguments = call["function"]["arguments"].as_str().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(arguments).unwrap(),
+                    json!({"city": "Paris"})
+                );
+                let id = call["id"].as_str().unwrap_or_default();
+                assert!(!id.is_empty(), "stream={stream}: {frames:?}");
+                if stream {
+                    assert_eq!(call["index"], 0);
+                }
+                ids.push(id.to_owned());
+            }
+            assert_ne!(ids[0], ids[1], "stream={stream}: {ids:?}");
+        }
+    }
+
     /// Review #1: an assistant history carrying `reasoning_content` replays as
     /// the model's own `[THINK]…[/THINK]` block (structural 34/35, the body a
     /// plain BPE run) BEFORE the call, and the tool result still pairs by call

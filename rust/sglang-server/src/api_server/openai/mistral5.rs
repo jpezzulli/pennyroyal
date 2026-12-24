@@ -181,6 +181,7 @@ impl Effort {
 /// A tool call parsed from the model's v15 output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
+    pub id: String,
     pub name: String,
     /// The raw JSON arguments text, exactly as emitted (a `{}`-balanced value).
     pub arguments: String,
@@ -831,6 +832,7 @@ pub fn parse_output(
         calls
             .into_iter()
             .map(|c| ToolCall {
+                id: c.id,
                 name: c.name,
                 arguments: c.arguments,
             })
@@ -1120,7 +1122,7 @@ impl StreamToolParser {
         if executable {
             out.1.push(ToolCallDelta {
                 index: self.emitted,
-                id: format!("call_{}", self.emitted),
+                id: format!("call_{}", uuid::Uuid::new_v4().simple()),
                 name,
                 arguments: value,
             });
