@@ -62,9 +62,14 @@ What still scales with the configured context, all of it bounded by the cache
 rather than by the model's context setting and reused or reallocated per layer as
 the eager path already is: the FP32 score scratch (4 bytes per token of the
 clamped table per row, written only up to each row's live length -- columns past
-it hold the previous step's scores and are masked by the causal bound, never
-trusted), the causal top-k over that scratch (one FP32 read per column, because
-``torch.topk`` takes a static width rather than a per-row device length) and the
+it are the caller's: the masking reference re-masks them per layer, and the
+captured W4 uniform-verify selection of the measured Nano native launch
+instead resets the whole slice to ``-inf`` once per replay, in the first
+DSA layer's selection, so those columns are
+already causal at every ranking of the step), the causal top-k over that scratch
+(one FP32 read per column, because
+``torch.topk`` takes a static width rather than a per-row device length) and --
+on the masking reference only -- the
 mask and index temporaries that ranking allocates over the same width. So the
 scratch is not the only full-width allocation this step keeps; what it no longer
 keeps is the key expansion, which was 132 bytes of gathered, dequantized key per
@@ -245,8 +250,14 @@ def paged_index_key_scores(
     ``b`` and ``context_lens[b]`` its causal KV length -- both the live tensors of
     the step, so on CUDA no value is read back to the host. Row ``b`` scores
     ``min(context_lens[b], out.shape[1])`` keys and writes exactly that many
-    scores; the rest of the row is left as it was, and the caller's causal bound
-    is what keeps those columns out of the ranking.
+    scores; the rest of the row is left as it was, and the caller owns those
+    columns: a masking caller re-applies the causal bound per call, and the
+    captured W4 uniform-verify selection of the measured Nano native launch
+    (see ``Mistral5DsaAttnBackend._dense_verify_prep_is_dead``) resets the
+    scratch to ``-inf`` once per replay before its first layer scores into it
+    and then ranks the same array without a mask -- every layer of such a step
+    rewrites every live position of this same ``out``, so the reset's ``-inf``
+    survives every ranking of the step it bounds.
 
     Off CUDA, the torch mirror below runs instead (the CPU oracle tests and the
     ``sparse_mqa_attention_torch`` convention this file follows).
