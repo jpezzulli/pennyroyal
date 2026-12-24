@@ -39,6 +39,7 @@ class Mistral5FlashInferAttnBackend(_FlashInferAttnBackend):
 
     def init_cuda_graph_state(self, max_bs, max_num_tokens, kv_indices_buf=None):
         self._graph_max_num_tokens = max_num_tokens
+        self._draft_extend_graph_shape = None
         if kv_indices_buf is None:
             table_width = self.req_to_token_pool.req_to_token.shape[1]
             # The padded graph has at most max_bs request rows and
@@ -73,6 +74,17 @@ class Mistral5FlashInferAttnBackend(_FlashInferAttnBackend):
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
 
+    def _prepare_cuda_graph_metadata(self, bs, num_tokens, forward_mode, spec_info):
+        self._draft_extend_graph_shape = (
+            (bs, num_tokens) if forward_mode.is_draft_extend_v2() else None
+        )
+        try:
+            return super()._prepare_cuda_graph_metadata(
+                bs, num_tokens, forward_mode, spec_info
+            )
+        finally:
+            self._draft_extend_graph_shape = None
+
     def _create_prefill_wrappers(self, bs, use_custom_mask=False):
         if use_custom_mask and self.cuda_graph_custom_mask is None:
             # A later target-verify capture may still need the legacy mask.
@@ -82,4 +94,50 @@ class Mistral5FlashInferAttnBackend(_FlashInferAttnBackend):
                 dtype=torch.uint8,
                 device="cuda",
             )
-        return super()._create_prefill_wrappers(bs, use_custom_mask)
+        wrappers = super()._create_prefill_wrappers(bs, use_custom_mask)
+        shape = self._draft_extend_graph_shape
+        if (
+            shape is None
+            or use_custom_mask
+            or self.prefill_backend != "fa2"
+            or self.dispatch_reason is not None
+            or self.num_wrappers != 1
+            or self.use_sliding_window_kv_pool
+        ):
+            return wrappers
+
+        bs, rows = shape
+        updater = self.indices_updater_prefill
+        kv_heads = updater.num_kv_heads
+        group_size = updater.num_qo_heads // kv_heads
+        num_sm = torch.cuda.get_device_properties(
+            self.workspace_buffer.device
+        ).multi_processor_count
+        padded_tiles = max(
+            (2 * num_sm) // kv_heads,
+            (rows * group_size + 15) // 16 + bs - 1,
+        )
+        # FlashInfer 0.7.5.post1 scheduler.cuh PrefillPlanImpl: with wrapper
+        # page_size=1 and FA2 tensor-core tiles (T>=16), 13*P covers three
+        # int32 tile arrays plus the byte mask; the remaining terms cover
+        # offsets/scalars and seven 16-byte allocations' alignment slack.
+        # P bounds uniform/ragged rows using actual B/R/K/G/S and is independent
+        # of KV context at this fixed graph bucket.
+        required = 13 * padded_tiles + 4 * (bs + 1) + 4 * (rows + 1) + 8 + 7 * 15
+        quantum = 64 * 1024
+        workspace_bytes = (required + quantum - 1) // quantum * quantum
+        for wrapper in wrappers:
+            if (
+                not wrapper.is_cuda_graph_enabled
+                or getattr(wrapper, "_backend", None) != "fa2"
+                or getattr(wrapper, "_batch_invariant", None) is not None
+                or workspace_bytes >= wrapper._int_workspace_buffer.numel()
+            ):
+                continue
+            int_workspace = torch.empty(
+                workspace_bytes, dtype=torch.uint8, device=wrapper.device
+            )
+            wrapper.reset_workspace_buffer(
+                wrapper._float_workspace_buffer, int_workspace
+            )
+        return wrappers
