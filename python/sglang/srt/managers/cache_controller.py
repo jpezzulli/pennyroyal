@@ -328,6 +328,7 @@ class HiCacheController:
         self.mem_pool_device = mem_pool_device
         self.mem_pool_host = mem_pool_host
         self.storage_host_pool = mem_pool_host
+        self._validate_kv_scales_profile(storage_backend)
         self.write_policy = write_policy
         self.page_size = page_size
         self.io_backend = io_backend
@@ -399,6 +400,28 @@ class HiCacheController:
             except ValueError as e:
                 # Preserve the historical error shape on init for unknown backends.
                 raise ValueError(f"Failed to create storage backend: {e}") from e
+
+    def _has_kv_scales_profile(self) -> bool:
+        host_pool = getattr(self, "mem_pool_host", None)
+        if host_pool is None:
+            return False
+        entry_map = getattr(host_pool, "entry_map", {})
+        if not entry_map:
+            return False
+        return PoolName.KV_SCALES in entry_map
+
+    def _validate_kv_scales_profile(self, storage_backend: Optional[str]) -> bool:
+        if not self._has_kv_scales_profile():
+            return False
+        if self.host_memory_mode != "cache":
+            raise ValueError(
+                "KV_SCALES HiCache profile requires host_memory_mode='cache'."
+            )
+        if storage_backend is not None and storage_backend != "nixl":
+            raise ValueError(
+                "KV_SCALES HiCache profile requires the NIXL storage backend."
+            )
+        return True
 
     def get_attn_cp_rank_and_size(self) -> tuple[int, int]:
         """Derive CP rank/size from the attn_cp process group."""
@@ -612,6 +635,8 @@ class HiCacheController:
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
 
+        kv_scales_profile = self._validate_kv_scales_profile(storage_backend)
+
         # Storage page keys come from the native hash extension; load it before
         # creating or enabling any backend, so attach raises if it cannot build.
         ensure_native_hash()
@@ -648,7 +673,23 @@ class HiCacheController:
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
             )
+            if kv_scales_profile:
+                selector = getattr(self.storage_backend, "backend_selector", None)
+                backend_name = getattr(selector, "backend_name", None)
+                mem_type = getattr(selector, "mem_type", None)
+                file_plugins = getattr(selector, "FILE_PLUGINS", ()) or ()
+                if backend_name not in file_plugins or mem_type != "FILE":
+                    raise ValueError(
+                        "KV_SCALES HiCache profile requires a supported NIXL FILE "
+                        f"plugin; got {backend_name!r} ({mem_type!r})."
+                    )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
+            if kv_scales_profile:
+                # Runtime attach may omit host_pools; entry_map is authoritative.
+                for entry in self.mem_pool_host.entry_map.values():
+                    self.storage_backend.register_mem_host_pool_v2(
+                        entry.host_pool, entry.name
+                    )
 
             self.enable_storage = True
             # todo: threshold policy for prefetching
@@ -1217,6 +1258,9 @@ class HiCacheController:
                 )
                 return 0
             sidecar_hits = count_pool_hits(sidecar_results)
+            if self._has_kv_scales_profile():
+                for transfer in kv_derived_transfers:
+                    sidecar_hits.setdefault(transfer.name, 0)
 
         # Clamp to minimal number of hits.
         return min([kv_hits, *sidecar_hits.values()])
