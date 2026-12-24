@@ -163,6 +163,8 @@ class _Donor:
     grouped_eligible: Callable[..., bool]
     fused_path: Callable[..., bool]
     routes: Mapping[str, str]
+    # The bundled donor supplies its fold planner; external/direct donors do not.
+    two_level_fold: Optional[Callable[..., Any]] = None
 
 
 @dataclass
@@ -701,6 +703,45 @@ class B12XIndexer:
         if pointer not in self._pinned:
             self._pinned[pointer] = (arena.storage, arena.nbytes)
 
+    def _physical_output_for(
+        self,
+        *,
+        requested: bool,
+        mode: str,
+        route: str,
+        rows: int,
+        pages: int,
+        arena: _Arena,
+        capturing: bool,
+    ) -> bool:
+        """Whether an opt-in may return physical slots without changing the fold."""
+        if not requested or mode != "prefill" or capturing:
+            return False
+        planner = getattr(self._donor, "two_level_fold", None)
+        if planner is None:
+            return False
+        routes = self._donor.routes
+        if route == routes["prefill_fused"]:
+            return True
+        if route != routes["packed_contiguous"]:
+            return False
+        layout = getattr(arena.plan, "layout", None)
+        supertile_tokens = getattr(layout, "supertile_tokens", None)
+        if supertile_tokens is None:
+            supertile_tokens = self._supertile_k(route, pages)
+        fold = planner(
+            q_rows=rows,
+            topk=INDEX_TOPK,
+            page_size=INDEX_PAGE,
+            page_table_width=pages,
+            supertile_pages=max(1, int(supertile_tokens) // INDEX_PAGE),
+            output_physical_slots=False,
+        )
+        # Physical output makes the bundled paged entrypoint choose streaming
+        # carry. Keep the original two-level fold logical when that is what the
+        # logical call would have done.
+        return not bool(fold.slices)
+
     # -------------------------------------------------------------------- select
 
     def select(
@@ -713,17 +754,19 @@ class B12XIndexer:
         lengths: torch.Tensor,
         mode: str,
         request_ids: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        prefer_physical_slots: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, bool]:
         """Logical token positions of each query row's causal index top-k.
 
         Returns ``[R, 2048]`` int32 on this indexer's device, valid positions
         first and ``-1`` past ``min(lengths[r], 2048)`` -- the rule
         ``causal_topk`` applies, so a request shorter than the selection width
         keeps all of its causal tokens and pads the rest, and a row of length 0
-        or a request id outside the table is all ``-1``. Positions are logical
-        (token offsets into the request), so the caller still maps them through
-        ``req_to_token``; the buffer is freshly allocated rather than a slice of
-        reused scratch, so it survives the next layer's call.
+        or a request id outside the table is all ``-1``. By default, positions
+        are logical (token offsets into the request), so the caller maps them
+        through ``req_to_token``; an opt-in physical result carries an explicit
+        flag. The buffer is freshly allocated rather than a slice of reused
+        scratch, so it survives the next layer's call.
 
         ``mode`` is ``"prefill"`` (``page_table`` is ``[1, N]``, the one request
         every row belongs to), ``"decode"`` (``[R, N]``, a request per row) or
@@ -735,6 +778,13 @@ class B12XIndexer:
         find that out would cost the host synchronization this API avoids.
         No ``active_width`` cap is sent either, so no per-row candidate set gets
         clipped by a host-side guess about the batch's longest request.
+
+        ``prefer_physical_slots=True`` always returns ``(indices, is_physical)``.
+        Physical output is limited to eager, non-captured bundled prefill. A
+        direct decode, grouped or captured call, an external/direct donor, or
+        a packed call whose logical fold would use two-level folding returns
+        logical indices with ``False``. Default calls return the logical
+        indices tensor alone.
         """
         donor = self._donor
         table, rows = self._validate(
@@ -789,7 +839,18 @@ class B12XIndexer:
             operands_aligned=aligned,
             capturing=capturing,
         )
-        binding = arena.plan.bind(
+        physical = False
+        if prefer_physical_slots:
+            physical = self._physical_output_for(
+                requested=True,
+                mode=mode,
+                route=route,
+                rows=rows,
+                pages=int(table.shape[1]),
+                arena=arena,
+                capturing=capturing,
+            )
+        bind_kwargs = dict(
             scratch=arena.storage,
             real_page_table=table,
             cache_seqlens_int32=lengths,
@@ -797,8 +858,11 @@ class B12XIndexer:
             expected_num_q_heads=INDEX_NUM_HEADS,
             request_ids=request_ids,
         )
+        if physical:
+            bind_kwargs["output_physical_slots"] = True
+        binding = arena.plan.bind(**bind_kwargs)
         out = torch.empty((rows, INDEX_TOPK), dtype=torch.int32, device=self._device)
-        return donor.index_topk_fp8(
+        result = donor.index_topk_fp8(
             q_fp8=q_fp8,
             weights=weights,
             index_k_cache=packed,
@@ -807,6 +871,9 @@ class B12XIndexer:
             expected_num_q_heads=INDEX_NUM_HEADS,
             out_indices=out,
         )
+        if prefer_physical_slots:
+            return result, physical
+        return result
 
     def _validate(
         self,

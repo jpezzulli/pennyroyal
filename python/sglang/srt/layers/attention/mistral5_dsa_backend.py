@@ -2086,6 +2086,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         host_bound = forward_batch.seq_lens_cpu is not None and not (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )
+        # Only ordinary, unmodified EXTEND opts in. MIXED, SPLIT_PREFILL and
+        # rewritten modes keep logical selection; the explicit result flag
+        # distinguishes physical slots from the two-level fallback.
+        prefer_physical = (
+            self._b12x_bundled
+            and forward_batch.forward_mode is ForwardMode.EXTEND
+            and getattr(forward_batch, "_original_forward_mode", None) is None
+            and _ordinary_eager_step()
+        )
         offset = 0
         for b, group_start, group_end in rows.groups:
             lengths = rows.context_lens[group_start:group_end]
@@ -2111,17 +2120,32 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 lengths.max(dim=0, keepdim=True).values,
             ).contiguous()
             lengths = lengths.to(torch.int32)
-            positions = self._b12x.select(
-                q_fp8=q_fp8[group_start:group_end].contiguous(),
-                weights=weights[group_start:group_end].contiguous(),
-                packed=packed,
-                page_table=page_table,
-                lengths=lengths,
-                mode="prefill",
-            )
-            out[group_start:group_end] = slots_from_positions(
-                page_table.expand(group_end - group_start, -1), positions
-            )
+            if prefer_physical:
+                positions, physical = self._b12x.select(
+                    q_fp8=q_fp8[group_start:group_end].contiguous(),
+                    weights=weights[group_start:group_end].contiguous(),
+                    packed=packed,
+                    page_table=page_table,
+                    lengths=lengths,
+                    mode="prefill",
+                    prefer_physical_slots=True,
+                )
+            else:
+                positions = self._b12x.select(
+                    q_fp8=q_fp8[group_start:group_end].contiguous(),
+                    weights=weights[group_start:group_end].contiguous(),
+                    packed=packed,
+                    page_table=page_table,
+                    lengths=lengths,
+                    mode="prefill",
+                )
+                physical = False
+            if physical:
+                out[group_start:group_end] = positions
+            else:
+                out[group_start:group_end] = slots_from_positions(
+                    page_table.expand(group_end - group_start, -1), positions
+                )
             valid[group_start:group_end] = lengths.clamp(max=self.index_topk)
             offset = group_end
         if offset != num_rows:

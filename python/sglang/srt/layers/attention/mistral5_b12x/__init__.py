@@ -160,6 +160,7 @@ def donor_bundle() -> _Donor:
         grouped_eligible=grouped.validate_fp8_grouped_decode_eligibility,
         fused_path=fused.resolve_fused_indexer_path,
         routes=routes,
+        two_level_fold=paged._plan_two_level_fold,
     )
 
 
