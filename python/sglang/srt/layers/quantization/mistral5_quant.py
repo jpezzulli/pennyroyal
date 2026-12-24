@@ -994,6 +994,25 @@ def _cuda_available() -> bool:
     return torch.cuda.is_available() and torch.cuda.device_count() > 0
 
 
+# Preparation and successful dispatch reports are process-wide, keyed by the
+# actual route rather than by the repeated expert layers that share it.
+_M5_PREPARATION_LOGGED: set = set()
+_M5_DISPATCH_LOGGED: set = set()
+
+
+def _log_m5_dispatch(route: str, rows: int) -> None:
+    """Report the first successful CUDA expert call outside graph capture."""
+    if route in _M5_DISPATCH_LOGGED or torch.cuda.is_current_stream_capturing():
+        return
+    _M5_DISPATCH_LOGGED.add(route)
+    logger.info(
+        "Mistral 5 MXFP4 experts: first successful %s call (rows=%d); "
+        "later calls of this route are silent",
+        route,
+        rows,
+    )
+
+
 def _m5_grouped_moe_forward(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -1438,8 +1457,14 @@ def _nano_gemv_decode(
     # it made before, and the incumbent W2-only comparison stays callable as
     # ``group_w2=True`` without ``group_w1``.
     if verify and x.shape[0] >= _NANO_GEMV_GROUPED_W2_MIN_M:
-        return nano_mxfp4_moe_gemv(*args, group_w2=True, group_w1=True)
-    return nano_mxfp4_moe_gemv(*args)
+        out = nano_mxfp4_moe_gemv(*args, group_w2=True, group_w1=True)
+        route = "Nano GEMV grouped W1/W2"
+    else:
+        out = nano_mxfp4_moe_gemv(*args)
+        route = "Nano GEMV plain"
+    if out is not None and x.is_cuda:
+        _log_m5_dispatch(route, x.shape[0])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1733,12 +1758,43 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
         # SM120: the one and only place the decode fast path asks about the
         # device or reaches nvcc (the copy_ based reload cannot change a shape,
         # a stride or an alignment, so this decision cannot go stale).
-        layer._mistral5_nano_gemv = _nano_gemv_supported(layer)
-        layer._mistral5_mxfp8_prefill = (
-            _mxfp8_prefill_supported(layer)
-            if self.moe_prefill == _M5_MOE_PREFILL_MXFP8
-            else False
+        nanogemv = _nano_gemv_supported(layer)
+        prefill_requested = self.moe_prefill == _M5_MOE_PREFILL_MXFP8
+        prefill = _mxfp8_prefill_supported(layer) if prefill_requested else False
+        layer._mistral5_nano_gemv = nanogemv
+        layer._mistral5_mxfp8_prefill = prefill
+
+        device = layer.w13_weight.device
+        prefill_enabled = prefill is not False
+        preparation = (
+            device,
+            layer.w13_weight.is_cuda,
+            nanogemv,
+            prefill_requested,
+            prefill_enabled,
         )
+        if preparation not in _M5_PREPARATION_LOGGED:
+            _M5_PREPARATION_LOGGED.add(preparation)
+            if prefill_requested:
+                prefill_status = (
+                    "requested and selected"
+                    if prefill_enabled
+                    else "requested but unavailable"
+                )
+            else:
+                prefill_status = "not requested"
+            logger.info(
+                "Mistral 5 MXFP4 preparation on %s: Nano GEMV %s; "
+                "MXFP8 prefill %s; %s",
+                device,
+                "available" if nanogemv else "unavailable",
+                prefill_status,
+                (
+                    "grouped Triton control"
+                    if layer.w13_weight.is_cuda
+                    else "CPU reference"
+                ),
+            )
         return None
 
     def apply(
@@ -1795,6 +1851,8 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
                         float(clamp_value),
                         scaling,
                     )
+                    if out is not None:
+                        _log_m5_dispatch("MXFP8 expert prefill", xc.shape[0])
                 else:
                     out = _m5_grouped_moe_forward(
                         layer,
@@ -1804,6 +1862,8 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
                         float(clamp_value),
                         scaling,
                     )
+                    if out is not None:
+                        _log_m5_dispatch("grouped Triton", xc.shape[0])
         else:
             out = mxfp4_moe_reference(
                 x,
