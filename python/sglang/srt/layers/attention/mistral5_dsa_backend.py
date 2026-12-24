@@ -62,7 +62,13 @@ SM120 attention support and limits
   verify readers, which ship no SM120 builds, so the adaptation is to this
   tree's own scoring, selection and cache. A tree (top-k>1) or ragged verify
   layout, metadata that does not describe the uniform chain, and verify
-  through a ``b12x`` index all raise (see ``_init_verify_metadata``).
+  through a ``b12x`` index all raise (see ``_init_verify_metadata``). On the
+  single-GPU consumer-Blackwell Nano launch this path is built for, over the
+  standard FlashInfer dense child and with the MTP block bundled in its own
+  checkpoint as its draft, the out-of-graph half of that child's prep is
+  left unrun too: the sparse stage attends every layer of the step, so nothing
+  reads what it builds, and building it reads device-side layout back to the host
+  (see ``init_forward_metadata_out_graph``).
 * The plan-stream spec fixup (``update_verify_buffers_to_fill_after_draft``,
   live only under ``SGLANG_ENABLE_OVERLAP_PLAN_STREAM``) keeps the base's
   fail-loud ``NotImplementedError``: the copied verify bounds need a re-copy
@@ -122,7 +128,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.utils.common import add_prefix
 
 if TYPE_CHECKING:
@@ -264,6 +270,54 @@ def _b12x_ineligible(reason: str) -> NotImplementedError:
         "--dsa-indexer auto to configs/pennyroyal/serve-lechonk.sh) to run that "
         "one here."
     )
+
+
+def _bundled_native_mtp_draft(model_runner: ModelRunner) -> bool:
+    """Whether this target's draft is the MTP block bundled in its own checkpoint.
+
+    The step's shape cannot say: STANDALONE defaults to the same ``(steps, topk,
+    width)`` of ``(3, 1, 4)`` and EAGLE3 can match it, and all three reach the same
+    captured ``EagleVerifyInput`` (``arg_groups/speculative_hook.py``,
+    ``model_executor/runner/decode_cuda_graph_runner.py``). So read what resolution
+    already settled. The draft's physical KV layer count is published only for a
+    resolved ``SpeculativeAlgorithm.EAGLE`` -- not EAGLE3, not STANDALONE, no string
+    compare against the alias -- whose draft config was *selected* into the MTP
+    architecture off a real ``mtp_n_layers``, which needs the draft path to be the
+    target's own (``model_runner_components/spec_aux_hidden_state.py``,
+    ``configs/model_config.py``). Compare those two published paths too -- the pair
+    ``ModelConfig.from_server_args`` records as ``draft_same_checkpoint``, not that
+    flag on the target's own config, which is true by construction -- because a
+    separate draft checkpoint shipping the MTP architecture passes the arch test
+    alone. Missing any of it declines.
+    """
+    try:
+        spec, model = get_spec(), get_model()
+        draft_path = spec.speculative_draft_model_path
+        return (
+            getattr(
+                getattr(model_runner, "spec_aux_config", None),
+                "eagle_draft_physical_kv_layers",
+                None,
+            )
+            is not None
+            and bool(draft_path)
+            and draft_path == model.model_path
+        )
+    except (AssertionError, AttributeError, ValueError):
+        return False
+
+
+def _single_rank_without_replicas() -> bool:
+    """One rank, one world, no data-parallel replica; ``False`` if the launch has
+    not published what it takes to tell. ``attn_tp_size`` alone is not this: attention
+    data parallel divides it out of the TP size (``distributed/parallel_state.py``),
+    so a TP2 launch with attention DP reads 1.
+    """
+    try:
+        parallel = get_parallel()
+        return parallel.world_size == 1 and parallel.config.dp_size == 1
+    except (AssertionError, AttributeError, ValueError):
+        return False
 
 
 def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
@@ -802,6 +856,39 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._verify_row_width = 0
         self._verify_request_maps: dict = {}
         self._verify_context_buffers: dict = {}
+        # The launch this skip is audited on: the standard FlashInfer child by exact
+        # type -- not ``isinstance``, because ``TRTLLMHAAttnBackend`` inherits it and
+        # its in-graph half, which this class always calls, reads metadata its
+        # out-of-graph half built --, undispatched, no sliding-window buffer to
+        # refill, consumer Blackwell, one rank with no replica, Nano not Flash, the
+        # bundled MTP draft rather than another checkpoint verifying at the same
+        # width, and an index cache behind every full-attention layer this stage
+        # holds (the model gives every one of them an indexer, and
+        # ``_dense_fallback`` is that backstop). Name-matched so no launch imports
+        # flashinfer for it, every read declines on missing information, and the
+        # step contributes only its mode.
+        dense_cls = type(dense_backend)
+        attention_layer_ids = getattr(text_config, "full_attention_layer_ids", None)
+        self._dense_verify_prep_is_dead = (
+            getattr(text_config, "moe_router_bias_space", None) == "score"
+            and (dense_cls.__module__, dense_cls.__qualname__)
+            == (
+                "sglang.srt.layers.attention.flashinfer_backend",
+                "FlashInferAttnBackend",
+            )
+            and getattr(dense_backend, "dispatch_reason", None) is None
+            and not getattr(dense_backend, "use_sliding_window_kv_pool", False)
+            and _bundled_native_mtp_draft(model_runner)
+            and _sm120_device(model_runner.device)
+            and get_parallel().attn_tp_size == 1
+            and _single_rank_without_replicas()
+            and bool(attention_layer_ids)
+            and set(attention_layer_ids) == set(self.full_layer_to_idx)
+        )
+        # Whether this step ran the dense backend's metadata prep; set only by the
+        # skip below and reset by every plan, so ``_dense_fallback`` can refuse a
+        # layer that needs the plan rather than attend off the previous step's.
+        self._dense_prep_skipped = False
         # The b12x paged index selection, built once for the shapes its kernels
         # are written for (see ``_new_b12x_indexer``); ``None`` keeps every step
         # on the stock selection. Injected directly by the CPU mapping tests, so
@@ -846,6 +933,25 @@ class Mistral5DsaAttnBackend(AttentionBackend):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
+        if (
+            self._dense_verify_prep_is_dead
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # Plan the step, and plan it alone: an all-DSA model verifies every
+            # full-attention layer through ``_sparse_attention``, so nothing reads
+            # the wrapped backend's prefill plan here -- and it is not free, since
+            # the verify set is the one cuda-graph wrapper set the dense backend
+            # keeps without a sync-free plan (its own note beside ``fast_prefill_plan``
+            # calls the plain ``plan`` a blocking D2H on the replay hot path). What
+            # share of the lost overlap that is stays a GPU question; it is dead
+            # work either way. Planning first keeps the guard honest, because
+            # ``_init_verify_metadata`` is what refuses ``b12x``, a tree, a ragged
+            # layout and a row count that is not ``requests * draft_token_num``, and
+            # a replay view carries the capture mode, so capture and its replays
+            # decide alike.
+            self._init_dsa_metadata(forward_batch, in_capture=in_capture)
+            self._dense_prep_skipped = True
+            return
         self._dense_backend.init_forward_metadata_out_graph(
             forward_batch, in_capture=in_capture
         )
@@ -907,6 +1013,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._paged_decode_step = False
         self._verify_plan = False
         self._verify_row_width = 0
+        self._dense_prep_skipped = False
         self._reset_slot_window()
         if mode.is_target_verify():
             self._init_verify_metadata(forward_batch, in_capture)
@@ -1258,6 +1365,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 "attending it densely would read the whole context. Check that the "
                 f"model's {mode} passes the indexer's dsa_index_* for every sparse "
                 "layer."
+            )
+        if self._dense_prep_skipped:
+            raise NotImplementedError(
+                f"Mistral 5 layer {layer.layer_id} handed a target-verify step to "
+                "the wrapped dense backend, whose prefill plan this backend skips "
+                "on this launch (see _dense_verify_prep_is_dead): the dense forward "
+                "would attend off the plan the previous step left in the wrappers. "
+                "Check that every full-attention layer carries an indexer and "
+                f"passes the model's dsa_index_* -- layer {layer.layer_id} did not."
             )
         forward = (
             self._dense_backend.forward_extend
