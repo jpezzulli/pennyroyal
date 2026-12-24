@@ -400,6 +400,42 @@ def causal_topk(
     return out
 
 
+def causal_topk_from_causal_scores(scores: torch.Tensor, topk: int) -> torch.Tensor:
+    """Top-``topk`` causal positions of a score row whose causal bound is IN the scores.
+
+    The selection tail of :func:`causal_topk` with the mask folded into the data:
+    every column at or past the row's causal bound is already ``-inf``, so the
+    full-width ``masked_fill`` copy would return an array equal to ``scores``
+    column for column and the same ``torch.topk`` -- same width, same FP32
+    values, same physical tie resolution -- runs on the scores themselves. The
+    ``-inf`` filter, the ``-1`` padding and the returned shape are the same;
+    nothing here trusts the sort order across the bound.
+
+    The caller owns the bound: see
+    ``Mistral5DsaAttnBackend._select_slots_paged``, which on the measured
+    Nano native W4 launch resets the persistent
+    score scratch to ``-inf`` once per replay before the first layer
+    scores into it (every layer writes every live position of every row, past
+    the live length the scratch holds the reset's ``-inf``). Scores must be a
+    contiguous ``[rows, width]`` FP32 array -- what a masked copy would have
+    materialized -- or the selector may resolve a boundary tie differently than
+    it does on the mask's dense copy.
+    """
+    if scores.ndim != 2:
+        raise ValueError(f"scores must be [rows, width], got {tuple(scores.shape)}")
+    if topk <= 0:
+        raise ValueError(f"topk must be positive, got {topk}")
+    rows, width = scores.shape
+    k = min(topk, width)
+    values, positions = scores.topk(k, dim=-1)
+    out = torch.full((rows, topk), -1, dtype=torch.int32, device=scores.device)
+    selected = values > -float("inf")
+    out[:, :k] = torch.where(selected, positions, torch.full_like(positions, -1)).to(
+        torch.int32
+    )
+    return out
+
+
 def slots_from_positions(
     page_table: torch.Tensor,
     positions: torch.Tensor,

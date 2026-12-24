@@ -598,6 +598,109 @@ class TestPagedSelectionMatchesTheBase(unittest.TestCase):
                 # proposal, however populated, plus the other request's slots.
                 self.assertEqual(_kept(slots, valid), expected)
 
+    def test_native_w4_replay_clears_stale_score_tails(self):
+        """The native W4 fast path reuses scores without admitting stale tails."""
+        backend = self.fx.backend
+        width = 4
+        num_rows = 2 * width
+        fb = _decode_batch(self.fx.table, [0, 1], [TOPK + 3, 5])
+        fb.positions = torch.empty(num_rows, dtype=torch.int64)
+        fb.out_cache_loc = torch.empty(num_rows, dtype=torch.int64)
+        fb.forward_mode = ForwardMode.TARGET_VERIFY
+        fb.spec_info = SimpleNamespace(
+            draft_token_num=width, topk=1, ragged_verify_layout=None
+        )
+        q, w = _index_inputs(num_rows)
+        nonzero_w = w[width - 1].clone()
+        w.zero_()  # all but one query tie at zero, including across top-k
+        w[width - 1] = nonzero_w
+
+        def set_live(committed, requests):
+            fb.seq_lens.copy_(torch.tensor(committed, dtype=torch.int64))
+            fb.seq_lens_cpu.copy_(fb.seq_lens)
+            fb.req_pool_indices.copy_(torch.tensor(requests, dtype=torch.int64))
+            positions = torch.cat(
+                [torch.arange(n, n + width, dtype=torch.int64) for n in committed]
+            )
+            fb.positions.copy_(positions)
+            query_requests = torch.repeat_interleave(fb.req_pool_indices, width)
+            fb.out_cache_loc.copy_(
+                self.fx.table[query_requests, positions].to(torch.int64)
+            )
+            return positions + 1
+
+        set_live([TOPK + 3, 5], [0, 1])
+        spec = SimpleNamespace(speculative_draft_model_revision=None)
+        model = SimpleNamespace(revision=None)
+        with (
+            patch.object(backend, "_dense_verify_prep_is_dead", True),
+            patch.object(B, "get_spec", return_value=spec),
+            patch.object(B, "get_model", return_value=model),
+        ):
+            captured = self.fx.capture(fb)
+            captured_rows, recorded_width = captured
+            self.assertTrue(backend._paged_decode_step)
+            # _select_slots_paged clamps the recorded width to the actual table.
+            captured_width = min(recorded_width, backend._paged_score_width())
+            scratch = backend._index_scratch
+            self.assertEqual(scratch.shape, (num_rows, captured_width))
+            for target, draft, committed, requests in (
+                (None, None, [TOPK + 3, 5], [0, 1]),
+                (None, None, [TOPK - 1, 1], [2, 0]),
+                ("rev", "rev", [TOPK - 1, 0], [1, 2]),
+                ("target", "draft", [TOPK - 1, 1], [3, 1]),
+            ):
+                spec.speculative_draft_model_revision = draft
+                model.revision = target
+                bounds = set_live(committed, requests)
+                stale = 12345.0
+                scratch.fill_(stale)
+                reference_scores = torch.full(
+                    (num_rows, captured_width), stale, dtype=torch.float32
+                )
+                reference_scores.masked_fill_(
+                    torch.arange(captured_width)[None, :] < bounds[:, None], 0.0
+                )
+                bound = int(bounds[width - 1])
+                ordinals = (
+                    self.fx.table[requests[0], :bound].to(torch.long) - FIRST_SLOT
+                )
+                # The nonzero query's expected scores come from the supplied
+                # request's physical slots, not from the scorer's key inputs.
+                reference_scores[width - 1, :bound] = (
+                    1 + 2 * ((ordinals // OCTAVES) % ODD_STEPS)
+                ).to(torch.float32) * torch.pow(
+                    torch.tensor(2.0), (ordinals % OCTAVES).to(torch.float32)
+                )
+                slots, valid = self.fx.replay(fb, captured, q, w)
+                scores = scratch[:num_rows, :captured_width]
+                self.assertEqual(bounds.tolist(), captured_rows.context_lens.tolist())
+                # Rank independently reconstructed scores at the recorded width,
+                # with the original mask, rather than an eager-width path or a set.
+                reference_positions = causal_topk(reference_scores, bounds, TOPK)
+                table_rows = torch.repeat_interleave(
+                    torch.tensor(requests, dtype=torch.long), width
+                )
+                reference_slots = L.live_slots_for_positions(
+                    self.fx.table, table_rows, reference_positions
+                )
+                reference_valid = bounds.clamp(max=TOPK).to(torch.int32)
+                self.assertTrue(torch.equal(slots, reference_slots))
+                self.assertTrue(torch.equal(valid, reference_valid))
+                equal_revisions = target == draft
+                for row, bound in enumerate(bounds.tolist()):
+                    live = min(bound, captured_width)
+                    self.assertTrue(
+                        torch.equal(scores[row, :live], reference_scores[row, :live])
+                    )
+                    if equal_revisions:
+                        self.assertTrue(
+                            bool((scores[row, live:] == -float("inf")).all())
+                        )
+                    else:
+                        self.assertTrue(bool((scores[row, live:] == stale).all()))
+                    self.assertTrue(bool((slots[row, int(valid[row]) :] == -1).all()))
+
     def test_out_of_graph_verify_skip_refuses_stale_dense_plan(self):
         backend = self.fx.backend
         dense = backend._dense_backend

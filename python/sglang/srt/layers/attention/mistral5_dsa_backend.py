@@ -109,6 +109,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.mistral5_dsa_kernels import (
     MISTRAL5_DSA_INDEX_PAGE,
     causal_topk,
+    causal_topk_from_causal_scores,
     extend_is_sparse,
     gather_index_k,
     index_key_scores,
@@ -303,6 +304,26 @@ def _bundled_native_mtp_draft(model_runner: ModelRunner) -> bool:
             and bool(draft_path)
             and draft_path == model.model_path
         )
+    except (AssertionError, AttributeError, ValueError):
+        return False
+
+
+def _draft_revision_pin_matches() -> bool:
+    """Whether the published draft revision pin equals the target's own.
+
+    The bundled-draft fact compares paths, and ``draft_same_checkpoint`` is
+    path-only (``configs/model_config.py``): a draft resolved from the same
+    model path at an explicitly different revision -- the pin
+    ``arg_groups/speculative_hook.py`` preserves and ``managers/tp_worker.py``
+    loads -- still passes a path test. So compare the published pair for
+    EQUALITY, never for truthiness: the native launch's own pin passes,
+    including ``None`` on both sides (no pin), equal explicit revisions pass,
+    and a missing config or field declines. Read in the selection only, which
+    a graph replay never re-runs, and it never raises.
+    """
+    try:
+        spec, model = get_spec(), get_model()
+        return spec.speculative_draft_model_revision == model.revision
     except (AssertionError, AttributeError, ValueError):
         return False
 
@@ -830,6 +851,16 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     "StateType.BLOCK_SCALE component."
                 )
         self.full_layer_to_idx = dict(kv_pool.full_attention_layer_id_mapping)
+        # The first DSA layer in model execution order (the mapping's values
+        # are positions in the model's layer list). On the measured launch,
+        # a captured W4 uniform-verify step resets the score scratch to -inf
+        # in this layer's selection, once per replay, before that step's
+        # first scoring write -- see ``_select_slots_paged``.
+        self._first_dsa_layer = min(
+            self.full_layer_to_idx,
+            key=self.full_layer_to_idx.get,
+            default=None,
+        )
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.score_width = score_width(
             model_runner.model_config.context_len, MISTRAL5_DSA_INDEX_PAGE
@@ -1770,17 +1801,26 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         ``test_realistic_signed_inputs_stay_inside_the_measured_drift`` in
         ``test_mistral5_dsa_paged_index_unit.py``.
 
-        What is *not* bounded this way is that ranking. It reads one FP32 score per
-        column of the captured width, because ``torch.topk`` takes a static width
-        rather than a per-row device length, and the causal mask it applies is a
-        full-width copy -- the ``arange``/``where``/``gather`` temporaries the
-        grouped path pays are paid here too. So the width still costs 4 bytes per
-        token of the clamped table per row, in the scratch and in the mask, instead
-        of the 132 a gathered key costs. The length-bounded alternative is the
+        What is *not* bounded this way is that ranking: it reads one FP32 score
+        per column of the captured width, because ``torch.topk`` takes a static
+        width rather than a per-row device length. On a decode plan the causal
+        mask it applies is still the full-width copy -- the ``arange``/``where``/
+        ``gather`` temporaries the grouped path pays are paid there too, and the
+        width still costs 4 bytes per token of the clamped table per row in the
+        scratch and in the mask, instead of the 132 a gathered key costs. On a
+        captured uniform-verify plan of the measured Nano native launch (see
+        ``_dense_verify_prep_is_dead``) the copy is gone: the reset below puts
+        the mask in the scratch once per replay, the step's rankings run on the
+        scratch itself (``causal_topk_from_causal_scores`` -- the same
+        ``torch.topk`` call on a numerically identical array, tie resolution
+        included), and no ranking allocates a second matrix. Every other
+        captured step, this launch's decode plans included, still ranks the
+        masked copy. The length-bounded alternative is the
         selection the QSA decode path already uses (``qsa_fast_topk`` /
         ``fast_topk_v2``: device ``lengths`` and ``row_starts``, ``topk`` in
-        ``(512, 2048)``), whose within-row order is unspecified and whose tie rule is
-        its own; switching to it would change the ranking, so it is not done here.
+        ``(512, 2048)``), whose within-row order is unspecified and whose tie
+        rule is its own; switching to it would change the ranking, so it is not
+        done here.
         """
         num_rows = index_q_fp8.shape[0]
         if num_rows == 0:
@@ -1824,6 +1864,43 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 "decode plan or a uniform-verify plan owns a row map here."
             )
         scores = self._index_score_scratch(num_rows, width)
+        # One selection-local predicate gates BOTH changes, so no step can rank
+        # an unreset scratch: the measured Nano native W4 TP1 SM120 launch
+        # (``_dense_verify_prep_is_dead``, read-only -- it already carries the
+        # exact-type FlashInfer child, bundled MTP draft, SM120, TP1 with no
+        # replicas and a full-attention indexer on every layer -- plus the
+        # published draft-revision pin matching the target's own, which the
+        # path-only bundled fact cannot see), a uniform verify plan, and this
+        # paged path's fixed W4 row width. Any other captured uniform verify
+        # -- a Flash launch, a draft that is not the bundled native block, a
+        # same-path draft pinned to another revision, W3 -- and every decode
+        # plan keep the masking reference below, byte for byte.
+        causal_scratch = (
+            self._dense_verify_prep_is_dead
+            and self._verify_plan
+            and self._verify_row_width == 4
+            and _draft_revision_pin_matches()
+        )
+        # The causal bound as data, not as a per-layer mask: reset the
+        # whole score slice to -inf ONCE per replay, in the first DSA
+        # layer's selection, before that layer's first scoring write. The
+        # reset is sound as a bound because every layer of this step's
+        # plan rewrites every live position of every row through this
+        # same ``[num_rows, width]`` view of the same persistent block
+        # (the kernel's store covers every column below the live length
+        # it re-reads, empty keys included, and writes nothing above
+        # it), and sound as a *replayable* bound because the fill is
+        # recorded with the step it bounds: the captured kernels replay
+        # it against the captured address before every ranking, at any
+        # request count the graph was captured at, however the replayed
+        # lengths shrink, however the rows re-map, however the batches
+        # mix, and a zero- or partial-page row ranks its whole -inf row
+        # to the same all-``-1`` list the mask produces. Per layer, the
+        # full-width ``masked_fill`` copy (96 MiB per 24-row matrix at
+        # 1M width), the ``arange`` and the bool mask go; one full-width
+        # write per replay stays.
+        if causal_scratch and layer.layer_id == self._first_dsa_layer:
+            scores.fill_(-float("inf"))
         lechonk.paged_index_key_scores(
             packed,
             self.req_to_token,
@@ -1834,7 +1911,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             index_head_dim=self.index_head_dim,
             out=scores,
         )
-        positions = causal_topk(scores, rows.context_lens, self.index_topk)
+        positions = (
+            causal_topk_from_causal_scores(scores, self.index_topk)
+            if causal_scratch
+            else causal_topk(scores, rows.context_lens, self.index_topk)
+        )
         slots = lechonk.live_slots_for_positions(
             self.req_to_token, table_rows, positions
         )
