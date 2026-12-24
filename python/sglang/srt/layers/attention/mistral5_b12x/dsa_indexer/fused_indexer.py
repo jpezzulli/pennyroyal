@@ -42,7 +42,7 @@ from b12x._lib.intrinsics import (
     spin_wait_global_ge_i32,
     threadfence,
 )
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
@@ -2706,12 +2706,14 @@ def _mxfp4_order_output_full(
             word += Int32(threads * 4)
 
 
-# Adapted from the donor: ``mxfp4._TensorCorePagedScore`` and its packed-BF16
-# weight stager are the MXFP4 helpers the dead statements below reference. They
-# are never constructed or called here, because the MXFP4 module is not carried
-# and every path that would use them raises first.
+# Adapted from the donor: ``mxfp4._TensorCorePagedScore`` is the MXFP4 scorer the
+# (host-rejected) ``mxfp4=True`` construction below references. It is never
+# constructed here, because the MXFP4 module is not carried and the guard in
+# __init__ raises first. The donor's packed-BF16 weight stager used to be a
+# second sentinel for the kernel's MXFP4 query-staging arm; that arm is dropped
+# from the kernel (see the comment at the q/weight staging site), so this is the
+# only MXFP4 name the dead host statements still reference.
 _TensorCorePagedScore = None
-_fused_bf16_pack_weights = None
 
 
 def _mxfp4_not_carried(what: str) -> NotImplementedError:
@@ -3760,115 +3762,18 @@ class DSAFusedIndexerKernel:
                 mxfp4_q_smem_addr = None
                 mxfp4_qs_smem = None
                 mxfp4_w_smem = None
+                # Adapted from the donor: the MXFP4 packed-BF16 query/weight staging
+                # arm is dropped here, not replaced with an in-kernel `raise`. A `raise`
+                # inside the traced `while group_id < num_rows` region -- even in a
+                # `const_expr` arm the frontend omits -- is an early exit the CuTe DSL
+                # frontend rejects with UNSUP_EARLY_EXIT, which broke FP8 compilation on
+                # SM120. The `mxfp4=True` construction already fails on the host in
+                # __init__ ("fused scorer"), so this arm is never reached; the FP8
+                # scalar fallback below is the only non-vectorized staging the kernel
+                # compiles. The IX1 Q/QS/W SMEM layout stays reserved in shared storage.
                 if cutlass.const_expr(self.vectorized_q_load):
                     if q_owner != Int32(0):
                         st_shared_v4_u32(q_dst_addr, q_v0, q_v1, q_v2, q_v3)
-                elif cutlass.const_expr(
-                    self.mxfp4
-                    and (not self.mxfp4_compact_shared or self.mxfp4_compact_q_stage)
-                ):
-                    # IX1: Reuse unused storage.q_bytes SMEM (zero extra SMEM bytes) to
-                    # stage this CTA's MXFP4 query, UE8M0 scales, and packed BF16 weights
-                    # once before the K-tile loop (128-bit LDS.128 per head_tile).
-                    raise _mxfp4_not_carried("BF16 query staging")
-
-                    mxfp4_num_ht = (self.num_heads_static + 7) // 8
-                    mxfp4_w_pairs = (self.num_heads_static + 1) // 2
-                    mxfp4_q_smem_addr = shared_ptr_to_u32(storage.q_bytes.data_ptr())
-                    mxfp4_q_smem = cute.make_tensor(
-                        cute.recast_ptr(storage.q_bytes.data_ptr(), dtype=Uint32),
-                        cute.make_layout((mxfp4_num_ht * 128,)),
-                    )
-                    mxfp4_qs_smem = cute.make_tensor(
-                        cute.recast_ptr(
-                            storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 512),
-                            dtype=Uint32,
-                        ),
-                        cute.make_layout((mxfp4_num_ht * 8,)),
-                    )
-                    mxfp4_w_smem = cute.make_tensor(
-                        cute.recast_ptr(
-                            storage.q_bytes.data_ptr() + Int32(mxfp4_num_ht * 544),
-                            dtype=Uint32,
-                        ),
-                        cute.make_layout((mxfp4_w_pairs,)),
-                    )
-                    q_flat_stage = cute.make_tensor(
-                        q_bytes.iterator, cute.make_layout((Int64(1) << Int64(40),))
-                    )
-                    qs_flat_stage = cute.make_tensor(
-                        mxfp4_operands[0].iterator,
-                        cute.make_layout((Int64(1) << Int64(40),)),
-                    )
-                    q_base_ptr = get_ptr_as_int64(q_flat_stage, Int64(0))
-                    qs_base_ptr = get_ptr_as_int64(qs_flat_stage, Int64(0))
-                    q_aligned4 = (q_base_ptr & Int64(3)) == Int64(0)
-                    qs_aligned4 = (qs_base_ptr & Int64(3)) == Int64(0)
-                    total_q_words = Int32(mxfp4_num_ht * 128)
-                    q_idx_s = tx
-                    while q_idx_s < total_q_words:
-                        ht = q_idx_s // Int32(128)
-                        rem = q_idx_s - ht * Int32(128)
-                        l_idx = rem // Int32(4)
-                        kchunk = rem - l_idx * Int32(4)
-                        h = ht * Int32(8) + (l_idx // Int32(4))
-                        w_in_h = kchunk * Int32(4) + (l_idx % Int32(4))
-                        word = Uint32(0)
-                        if h < num_heads:
-                            bbase = (
-                                Int64(q_idx) * Int64(self.num_heads_static) + Int64(h)
-                            ) * Int64(64) + Int64(w_in_h) * Int64(4)
-                            if q_aligned4:
-                                word = ld_global_nc_u32(q_base_ptr + bbase)
-                            else:
-                                word = (
-                                    Uint32(q_flat_stage[bbase])
-                                    | (
-                                        Uint32(q_flat_stage[bbase + Int64(1)])
-                                        << Uint32(8)
-                                    )
-                                    | (
-                                        Uint32(q_flat_stage[bbase + Int64(2)])
-                                        << Uint32(16)
-                                    )
-                                    | (
-                                        Uint32(q_flat_stage[bbase + Int64(3)])
-                                        << Uint32(24)
-                                    )
-                                )
-                        mxfp4_q_smem[q_idx_s] = word
-                        q_idx_s += Int32(self.radix_threads)
-                    if tx < Int32(mxfp4_num_ht * 8):
-                        word = Uint32(0x7F7F7F7F)
-                        if tx < num_heads:
-                            sbase = (
-                                Int64(q_idx) * Int64(self.num_heads_static) + Int64(tx)
-                            ) * Int64(4)
-                            if qs_aligned4:
-                                word = ld_global_nc_u32(qs_base_ptr + sbase)
-                            else:
-                                word = (
-                                    Uint32(qs_flat_stage[sbase])
-                                    | (
-                                        Uint32(qs_flat_stage[sbase + Int64(1)])
-                                        << Uint32(8)
-                                    )
-                                    | (
-                                        Uint32(qs_flat_stage[sbase + Int64(2)])
-                                        << Uint32(16)
-                                    )
-                                    | (
-                                        Uint32(qs_flat_stage[sbase + Int64(3)])
-                                        << Uint32(24)
-                                    )
-                                )
-                        mxfp4_qs_smem[tx] = word
-                    if tx < Int32(mxfp4_w_pairs):
-                        w0_s = weights[q_idx, tx * Int32(2)]
-                        w1_s = BFloat16(0)
-                        if cutlass.const_expr(self.num_heads_static != 1):
-                            w1_s = weights[q_idx, tx * Int32(2) + Int32(1)]
-                        mxfp4_w_smem[tx] = _fused_bf16_pack_weights(w0_s, w1_s)
                 elif cutlass.const_expr(not self.mxfp4):
                     # Preserve arbitrary tensor head/row strides.  Each thread moves
                     # individual bytes directly into the same XOR-permuted granules as
@@ -6216,20 +6121,20 @@ def _launch_fused(kernel, cute_args, key_tensors, policy, *, launcher=None):
         # so this keeps its historical key. The suffix keeps the key honest (no trace
         # collision) if a <16-SM device ever oversubscribes a direct-K build.
         variant = (
-            "fused_indexer_v15_deferred_sync_directk64"
+            "fused_indexer_v16_deferred_sync_directk64"
             if kernel.coop_co_resident
-            else "fused_indexer_v15_deferred_sync_directk64_oversub_serial"
+            else "fused_indexer_v16_deferred_sync_directk64_oversub_serial"
         )
     elif kernel.coop_co_resident:
-        variant = "fused_indexer_v15_deferred_sync_coop"
+        variant = "fused_indexer_v16_deferred_sync_coop"
     else:
-        variant = "fused_indexer_v15_deferred_sync_oversub_serial"
+        variant = "fused_indexer_v16_deferred_sync_oversub_serial"
     cache_key = tuple(_fused_indexer_tensor_key(name, t) for name, t in key_tensors) + (
         (variant,) + tuple(policy),
     )
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fused_indexer", 3, cache_key, labels=labels
+        "attention.indexer.fused_indexer", 4, cache_key, labels=labels
     )
     return b12x_launch(
         kernel,
