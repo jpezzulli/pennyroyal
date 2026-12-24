@@ -539,17 +539,24 @@ class Mistral5ShortcutMoELayer(nn.Module):
         # either way it runs in this thread -- carries the live decode proof
         # for the wide fast-path band; see _nano_gemv_decode_scope.
         with _nano_gemv_decode_scope(forward_batch):
-            wide = self._wide_residual_lane(forward_batch, streams.shape[0])
+            prefill = getattr(forward_batch.forward_mode, "name", None) == "EXTEND"
+            if prefill:
+                wide = self._wide_residual_prefill_lane(forward_batch, streams)
+            else:
+                wide = self._wide_residual_lane(forward_batch, streams.shape[0])
+            # Keep the original wrapper calls for verify/decode stand-ins.
+            prefill_kwargs = {"prefill": True} if prefill else {}
             # Pre-mixer read: routed experts see the residual as it was before
             # this block's mixer ran, which is what makes the shortcut MoE
-            # "shortcut". On the verified step both reads share one pass over
-            # the FP32 streams; the helper declines operands it was not proven
+            # "shortcut". On an eligible step both reads share one pass over
+            # the FP32 streams; the helper declines operands it was not screened
             # on, before any launch, and then this block reads the eager way.
             reads = (
                 wide.wide_residual_double_read(
                     streams,
                     self.shortcut_read.read_weight,
                     self.mixer_residual_connection.read_weight,
+                    **prefill_kwargs,
                 )
                 if wide is not None
                 else None
@@ -575,7 +582,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
             if not forward_batch.forward_mode.is_idle():
                 mixer_update = mixer(mixer_input, forward_batch)
                 # Mixer write + the shared expert's read of the new streams in
-                # one pass; None (an operand outside the verified geometry,
+                # one pass; None (an operand outside the screened geometry,
                 # layout or factor set) keeps the eager pair -- same order,
                 # write then read.
                 written = (
@@ -584,6 +591,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
                         mixer_update,
                         self.mixer_residual_connection,
                         self.moe_residual_connection,
+                        **prefill_kwargs,
                     )
                     if wide is not None
                     else None
@@ -612,9 +620,12 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 return self.moe_residual_connection.write(streams, update)
             # Write-only fast path for the terminal residual write; the helper
             # itself falls back to the connection's write on any operand it
-            # was not verified against.
+            # was not screened against.
             return wide.write_wide_residual(
-                streams, update, self.moe_residual_connection
+                streams,
+                update,
+                self.moe_residual_connection,
+                **prefill_kwargs,
             )
 
     def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
@@ -635,13 +646,12 @@ class Mistral5ShortcutMoELayer(nn.Module):
         than one), ``draft_token_num`` 4, no ragged verify layout, every
         request contributing exactly its 4 physical rows, at a row count
         inside the measured window, and this block's own modules saying BF16
-        out and three streams. Ordinary
-        prefill, MIXED chunks, draft and decode steps, idle workers, tree,
+        out and three streams. Ordinary target EXTEND uses the separate
+        prefill lane; MIXED chunks, draft and decode steps, idle workers, tree,
         ragged or ngram verifies, non-native drafts, multi-replica launches
-        and CPU all keep the PyTorch
-        ops, which stay the unsupported path and the control. The
-        dtype proof is never the ambient default: the model loader restores
-        the FP32 default right after construction, so at forward time
+        and CPU keep the PyTorch ops, which stay the unsupported path and the
+        control. The dtype proof is never the ambient default: the model loader
+        restores the FP32 default right after construction, so at forward time
         ``torch.get_default_dtype`` is not the answer. What the live operands
         are is the helper's own metadata check, per call.
         """
@@ -693,6 +703,71 @@ class Mistral5ShortcutMoELayer(nn.Module):
         if is_batch_invariant_mode_enabled():
             # _read_mix changes rounding at 40 physical rows (B9 -> B10);
             # keep the ordinary invariant ops so rows do not depend on batch size.
+            return None
+        # Local import, like the other lane resolutions in this file: registry
+        # discovery imports every models.* module, and this one pulls in Triton.
+        from sglang.srt.layers.attention import mistral5_wide_residual
+
+        return mistral5_wide_residual
+
+    def _wide_residual_prefill_lane(
+        self, forward_batch: ForwardBatch, streams: torch.Tensor
+    ):
+        """The fused helper for ordinary target EXTEND, or ``None``.
+
+        The alt_stream-present signal is the established Nano SM120
+        single-rank eligibility proof. This path additionally requires exact
+        ``ForwardMode.EXTEND`` identity, matching stream/tensor CUDA devices,
+        and physical rows 64..16384; it does not require a draft or a
+        speculative algorithm. Draft ``spec_info`` inputs are declined, while
+        missing/None ``spec_info`` remains eligible for ordinary target
+        prefill. Non-None spec objects without a callable ``is_draft_input()``
+        are declined without raising. Graph-managed prefill also declines:
+        capture/replay can bake this dispatch without re-running Python, so
+        those paths retain the existing operations. The shared module check
+        and lazy helper import are the same as for W4 verify, and unsupported
+        operands retain the original eager fallback. Prefill routing stays
+        serial.
+        """
+        if self.alt_stream is None:
+            return None
+        mode = forward_batch.forward_mode
+        if getattr(mode, "name", None) != "EXTEND":
+            return None
+        # Import only on this path, not during model discovery or for CPU/unit
+        # stand-ins outside ordinary prefill.
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        if mode is not ForwardMode.EXTEND:
+            return None
+        spec_info = getattr(forward_batch, "spec_info", None)
+        if spec_info is not None:
+            is_draft_input = getattr(spec_info, "is_draft_input", None)
+            if not callable(is_draft_input) or is_draft_input():
+                return None
+        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+            get_tc_piecewise_forward_context,
+        )
+
+        if get_tc_piecewise_forward_context() is not None:
+            return None
+        rows = streams.shape[0]
+        if not 64 <= rows <= 16384:
+            return None
+        device = streams.device
+        if device.type != "cuda" or device.index != self.alt_stream.device.index:
+            return None
+        read = self.shortcut_read
+        mixer_connection = self.mixer_residual_connection
+        moe_connection = self.moe_residual_connection
+        if (
+            read.num_streams != 3
+            or mixer_connection.num_streams != 3
+            or moe_connection.num_streams != 3
+            or read.out_dtype is not torch.bfloat16
+            or mixer_connection.out_dtype is not torch.bfloat16
+            or moe_connection.out_dtype is not torch.bfloat16
+        ):
             return None
         # Local import, like the other lane resolutions in this file: registry
         # discovery imports every models.* module, and this one pulls in Triton.
