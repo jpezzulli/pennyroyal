@@ -9,7 +9,9 @@ import torch
 from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -48,6 +50,97 @@ def decide_needs_cpu_seq_lens(
     # missing flag -> True so undeclared backends stay on the legacy path.
     return any(
         getattr(b, "needs_cpu_seq_lens", True) for b in attn_backends if b is not None
+    )
+
+
+def _arch_of(model_config) -> Optional[str]:
+    """First architecture of a possibly absent ModelConfig. None on any layout we
+    do not recognize, which is what makes an unknown model decline the gate."""
+    hf_config = getattr(model_config, "hf_config", None)
+    return (getattr(hf_config, "architectures", None) or [None])[0]
+
+
+def decide_defer_seq_lens_host_copy(
+    future_map: FutureMap, model_config, draft_worker
+) -> bool:
+    """Static eligibility for splitting FutureMap's accepted-length resolve across
+    the forward-input enqueue (``begin``/``finish_seq_lens_host_copy``): the mirror
+    copy's blocking completion and its host read-out move past
+    ``forward_stream.wait_stream(schedule_stream)`` and ``resolve_forward_inputs``,
+    landing before the isolation snapshot, so that snapshot, the forward and the
+    result queue all still read a settled CPU vector and sum.
+
+    The launch this exists for: native single-rank CUDA LeChonk NEXTN decode, i.e. a
+    Mistral5 target (or its text-only twin) drafting from a same-checkpoint, same
+    revision Mistral5ForCausalLMMTP -- EAGLE 3/1/4, no adaptive width, no TBO, no PD
+    disaggregation -- on a map whose attention backends require the CPU seq-lens
+    mirror. Anything else keeps the synchronous resolve: an unrecognized or partial
+    model layout, a plugin's FutureMap subclass, HIP / NPU / CPU, other algorithms or
+    widths, multi-rank and DP attention, and CI's consume-once + poison assertions.
+    Flash-Next / QSA opts out of the mirror, so it never had this copy to move.
+    """
+    # Local imports: keep overlap_utils' module-level deps leaf-only (see above).
+    from sglang.srt.configs.mistral5 import CAUSAL_ARCH, MTP_ARCH, VLM_ARCH
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    # _is_cuda is process-wide availability, so the map's own device is checked too:
+    # a CPU worker on a CUDA-capable host has no pinned mirror to defer. HIP's event
+    # workaround and CI's debug asserts also stay on the old path.
+    if (
+        type(future_map) is not FutureMap
+        or not future_map.needs_cpu_seq_lens
+        or future_map.fwd_prepare_d2h_stream is None
+        or not _is_cuda
+        or torch.device(future_map.device).type != "cuda"
+        or _is_hip
+        or _is_npu
+        or _DEBUG_ASSERT
+    ):
+        return False
+    if _arch_of(model_config) not in (VLM_ARCH, CAUSAL_ARCH):
+        return False
+    spec = get_spec()
+    algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if (
+        algo is not SpeculativeAlgorithm.EAGLE
+        # Fixed W4 chain (steps 3, topk 1, 4 verify tokens), no adaptive widths.
+        or spec.speculative_adaptive
+        or spec.speculative_num_steps != 3
+        or spec.speculative_eagle_topk != 1
+        or spec.speculative_num_draft_tokens != 4
+        or get_disagg().disaggregation_mode != "null"
+        or get_disagg().enable_pdmux
+        or get_exec().overlap.enable_two_batch_overlap
+    ):
+        return False
+    # One process, one rank -- attn_tp_size = tp_size // attn_cp_size // attn_dp_size
+    # -- so no peer rank can diverge over the moved wait.
+    parallel = get_parallel().config
+    if not (
+        parallel.tp_size == 1
+        and parallel.pp_size == 1
+        and parallel.dp_size == 1
+        and parallel.attn_cp_size == 1
+        and not parallel.enable_dp_attention
+    ):
+        return False
+    # Last, so no worker property is touched for a map, model or algorithm that
+    # already declined: the draft must be this checkpoint's own MTP runner.
+    draft_config = getattr(
+        getattr(draft_worker, "last_shared_read_runner", None), "model_config", None
+    )
+    if _arch_of(draft_config) != MTP_ARCH:
+        return False
+    # Effective, not textual: both ModelConfigs resolved their own path, and a local
+    # launch carries revision None on either side (a match). A config missing either
+    # field is not a recognized same-checkpoint draft and declines.
+    path = getattr(model_config, "model_path", None)
+    return (
+        bool(path)
+        and path == getattr(draft_config, "model_path", None)
+        and hasattr(model_config, "revision")
+        and hasattr(draft_config, "revision")
+        and model_config.revision == draft_config.revision
     )
 
 
@@ -452,17 +545,10 @@ class FutureMap:
                 draft_input.bonus_tokens, self.output_tokens_buf, indices
             )
 
-    def resolve_seq_lens_cpu(self, batch: ScheduleBatch) -> None:
-        # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
-        # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
-        # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
-        draft_input = batch.spec_info
-        if draft_input is None:
-            return
-
-        fi = draft_input.future_indices
-        if fi is None:
-            return
+    def _fence_publish_and_gather(self, batch: ScheduleBatch, fi: torch.Tensor) -> None:
+        """Head of both resolve paths, unchanged by the split: the publish wait and
+        the accepted-length gather on the caller's (schedule) stream, so the gather
+        still cannot be enqueued earlier than it was."""
         if self.publish_ready is not None:
             if _DEBUG_ASSERT:
                 # Consume-once: every event wait must be re-armed by a fresh
@@ -475,6 +561,40 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
+
+    def _issue_seq_lens_d2h(self) -> None:
+        """Mirror the pool buffer to host: gate the private stream on the publish
+        event and copy into the static pinned buffer. Nothing here blocks, and the
+        copy must be retired before the next issue reuses that one buffer."""
+        self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
+        with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
+            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
+
+    def _materialize_seq_lens_cpu(self, batch: ScheduleBatch, fi: torch.Tensor) -> None:
+        """The blocking half: wait out the mirror copy, then read this batch's rows
+        out of it (advanced indexing, so the vector owns its own storage)."""
+        self.fwd_prepare_d2h_stream.synchronize()
+        # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
+        batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]
+        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+        if _DEBUG_ASSERT:
+            # After the D2H copy completed (synchronize above), so the pinned
+            # mirror is not poisoned.
+            _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+
+    def resolve_seq_lens_cpu(self, batch: ScheduleBatch) -> None:
+        # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
+        # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
+        # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
+        # Synchronous end to end; the split version is begin/finish_seq_lens_host_copy.
+        draft_input = batch.spec_info
+        if draft_input is None:
+            return
+
+        fi = draft_input.future_indices
+        if fi is None:
+            return
+        self._fence_publish_and_gather(batch, fi)
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -495,20 +615,43 @@ class FutureMap:
                 _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
             return
 
-        # Mechanism: don't sync the schedule stream; gate a private stream on the
-        # publish event and copy into the static pinned buffer.
-        self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
-        with torch.get_device_module(self.device).stream(self.fwd_prepare_d2h_stream):
-            self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
-        self.fwd_prepare_d2h_stream.synchronize()
+        self._issue_seq_lens_d2h()
+        self._materialize_seq_lens_cpu(batch, fi)
 
-        # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
-        batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]
-        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-        if _DEBUG_ASSERT:
-            # After the D2H copy completed (synchronize above), so the pinned
-            # mirror is not poisoned.
-            _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+    def begin_seq_lens_host_copy(self, batch: ScheduleBatch) -> bool:
+        """Issue half of resolve_seq_lens_cpu, for the decode steps that qualify
+        (see decide_defer_seq_lens_host_copy, whose answer the caller holds): fence
+        on the publish, gather the accepted lengths and start the mirror copy, but
+        do not wait for it. True means a copy is in flight and the caller owes a
+        finish_seq_lens_host_copy; False means nothing was enqueued, so call
+        resolve_seq_lens_cpu instead. Ordinary decode only: prefill, mixed, an
+        extend anywhere in the DP batch and grammar all decline, as does a step with
+        nothing to resolve (no relay, bootstrap, DP-idle) or no host mirror."""
+        if (
+            not batch.forward_mode.is_decode()
+            or batch.is_extend_in_batch
+            or batch.has_grammar
+        ):
+            return False
+        draft_input = batch.spec_info
+        fi = None if draft_input is None else draft_input.future_indices
+        if (
+            fi is None
+            or fi.shape[0] == 0
+            or self.publish_ready is None
+            or self.fwd_prepare_d2h_stream is None
+        ):
+            return False
+        self._fence_publish_and_gather(batch, fi)
+        self._issue_seq_lens_d2h()
+        return True
+
+    def finish_seq_lens_host_copy(self, batch: ScheduleBatch) -> None:
+        """Wait out a copy issued by begin_seq_lens_host_copy and materialize
+        seq_lens_cpu / seq_lens_sum. Call exactly once per issue, and before the
+        isolation snapshot; on an error path the wait is all that matters, since the
+        pinned mirror is static and the next issue overwrites it."""
+        self._materialize_seq_lens_cpu(batch, batch.spec_info.future_indices)
 
     def publish(
         self,
