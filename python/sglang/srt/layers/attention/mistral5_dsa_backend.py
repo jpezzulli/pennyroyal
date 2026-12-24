@@ -44,12 +44,16 @@ SM120 attention support and limits
 * Upstream's E4M3 readers. The FP8 K/V cache (``--kv-cache-dtype fp8_e4m3``,
   ``dsa_fp8_kv_cache``) is served, but by this tree: K/V is stored as E4M3 with one
   power-of-two scale per 128 values — Mistral's native 528-byte KV row, split across
-  the pool's K, V and ``kv_scales`` buffers — written by the pool and read back
-  through ``mistral5_fp8_kv``, which dequantizes just the selected rows into a
-  bounded BF16 workspace and hands them to the sparse-MQA kernel the BF16 cache
-  already uses. Upstream instead reads it through DeepGEMM's packed-logit kernel
-  plus a dequant workspace, and the TRT-LLM sparse kernels, none of which ship SM120
-  builds. BF16 (``--kv-cache-dtype auto``) stays the default and the control.
+  the pool's K, V and ``kv_scales`` buffers — written by the pool and read back by
+  ``mistral5_fp8_prefill``, which gathers the selection's raw E4M3 bytes and their
+  block exponents inside the attention tile for every step whose geometry it claims —
+  decode, prefill and verify alike, since the reader is chosen by that guard and not
+  by the forward mode — and otherwise delegates to ``mistral5_fp8_kv``, which
+  dequantizes just the selected rows into a bounded BF16 workspace and hands them to
+  the sparse-MQA kernel the BF16 cache already uses. Upstream instead reads it through
+  DeepGEMM's packed-logit kernel plus a dequant workspace, and the TRT-LLM sparse
+  kernels, none of which ship SM120 builds. BF16 (``--kv-cache-dtype auto``) stays
+  the default and the control.
 * TRT-LLM sparse prefill/decode and the ``<= index_topk`` dense-prefix split:
   optimizations, not semantics.
 * Target verify (``is_target_verify``) runs for the fixed top-k=1 chain at its
@@ -2312,8 +2316,6 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         index_weights: torch.Tensor,
         rows: _Mistral5DsaRows,
         width: int,
-        *,
-        extend: bool = False,
     ) -> torch.Tensor:
         num_heads, head_dim = layer.tp_q_head_num, layer.head_dim
         num_rows = q.shape[0]
@@ -2322,7 +2324,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         slots, valid_lens = self._select_slots(
             layer, forward_batch, index_q_fp8, index_weights, rows, width
         )
-        return self._attend(q, layer, slots, valid_lens, extend=extend)
+        return self._attend(q, layer, slots, valid_lens)
 
     def _attend(
         self,
@@ -2330,21 +2332,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         layer: RadixAttention,
         slots: torch.Tensor,
         kv_lens: torch.Tensor,
-        *,
-        extend: bool = False,
     ) -> torch.Tensor:
         """Softmax ``q`` over ``slots`` of the attention cache (``[rows, heads*dim]``).
 
-        The one read path for both cache layouts, so what a run of the candidate and a
-        run of the control disagree on is the quantization, not the reader: the BF16
-        cache goes to the sparse-MQA helper as it always did, the E4M3 one through the
-        gather that multiplies each block by its own power of two first. On EXTEND the
-        E4M3 cache goes to the direct tile reader -- which applies those powers of two
-        as it loads, instead of materializing the expansion once per query row, and
-        delegates to this module's own gather-and-workspace reader whenever its guard
-        says the device or the geometry is not its claim. Decode keeps the workspace
-        reader: its selection is one row per request and the captured graph is priced
-        against that kernel.
+        Decode, prefill and target verification all supply physical slots and
+        per-row live counts. For E4M3, the device and layout determine whether
+        the reader can apply each slot's block scales in the attention tile.
+        Unsupported layouts use the bounded BF16 workspace. The BF16 cache
+        continues to use the sparse MQA helper directly.
         """
         num_rows, num_heads, head_dim = q.shape[0], layer.tp_q_head_num, layer.head_dim
         if num_rows == 0:
@@ -2352,28 +2347,16 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         k_cache, v_cache = self._kv_pool.get_kv_buffer(layer.layer_id)
         rows = q.reshape(num_rows, num_heads, head_dim)
         if self.is_fp8_kv:
-            if extend:
-                out = fp8_prefill.sparse_mqa_attention_fp8_extend(
-                    rows,
-                    k_cache,
-                    v_cache,
-                    self._kv_pool.get_kv_scale_rows(layer.layer_id),
-                    slots,
-                    sm_scale=layer.scaling,
-                    kv_lens=kv_lens,
-                    page_size=self._kv_pool.page_size,
-                )
-            else:
-                out = mistral5_fp8_kv.sparse_mqa_attention_fp8(
-                    rows,
-                    k_cache,
-                    v_cache,
-                    self._kv_pool.get_kv_scale_rows(layer.layer_id),
-                    slots,
-                    sm_scale=layer.scaling,
-                    kv_lens=kv_lens,
-                    page_size=self._kv_pool.page_size,
-                )
+            out = fp8_prefill.sparse_mqa_attention_fp8_extend(
+                rows,
+                k_cache,
+                v_cache,
+                self._kv_pool.get_kv_scale_rows(layer.layer_id),
+                slots,
+                sm_scale=layer.scaling,
+                kv_lens=kv_lens,
+                page_size=self._kv_pool.page_size,
+            )
         else:
             out = dsa_kernels.sparse_mqa_attention(
                 rows,
@@ -2409,7 +2392,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             page_size=self._kv_pool.page_size,
             num_slots=k_cache.shape[0],
         )
-        return self._attend(q, layer, slots, rows.context_lens, extend=True)
+        return self._attend(q, layer, slots, rows.context_lens)
 
     # ----------------------------------------------------------------- forwards
 
@@ -2527,7 +2510,6 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 dsa_index_weights,
                 self.rows,
                 self.score_width_step,
-                extend=True,
             )
         if not self.is_sparse:
             # Exact, not a substitute: at or below the threshold every causal key
@@ -2571,7 +2553,6 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             dsa_index_weights,
             self.rows,
             self.score_width_step,
-            extend=True,
         )
 
 
