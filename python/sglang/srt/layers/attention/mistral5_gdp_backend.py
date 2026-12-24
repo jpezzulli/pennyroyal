@@ -109,6 +109,13 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   Every rejection keeps the original linear call untouched, and packing, the
   local-row padding, the FP32 gate math, the conv, the recurrence, the output gate,
   weight storage and projection order are the same on both paths.
+* for decode and target verification with 1–64 physical rows, eligible
+  Nano TP1 calls can use ``mistral5_gdp_fp8_in_proj``. The 18,432 bulk
+  weight rows use rowwise FP8. The 96 gate rows and activations stay BF16.
+  :meth:`Mistral5GDPMixer.refresh_cached_weights` prepares the weights
+  outside graph capture after all six ``in_proj`` components load.
+  Ineligible calls retain the original input projection. The output
+  always uses the existing gated normalization and separate projection.
 * :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
   wide-residual collectives module, which is not part of this serial TP1 scope;
   it raises rather than half-working.
@@ -1201,6 +1208,50 @@ def _gdp_gemv_supported(
     return _gdp_gemv_device_ok(device)
 
 
+def _gdp_fp8_source_weight_ok(weight: torch.Tensor) -> bool:
+    """Whether ``prepare_in_proj`` may take this source weight at all.
+
+    The dense strided / non-nested / BF16 / exact [18528, 3072] / row-major
+    (3072, 1) screen that ``split_in_proj_weight`` enforces, run here on the
+    ACTUAL weight before any quantizing is attempted, so a Nano run in another
+    dtype (``--dtype float16``) or a transposed/sliced source declines to the
+    untouched BF16 path instead of hitting that helper's load-time ValueError.
+    What passes and then fails inside the quantizer is a real error and stays
+    visible -- nothing here is wrapped in try/except.
+    """
+    rows, k = _GEMV_SHAPES["in_proj"]
+    return (
+        weight.layout is torch.strided
+        and not weight.is_nested
+        and weight.dtype is torch.bfloat16
+        and weight.dim() == 2
+        and tuple(weight.shape) == (rows, k)
+        and weight.stride() == (k, 1)
+    )
+
+
+#: Routes whose successful dispatch has already been evidenced once this boot
+#: (see :func:`_log_gdp_dispatch`). A plain set: no counters, no state machine.
+_DISPATCH_LOGGED: set = set()
+
+
+def _log_gdp_dispatch(route: str, rows: int) -> None:
+    """Log the first successful FP8 input dispatch outside graph capture.
+
+    The narrow FP8 bulk shares the ``_w8a16_gemv_kernel`` profiler name
+    with the BF16 path, so the name alone cannot distinguish the two.
+    """
+    if route in _DISPATCH_LOGGED or torch.cuda.is_current_stream_capturing():
+        return  # in capture: say nothing and do not mark; the next eager step tells
+    _DISPATCH_LOGGED.add(route)
+    logger.info(
+        "Mistral 5 GDP: first successful %s dispatch (rows=%d); "
+        "later dispatches of this route are silent",
+        route,
+        rows,
+    )
+
+
 class Mistral5GDPMixer(nn.Module):
     """Gated Delta Product (num_householder=3) mixer for Mistral5GDPAttnBackend.
 
@@ -1359,6 +1410,7 @@ class Mistral5GDPMixer(nn.Module):
             and this_geometry == _GEMV_SHAPES
             else {}
         )
+        self._gdp_fp8_in_proj = None
 
     def refresh_cached_weights(self) -> None:
         if (
@@ -1366,6 +1418,7 @@ class Mistral5GDPMixer(nn.Module):
             and self.in_proj.weight.shape[0] > self._in_proj_local_size
         ):
             self.in_proj.weight.data[self._in_proj_local_size :].zero_()
+        self._prepare_gdp_fp8_in_proj()
         if self.decay_lower_bound is None:
             self._a_upper = None
             return
@@ -1373,6 +1426,109 @@ class Mistral5GDPMixer(nn.Module):
         bound = torch.expm1(clamp_c * torch.exp(-self.A_log.detach()))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
         self._a_upper = (upper - self.dt_bias.detach()).to(torch.float32)
+
+    def _in_proj_linear_ok(self) -> bool:
+        """The ``in_proj`` source linear's semantics the FP8 path bypasses.
+
+        Bias-free, single-rank, plain unquantized -- the same linear screening
+        :func:`_gdp_gemv_supported` applies, so neither preparing from the
+        source weight nor using the cache can skip what the linear's own
+        forward would have done.
+        """
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        return (
+            getattr(self.in_proj, "bias", None) is None
+            and getattr(self.in_proj, "tp_size", 0) == 1
+            and isinstance(
+                getattr(self.in_proj, "quant_method", None), UnquantizedLinearMethod
+            )
+        )
+
+    def _prepare_gdp_fp8_in_proj(self) -> None:
+        """Build or refresh the FP8 input-projection cache, off any graph capture.
+
+        Run from the model's weight finalization once all six ``in_proj``
+        components are loaded and on every later finalize/refresh. Graphs that
+        replay an FP8 dispatch hold the addresses of the FIRST prepared
+        buffers, so a valid same-device re-finalize quantizes fresh and
+        ``copy_`` s into the existing cache instead of reallocating, and a
+        refresh that cannot be honored -- inside a capture, another thread's
+        current device, a non-SM120 device checked BEFORE any quantizing work
+        -- keeps the existing cache rather than silently freeing captured
+        storage (the per-call ``supported()`` screen still refuses a device or
+        architecture that no longer matches, so a kept cache cannot misdispatch
+        across devices; only meta, CPU, screened-out, semantically-changed or
+        ineligible-source (dtype/layout/shape, screened HERE before any
+        quantizing, so the helper's own ValueError cannot become a finalization
+        crash on a merely ineligible weight) sources clear it, and a moved
+        weight whose refresh lands on its new current device replaces it rather
+        than dispatching stale addresses). Quantizer failures on a weight that
+        passes the source screen stay visible: nothing is wrapped in try/except.
+        """
+        weight = self.in_proj.weight
+        if weight.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return  # never pack, and never free captured storage, inside a capture
+        if (
+            not self._gemv_shapes
+            or weight.is_meta
+            or weight.device.type != "cuda"
+            or not self._in_proj_linear_ok()
+            or not _gdp_fp8_source_weight_ok(weight)
+        ):
+            self._gdp_fp8_in_proj = None
+            return
+        index = weight.device.index
+        if index is None:
+            index = torch.cuda.current_device()
+        if index != torch.cuda.current_device():
+            return  # quantizing would land on another thread's device; keep
+        if torch.cuda.get_device_capability(index) != (12, 0):
+            return  # SM120-only, and no 114 MB of work for a device that declines
+        from sglang.srt.layers.attention.mistral5_gdp_fp8_in_proj import (
+            prepare_in_proj,
+        )
+
+        fresh = prepare_in_proj(weight)
+        prepared = self._gdp_fp8_in_proj
+        if prepared is None or prepared.weight.device != weight.device:
+            self._gdp_fp8_in_proj = fresh
+        else:
+            # Same-device re-finalize: fresh bytes into the resident buffers, so
+            # every graph replay keeps dereferencing the pointers it captured
+            # (the transient duplicate is the quantizer's own allocation).
+            prepared.weight.copy_(fresh.weight)
+            prepared.scale.copy_(fresh.scale)
+            prepared.gates.copy_(fresh.gates)
+
+    def _in_proj_fp8_eligible(self, x: torch.Tensor, forward_mode) -> bool:
+        """Caller-side screen for using the FP8 input-projection cache.
+
+        The same positively identified Nano TP1 geometry the BF16 GEMV path
+        requires (``_GEMV_SHAPES["in_proj"]`` is the same [18528, 3072] the
+        preparation quantized and the mixer checked in ``__init__``), the same
+        two proven forward modes, the source linear's own semantics (bias,
+        rank, quantization method -- the cache does not re-earn them per call
+        beyond this check), and the row-major [M, 3072] BF16 activation
+        contract up to the 64 rows the wide trial accepts -- deliberately NOT
+        :func:`_gdp_gemv_supported`, which caps at the donor's 16. Everything
+        else -- layouts, the prepared tensors, colocated current SM120 device
+        -- is the helper's own ``supported()`` check inside :func:`in_proj_fp8`.
+        """
+        if self._gemv_shapes.get("in_proj") != _GEMV_SHAPES["in_proj"]:
+            return False
+        if not (forward_mode.is_decode() or forward_mode.is_target_verify()):
+            return False
+        if not self._in_proj_linear_ok():
+            return False
+        return (
+            len(x.shape) == 2
+            and x.dtype is torch.bfloat16
+            and x.shape[1] == _GEMV_SHAPES["in_proj"][1]
+            and x.stride(0) == _GEMV_SHAPES["in_proj"][1]
+            and x.stride(1) == 1
+            and 1 <= x.shape[0] <= 64
+        )
 
     def _get_fused_gdp_backend(self):
         backend = _current_attn_backend()
@@ -1482,9 +1638,22 @@ class Mistral5GDPMixer(nn.Module):
         *,
         skip_all_reduce: bool = False,
     ) -> torch.Tensor:
-        projected = self._gemv_projection(
-            "in_proj", self.in_proj, hidden_states, forward_batch
-        )
+        projected = None
+        prepared = self._gdp_fp8_in_proj
+        if prepared is not None and self._in_proj_fp8_eligible(
+            hidden_states, forward_batch.forward_mode
+        ):
+            from sglang.srt.layers.attention.mistral5_gdp_fp8_in_proj import (
+                in_proj_fp8,
+            )
+
+            projected = in_proj_fp8(hidden_states, prepared)
+            if projected is not None and "in_proj_fp8" not in _DISPATCH_LOGGED:
+                _log_gdp_dispatch("in_proj_fp8", hidden_states.shape[0])
+        if projected is None:
+            projected = self._gemv_projection(
+                "in_proj", self.in_proj, hidden_states, forward_batch
+            )
         if projected is None:
             projected, _ = self.in_proj(hidden_states)
         return self._forward_projected(
