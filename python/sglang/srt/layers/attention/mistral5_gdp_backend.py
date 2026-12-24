@@ -695,6 +695,26 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
                 self.req_to_token_pool.size, model_runner.device
             )
         )
+        # Leaner target-verify conv staging (below) is proven only on the
+        # positively identified Nano config -- the same discriminator the BF16
+        # GEMV screens with -- at the fused kernel's unsharded head count, with
+        # an int32 scratch-row table, on CUDA row state sitting on an SM120
+        # device. All of it is static: it resolves once here, off the hot path,
+        # through the cached is_sm120 query and the row tensor's own device --
+        # NOT _gdp_gemv_device_ok, whose scratch prealloc belongs to that GEMV
+        # alone, and not model_runner.device, which is the server-args STRING.
+        # The draft width, rank (a sharded head layout declines), input layout
+        # and dtype are cheap per-forward facts.
+        from sglang.srt.utils.common import is_sm120
+
+        self.verify_lean_staging = (
+            _nano_bf16_gemv_config(text_config)
+            and self.fused_decode_heads_are_local
+            and self.verify_intermediate_state_indices.dtype is torch.int32
+            and model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].is_cuda
+            and is_sm120()
+        )
+        self.gdp_num_global_heads = int(text_config.gdp_num_heads)
         self.track_plan: Optional[GDPTrackPlan] = None
         # Per-forward expanded varlen offsets (see gdp_expand_cu_seqlens).
         self.prefill_cu: Optional[torch.Tensor] = None
@@ -1004,7 +1024,6 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         # live request's scratch row. Fixed-shape indexing only: no nonzero, so
         # this stays capturable.
         rows_i32 = self.verify_intermediate_state_indices[:batch]
-        rows = rows_i32.to(torch.int64)
         # Same for the conv history: _causal_conv1d_update_kernel stores the
         # rolled window unconditionally once it is past its PAD_SLOT_ID early
         # return (causal_conv1d_triton STEP 2), so handing it the live pool row
@@ -1015,13 +1034,58 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         # no live slot keep the kernel's own PAD_SLOT_ID skip, so neither the
         # window nor its snapshot is written. Fixed shapes throughout, and the
         # sentinel comes from the base (``self.pad_slot_id``).
-        conv_windows = layer_cache.conv[0][slots.to(torch.long).clamp(min=0)]
-        conv_local = torch.where(
-            slots >= 0,
-            torch.arange(batch, device=slots.device, dtype=slots.dtype),
-            torch.full_like(slots, self.pad_slot_id),
+        # The lean staging is only taken on the eligible path: the proven
+        # uniform W4 chain (ragged layouts and trees were refused above), an
+        # unsharded head layout, int32 indices and a BF16 CUDA row block of
+        # unit channel stride. Every other step -- W3 / NEXTN-2, missing
+        # metadata, a wrong dtype, sharding, other devices -- keeps the
+        # original gather, table-built conv rows and empty_like(x) output.
+        lean = (
+            self.verify_lean_staging
+            and num_draft_tokens == 4
+            and layer.num_v_heads == self.gdp_num_global_heads
+            and slots.dtype is torch.int32
+            and mixed_qkv.is_cuda
+            and mixed_qkv.dtype is torch.bfloat16
+            and mixed_qkv.stride(1) == 1
         )
-
+        if lean:
+            # Advanced indexing takes int32 directly: gather the batch's
+            # windows with one clamp, no int64 round-trip, and the gather
+            # copy keeps the live pool rows untouched either way.
+            conv_windows = layer_cache.conv[0][slots.clamp_min(0)]
+        else:
+            # A strided handoff that finds an ineligible backend (the slot
+            # table's dtype, say) still gets the ordinary packed verify
+            # input: .contiguous() on the packed block the mixer hands out
+            # by default returns that tensor itself.
+            mixed_qkv = mixed_qkv.contiguous()
+            conv_windows = layer_cache.conv[0][slots.to(torch.long).clamp(min=0)]
+        # conv_state_indices are rows of THAT gathered copy (compact batch
+        # position, PAD_SLOT_ID where the slot is not live) -- never the
+        # physical pool slot. While the batch fits inside the pool the
+        # positional table is exactly that range; past the pool its rows
+        # collapse onto the shared discard row, so the compact rows are
+        # built from the batch instead -- as they are for every non-lean step.
+        if lean and batch <= self.req_to_token_pool.size:
+            conv_local = torch.where(slots >= 0, rows_i32, self.pad_slot_id)
+        else:
+            conv_local = torch.where(
+                slots >= 0,
+                torch.arange(batch, device=slots.device, dtype=slots.dtype),
+                torch.full_like(slots, self.pad_slot_id),
+            )
+        # The conv reads x through explicit strides and writes through out's,
+        # so the lean handoff may feed it the strided in_proj row view
+        # directly, and a fresh token-major out= keeps the result's layout
+        # (contiguous [batch * draft, conv_dim] once transposed back) equal
+        # for x contiguous or strided. Non-lean steps pass out=None, i.e.
+        # the kernel's original empty_like(x).
+        conv_out = (
+            mixed_qkv.new_empty(batch, num_draft_tokens, mixed_qkv.shape[-1])
+            if lean
+            else None
+        )
         mixed = causal_conv1d_update(
             mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
             conv_windows,
@@ -1030,7 +1094,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
             layer.activation,
             conv_state_indices=conv_local,
             intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=rows.to(torch.int32),
+            intermediate_state_indices=rows_i32.to(torch.int32),
+            out=None if conv_out is None else conv_out.transpose(1, 2),
         ).transpose(1, 2)
         dims = self._layer_dims(layer)
         num_heads, head_v_dim = dims["num_heads"], dims["head_v_dim"]
@@ -1061,6 +1126,10 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         )
         if fused is not None:
             return fused.reshape(mixed_qkv.shape[0], num_heads, head_v_dim)
+        # Only the FLA fallback's snapshot write needs int64 rows; convert here,
+        # after the conv fed the kernel the int32 table as-is (a no-op on the
+        # int32 scratch table, the original tensor on any other).
+        rows = rows_i32.to(torch.int64)
         alpha, beta = gdp_gates(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
@@ -1522,6 +1591,11 @@ class Mistral5GDPMixer(nn.Module):
             else {}
         )
         self._gdp_fp8_in_proj = None
+        # The strided verify handoff below (see _forward_projected) is only
+        # made once refresh_cached_weights has seen real weights: same
+        # positively identified Nano TP1 geometry as _GEMV_SHAPES, on an SM120
+        # device. Until then (meta, or a variant) the handoff stays packed.
+        self._verify_lean_staging = False
 
     def refresh_cached_weights(self) -> None:
         if (
@@ -1530,6 +1604,14 @@ class Mistral5GDPMixer(nn.Module):
         ):
             self.in_proj.weight.data[self._in_proj_local_size :].zero_()
         self._prepare_gdp_fp8_in_proj()
+        # Cached SM120 query on the loaded projection's own CUDA device, off
+        # the hot path; deliberately not _gdp_gemv_device_ok, whose split-K
+        # scratch prealloc is that GEMV path's own resource.
+        from sglang.srt.utils.common import is_sm120
+
+        self._verify_lean_staging = (
+            bool(self._gemv_shapes) and self.in_proj.weight.is_cuda and is_sm120()
+        )
         if self.decay_lower_bound is None:
             self._a_upper = None
             return
@@ -1721,10 +1803,30 @@ class Mistral5GDPMixer(nn.Module):
             fused_backend is not None and fused_backend.handles_extend_decay_clamp
         ):
             a = self._clamp_decay_input(a)
+        # The fused backend takes the strided in_proj row view directly; so
+        # does the lean target-verify handoff, once this mixer has cached the
+        # positive Nano TP1 geometry and the SM120 device fact and this step
+        # is a uniform W4 verify (the width the conv staging was screened at;
+        # W3 / NEXTN steps=2 and ragged layouts keep the packed block) on a
+        # BF16 CUDA projection at unit channel stride. A strided view that
+        # still finds an ineligible backend is re-packed by the verify conv
+        # itself, so no consumer ever sees an unexpected layout.
+        spec_info = forward_batch.spec_info
+        lean_verify_handoff = (
+            self._verify_lean_staging
+            and forward_batch.forward_mode.is_target_verify()
+            and projected.is_cuda
+            and projected.dtype is torch.bfloat16
+            and mixed_vkq.stride(1) == 1
+            and getattr(spec_info, "draft_token_num", 0) == 4
+            and getattr(spec_info, "ragged_verify_layout", None) is None
+        )
         core = self.attn(
             forward_batch,
             mixed_qkv=(
-                mixed_vkq if fused_backend is not None else mixed_vkq.contiguous()
+                mixed_vkq
+                if fused_backend is not None or lean_verify_handoff
+                else mixed_vkq.contiguous()
             ),
             a=a,
             b=b,
