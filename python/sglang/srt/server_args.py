@@ -1591,6 +1591,11 @@ class ServerArgs:
         "The logging level of HTTP server. If not set, reuse --log-level by default.",
         NS("observability"),
     ] = None
+    suppress_metrics_access_log: A[
+        bool,
+        "Suppress successful GET access logs for exact /metrics and /metrics/ paths, including query variants, in the native Rust HTTP server only (SGLANG_RUST_SERVER=1).",
+        NS("observability"),
+    ] = dataclasses.field(default=False, kw_only=True)
     log_requests: A[
         bool,
         "Log metadata, inputs, outputs of all requests. The verbosity is decided by --log-requests-level",
