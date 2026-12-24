@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     Mistral5DsaTokenToKVPool,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -547,6 +548,54 @@ class TestPagedSelectionMatchesTheBase(unittest.TestCase):
                 base_slots, base_valid = self.fx.eager(fb, self.q[:2], self.w[:2])
                 self.assertTrue(torch.equal(valid, base_valid))
                 self.assertTrue(torch.equal(slots, base_slots))
+
+    def test_uniform_target_verify_replay_reads_each_live_chain(self):
+        """A captured W4 verify step follows all three live replay buffers."""
+        width = 4
+        fb = _decode_batch(self.fx.table, [0, 2], [65, 70])
+        fb.positions = torch.tensor([65, 66, 67, 68, 70, 71, 72, 73], dtype=torch.int64)
+        fb.out_cache_loc = self.fx.table[
+            torch.tensor([0, 0, 0, 0, 2, 2, 2, 2]), fb.positions
+        ].to(torch.int64)
+        fb.forward_mode = ForwardMode.TARGET_VERIFY
+        fb.spec_info = SimpleNamespace(
+            draft_token_num=width, topk=1, ragged_verify_layout=None
+        )
+        q, w = _index_inputs(2 * width)
+        captured = self.fx.capture(fb)
+        self.assertTrue(self.fx.backend._paged_decode_step)
+
+        # Replay shrinks both committed prefixes and reverses nonconsecutive
+        # request rows in place. The second chain crosses the 64-token page;
+        # every later proposal and stale suffix key remains populated.
+        fb.positions.copy_(
+            torch.tensor([60, 61, 62, 63, 62, 63, 64, 65], dtype=torch.int64)
+        )
+        fb.seq_lens.copy_(torch.tensor([60, 62], dtype=torch.int64))
+        fb.seq_lens_cpu.copy_(fb.seq_lens)
+        fb.req_pool_indices.copy_(torch.tensor([2, 0], dtype=torch.int64))
+        fb.out_cache_loc.copy_(
+            self.fx.table[torch.tensor([2, 2, 2, 2, 0, 0, 0, 0]), fb.positions].to(
+                torch.int64
+            )
+        )
+
+        expected_valid = [61, 62, 63, 64, 63, 64, 65, 66]
+        expected = [
+            {int(slot) for slot in self.fx.table[request, :bound]}
+            for request, prefix in ((2, 60), (0, 62))
+            for bound in range(prefix + 1, prefix + width + 1)
+        ]
+        for path in ("replay", "eager"):
+            with self.subTest(path=path):
+                if path == "replay":
+                    slots, valid = self.fx.replay(fb, captured, q, w)
+                else:
+                    slots, valid = self.fx.eager(fb, q, w)
+                self.assertEqual(valid.tolist(), expected_valid)
+                # Each row includes its current token and excludes every later
+                # proposal, however populated, plus the other request's slots.
+                self.assertEqual(_kept(slots, valid), expected)
 
     def test_recycled_pages_move_the_slots_under_one_length(self):
         """A radix hand-over: whole pages of another row, the length unchanged."""
