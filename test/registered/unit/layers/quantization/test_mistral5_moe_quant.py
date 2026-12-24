@@ -2123,6 +2123,8 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             return _nano_gemv_decode(layer, x, ids, wts, clamp, scaling)
 
         step = mistral5_quant.nano_gemv_decode_step
+        # One to five W4 requests fill these physical rows below the wide band.
+        narrow_w4 = range(4, 24, 4)
         # These expected packed flavors are independent literals, not values
         # derived from the production gates or row constants under test.
         proven_modes = (
@@ -2160,7 +2162,8 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             for mode, expected in proven_modes:
                 with step(mode):
                     for m in range(1, 24):
-                        self.assertEqual(decide(m), "STUB", f"{mode} M={m}")
+                        route = expected if m in narrow_w4 else "STUB"
+                        self.assertEqual(decide(m), route, f"{mode} M={m}")
                     for m in range(24, 129):
                         self.assertEqual(decide(m), expected, f"{mode} M={m}")
             with step(ForwardMode.TARGET_VERIFY):
@@ -2168,7 +2171,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                 self.assertEqual(decide(28), "GROUPED_W1_W2", "TARGET_VERIFY M=28")
             for mode in rejected_modes:
                 with step(mode):
-                    for m in (3, 4, 8, 24, 128):
+                    for m in (3, *narrow_w4, 23, 24, 128):
                         self.assertIsNone(decide(m), f"{mode} M={m}")
                     # The baseline rows never consult the mode, including a
                     # narrow ordinary prefill or an absent mode.
@@ -2179,7 +2182,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             # The built-in MTP draft alone proves the wide band, and only
             # while that exact scope is live.
             with step(ForwardMode.DRAFT_EXTEND_V2, mtp=True):
-                for m in (3, 24, 128):
+                for m in (3, *narrow_w4, 23, 24, 128):
                     self.assertEqual(decide(m), "STUB", f"MTP draft M={m}")
                 self.assertIsNone(decide(129), "MTP draft M=129")
                 with step(ForwardMode.EXTEND):
@@ -2802,9 +2805,9 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             # the old narrow cases and add M=8 and W4's 24-row positive case.
             for m in (1, 2, 3, 4, 5, 6, 7, 8, 24):
                 check_fast(m, ForwardMode.DECODE, seed=m)
-            # Real target-verify calls are all at/above the 24-row threshold
-            # (24, 28 and 128); every one must carry both flags.
-            for m in (24, 28, 128):
+            # Sample both ends of the narrow W4 range and its plain neighbor.
+            check_fast(23, ForwardMode.TARGET_VERIFY, seed=23)
+            for m in (4, 20, 24, 28, 128):
                 check_fast(
                     m,
                     ForwardMode.TARGET_VERIFY,
