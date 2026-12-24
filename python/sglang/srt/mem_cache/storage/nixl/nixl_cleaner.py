@@ -297,6 +297,7 @@ class HiCacheL3Cleaner:
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._initial_tick_done = False
 
     def start(self) -> None:
         """Start the cleaner thread on TP rank 0."""
@@ -326,6 +327,12 @@ class HiCacheL3Cleaner:
             budget,
         )
 
+    def _run_initial_tick(self) -> bool:
+        """Consume the first pass before the background worker starts."""
+        result = self._tick()
+        self._initial_tick_done = True
+        return result
+
     def stop(self) -> None:
         """Stop the cleaner thread if it was started."""
         self._stop.set()
@@ -345,11 +352,14 @@ class HiCacheL3Cleaner:
         return 100.0 * (total - available) / total
 
     def _loop(self) -> None:
+        skip_initial_tick = self._initial_tick_done
         while not self._stop.is_set():
-            try:
-                self._tick()
-            except Exception:
-                logger.warning("NIXL L3 cleaner tick failed", exc_info=True)
+            if not skip_initial_tick:
+                try:
+                    self._tick()
+                except Exception:
+                    logger.warning("NIXL L3 cleaner tick failed", exc_info=True)
+            skip_initial_tick = False
             if self._stop.wait(self.interval_sec):
                 break
 

@@ -160,11 +160,6 @@ class HiCacheNixl(HiCacheStorage):
         if not self.backend_selector.create_backend(self.agent):
             raise RuntimeError("Failed to create NIXL backend")
 
-        self.registry = NixlRegistry(
-            self.agent,
-            self.backend_selector.mem_type,
-            self.file_manager,
-        )
         # O_DIRECT requires OS-page-aligned I/O buffers on all file-based backends
         # (POSIX, GDS, GDS_MT, 3FS). OBJ backends never open files so they are exempt
         # (file_manager is None for OBJ).
@@ -206,6 +201,15 @@ class HiCacheNixl(HiCacheStorage):
                 and cleaner_config["enabled"]
             )
             else None
+        )
+        probe_cleaner = self._l3_cleaner if tp_rank == 0 else None
+        self.registry = NixlRegistry(
+            self.agent,
+            self.backend_selector.mem_type,
+            self.file_manager,
+            on_probe_space_error=(
+                probe_cleaner._run_initial_tick if probe_cleaner is not None else None
+            ),
         )
         if self._l3_cleaner is not None:
             self._l3_cleaner.start()

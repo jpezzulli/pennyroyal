@@ -11,12 +11,13 @@ The host side is pre-registered up front by ``HiCacheNixl`` and is not
 touched per transfer.
 """
 
+import errno
 import logging
 import os
 import tempfile
 import threading
-from contextlib import contextmanager
-from typing import List, Optional
+from contextlib import ExitStack, contextmanager
+from typing import Callable, List, Optional
 
 from .nixl_utils import NixlFileManager
 
@@ -43,10 +44,12 @@ class NixlRegistry:
         agent,
         mem_type: str,
         file_manager: Optional[NixlFileManager] = None,
+        on_probe_space_error: Optional[Callable[[], bool]] = None,
     ):
         self.agent = agent
         self.mem_type = mem_type
         self.file_manager = file_manager
+        self._on_probe_space_error = on_probe_space_error
         # OBJ devIds key a process-wide map in the NIXL OBJ plugin
         # (devIdToObjKey_) that is not protected by a lock, so concurrent
         # OBJ registrations must use disjoint devId ranges. Allocate them
@@ -125,31 +128,59 @@ class NixlRegistry:
             if self.file_manager is not None and self.file_manager.base_dirs
             else None
         )
-        with tempfile.TemporaryDirectory(dir=base_dir) as tmp_dir:
-            # Match direct I/O for NIXL and the fallback descriptor.
-            direct = self.file_manager is not None and self.file_manager.use_direct_io
-            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
-            if direct and hasattr(os, "O_DIRECT"):
-                flags |= os.O_DIRECT
-            fd = os.open(os.path.join(tmp_dir, "fd"), flags, 0o600)
-            path = os.path.join(tmp_dir, "path")
+        # Match direct I/O for NIXL and the fallback descriptor.
+        direct = self.file_manager is not None and self.file_manager.use_direct_io
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        if direct and hasattr(os, "O_DIRECT"):
+            flags |= os.O_DIRECT
+
+        # Only scratch setup is retryable; agent and cleanup errors propagate.
+        recovered = False
+        while True:
+            stack = ExitStack()
+            space_probe = None
             try:
-                spec = "rw,create,direct" if direct else "rw,create"
-                reg_descs = self.agent.get_reg_descs(
-                    [(0, 4096, fd, f"{spec}:{path}")], "FILE"
-                )
-                if reg_descs is None:
-                    raise RuntimeError("NIXL returned no FILE registration descriptors")
-                reg = self.agent.register_memory(reg_descs)
-                if reg is None:
-                    raise RuntimeError("NIXL returned no FILE registration result")
-                try:
-                    created = os.path.basename(path) in os.listdir(tmp_dir)
-                finally:
-                    self.agent.deregister_memory(reg)
-                return created
+                tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(dir=base_dir))
+                fd = os.open(os.path.join(tmp_dir, "fd"), flags, 0o600)
+                stack.callback(os.close, fd)
+                if self._on_probe_space_error is not None and not recovered:
+                    space_probe = stack.enter_context(
+                        tempfile.NamedTemporaryFile(dir=tmp_dir)
+                    )
+            except OSError as e:
+                stack.close()
+                if (
+                    recovered
+                    or e.errno not in (errno.ENOSPC, errno.EDQUOT)
+                    or self._on_probe_space_error is None
+                ):
+                    raise
+                self._on_probe_space_error()
+                recovered = True
+                continue
+            except BaseException:
+                stack.close()
+                raise
+            break
+
+        with stack:
+            if space_probe is not None:
+                space_probe.close()
+            path = os.path.join(tmp_dir, "path")
+            spec = "rw,create,direct" if direct else "rw,create"
+            reg_descs = self.agent.get_reg_descs(
+                [(0, 4096, fd, f"{spec}:{path}")], "FILE"
+            )
+            if reg_descs is None:
+                raise RuntimeError("NIXL returned no FILE registration descriptors")
+            reg = self.agent.register_memory(reg_descs)
+            if reg is None:
+                raise RuntimeError("NIXL returned no FILE registration result")
+            try:
+                created = os.path.basename(path) in os.listdir(tmp_dir)
             finally:
-                os.close(fd)
+                self.agent.deregister_memory(reg)
+            return created
 
     def _allocate_file_dev_ids(self, count: int) -> range:
         with self._file_devid_lock:
