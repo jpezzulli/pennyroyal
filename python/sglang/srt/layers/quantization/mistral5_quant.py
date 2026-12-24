@@ -1154,16 +1154,19 @@ _NANO_GEMV_CAPABILITY = (12, 0)
 _NANO_GEMV_MAX_M = 128
 _NANO_GEMV_MODE_FREE_M = 2
 _NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
-# The same-expert W2 reuse (``run_grouped_w2`` in the JIT module, off by
-# default there) is bounded to the step class it was approved for: a proven
-# live target verify at this many physical rows or more. Everything else keeps
-# the incumbent per-pair W2 launch -- M4 C1 and the other narrow verify
+# The same-expert grouped-FC candidate (``run_grouped_w1w2`` in the JIT module,
+# off by default there: one device group map built before FC1, shared by
+# grouped W1 and grouped W2) is bounded to the step class it was approved for:
+# a proven live target verify at this many physical rows or more. Everything
+# else keeps the incumbent per-pair FCs -- M4 C1 and the other narrow verify
 # profiles, ordinary decode, the MTP draft extension, prefill and every
 # unproven wide row -- because below this the pairs are too few for the extra
 # map launch to pay for itself, and a repetitive-enough batch is the only case
 # where reading one expert's bank once instead of four times matters. Measured
 # per batch size, this is a crossover, not a property of the math; 24 rows is
-# the narrowest approved shape (6 requests x width 4).
+# the narrowest approved shape (6 requests x width 4). The incumbent W2-only
+# comparison (``run_grouped_w2``) stays exported for the A/B; this gate picks
+# the candidate.
 _NANO_GEMV_GROUPED_W2_MIN_M = 24
 # Only these modes may use the packed path above two rows. Verify also
 # satisfies is_extend(), so keep it separate from ordinary grouped prefill.
@@ -1426,14 +1429,16 @@ def _nano_gemv_decode(
         clamp_value,
         routed_scaling_factor,
     )
-    # The W2 reuse gate is not a new switch: it follows from the verify proof
-    # this call already consulted above, and CUDA graph capture bakes the
-    # choice in with the rest of the launch shape. It is passed only when it is
-    # on, so every step that did not ask for the candidate -- M4 C1 and the
-    # other narrow verify profiles, ordinary decode, the draft extension,
-    # prefill -- makes exactly the call it made before.
+    # The grouped-FC candidate gate is not a new switch: it follows from the
+    # verify proof this call already consulted above, and CUDA graph capture
+    # bakes the choice in with the rest of the launch shape. Eligible verify
+    # rows now group both FCs against the one pre-FC1 map; every step that did
+    # not ask for the candidate -- M4 C1 and the other narrow verify profiles,
+    # ordinary decode, the draft extension, prefill -- makes exactly the call
+    # it made before, and the incumbent W2-only comparison stays callable as
+    # ``group_w2=True`` without ``group_w1``.
     if verify and x.shape[0] >= _NANO_GEMV_GROUPED_W2_MIN_M:
-        return nano_mxfp4_moe_gemv(*args, group_w2=True)
+        return nano_mxfp4_moe_gemv(*args, group_w2=True, group_w1=True)
     return nano_mxfp4_moe_gemv(*args)
 
 
