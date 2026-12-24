@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_exec,
+    get_model,
     get_parallel,
 )
 
@@ -45,7 +46,11 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.runtime_context import get_buffer
-from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.speculative.spec_info import (
+    SpecInput,
+    SpecInputType,
+    SpeculativeAlgorithm,
+)
 from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
@@ -56,6 +61,7 @@ from sglang.srt.utils import (
     get_int_env_var,
     is_flashinfer_available,
     is_sm100_supported,
+    is_sm120,
     next_power_of_2,
 )
 
@@ -2304,11 +2310,137 @@ class FlashInferMultiStepDraftBackend:
         self.pool_len = model_runner.req_to_token_pool.req_to_token.shape[1]
         self.req_to_token_pool = model_runner.req_to_token_pool
 
+        # Gate for the host-derived flashinfer plan offsets (`_host_step_indptr`):
+        # the measured config and nothing else -- native EAGLE (the NEXTN alias
+        # resolves to EAGLE) top-1 Mistral 5 MTP draft from the same checkpoint
+        # revision as the target, 3 steps (4 verified tokens per request, the
+        # measured W4), SM120 single rank, FP8 E4M3 page-64 KV, one tensor-core FA2
+        # full-attention wrapper per inner step. Any other model, rank, device,
+        # cache layout, dispatch (SWA / cross attention) or topk keeps the device
+        # kv_indptr readback below, as does a batch size with no captured graph: the
+        # request count is independent of the verify width and every captured size
+        # runs the same two inner plans. Evaluated once here so other paths pay a
+        # single boolean per replay; the arch is compared as a string because the
+        # draft mapping may be staged (canonical constant: MTP_ARCH in
+        # sglang.srt.configs.mistral5).
+        ps = model_runner.ps
+        model_config = model_runner.model_config
+        architectures = getattr(model_config.hf_config, "architectures", None) or [None]
+        self._host_indptr_model_ok = (
+            self.topk == 1
+            and self.speculative_num_steps == 3
+            and self.page_size == 64
+            and architectures[0] == "Mistral5ForCausalLMMTP"
+            # An explicit different revision on the same path still selects the MTP
+            # arch, so pin the draft source to the published target's.
+            and model_config.model_path == get_model().model_path
+            and model_config.revision == get_model().revision
+            and model_runner.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            and model_runner.kv_cache_dtype == torch.float8_e4m3fn
+            and ps.tp_size == 1
+            and ps.pp_size == 1
+            and ps.dp_size == 1
+            and is_sm120()
+            and all(
+                backend.dispatch_reason is None
+                and backend.num_wrappers == 1
+                and not backend.use_sliding_window_kv_pool
+                and backend.decode_use_tensor_cores
+                and not backend.decode_uses_dequant_workspace
+                for backend in self.attn_backends
+            )
+        )
+
+    def _fast_plan_wrappers_ready(self, bs: int) -> bool:
+        """Whether every inner step's cuda-graph wrapper at `bs` is an fa2 tensor-core
+        decode wrapper bound to fast_decode_plan -- the only consumer of the host
+        indptr override, and the proof it already ran a real plan() (capture).
+
+        Re-checked at every replay rather than cached by batch size: a later capture
+        can re-bind `begin_forward` for a size that passed once, and a non-fast
+        wrapper would silently ignore the host offsets while the captured kernels
+        keep reading the device indptr.
+        """
+        for backend in self.attn_backends:
+            wrappers = backend.decode_cuda_graph_metadata.get(bs)
+            if not wrappers or len(wrappers) != backend.num_wrappers:
+                return False
+            for wrapper in wrappers:
+                if getattr(wrapper, "_backend", None) != "fa2":
+                    return False
+                if not getattr(wrapper, "_use_tensor_cores", False):
+                    return False
+                begin_forward = wrapper.begin_forward
+                if not (
+                    hasattr(begin_forward, "func")
+                    and begin_forward.func is fast_decode_plan
+                ):
+                    return False
+        return True
+
+    def _use_host_indptr(
+        self, forward_batch: ForwardBatch, bs: int, in_capture: bool
+    ) -> bool:
+        """Whether this draft replay may derive the plan offsets on the host, i.e.
+        every device-side input to them is mirrored here."""
+        # Capture plans with dummy (zero) positions and the real plan().
+        if in_capture or not self._host_indptr_model_ok:
+            return False
+        # Plain graph DECODE only; IDLE and every other mode is unmeasured here.
+        if not forward_batch.forward_mode.is_decode():
+            return False
+        # Trailing graph-pad rows must be identifiable: their seq_len fill value
+        # (1) is a legal real length, so padding is only knowable from the runner.
+        num_padding = forward_batch.num_padding
+        if num_padding is None or not 0 <= num_padding <= bs:
+            return False
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if (
+            seq_lens_cpu is None
+            or seq_lens_cpu.device.type != "cpu"
+            or seq_lens_cpu.dim() != 1
+            or seq_lens_cpu.dtype not in (torch.int32, torch.int64)
+            or seq_lens_cpu.numel() < bs
+        ):
+            return False
+        return self._fast_plan_wrappers_ready(bs)
+
+    def _host_step_indptr(self, forward_batch: ForwardBatch, bs: int) -> torch.Tensor:
+        """[speculative_num_steps - 1, bs + 1] host plan offsets, exactly what
+        generate_draft_decode_kv_indices stores on the device:
+        `kv_indptr[step][j] = sum(positions[:j]) + j * (step + 1)`.
+
+        prepare_for_draft sets the draft positions to the committed seq_lens and the
+        draft graph runner zeroes positions past the raw batch, so the host seq_lens
+        mirror plus the runner-stamped trailing padding rebuilds the same layout in
+        plain Python with no device readback; fake rows contribute zero position
+        even though their seq_lens read 1. The gather this replaces still runs, in
+        the original stream order, to fill the wrappers' device indptr buffers that
+        the captured kernels read. The single host buffer names CPU storage so an
+        ambient default device cannot move a plan-only tensor off the host, and no
+        torch temporaries are built per step.
+        """
+        num_padding = forward_batch.num_padding
+        lengths = forward_batch.seq_lens_cpu[: bs - num_padding].tolist()
+        prefix = [0]
+        for length in lengths:
+            prefix.append(prefix[-1] + length)
+        # Fake rows contribute zero position even though their seq_lens read 1.
+        prefix.extend([prefix[-1]] * num_padding)
+
+        rows = self.speculative_num_steps - 1
+        flat = []
+        for i in range(rows):
+            step = i + 1
+            flat.extend(value + j * step for j, value in enumerate(prefix))
+        return torch.tensor(flat, dtype=torch.int32, device="cpu").view(rows, bs + 1)
+
     def common_template(
         self,
         forward_batch: ForwardBatch,
         kv_indices_buffer: torch.Tensor,
         call_fn: Callable,
+        host_indptr: bool = False,
     ):
         num_seqs = forward_batch.batch_size
         bs = self.topk * num_seqs
@@ -2347,18 +2479,26 @@ class FlashInferMultiStepDraftBackend:
         assert forward_batch.spec_info.is_draft_input()
 
         # Copy the kv_indptr once to avoid multiple device-to-host copies in flashinfer's plan.
-        indptr_cpu_whole = self.kv_indptr[:, : bs + 1].cpu()
+        # On the proven graph-replay path the same layout is host-known (see
+        # `_host_step_indptr`), which also drops the blocking readback of the
+        # gather just launched above; the device slices stay as they were.
+        indptr_cpu_whole = (
+            self._host_step_indptr(forward_batch, bs)
+            if host_indptr
+            else self.kv_indptr[:, : bs + 1].cpu()
+        )
         global global_override_indptr_cpu
 
-        for i in range(self.speculative_num_steps - 1):
-            forward_batch.spec_info.kv_indptr = self.kv_indptr[i, : bs + 1]
-            forward_batch.spec_info.kv_indices = kv_indices_buffer[i][
-                : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
-            ]
-            global_override_indptr_cpu = indptr_cpu_whole[i]
-            call_fn(i, forward_batch)
-
-        global_override_indptr_cpu = None
+        try:
+            for i in range(self.speculative_num_steps - 1):
+                forward_batch.spec_info.kv_indptr = self.kv_indptr[i, : bs + 1]
+                forward_batch.spec_info.kv_indices = kv_indices_buffer[i][
+                    : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
+                ]
+                global_override_indptr_cpu = indptr_cpu_whole[i]
+                call_fn(i, forward_batch)
+        finally:
+            global_override_indptr_cpu = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         kv_indices_width = draft_kv_indices_buffer_width(
@@ -2414,7 +2554,12 @@ class FlashInferMultiStepDraftBackend:
                 inner_fb, in_capture=in_capture
             )
 
-        self.common_template(forward_batch, self.cuda_graph_kv_indices, call_fn)
+        self.common_template(
+            forward_batch,
+            self.cuda_graph_kv_indices,
+            call_fn,
+            host_indptr=self._use_host_indptr(forward_batch, bs, in_capture),
+        )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for attn_backend in self.attn_backends:
