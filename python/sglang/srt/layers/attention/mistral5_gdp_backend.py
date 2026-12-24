@@ -99,6 +99,16 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   (once, cached) for a machine or a batch it was not compiled for, so every other
   configuration, and a box without the JIT toolchain, keeps the FLA path above.
   Prefill, chunked continuation and target verify always use FLA.
+* both mixer projections run through the resident donor BF16 skinny GEMV
+  (``layers/quantization/w8a16_gemv.bf16_gemv``, the helper the draft MTP entry
+  fusion already uses) on an eligible step instead of their linear. See
+  :func:`_gdp_gemv_supported` for the eligibility (a positively identified Nano
+  config, the exact TP1 physical shapes, a plain unquantized bias-free BF16 linear,
+  rows the helper supports, ordinary decode and target verify only) and
+  :func:`_gdp_gemv_device_ok` for the graph-capture and shared-scratch lifetime.
+  Every rejection keeps the original linear call untouched, and packing, the
+  local-row padding, the FP32 gate math, the conv, the recurrence, the output gate,
+  weight storage and projection order are the same on both paths.
 * :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
   wide-residual collectives module, which is not part of this serial TP1 scope;
   it raises rather than half-working.
@@ -1035,6 +1045,162 @@ def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
     ]
 
 
+# ==============================================================================
+# The mixer projections on the resident BF16 skinny GEMV
+# ==============================================================================
+
+#: Row limit of the resident donor GEMV (its own ``assert M <= 16``; the draft MTP
+#: entry fusion names the same number ``_GEMV_DONOR_MAX_M``). Wider steps keep the
+#: original linear, so the batch stays correct through all 128 physical rows a
+#: decode or verify step can carry.
+_GEMV_MAX_ROWS = 16
+
+#: The projections the accelerator may take. Screening one out is an edit here, so
+#: the two GEMMs are measured independently; nothing below assumes which one pays.
+_GEMV_PROJECTIONS = frozenset(("in_proj", "out_proj"))
+
+#: The fixed [N, K] contract: the Nano TP1 physical weight shapes of the two mixer
+#: projections, and the single reference both the mixer's own geometry (checked in
+#: :class:`Mistral5GDPMixer.__init__`) and the weight actually handed over (checked
+#: in :func:`_gdp_gemv_supported`) are matched against. Deriving them from the config
+#: instead would let any other variant -- a score-router, unbounded-decay one at
+#: hidden 4096 -- compare its own widths against themselves and pass.
+_GEMV_SHAPES = {"in_proj": (18528, 3072), "out_proj": (3072, 1536)}
+
+#: Per-device answer to "exact SM120, and the donor's shared split-K scratch and
+#: scale of one exist", resolved once per device outside a stream capture (see
+#: :func:`_gdp_gemv_device_ok`). Nothing looks at the GPU at import.
+_GEMV_DEVICE_READY: dict = {}
+
+
+def _nano_bf16_gemv_config(config) -> bool:
+    """Whether *config* is positively Mistral 5 Nano.
+
+    The score-space router is what separates Nano from Flash's logit-space routing
+    (``models/mistral5.py``'s ``_routed_side_stream`` keys the same field) and the
+    unbounded decay is the Nano-only gate math this module already assumes. A config
+    that does not carry both fields -- a fake, or an export that is not Mistral 5 --
+    is not identified, so it keeps its original linear.
+    """
+    return (
+        getattr(config, "moe_router_bias_space", None) == "score"
+        and getattr(config, "gdp_decay_lower_bound", 0.0) is None
+    )
+
+
+def _gdp_gemv_device_ok(device: torch.device) -> bool:
+    """Whether the donor GEMV may launch on *device* without allocating shared state.
+
+    ``bf16_gemv`` needs the donor's split-K scratch and a device-resident scale of
+    one, and it allocates both lazily. Neither may come from a graph's private pool:
+    the scratch has to outlive every graph that replays into it, and the scale of one
+    has no capture guard of its own, so it would be captured into the first graph and
+    dereferenced by every later one -- which matters even when a previous revision
+    already left the workspace here. So decline while this stream is capturing
+    (instead of trusting ``prealloc``'s narrower guard, which only fires for a missing
+    workspace) and resolve the rest on the current device, whose stream is the one
+    being asked about. Any other failure of the donor's own ``prealloc`` is a real
+    CUDA failure and propagates rather than being swallowed into a silent fallback; a
+    decline is not cached, so the next eager step resolves it. The graph runner warms
+    every shape before capturing it, so the scratch exists before any GDP graph can
+    bake the kernel in, and an answer costs one dict lookup per call after that.
+    """
+    ready = _GEMV_DEVICE_READY.get(device)
+    if ready is not None:
+        return ready
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if torch.cuda.current_device() != index:
+        return False
+    if torch.cuda.get_device_capability(index) != (12, 0):
+        _GEMV_DEVICE_READY[device] = False  # an architecture refusal is permanent
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    from sglang.srt.layers.quantization.w8a16_gemv import prealloc
+
+    prealloc(device)
+    _GEMV_DEVICE_READY[device] = True
+    return True
+
+
+def _gdp_gemv_supported(
+    projection: str,
+    shapes: dict[str, tuple[int, int]],
+    linear: nn.Module,
+    x: torch.Tensor,
+    forward_mode,
+    *,
+    skip_all_reduce: bool = False,
+) -> bool:
+    """Whether *projection* may run ``bf16_gemv(x, linear.weight)`` on this step.
+
+    Checks, all before anything launches and none of them on the GPU:
+
+    * the projection is screened in *and* this mixer's geometry is the fixed
+      :data:`_GEMV_SHAPES` contract for a positively identified Nano config at TP1
+      (:func:`_nano_bf16_gemv_config`), so any other variant, partial or fake config
+      -- which leaves the dict empty -- stops on this first line without even reading
+      the batch, with both original linear calls untouched; the weight is then
+      matched against the same literals.
+    * the physical row count, ``x.shape[0]``, CUDA-graph padding included (the helper
+      has no row skip: padded rows are computed into the fresh output and discarded,
+      exactly as the linear computes them today) is inside :data:`_GEMV_MAX_ROWS`, and
+      the live forward mode is one of the two proven skinny steps -- ordinary decode or
+      target verify. That excludes prefill and any short chunked continuation, mixed
+      chunks, an idle worker and draft extend; ``skip_all_reduce`` excludes the
+      sequence-parallel entry point, where the caller reduces this partial itself.
+    * BF16 activations whose width is that shape's K, against a bias-free BF16
+      [N, K]-contiguous weight, on a linear still carrying the plain
+      ``UnquantizedLinearMethod`` *class* (resolved lazily, after the cheap checks
+      above and before any device query): an altered or quantized method can keep
+      BF16 weights of these shapes and still change what the module's forward
+      returns, and this bypass skips that forward. ``tp_size == 1`` and an inert
+      ``RowParallelLinear.use_decode_attn_tp`` are what make skipping it leave no
+      collective behind: at one rank both linears are a bare GEMM and the symmetric
+      memory context ``RowParallelLinear.forward`` enters is a nullcontext for a
+      world-size-1 group.
+    * one colocated CUDA device, exact SM120, with the donor's shared scratch present
+      (:func:`_gdp_gemv_device_ok`). Nothing else on this box can be inside a split-K
+      launch of that scratch: the split-K GEMVs are forward-stream only, because the
+      shortcut-MoE routed branch that overlaps on the side stream deliberately carries
+      no shared scratch (``models/mistral5.py``, ``_fork_routed``) and GDP layers have
+      no other concurrent linear.
+    """
+    if projection not in _GEMV_PROJECTIONS or projection not in shapes:
+        return False
+    if not (forward_mode.is_decode() or forward_mode.is_target_verify()):
+        return False
+    if len(x.shape) != 2 or not 1 <= x.shape[0] <= _GEMV_MAX_ROWS:
+        return False
+    rows, k = shapes[projection]
+    if x.dtype is not torch.bfloat16 or x.shape[1] != k or x.stride(1) != 1:
+        return False
+    weight = getattr(linear, "weight", None)
+    if (
+        weight is None
+        or len(weight.shape) != 2
+        or tuple(weight.shape) != (rows, k)
+        or weight.dtype is not torch.bfloat16
+        or weight.stride(0) != k
+        or weight.stride(1) != 1
+    ):
+        return False
+    device = x.device
+    if device.type != "cuda" or getattr(weight, "device", None) != device:
+        return False
+    if getattr(linear, "bias", None) is not None or getattr(linear, "tp_size", 0) != 1:
+        return False
+    if projection == "out_proj" and (
+        skip_all_reduce or getattr(linear, "use_decode_attn_tp", False)
+    ):
+        return False
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if not isinstance(getattr(linear, "quant_method", None), UnquantizedLinearMethod):
+        return False
+    return _gdp_gemv_device_ok(device)
+
+
 class Mistral5GDPMixer(nn.Module):
     """Gated Delta Product (num_householder=3) mixer for Mistral5GDPAttnBackend.
 
@@ -1174,6 +1340,25 @@ class Mistral5GDPMixer(nn.Module):
             "q_conv1d": (v_all + k_all, v_all + k_all + self.key_dim, 1),
         }
         self.register_buffer("_a_upper", None, persistent=False)
+        # The fixed _GEMV_SHAPES contract, checked three ways: the config must be
+        # positively Nano, this mixer's own geometry must actually be that Nano TP1
+        # one (so a score-router, unbounded-decay variant at hidden 4096, or a sharded
+        # or padded projection, is not accepted just because its widths are
+        # self-consistent), and _gdp_gemv_supported then matches the weight actually
+        # handed over against the same literals. Anything else leaves this empty and
+        # both original linear calls in place; ``_GEMV_PROJECTIONS`` screens either
+        # projection out on its own.
+        this_geometry = {
+            "in_proj": (self._in_proj_local_size, config.hidden_size),
+            "out_proj": (config.hidden_size, self.value_dim),
+        }
+        self._gemv_shapes: dict[str, tuple[int, int]] = (
+            _GEMV_SHAPES
+            if tp_size == 1
+            and _nano_bf16_gemv_config(config)
+            and this_geometry == _GEMV_SHAPES
+            else {}
+        )
 
     def refresh_cached_weights(self) -> None:
         if (
@@ -1203,6 +1388,33 @@ class Mistral5GDPMixer(nn.Module):
             self.refresh_cached_weights()
         return self._a_upper
 
+    def _gemv_projection(
+        self,
+        projection: str,
+        linear: nn.Module,
+        x: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """One mixer projection through the resident BF16 skinny GEMV, or ``None``.
+
+        ``None`` means *linear*'s own call stays exactly as it was; see
+        :func:`_gdp_gemv_supported` for what decides between them.
+        """
+        if not _gdp_gemv_supported(
+            projection,
+            self._gemv_shapes,
+            linear,
+            x,
+            forward_batch.forward_mode,
+            skip_all_reduce=skip_all_reduce,
+        ):
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+        return bf16_gemv(x, linear.weight)
+
     def _forward_projected(
         self,
         projected: torch.Tensor,
@@ -1227,7 +1439,15 @@ class Mistral5GDPMixer(nn.Module):
                     self.attn, forward_batch, projected, a_upper
                 )
             core = self.norm(core.reshape(-1, self.value_dim), z)
-            out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
+            out = self._gemv_projection(
+                "out_proj",
+                self.out_proj,
+                core,
+                forward_batch,
+                skip_all_reduce=skip_all_reduce,
+            )
+            if out is None:
+                out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
             return out
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
         if self.decay_lower_bound is not None and not (
@@ -1244,7 +1464,15 @@ class Mistral5GDPMixer(nn.Module):
         )
         core = core.reshape(-1, self.value_dim)
         core = self.norm(core, z if projected.is_cuda else z.contiguous())
-        out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
+        out = self._gemv_projection(
+            "out_proj",
+            self.out_proj,
+            core,
+            forward_batch,
+            skip_all_reduce=skip_all_reduce,
+        )
+        if out is None:
+            out, _ = self.out_proj(core, skip_all_reduce=skip_all_reduce)
         return out
 
     def forward(
@@ -1254,7 +1482,11 @@ class Mistral5GDPMixer(nn.Module):
         *,
         skip_all_reduce: bool = False,
     ) -> torch.Tensor:
-        projected, _ = self.in_proj(hidden_states)
+        projected = self._gemv_projection(
+            "in_proj", self.in_proj, hidden_states, forward_batch
+        )
+        if projected is None:
+            projected, _ = self.in_proj(hidden_states)
         return self._forward_projected(
             projected, forward_batch, skip_all_reduce=skip_all_reduce
         )
