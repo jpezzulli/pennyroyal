@@ -116,8 +116,10 @@ pennyroyal_startup_summary() {
     fi
     printf '  Auto NUMA binding: %s | QSA stall diagnostics: %s | Grafana Live: %s\n' \
       "${SGLANG_AUTO_NUMA_BIND:-on}" "${SGLANG_QSA_STALL_DIAGNOSTICS:-off}" "$grafana"
+    # Match the Rust worker: even an empty legacy key takes precedence.
+    local rust_cache_bytes="${SGL_MM_RS_CACHE_BYTES-${SGLANG_MM_RS_CACHE_BYTES-}}"
     printf '  Rust image cache: %s bytes | Python forward unknown tools: %s\n' \
-      "${SGL_MM_RS_CACHE_BYTES:-0}" "${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}"
+      "${rust_cache_bytes:-0}" "${SGLANG_FORWARD_UNKNOWN_TOOLS:-true}"
     if [[ "${setting[--hicache-storage-backend]:-}" == nixl ]]; then
       printf '  NIXL config: %s | Disk quota input: %s GiB (0 = unlimited, config takes priority)\n' \
         "${NIXL_CONFIG:-bundled}" "${SGLANG_HICACHE_NIXL_MAX_CACHE_GB:-0}"
