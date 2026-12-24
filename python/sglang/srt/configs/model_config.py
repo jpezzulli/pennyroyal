@@ -792,7 +792,7 @@ class ModelConfig:
             # there too; otherwise the draft enrolls in the GDP backend / Mamba
             # pool through the target's 32-GDP layout it still carries.
             text_config.architectures = list(self.hf_config.architectures)
-            # ``mtp.n_layers`` is the physical block count (Nano re-uses one
+            # ``mtp.n_layers`` is the physical block count (Nano reuses one
             # block across ``mtp.depth``), while the params.json adapter
             # reports the depth in ``num_nextn_predict_layers``. The draft's
             # layer setup counts physical blocks; the remaining target fields
