@@ -215,6 +215,44 @@ def _get_dsv4_compress_state_dtype_sizes() -> tuple[int, int]:
     )
 
 
+# ``MHATokenToKVPool._init_data_ptrs_and_strides``: per-layer k/v data pointers,
+# the combined data-pointer tensor and the stride tensor -- 6 64-bit elements.
+_DRAFT_POOL_POINTER_BYTES_PER_LAYER = 6 * 8
+
+
+def _mistral5_mtp_draft_charge(kvc: KVCacheConfigurator) -> Optional[tuple[int, int]]:
+    """(bytes per token, bytes once) a native Mistral 5 MTP draft adds, else None.
+
+    ``_resolve_mistral5_mtp_draft_kv_cost`` priced those off the draft's own
+    dense geometry and resolved storage dtype; they are added rather than scaled
+    in, because the target's per-token price carries DSA index keys and FP8 KV
+    scales the draft's pool does not allocate and reads its own dtype. The once
+    part is what the slope cannot cover: a draft pool is replicated across the
+    widened loc space (``KVCacheConfigurator.loc_space_scale``) and allocates
+    ``size + page_size`` rows plus its pointer tables, and nothing else on this
+    path reserves that extra page -- the target's own padding-page allowance is
+    left exactly where it was.
+    """
+    from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+
+    # Only a Mistral 5 DSA target can carry this charge, and asking the pool's own
+    # predicate both keeps the price from outliving the shape and leaves every
+    # other model's spec-aux config unread.
+    if Mistral5DsaTokenToKVPool.index_head_dim_of(kvc.model_config.hf_config) is None:
+        return None
+    spec_aux = kvc.spec_aux_config
+    per_token = spec_aux.eagle_draft_cell_size_per_token
+    num_layers = spec_aux.eagle_draft_physical_kv_layers
+    if not per_token or not num_layers:
+        return None
+    dcp_size = get_parallel().attn_dcp_size
+    return (
+        int(per_token) * dcp_size,
+        int(kvc.page_size) * dcp_size * int(per_token)
+        + _DRAFT_POOL_POINTER_BYTES_PER_LAYER * int(num_layers),
+    )
+
+
 class MemoryPoolConfigurator:
     """Base class for memory pool configurators.
 
@@ -274,10 +312,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             else kvc.server_args.max_total_tokens or kvc.model_config.context_len
         )
 
+        # Bytes the draft's own pool costs once the per-token slope cannot cover;
+        # read by ``calculate_pool_sizes`` as a fixed deduction, like the windowed
+        # DFLASH draft's bounded pool.
+        draft_fixed_bytes = 0
         # EAGLE/STANDALONE: scale cell_size to account for draft model KV cache.
         # Assumes draft and target share the same per-layer KV size (head_dim,
         # num_kv_heads, dtype), which holds for EAGLE/MTP draft models that
-        # reuse the target architecture's attention config.
+        # reuse the target architecture's attention config. The native Mistral 5
+        # MTP draft does not (dense MQA, no sidecars, its own dtype), and neither
+        # does a DeepSeek DSA draft, so those two add a resolved cost instead of a
+        # target-shaped ratio.
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -310,6 +355,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         allocate_all_layers=True,
                     )
                     self._cell_size += draft_kv_size + draft_indexer_size
+                elif (mistral5_draft := _mistral5_mtp_draft_charge(kvc)) is not None:
+                    self._cell_size += mistral5_draft[0]
+                    draft_fixed_bytes = mistral5_draft[1]
                 else:
                     self._cell_size = int(
                         self._cell_size * (1 + draft_num_layers / int(num_layers))
@@ -323,7 +371,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # made draft memory grow with target capacity. Every other draft shape
         # keeps the existing per-token coefficient.
         self._draft_window = dflash_draft_window_pool(kvc)
-        self._draft_fixed_bytes = 0
+        self._draft_fixed_bytes = draft_fixed_bytes
         if kvc.spec_algorithm.is_dflash_family() and not kvc.is_draft_worker:
             from sglang.srt.speculative.dflash_utils import (
                 scale_kv_cell_size_per_token_for_dflash,

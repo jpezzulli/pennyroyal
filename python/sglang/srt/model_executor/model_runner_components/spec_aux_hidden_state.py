@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
+import torch
 
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.runtime_context import (
@@ -44,6 +45,12 @@ class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     dflash_target_layer_ids: Any = None
     # DFLASH draft KV bytes/token; None when unresolved.
     dflash_draft_cell_size_per_token: int | None = None
+    # Draft KV bytes/token and physical KV layer count, resolved off the draft's
+    # own geometry for the native Mistral 5 MTP draft, whose attention is not the
+    # target's. Both None keeps the layer-count scaling that assumes draft and
+    # target share one per-layer KV cost.
+    eagle_draft_cell_size_per_token: Optional[int] = None
+    eagle_draft_physical_kv_layers: Optional[int] = None
 
 
 def resolve_spec_aux_hidden_state_config(
@@ -108,6 +115,15 @@ def _resolve_eagle_aux_hidden_state(
                 draft_model_config.swa_attention_layer_ids
             )
 
+        (
+            config.eagle_draft_cell_size_per_token,
+            config.eagle_draft_physical_kv_layers,
+        ) = _resolve_mistral5_mtp_draft_kv_cost(
+            draft_model_config=draft_model_config,
+            spec_algorithm=spec_algorithm,
+            tp_size=get_parallel().config.tp_size,
+        )
+
         if spec_algorithm.is_eagle3():
             config.eagle_use_aux_hidden_state = True
             try:
@@ -123,6 +139,79 @@ def _resolve_eagle_aux_hidden_state(
             except:
                 # if there is no aux layer, set to None
                 config.eagle_aux_hidden_state_layer_ids = None
+
+
+def _resolve_mistral5_mtp_draft_kv_cost(
+    *,
+    draft_model_config: ModelConfig,
+    spec_algorithm: SpeculativeAlgorithm,
+    tp_size: int,
+) -> tuple[Optional[int], Optional[int]]:
+    """(bytes per token, physical KV layers) of the bundled Mistral 5 MTP draft.
+
+    The native draft is ``mtp_n_layers`` dense MQA blocks -- one physical layer,
+    reused for every step of the ``mtp.depth`` of tokens it predicts -- with no
+    DSA indexer, so its pool stores K and V rows and nothing else: not the paged
+    index keys, not the target's FP8 block scales, and at the draft's own
+    resolved storage dtype rather than the target's. The target-shaped ratio
+    would price those sidecars onto layers that never allocate them, over a
+    layer count that is the MTP depth wherever the draft selection has not
+    narrowed ``num_nextn_predict_layers`` to the physical block count.
+
+    Gated on the selection that is that block -- NEXTN resolved to EAGLE and the
+    MTP architecture on the draft -- so a STANDALONE or EAGLE3 draft of a
+    Mistral 5 target, and every other model, keeps the layer-count scaling it has
+    always had; ``(None, None)`` says exactly that. A recognized native draft is
+    never priced by guesswork: a KV layout whose pool stores per-token scale bytes
+    this row does not describe (FP4, MXFP8) raises rather than let the budget
+    grant a pool the allocation cannot fit.
+
+    The bytes are the draft's whole per-token footprint (every physical layer it
+    owns), and the layer count comes along because the pool's fixed bytes -- one
+    padding page and its pointer tables -- scale with it.
+    """
+    from sglang.srt.configs.mistral5 import MTP_ARCH
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if spec_algorithm is not SpeculativeAlgorithm.EAGLE:
+        return None, None
+    architectures = getattr(draft_model_config.hf_config, "architectures", None) or [
+        None
+    ]
+    if architectures[0] != MTP_ARCH:
+        return None, None
+    num_layers = int(getattr(draft_model_config.hf_text_config, "mtp_n_layers", 0) or 0)
+    if num_layers <= 0:
+        return None, None
+
+    resolved_kv_cache_dtype_str, draft_kv_cache_dtype = configure_kv_cache_dtype(
+        server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+        speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
+        model=None,
+        model_dtype=draft_model_config.dtype,
+        is_draft_worker=True,
+        is_dflash=False,
+        speculative_draft_attention_backend=(
+            get_spec().speculative_draft_attention_backend
+        ),
+    )
+    if resolved_kv_cache_dtype_str in ("mxfp8", "nvfp4", "fp4_mx_block16"):
+        raise NotImplementedError(
+            "Mistral 5 MTP draft KV is priced off its dense per-token row, which "
+            f"does not describe the scale buffers a {resolved_kv_cache_dtype_str} "
+            "KV pool also stores: pass --speculative-draft-kv-cache-dtype fp8_e4m3 "
+            "(or bf16), or price the draft before launching it."
+        )
+    return (
+        int(
+            draft_model_config.get_num_kv_heads(tp_size)
+            * (draft_model_config.head_dim + draft_model_config.v_head_dim)
+            * num_layers
+            * torch._utils._element_size(draft_kv_cache_dtype)
+        ),
+        num_layers,
+    )
 
 
 def _resolve_dflash_aux_hidden_state(

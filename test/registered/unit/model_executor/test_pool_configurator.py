@@ -718,6 +718,50 @@ class TestEagleConfigurator(CustomTestCase):
         used = config.max_total_num_tokens * full_pt * total_layers
         self.assertLessEqual(used, available)
 
+    def test_mistral5_native_draft_fixed_charge_page_boundary(self):
+        import torch
+
+        mr = _make_model_runner(
+            self,
+            num_kv_heads=1,
+            head_dim=256,
+            v_head_dim=256,
+            num_layers=8,
+            page_size=64,
+        )
+        hf_config = mr.model_config.hf_config
+        hf_config.architectures = ["Mistral5ForCausalLM"]
+        hf_config.model_type = "mistral5_text"
+        hf_config.index_head_dim = 128
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.kv_cache_dtype_str = "fp8_e4m3"
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 3
+        mr.spec_aux_config.eagle_draft_cell_size_per_token = 512
+        mr.spec_aux_config.eagle_draft_physical_kv_layers = 1
+
+        # Eight target layers: 512 KV bytes + 128 index bytes + 4 index-scale
+        # bytes + 16 FP32 KV-scale bytes. The three proposals share one dense
+        # draft layer (512 KV bytes), with no index or scales.
+        target_bytes_per_token = 8 * (256 + 256 + 128 + 4 + 4 * 4)
+        draft_bytes_per_token = 256 + 256
+        bytes_per_token = target_bytes_per_token + draft_bytes_per_token
+        draft_fixed_bytes = 64 * draft_bytes_per_token + 6 * 8
+        budget = 128 * bytes_per_token + draft_fixed_bytes
+
+        with mock_cpu_env(kv_size=1):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            at_budget = cfg.calculate_pool_sizes(budget, page_size=64)
+            one_byte_below = cfg.calculate_pool_sizes(budget - 1, page_size=64)
+
+        self.assertEqual(at_budget.max_total_num_tokens, 128)
+        self.assertEqual(one_byte_below.max_total_num_tokens, 64)
+
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
         return_value=576,
