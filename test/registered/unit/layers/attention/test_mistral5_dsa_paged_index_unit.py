@@ -214,12 +214,13 @@ class _FakeDense:
     def __init__(self, pool=None):
         self.token_to_kv_pool = pool
         self.req_to_token_pool = None
+        self.out_graph_prep_calls = 0
 
     def init_forward_metadata(self, forward_batch):
         pass
 
     def init_forward_metadata_out_graph(self, forward_batch, in_capture=False):
-        pass
+        self.out_graph_prep_calls += 1
 
     def init_forward_metadata_in_graph(self, forward_batch):
         pass
@@ -596,6 +597,45 @@ class TestPagedSelectionMatchesTheBase(unittest.TestCase):
                 # Each row includes its current token and excludes every later
                 # proposal, however populated, plus the other request's slots.
                 self.assertEqual(_kept(slots, valid), expected)
+
+    def test_out_of_graph_verify_skip_refuses_stale_dense_plan(self):
+        backend = self.fx.backend
+        dense = backend._dense_backend
+        backend._dense_verify_prep_is_dead = True
+        width = 4
+        fb = _decode_batch(self.fx.table, [0, 2], [65, 70])
+        fb.positions = torch.tensor([65, 66, 67, 68, 70, 71, 72, 73], dtype=torch.int64)
+        fb.out_cache_loc = self.fx.table[
+            torch.tensor([0, 0, 0, 0, 2, 2, 2, 2]), fb.positions
+        ].to(torch.int64)
+        fb.forward_mode = ForwardMode.TARGET_VERIFY
+        fb.spec_info = SimpleNamespace(
+            draft_token_num=width, topk=1, ragged_verify_layout=None
+        )
+
+        backend.init_forward_metadata_out_graph(fb)
+
+        self.assertEqual(dense.out_graph_prep_calls, 0)
+        self.assertTrue(backend._dense_prep_skipped)
+        self.assertTrue(backend._verify_plan)
+        self.assertEqual(backend.rows.requests.tolist(), [0] * width + [1] * width)
+        self.assertEqual(
+            backend.rows.context_lens.tolist(), (fb.positions + 1).tolist()
+        )
+        self.assertEqual(backend.rows.spans, [width, width])
+
+        # BF16 and this below-top-k verify rule out the other fallback guards.
+        self.assertFalse(backend.is_fp8_kv)
+        self.assertFalse(backend.is_sparse)
+        with self.assertRaisesRegex(
+            NotImplementedError, "prefill plan this backend skips"
+        ):
+            backend.forward_extend(None, None, None, self.fx.layer, fb)
+
+        ordinary = _decode_batch(self.fx.table, [0, 1], [65, 70])
+        backend.init_forward_metadata_out_graph(ordinary)
+        self.assertFalse(backend._dense_prep_skipped)
+        self.assertEqual(dense.out_graph_prep_calls, 1)
 
     def test_recycled_pages_move_the_slots_under_one_length(self):
         """A radix hand-over: whole pages of another row, the length unchanged."""
