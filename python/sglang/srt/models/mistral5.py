@@ -68,7 +68,7 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import add_prefix, is_sm120
 
 if TYPE_CHECKING:
@@ -1537,6 +1537,47 @@ class _Mistral5LanguageWrapper(nn.Module):
         )
 
 
+class _Mistral5TargetLogitsProcessor(LogitsProcessor):
+    """The target's logits processor, with the opt-in FP8 output head in front.
+
+    ``LogitsProcessor._compute_lm_head`` refuses a rowwise-FP8 head under
+    ``--enable-fp32-lm-head`` (it would round to BF16 and cast), so the LeChonk
+    target opt-in keeps the FP8 value OFF the shared Parameter and this one
+    override is what routes its own logits through it: the derived buffer hangs
+    off the ``lm_head`` module (``mistral5_lm_head.PREPARED_ATTR``) and the head
+    it was handed is how it is found. Pruning, the TP gather, the DP scatter,
+    the FP32 logits buffer, softcap, sampling and logprobs all stay the shared
+    class's; a head with no derived buffer, a LoRA-wrapped head (the shared
+    precedence, kept), a call with an embedding bias and any row count above
+    this kernel's ceiling fall straight through to the operator this path
+    replaced. The draft's processor is the shared class, so FR-Spec's
+    hot-vocabulary rows keep their BF16 interpretation.
+    """
+
+    def _compute_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            PREPARED_ATTR,
+            lm_head_fp32_logits,
+        )
+
+        # The shared precedence, kept: a LoRA-wrapped head answers for itself,
+        # and a bias or a row count over the kernel's ceiling falls through.
+        if embedding_bias is None and not (
+            hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora")
+        ):
+            logits = lm_head_fp32_logits(
+                hidden_states, getattr(lm_head, PREPARED_ATTR, None)
+            )
+            if logits is not None:
+                return logits
+        return super()._compute_lm_head(hidden_states, lm_head, embedding_bias)
+
+
 class Mistral5ForCausalLM(nn.Module):
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
@@ -1565,7 +1606,19 @@ class Mistral5ForCausalLM(nn.Module):
             use_attn_tp_group=get_parallel().config.enable_dp_lm_head,
             prefix=add_prefix("lm_head", prefix),
         )
-        self.logits_processor = LogitsProcessor(text_config)
+        # One launch-time read, before any weight exists, so a value the
+        # selector cannot honour fails at model construction; with no key the
+        # processor and the head are exactly what this launch builds today.
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            fp8_lm_head_requested,
+        )
+
+        self._fp8_lm_head_opt_in = fp8_lm_head_requested()
+        self.logits_processor = (
+            _Mistral5TargetLogitsProcessor(text_config)
+            if self._fp8_lm_head_opt_in
+            else LogitsProcessor(text_config)
+        )
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.model.language_model.embed_tokens
@@ -1689,10 +1742,170 @@ class Mistral5ForCausalLM(nn.Module):
         # Fail closed on an incomplete mapping before any derived buffer is built.
         coverage.report(params_dict)
         self.model.language_model.finalize_weights()
+        self._prepare_fp8_lm_head()
         warn_unloaded_params(params_dict, loaded)
+
+    def _fp8_lm_head_refusal(self, weight: torch.Tensor) -> Optional[str]:
+        """Why this launch may not pack its target head, or ``None`` when it may.
+
+        One ordered gate over the whole launch, evaluated on an explicit request
+        only: the approved untied Nano target geometry, one rank, the FP32-logit
+        flag this kernel exists for, a paired-MXFP8 Nano checkpoint that actually
+        selects a paired linear, and exact SM120. The last requirement is not
+        decoration. What keeps this derived buffer from outliving a hot weight
+        update is ``_packed_scale_rejection``
+        (model_runner_components/weight_updater.py), asked by every update op --
+        disk, distributed, tensor, IPC -- before any allocation, collective or
+        write; it refuses because some module's method answers, and
+        ``_model_load_weights_direct`` (:570, reached from :487) writes
+        ``param`` straight, with no post-load hook to re-pack. A configuration
+        can declare paired scales and select no paired module at all (a
+        full-attention pattern with both ``quantize_attn_projections`` and
+        ``quantize_indexer_q_projection`` off), and then nothing blocks a direct
+        write to ``lm_head.weight`` -- so the guard asks the constructed model,
+        not just the config. The ``_mistral5_mxfp8_packed`` marker is deliberately
+        NOT what it asks: ``loader.py`` runs ``load_weights`` (:1475) before
+        ``process_weights_after_loading`` (:1496), which is what packs and sets
+        the marker, so requiring it here would reject a perfectly good first
+        load. Every miss is a refusal rather than a silent fallback: the control
+        path stays available by removing the key.
+        """
+        from sglang.srt.layers.quantization import mistral5_lm_head as fp8
+        from sglang.srt.layers.quantization.mistral5_quant import (
+            Mistral5Mxfp8LinearMethod,
+            Mistral5QuantConfig,
+        )
+
+        request = f"{fp8.OVERRIDE_KEY}=true"
+        remove = " Remove the key to run the BF16 head this launch runs today."
+        if not fp8.source_weight_ok(weight):
+            return (
+                f"{request} packs the resident target head at load, which needs a "
+                f"contiguous strided BF16 CUDA Parameter; lm_head.weight is "
+                f"{weight.dtype} {tuple(weight.shape)} on {weight.device} with "
+                f"layout {weight.layout}.{remove}"
+            )
+        if tuple(weight.shape) != fp8.APPROVED_HEAD_SHAPE:
+            return (
+                f"{request} is priced for the untied Nano target head "
+                f"{fp8.APPROVED_HEAD_SHAPE}, not {tuple(weight.shape)}.{remove}"
+            )
+        if (
+            any(
+                getattr(config, "tie_word_embeddings", False)
+                for config in (self.config, self.text_config)
+            )
+            or weight is self.model.language_model.embed_tokens.weight
+        ):
+            return (
+                f"{request} packs a copy of the output head only, so a tied "
+                "embedding/head (tok_embeddings == output.weight) would keep "
+                "scoring rows the checkpoint no longer has."
+            )
+        parallel = get_parallel()
+        if (
+            parallel.tp_size != 1
+            or parallel.attn_tp_size != 1
+            or parallel.attn_dp_size != 1
+        ):
+            return (
+                f"{request} needs one rank; this launch is tp/attn_tp/attn_dp = "
+                f"{parallel.tp_size}/{parallel.attn_tp_size}/"
+                f"{parallel.attn_dp_size}, and a sharded head has not been run "
+                f"with this store.{remove}"
+            )
+        if not get_exec().features.enable_fp32_lm_head:
+            return (
+                f"{request} exists to hand the target FP32 logits from an FP32 "
+                "store, so it requires --enable-fp32-lm-head (the shared "
+                "rowwise-FP8 refusal under that flag stays in force for "
+                f"Flash-Next).{remove}"
+            )
+        quant_config = self.quant_config
+        if not (
+            isinstance(quant_config, Mistral5QuantConfig)
+            and quant_config.has_mxfp8_linears
+            and quant_config.use_mxfp8_linears
+            and any(
+                isinstance(
+                    getattr(module, "quant_method", None), Mistral5Mxfp8LinearMethod
+                )
+                for module in self.model.language_model.modules()
+            )
+        ):
+            return (
+                f"{request} needs a paired-MXFP8 Nano checkpoint (params.json "
+                "quantization block, --quantization mistral5_mxfp4) that selects "
+                "at least one paired linear in this target, because that module is "
+                "what blocks an online weight update from leaving this packed head "
+                "behind, and this model was given none."
+            )
+        index = weight.device.index
+        if index is None:
+            index = torch.cuda.current_device()
+        capability = torch.cuda.get_device_capability(index)
+        if capability != (12, 0):
+            return (
+                f"{request} is written for exact SM120 and cuda:{index} is "
+                f"SM{capability[0]}{capability[1]}.{remove}"
+            )
+        return None
+
+    def _prepare_fp8_lm_head(self) -> None:
+        """Build or refresh the derived FP8 copy of the approved target head.
+
+        Run from every place this model finalizes weights -- the end of both
+        ``load_weights`` paths and ``post_load_weights`` -- so the capture-safe
+        pass of the startup weight-load overlap, the commit that follows it and
+        a repeated post-load all end with a buffer holding the bytes the
+        checkpoint has NOW, in the storage a captured graph already points at
+        (``mistral5_lm_head.refresh_lm_head``). An opt-in this launch cannot
+        honour fails at finalization instead of serving the control silently, a
+        finalization that cannot be honoured (inside a capture, or with the head
+        on a device another thread owns) fails instead of leaving a pack whose
+        source may have moved underneath it, and only a not-yet-materialized
+        (meta) head defers -- every load path finalizes again.
+        """
+        if not self._fp8_lm_head_opt_in:
+            return
+        weight = getattr(self.lm_head, "weight", None)
+        if weight is None or weight.device.type == "meta":
+            return  # true deferral: not loaded yet, and every load path ends again
+        from sglang.srt.layers.quantization import mistral5_lm_head as fp8
+
+        if weight.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"{fp8.OVERRIDE_KEY}=true was finalized inside a CUDA graph capture, "
+                "where it can neither pack (the buffers would come from the graph's "
+                "private pool) nor refresh the resident buffers a replay "
+                "dereferences. Finalize the weights outside capture."
+            )
+        refusal = self._fp8_lm_head_refusal(weight)
+        if refusal is not None:
+            raise ValueError(refusal)
+        index = weight.device.index
+        if index is not None and index != torch.cuda.current_device():
+            raise ValueError(
+                f"{fp8.OVERRIDE_KEY}=true packs lm_head.weight where it is resident, "
+                f"and {weight.device} is not this thread's current CUDA device "
+                f"(cuda:{torch.cuda.current_device()})."
+            )
+        prepared = getattr(self.lm_head, fp8.PREPARED_ATTR, None)
+        derived_bytes = weight.numel() + weight.shape[0] * torch.float32.itemsize
+        setattr(self.lm_head, fp8.PREPARED_ATTR, fp8.refresh_lm_head(prepared, weight))
+        if prepared is None:
+            logger.info(
+                "Mistral 5: FP8 target output head prepared for %d vocabulary rows "
+                "of %d hidden; %d MiB of FP8 values and row scales resident next to "
+                "the BF16 weight the draft and the control path keep reading",
+                weight.shape[0],
+                weight.shape[1],
+                derived_bytes // (1 << 20),
+            )
 
     def post_load_weights(self) -> None:
         self.model.language_model.finalize_weights()
+        self._prepare_fp8_lm_head()
 
 
 class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
@@ -1844,6 +2057,7 @@ class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
             )
         coverage.report(params_dict)
         self.model.language_model.finalize_weights()
+        self._prepare_fp8_lm_head()
         warn_unloaded_params(params_dict, loaded)
 
 
