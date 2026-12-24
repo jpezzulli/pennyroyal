@@ -1,6 +1,9 @@
 // Mistral 5 Nano ("LeChonk") packed-MXFP4 routed-expert decode fast path for
-// SM120: the M=1..7, top-10, TP1 case, run directly on the native resident
-// expert banks (U8 E2M1 + U8 UE8M0 block-32 scales, non-gated).
+// SM120: the M=1..128, top-10, TP1 case, run directly on the native resident
+// expert banks (U8 E2M1 + U8 UE8M0 block-32 scales, non-gated). M is physical
+// rows, not serving slots: rows past the 1/2 baseline arrive only with the
+// caller's host-side proof of a live ordinary-decode or target-verify step, so
+// this entry point never decides for itself which batch it was handed.
 //
 // Provenance: the register E2M1 decode, its 32-weight block dot, the
 // evict-first weight load and the two expert kernels below are adapted from
@@ -316,11 +319,11 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(
 
 }  // namespace m5nano
 
-/// LeChonk-only M=1..7 decode entry point. One call = three launches on the
+/// LeChonk-only M=1..128 decode entry point. One call = three launches on the
 /// tensors' own device and the active FFI stream (CUDA-graph capturable):
-/// W1+act, W2 into FP32 slot partials, ordered combine. The kernels tile by
-/// (rows, pair) with pair == m * kTopK, so nothing inside them reads m; the
-/// only row-count rule is the guard below.
+/// W1+act, W2 into FP32 slot partials, ordered combine. The adapted kernels
+/// use one grid row per token/expert pair, or per token for the combine.
+/// The host guard below bounds the number of physical rows.
 ///
 /// All shapes, dtypes, strides (hence contiguity) and devices are verified,
 /// and the pointers that feed 16B vector loads are checked for 16B alignment;
@@ -362,13 +365,15 @@ struct NanoMxfp4DecodeKernel {
     // One row-count ceiling for the whole path: mirrors NANO_MAX_M (Python
     // wrapper), _NANO_GEMV_MAX_M (quant eligibility gate) and
     // _ROUTED_OVERLAP_MAX_TOKENS (model-side fork gate); the CPU test
-    // extracts this literal and pins all four together. Rows past the 1/2
-    // baseline reach here only with the caller's scoped decode-mode proof;
-    // wider than this, the caller was supposed to route to the grouped
-    // Triton control -- a failure here is a dispatch bug, not an unsupported
-    // batch.
-    static constexpr int64_t kMaxDecodeRows = 7;
-    RuntimeCheck(m >= 1 && m <= kMaxDecodeRows, "the Nano MXFP4 decode fast path is M=1..7 only, got M=", m);
+    // extracts this literal and pins all four together. It counts physical
+    // rows of any eligible step, padded rows included, so a 16-request
+    // verify batch fits at W4 (64) and at W8 (128). Rows past the 1/2
+    // baseline reach here only with the caller's scoped proof of a live
+    // ordinary-decode or target-verify step; wider than this, the caller was
+    // supposed to route to the grouped Triton control -- a failure here is a
+    // dispatch bug, not an unsupported batch.
+    static constexpr int64_t kMaxDecodeRows = 128;
+    RuntimeCheck(m >= 1 && m <= kMaxDecodeRows, "the Nano MXFP4 decode fast path is M=1..128 only, got M=", m);
     const int64_t pairs = m * KT;
     // The W1/W2 launches put the pairs in gridDim.y, which caps at 65535.
     // kMaxDecodeRows * kTopK is far below it today; the bound belongs to the
