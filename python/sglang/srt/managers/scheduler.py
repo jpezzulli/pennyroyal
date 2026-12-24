@@ -5430,6 +5430,30 @@ def configure_scheduler_process(
     return dp_rank
 
 
+def _set_threaded_tqdm_lock_for_rust_worker() -> None:
+    """Use a process-local reentrant lock for the single Rust scheduler worker."""
+    import multiprocessing
+    import threading
+
+    if (
+        not envs.SGLANG_RUST_SERVER.get()
+        or multiprocessing.parent_process() is None
+        or multiprocessing.get_start_method(allow_none=True) != "spawn"
+    ):
+        return
+
+    parallel = get_parallel().config
+    if (parallel.tp_size, parallel.pp_size, parallel.dp_size) != (1, 1, 1):
+        return
+
+    from tqdm import tqdm
+
+    # Do not call get_lock(): it constructs the unwanted multiprocessing lock.
+    if hasattr(tqdm, "_lock"):
+        return
+    tqdm.set_lock(threading.RLock())
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -5449,6 +5473,7 @@ def run_scheduler_process(
     load_plugins()
     # Publish before anything in this process reads configuration.
     publish(server_args, role="scheduler")
+    _set_threaded_tqdm_lock_for_rust_worker()
     dp_rank = configure_scheduler_process(
         server_args,
         gpu_id,
