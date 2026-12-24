@@ -184,7 +184,11 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.multimodal_processor import (
+    get_mm_processor,
+    get_mm_processor_cls,
+    import_processors,
+)
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     decide_defer_seq_lens_host_copy,
@@ -875,13 +879,31 @@ class Scheduler(
         ):
             try:
                 import_processors("sglang.srt.multimodal.processors")
-                self._mm_processor = get_mm_processor(
-                    self.model_config.hf_config,
-                    server_args,
-                    self.processor,
-                    "default",
-                    skip_mm_pool=True,
+                # Native Rust Mistral5 uses ordinary scalar positions, so
+                # its expected registry miss needs no Python M-RoPE fallback.
+                skip_mm_processor = (
+                    envs.SGLANG_RUST_SERVER.get()
+                    and not self.model_config.model_is_mrope
+                    and not envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+                    and getattr(self.model_config.hf_config, "model_type", None)
+                    == "mistral5"
+                    and getattr(self.model_config.hf_config, "architectures", None)
+                    == ["Mistral5ForConditionalGeneration"]
+                    and get_mm_processor_cls(
+                        self.model_config.hf_config,
+                        server_args,
+                        model_config=self.model_config,
+                    )
+                    is None
                 )
+                if not skip_mm_processor:
+                    self._mm_processor = get_mm_processor(
+                        self.model_config.hf_config,
+                        server_args,
+                        self.processor,
+                        "default",
+                        skip_mm_pool=True,
+                    )
             except Exception:
                 logger.warning(
                     "Failed to load multimodal processor in scheduler; "
