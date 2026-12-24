@@ -95,11 +95,9 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
     """Hybrid full/GDP KV pool plus a paged FP8+FP32 DSA index-key sidecar."""
 
     # Retraction offload (``get_cpu_copy`` / ``load_cpu_copy`` below) carries the
-    # sidecar, so a backed-up request comes back with its index keys. The HiCache
-    # L2/L3 tiers do not: they copy ``full_kv_pool`` and the mamba state and have
-    # no slot for this buffer, which would restore a request whose sparse
-    # selection then reads keys that were never written back — so the pool refuses
-    # that configuration instead of leaving it silently stale.
+    # sidecar, so a backed-up request comes back with its index keys. The paired
+    # HiCache path persists the index and KV-scale pages separately; other
+    # HiCache configurations remain refused rather than restoring stale keys.
     cpu_copy_carries_mamba = True
 
     @staticmethod
@@ -154,14 +152,20 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
         post_capture_active: bool = False,
         enable_hierarchical_cache: bool = False,
     ):
-        if enable_hierarchical_cache:
+        # Core owns the TP1 pairing check; this constructor has no TP-size arg.
+        if enable_hierarchical_cache and (
+            page_size != MISTRAL5_DSA_INDEX_PAGE
+            or dtype != torch.float8_e4m3fn
+            or head_num != 1
+            or head_dim != 256
+            or torch.device(device).type != "cuda"
+        ):
             raise NotImplementedError(
-                "Mistral 5 DSA has no HiCache path for its paged index-key cache: "
-                "the L2/L3 tiers copy the full-attention KV and the GDP state, so a "
-                "restored request would select blocks from index keys that were "
-                "never backed up. Run without --enable-hierarchical-cache, or "
-                "register the sidecar as a PoolName.INDEXER host pool alongside "
-                "PoolName.KV first."
+                "Mistral 5 DSA HiCache currently requires the paired TP1, "
+                "native 1x256-KV, 64-token-page FP8 E4M3 CUDA layout; got "
+                f"page_size={page_size}, dtype={dtype}, device={device}. "
+                "Run without --enable-hierarchical-cache, or use the paired "
+                "Core registration for that layout."
             )
         if page_size <= 0 or page_size % MISTRAL5_DSA_INDEX_PAGE != 0:
             raise ValueError(
