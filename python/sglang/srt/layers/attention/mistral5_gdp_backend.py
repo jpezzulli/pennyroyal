@@ -1821,11 +1821,38 @@ class Mistral5GDPMixer(nn.Module):
             and getattr(spec_info, "draft_token_num", 0) == 4
             and getattr(spec_info, "ragged_verify_layout", None) is None
         )
+        # Ordinary EXTEND can use this read-only view with the native local
+        # consumer: forward_extend only reads the raw tracking window, and
+        # causal_conv1d_fn uses explicit strides on the transpose; empty_like
+        # gives the dense token-major result after transpose. projected is not
+        # mutated, and the exact layout gates keep all other paths packed.
+        lean_extend_handoff = False
+        if (
+            self._verify_lean_staging
+            and forward_batch.forward_mode == forward_batch.forward_mode.EXTEND
+            and projected.is_cuda
+            and projected.dtype is torch.bfloat16
+            and projected.dim() == 2
+            and projected.shape[1] == 18528
+            and projected.stride() == (18528, 1)
+            and mixed_vkq.shape[1] == 16896
+            and mixed_vkq.stride() == (18528, 1)
+        ):
+            backend = _current_attn_backend()
+            linear_backend = getattr(backend, "linear_attn_backend", backend)
+            lean_extend_handoff = (
+                isinstance(linear_backend, Mistral5GDPAttnBackend)
+                and not linear_backend.is_draft_worker
+            )
         core = self.attn(
             forward_batch,
             mixed_qkv=(
                 mixed_vkq
-                if fused_backend is not None or lean_verify_handoff
+                if (
+                    fused_backend is not None
+                    or lean_verify_handoff
+                    or lean_extend_handoff
+                )
                 else mixed_vkq.contiguous()
             ),
             a=a,
