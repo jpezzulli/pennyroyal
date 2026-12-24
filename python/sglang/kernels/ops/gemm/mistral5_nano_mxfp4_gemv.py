@@ -14,10 +14,9 @@
 routed experts ("LeChonk"): M in 1..NANO_MAX_M, top-10, TP1, BF16 activations.
 M counts physical token rows -- padded rows included -- and is independent of
 the number of serving slots: 16 concurrent requests verify 64 rows at width 4
-and 128 at width 8. Rows 1/2 match the baseline; rows 3..NANO_MAX_M reach the
-run() host guard only when mistral5_quant's per-call gate has the live
-ordinary-decode or target-verify proof (see nano_gemv_decode_step there) --
-this wrapper does not re-check the mode.
+and 128 at width 8. For rows 3..NANO_MAX_M, mistral5_quant.nano_gemv_decode_step
+checks for decode, target verification or the built-in MTP layer's draft
+extension. This wrapper relies on that check.
 
 Runs the native resident banks (U8 E2M1 + U8 UE8M0 block-32 scales, stored
 separately for w13/w2) with a register-unpack batched GEMV per (token, slot)
