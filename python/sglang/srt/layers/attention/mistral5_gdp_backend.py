@@ -65,7 +65,8 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   into the pool's existing per-token ``intermediate_ssm`` scratch, keyed by
   BATCH POSITION (the shared commit reads ``src_idx = pid_req``, see
   ``scatter_mamba_states_after_mtp_verify``), and leaves BOTH live state rows
-  untouched -- the recurrent state is walked on a gathered copy and the conv
+  untouched -- the recurrent state is read in place (fused chain, below) or walked
+  on a gathered copy (FLA loop) and never written, and the conv
   windows are rolled in a private gathered batch with the kernels' own
   ``PAD_SLOT_ID`` skip -- so rejecting a suffix costs nothing and an inactive
   row keeps both halves of its state. Tree drafts, a ragged verify layout, and
@@ -73,13 +74,16 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   raise
   (``self.topk > 1`` or the parent-link buffer, because the base leaves that
   buffer None on a dummy warmup) raise :class:`NotImplementedError` before
-  anything is mutated; the loop is a
+  anything is mutated; where the fused chain kernel does not apply, the per-token
+  FLA loop is a
   correctness-first path, not a fast one (see the ``ponytail`` note there).
 * a strided (page-major / unified-memory envelope) conv or recurrent pool is
   rejected up front by prefill and decode: both FLA entry points used here are
   ``@input_guard``-wrapped, which ``.contiguous()``-es its tensor arguments, so
   the kernels' in-place state write would land in a copy and be silently lost.
-  Target verify is unaffected (it works on a gathered copy by construction).
+  Target verify is unaffected (the fused chain kernel takes any slot / row pitch it
+  can address, and the loop it falls back to works on a gathered copy by
+  construction).
   Upgrade path: call the kernels' ``*_fwd`` entry points, which take the real
   per-slot pitch (``stride_h0_source``), or gather/scatter like
   ``GDNAttnBackend``'s ``needs_state_gather`` does.
@@ -98,7 +102,21 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   same. Availability is resolved lazily on the first decode step and refused
   (once, cached) for a machine or a batch it was not compiled for, so every other
   configuration, and a box without the JIT toolchain, keeps the FLA path above.
-  Prefill, chunked continuation and target verify always use FLA.
+  Prefill and chunked continuation always use FLA.
+* the verify *recurrence* has its own SM120 fused chain kernel
+  (``kernels/ops/attention/gdp_sm120_verify``, adapted with credit from the same
+  vLLM-Moet tooling's parallel-W verify kernel, with the live / scratch split
+  cross-checked against upstream PR 59418's Triton verify kernel): ONE launch walks
+  all four tokens of a request's draft chain (three draft tokens plus the token
+  already decoded -- the Nano MTP width) and writes the state after each token
+  straight into the positional ``intermediate_ssm`` rows the shared commit reads,
+  so the per-token ``gdp_gates`` / ``gdp_expand_to_gdn`` / FLA launch / snapshot
+  copy quartet collapses to one kernel. It never writes the live pool row: the
+  snapshot semantics, the commit and the rejection of a suffix are exactly the
+  loop's. Same rules as the decode kernel -- TP1, K=128, V=64, rank 3, an FP32 pool
+  and an FP32 scratch it can address at their real pitches, resolved lazily and
+  refused once, so any other draft width, layout or machine keeps the per-token FLA
+  loop (one launch and one snapshot copy per token, on a gathered state copy).
 * both mixer projections run through the resident donor BF16 skinny GEMV
   (``layers/quantization/w8a16_gemv.bf16_gemv``, the helper the draft MTP entry
   fusion already uses) on an eligible step instead of their linear. See
@@ -382,10 +400,11 @@ def gdp_recurrent_step(
 
 
 # ==============================================================================
-# SM120 fused decode step (automatic dispatch to kernels/ops/attention/gdp_sm120_decode)
+# SM120 fused decode / verify recurrences (automatic dispatch to
+# kernels/ops/attention/gdp_sm120_decode and .../gdp_sm120_verify)
 # ==============================================================================
 
-# Heads the fused kernel is compiled for == the model's GDP head count is what
+# Heads the fused kernels are compiled for == the model's GDP head count is what
 # makes the step TP1: heads shard head-wise across attn ranks, so 24 local heads
 # at 24 global heads means one rank.
 _FUSED_DECODE_HEADS = 24
@@ -449,6 +468,73 @@ def _fused_gdp_decode(
         dt_bias,
         ssm_states,
         cache_indices,
+    )
+
+
+# Tri-state availability cache for the verify chain, same rules and same reasons as
+# the decode cache above (the two build independently, so one can be unavailable on a
+# box where the other built).
+_fused_verify_module: object = None
+
+
+def _fused_gdp_verify(
+    num_householder: int,
+    num_draft_tokens: int,
+    heads_are_local: bool,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    scratch_rows: torch.Tensor,
+    scratch: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """A whole rank-3 GDP draft chain on the SM120 fused kernel, or ``None`` to run
+    the FLA ``n*T`` reduction once per draft token instead.
+
+    Same contract as :func:`_fused_gdp_decode`, and the same answers to the same
+    questions: the caller has run the conv either way, ``None`` comes from decisions
+    taken before anything is mutated, and an error from the launch propagates
+    because the kernel may already have written snapshots. Unlike decode, the live
+    pool row is not written at all -- ``scratch`` gets the per-token states, and a
+    row whose pool slot is not live gets neither a state read nor a snapshot.
+    """
+    global _fused_verify_module
+    if _fused_verify_module is False or num_householder != 3 or not heads_are_local:
+        return None
+    if _fused_verify_module is None:
+        _fused_verify_module = False
+        try:
+            from sglang.kernels.ops.attention import gdp_sm120_verify
+            from sglang.srt.utils.common import is_sm120
+
+            if is_sm120():
+                _fused_verify_module = gdp_sm120_verify
+        except Exception:  # no CUDA / no kernel module / no build toolchain
+            logger.warning(
+                "Mistral 5 GDP: SM120 fused verify chain unavailable; target verify "
+                "runs on the FLA n*T reduction.",
+                exc_info=True,
+            )
+    if _fused_verify_module is False:
+        return None
+    return _fused_verify_module.fused_verify(
+        num_draft_tokens,
+        query,
+        key,
+        value,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+        scratch_rows,
+        scratch,
     )
 
 
@@ -591,8 +677,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = int(text_config.gdp_num_householder)
-        # The fused SM120 decode kernel takes the heads unsharded, so it applies
-        # only where the local head count is the whole head count (TP1).
+        # The fused SM120 kernels take the heads unsharded, so they apply only
+        # where the local head count is the whole head count (TP1).
         self.fused_decode_heads_are_local = (
             int(text_config.gdp_num_heads) == _FUSED_DECODE_HEADS
         )
@@ -917,7 +1003,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         # discard row, so cuda-graph padding past the pool cannot collide with a
         # live request's scratch row. Fixed-shape indexing only: no nonzero, so
         # this stays capturable.
-        rows = self.verify_intermediate_state_indices[:batch].to(torch.int64)
+        rows_i32 = self.verify_intermediate_state_indices[:batch]
+        rows = rows_i32.to(torch.int64)
         # Same for the conv history: _causal_conv1d_update_kernel stores the
         # rolled window unconditionally once it is past its PAD_SLOT_ID early
         # return (causal_conv1d_triton STEP 2), so handing it the live pool row
@@ -951,6 +1038,29 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         query, key, value = gdp_split_conv_output(
             mixed.reshape(mixed_qkv.shape[0], -1), **dims
         )
+        # One SM120 launch walks the whole draft chain, gates included, and writes
+        # the per-token states straight into the positional scratch below. What it
+        # declines -- any other draft width, block layout, pool or scratch dtype,
+        # a sharded head layout, a machine without the kernel -- runs the FLA loop
+        # after this, which is the correctness-first path of every other shape.
+        fused = _fused_gdp_verify(
+            n,
+            num_draft_tokens,
+            self.fused_decode_heads_are_local,
+            query,
+            key,
+            value,
+            a,
+            b,
+            layer.A_log,
+            layer.dt_bias,
+            layer_cache.temporal,
+            slots,
+            rows_i32,
+            intermediate,
+        )
+        if fused is not None:
+            return fused.reshape(mixed_qkv.shape[0], num_heads, head_v_dim)
         alpha, beta = gdp_gates(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
@@ -969,14 +1079,15 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
             dtype=mixed_qkv.dtype,
             device=mixed_qkv.device,
         )
-        # Verify walks a gathered copy and snapshots every draft token instead of
+        # Verify reads the live state and snapshots every draft token instead of
         # updating the live pool row: whatever the commit does not accept simply
         # never happens, an inactive row (negative slot) keeps its own state, and
         # a strided envelope pool is fine because nothing is written in place.
         state = layer_cache.temporal[slots.to(torch.long).clamp(min=0)].float()
-        # ponytail: one recurrent launch + one snapshot copy per draft token.
-        # Upgrade path: a GDP-aware verify kernel that caches a snapshot every
-        # n steps (n = num_householder) of the n*T expansion, one launch.
+        # ponytail: one recurrent launch + one snapshot copy per draft token, on a
+        # gathered state copy. Upgrade path: the SM120 fused chain kernel above, one
+        # launch for a four-token chain; anything wider (or any other geometry) is
+        # what this loop is for.
         for step in range(num_draft_tokens):
             q_exp, k_exp, v_exp, g_exp, b_exp = gdp_expand_to_gdn(
                 query[:, step],
