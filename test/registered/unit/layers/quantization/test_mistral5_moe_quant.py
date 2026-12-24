@@ -2093,7 +2093,23 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         fake = types.ModuleType(_GEMV_MODULE)
         fake.prepare = lambda: None
 
-        def fake_gemv(x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=False):
+        def fake_gemv(
+            x,
+            w13,
+            s13,
+            w2,
+            s2,
+            ids,
+            wts,
+            clamp,
+            scaling,
+            group_w2=False,
+            group_w1=False,
+        ):
+            if group_w1 and not group_w2:
+                raise AssertionError("group_w1 requires an explicit group_w2")
+            if group_w1:
+                return "GROUPED_W1_W2"
             return "GROUPED_W2" if group_w2 else "STUB"
 
         fake.nano_mxfp4_moe_gemv = fake_gemv
@@ -2111,7 +2127,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         # derived from the production gates or row constants under test.
         proven_modes = (
             (ForwardMode.DECODE, "STUB"),
-            (ForwardMode.TARGET_VERIFY, "GROUPED_W2"),
+            (ForwardMode.TARGET_VERIFY, "GROUPED_W1_W2"),
         )
         rejected_modes = (
             ForwardMode.EXTEND,
@@ -2120,17 +2136,36 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             ForwardMode.IDLE,
             None,
         )
+        from sglang.kernels.ops.gemm import mistral5_nano_mxfp4_gemv as gemv
+
+        x = torch.zeros(24, 768, dtype=torch.bfloat16)
+        ids = torch.zeros(24, 10, dtype=torch.int32)
+        wts = torch.ones(24, 10, dtype=torch.float32)
+        bank = torch.zeros(1, dtype=torch.uint8)
+        wrapper_args = (x, bank, bank, bank, bank, ids, wts, 16.0, 1.0)
+        with mock.patch.object(gemv, "_jit_mistral5_nano_gemv_module") as jit:
+            native = jit.return_value
+            for flags, expected in (
+                ({}, "run"),
+                ({"group_w2": True}, "run_grouped_w2"),
+                ({"group_w2": True, "group_w1": True}, "run_grouped_w1w2"),
+                ({"group_w1": True}, "run_grouped_w1w2"),
+            ):
+                native.reset_mock()
+                gemv.nano_mxfp4_moe_gemv(*wrapper_args, **flags)
+                self.assertEqual([call[0] for call in native.mock_calls], [expected])
+
         with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}):
             self.assertIsNone(decide(3), "wide row with no live mode at all")
             for mode, expected in proven_modes:
                 with step(mode):
-                    for m in (1, 2, 3, 4, 8):
+                    for m in range(1, 24):
                         self.assertEqual(decide(m), "STUB", f"{mode} M={m}")
-                    for m in (24, 128):
+                    for m in range(24, 129):
                         self.assertEqual(decide(m), expected, f"{mode} M={m}")
             with step(ForwardMode.TARGET_VERIFY):
                 self.assertEqual(decide(23), "STUB", "TARGET_VERIFY M=23")
-                self.assertEqual(decide(28), "GROUPED_W2", "TARGET_VERIFY M=28")
+                self.assertEqual(decide(28), "GROUPED_W1_W2", "TARGET_VERIFY M=28")
             for mode in rejected_modes:
                 with step(mode):
                     for m in (3, 4, 8, 24, 128):
@@ -2179,6 +2214,26 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                         self.assertIsNone(decide(24))
                     self.assertEqual(
                         decide(24), expected, "outer proven scope restored"
+                    )
+            # Inner DECODE/MTP must not inherit the outer TARGET_VERIFY flags.
+            with step(ForwardMode.TARGET_VERIFY):
+                for inner_mode, mtp in (
+                    (ForwardMode.DECODE, False),
+                    (ForwardMode.DRAFT_EXTEND_V2, True),
+                ):
+                    with step(inner_mode, mtp=mtp):
+                        self.assertEqual(decide(24), "STUB", f"{inner_mode} inner")
+                    self.assertEqual(
+                        decide(24), "GROUPED_W1_W2", "outer verify restored"
+                    )
+                    with self.assertRaises(RuntimeError):
+                        with step(inner_mode, mtp=mtp):
+                            self.assertEqual(
+                                decide(24), "STUB", f"{inner_mode} exceptional inner"
+                            )
+                            raise RuntimeError("mid-forward failure")
+                    self.assertEqual(
+                        decide(24), "GROUPED_W1_W2", "outer verify restored"
                     )
             # Exception mid-forward unwinds each proven mode's token, so the
             # very next call is unproven again without manual state cleanup.
@@ -2671,19 +2726,47 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             grouped_seen.append(tuple(x.shape))
             return real_grouped(layer, x, ids, wts, clamp, scaling)
 
-        def fast_spy(x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=False):
-            fast_seen.append(tuple(x.shape))
+        def fast_spy(
+            x,
+            w13,
+            s13,
+            w2,
+            s2,
+            ids,
+            wts,
+            clamp,
+            scaling,
+            group_w2=False,
+            group_w1=False,
+        ):
+            if group_w1 and not group_w2:
+                raise AssertionError("group_w1 requires an explicit group_w2")
+            fast_seen.append((tuple(x.shape), group_w2, group_w1))
             return real_fast(
-                x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=group_w2
+                x,
+                w13,
+                s13,
+                w2,
+                s2,
+                ids,
+                wts,
+                clamp,
+                scaling,
+                group_w2=group_w2,
+                group_w1=group_w1,
             )
 
-        def check_fast(m, mode, seed):
+        def check_fast(m, mode, seed, group_w2=False, group_w1=False):
             grouped_seen.clear()
             fast_seen.clear()
             x = torch.randn(m, self.L, dtype=torch.bfloat16, device="cuda")
             ids, wts = self._routing(m, seed=seed)
             fast = self._apply_decode(x, ids, wts, mode=mode)
-            self.assertEqual(fast_seen, [(m, self.L)], f"M={m} must use packed experts")
+            self.assertEqual(
+                fast_seen,
+                [((m, self.L), group_w2, group_w1)],
+                f"M={m} must use packed experts with the requested flags",
+            )
             self.assertEqual(grouped_seen, [], f"M={m} must not use grouped kernels")
             self._assert_close(
                 fast, self._reference(x, ids, wts), f"M={m} vs reference"
@@ -2719,9 +2802,16 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             # the old narrow cases and add M=8 and W4's 24-row positive case.
             for m in (1, 2, 3, 4, 5, 6, 7, 8, 24):
                 check_fast(m, ForwardMode.DECODE, seed=m)
-            # A real target-verify call at the upper eligible boundary must
-            # take the packed path, not merely agree numerically with fallback.
-            check_fast(128, ForwardMode.TARGET_VERIFY, seed=128)
+            # Real target-verify calls are all at/above the 24-row threshold
+            # (24, 28 and 128); every one must carry both flags.
+            for m in (24, 28, 128):
+                check_fast(
+                    m,
+                    ForwardMode.TARGET_VERIFY,
+                    seed=m,
+                    group_w2=True,
+                    group_w1=True,
+                )
             # Narrow EXTEND remains mode-free; a wide ordinary EXTEND falls
             # back to grouped even though its row count is otherwise eligible.
             check_fast(2, ForwardMode.EXTEND, seed=65)
@@ -2732,6 +2822,28 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                 check_grouped(
                     129, mode, seed=129 if mode is ForwardMode.DECODE else 130
                 )
+
+        # Direct wrapper controls: ungrouped and W2-only remain valid even
+        # though scoped target verification now requests both flags.
+        for group_w2 in (False, True):
+            x = torch.randn(24, self.L, dtype=torch.bfloat16, device="cuda")
+            ids, wts = self._routing(24, seed=700 + group_w2)
+            got = real_fast(
+                x,
+                self.w13,
+                self.s13,
+                self.w2,
+                self.s2,
+                ids,
+                wts,
+                self.CLAMP,
+                self.SCALE,
+                group_w2=group_w2,
+                group_w1=False,
+            )
+            self._assert_close(
+                got, self._reference(x, ids, wts), f"direct group_w2={group_w2}"
+            )
 
     def test_overlapping_distinct_and_invalid_routes(self):
         # distinct within a token, overlapping across tokens
