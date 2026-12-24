@@ -145,6 +145,17 @@ def test_a_source_without_git_still_names_the_release(tmp_path):
 def test_every_launch_path_prints_the_identity_before_its_preflight():
     for path in LAUNCH_PATHS:
         text = path.read_text()
+        if path in NATIVE_RECIPES:
+            setup = (
+                "lechonk-setup.sh"
+                if path.name == "serve-lechonk.sh"
+                else "flash-next-setup.sh"
+            )
+            assert f'source "$SCRIPT_DIR/{setup}"' in text
+            assert (
+                'source "$SCRIPT_DIR/native-setup.sh"' in (CONFIGS / setup).read_text()
+            )
+            text = (CONFIGS / "native-setup.sh").read_text()
         assert "pennyroyal_version_banner" in text, path
         configs = (
             "$IMAGE_CONFIGS" if "IMAGE_CONFIGS/tp-devices.sh" in text else "$SCRIPT_DIR"
@@ -154,9 +165,7 @@ def test_every_launch_path_prints_the_identity_before_its_preflight():
         ), path
         # Once: the identity is stated ahead of the settings summary, not twice.
         assert text.count("pennyroyal_version_banner") == 1, path
-        assert text.index("pennyroyal_version_banner") < text.index(
-            'mkdir -p "$CACHE_BASE"'
-        ), path
+        assert text.index("pennyroyal_version_banner") < text.index("mkdir -p "), path
 
 
 if __name__ == "__main__":

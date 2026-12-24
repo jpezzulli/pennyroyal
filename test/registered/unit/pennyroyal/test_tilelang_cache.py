@@ -56,8 +56,22 @@ IMPORT_MARKERS = (
 def test_every_launch_path_routes_tilelang_under_the_cache_root():
     for path in LAUNCH_PATHS:
         text = path.read_text()
+        created = CREATED
+        if path.parent == CONFIGS:
+            # Native setup creates all compiler caches in one mkdir before PLE.
+            setup = (CONFIGS / "flash-next-setup.sh").read_text()
+            text = text.replace('source "$SCRIPT_DIR/flash-next-setup.sh"', setup)
+            text = text.replace(
+                'source "$SCRIPT_DIR/native-setup.sh"',
+                (CONFIGS / "native-setup.sh").read_text(),
+            )
+            created = next(
+                line
+                for line in text.splitlines()
+                if line.startswith("mkdir -p ") and '"$TILELANG_CACHE_DIR"' in line
+            )
         assert EXPORT in text, path
-        assert CREATED in text, path
+        assert created in text, path
         imports = [
             index
             for marker in IMPORT_MARKERS
@@ -65,8 +79,7 @@ def test_every_launch_path_routes_tilelang_under_the_cache_root():
         ]
         assert imports, f"no interpreter entry point in {path}"
         # Set up, and the directory created, before that first import.
-        assert text.index(CREATED) < min(imports), path
-        assert text.index(EXPORT) < min(imports), path
+        assert text.index(EXPORT) < text.index(created) < min(imports), path
 
 
 def test_the_generated_startup_file_carries_the_route(tmp_path):

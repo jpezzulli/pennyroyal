@@ -1375,12 +1375,19 @@ def _plan_native(
     recipe = root / RECIPE_DIR_RELPATH / NATIVE_RECIPE
 
     venv = _adopt(plan, config, environ, "VENV_PATH", expand=root)
-    sglang_exe = resolve(config, environ, "SGLANG_EXE").value
+    sglang_exe = _expand(resolve(config, environ, "SGLANG_EXE").value, root)
+    python_exe = _expand(resolve(config, environ, "PYTHON").value, root)
     if not sglang_exe:
-        sglang_exe = str(Path(venv or root / ".venv") / "bin" / "sglang")
-    sglang_exe = _expand(sglang_exe, root)
-    python_exe = resolve(config, environ, "PYTHON").value
-    python_exe = _expand(python_exe or str(Path(sglang_exe).parent / "python"), root)
+        # Match native-setup.sh. Following a venv's Python symlink would
+        # select the system bin directory instead of the requested environment.
+        bin_dir = (
+            Path(python_exe).parent
+            if python_exe
+            else Path(venv or root / ".venv") / "bin"
+        )
+        sglang_exe = str(bin_dir / "sglang")
+    if not python_exe:
+        python_exe = str(Path(sglang_exe).parent / "python")
     plan.env["REPO_ROOT"] = str(root)
     plan.env["SGLANG_EXE"] = sglang_exe
     plan.env["PYTHON"] = python_exe

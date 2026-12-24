@@ -1,16 +1,8 @@
-"""CPU-only checks for the FR-Spec launcher (one interpreter per launch).
+"""CPU checks for the native preflight and standalone FR-Spec helper.
 
-The recipe used to start two fresh interpreters before the server: one to read
-the visible CUDA device count and the effective online-FP8 precision, one to
-derive the NIXL FILE namespace. scripts/pennyroyal/frspec_launch.py does both in
-the process that then calls the SGLang CLI, so these checks run it against
-stand-in torch/sglang modules -- no GPU, no install, no model load -- and pin
-what the change must not disturb: an insufficient GPU grant stops the launch
-before the checkpoint is read, equal inputs still produce the namespace path and
-manifest the helper CLI produced, the server arguments cross unchanged, and a
-launch with the disk tier off hashes and derives nothing. The map digest is taken
-from the map the release ships, so the digest below is the one every qualified
-cache root already carries.
+Stand-ins supply the device grant and effective precision. The real helper
+checks the grant, hashes the bundled map and writes the cache manifest.
+The registered launch tests exercise the direct sglang serve path.
 """
 
 import contextlib
@@ -26,6 +18,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 CONFIGS = HERE.parents[1] / "configs" / "pennyroyal"
@@ -384,33 +377,38 @@ class LauncherTest(unittest.TestCase):
                     LAUNCHER.parse_args(arguments)
                 self.assertIn(reason, str(refused.exception))
 
-    # ----------------------------------------------------------------- recipe
-
-    def test_the_recipe_hands_the_launcher_its_device_count_and_launch_line(self):
-        recipe = (CONFIGS / "serve-flash-next-frspec.sh").read_text()
-        self.assertIn(
-            'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" '
-            '-- "${launch_args[@]}"',
-            recipe,
+    def test_native_watchdog_requires_a_finite_positive_timeout(self):
+        args = types.SimpleNamespace(
+            tp_size=1,
+            speculative_algorithm="NEXTN",
+            model_config_parser="auto",
+            watchdog_timeout=0.75,
         )
-        self.assertIn('LAUNCHER_ARGS=(--tp-size "$TP_SIZE")', recipe)
-        self.assertIn('--token-map "$TOKEN_MAP"', recipe)
-        self.assertIn('--field "speculative_adaptive=true"', recipe)
-        # No second interpreter, and no digest the recipe has to keep in step.
-        for gone in (
-            "PENNY_IDENTITY_PROBE",
-            "derive_namespace.py",
-            "pennyroyal_check_tp_devices",
-            QUALIFIED_TOKEN_MAP_SHA256,
-            "sha256sum",
-            "$SGLANG_EXE",
-        ):
-            self.assertNotIn(gone, recipe)
-        # The map and the tokenizer are still there for the launch to see, and
-        # the default device list still covers a dedicated media device.
-        self.assertIn('[[ -f "$TOKEN_MAP" ]]', recipe)
-        self.assertIn('[[ -f "$TARGET_MODEL/tokenizer.json" ]]', recipe)
-        self.assertIn("pennyroyal_required_devices", recipe)
+        modules, _ = stand_in_modules(1)
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, TP_SIZE="1"):
+            LAUNCHER.check_native_inputs(args)
+            for value in (0, -1, float("inf"), float("nan")):
+                with self.subTest(timeout=value), self.assertRaisesRegex(
+                    SystemExit, "watchdog-timeout"
+                ):
+                    args.watchdog_timeout = value
+                    LAUNCHER.check_native_inputs(args)
+
+    def test_single_file_root_cannot_resolve_to_a_list_of_directories(self):
+        # The FILE backend splits on commas, including in symlink targets.
+        root = self.root / "disk,second"
+        root.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(root)
+        options, _ = LAUNCHER.parse_args(
+            ["--tp-size", "1", *self.namespace_flags(), "--", "serve"]
+        )
+        for path in (root, alias):
+            with self.subTest(root=path), self.assertRaisesRegex(
+                SystemExit, "without commas"
+            ):
+                LAUNCHER.nixl_namespace(dict(options, base_root=str(path)), native=True)
+            self.assertEqual(list(root.iterdir()), [])
 
 
 if __name__ == "__main__":

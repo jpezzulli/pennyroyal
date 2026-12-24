@@ -1,0 +1,71 @@
+# Native Nano checkpoint and startup requirements. The server owns sizing.
+pennyroyal_lechonk_help() {
+  cat <<'HELP'
+Usage: serve-lechonk.sh --model-path DIR --cache-base DIR [options]
+
+LeChonk beta uses one GPU, vision and bundled NEXTN. CLI overrides the
+environment. See serve-lechonk.sh for the complete editable command.
+  --model-path DIR                  local Mistral checkpoint (TARGET_MODEL)
+  --cache-base DIR                  compiler cache (CACHE_BASE)
+  --served-model-name NAME          client model name (default pennyroyal)
+  --max-running-requests N           concurrent requests (default 8)
+  --max-mamba-cache-size N           independent device state slots (default 40)
+  --context-length N                defaults to checkpoint context
+  --max-total-tokens N              automatic when omitted, 64-token pages
+  --mem-fraction-static F           default 0.95
+  --chunked-prefill-size N          default 5888
+  --kv-cache-dtype TYPE             fp8_e4m3 (default) or auto
+  --dsa-indexer b12x|auto           default b12x
+  --moe-prefill-backend mxfp8|triton  default mxfp8
+  --speculative-token-map PATH      optional LeChonk map
+  --mm-preprocess-device cpu|cuda:N default cpu
+  --hicache-size GB                 host cache (default 48 decimal GB)
+  --hicache-mamba-extra-gb GB       share within that budget (default 2.34)
+  --nixl on|off                     optional FILE disk tier (default off)
+  --nixl-storage-base DIR           required with --nixl on
+  --nixl-config PATH                default nixl-posix-frspec.toml
+  --nixl-max-cache-gb GiB           soft quota, zero means unlimited
+  --suppress-metrics-access-log     silence successful metrics polls
+  --mm-preprocess-cache-dir DIR     shared processor cache (requires a budget)
+  --mm-preprocess-cache-size-mb N   processor cache budget in MiB
+HELP
+}
+
+pennyroyal_prepare_lechonk() {
+  # Clear inherited Flash-Next kernel switches before selecting Mistral.
+  unset QWEN_A_MQA_DEC_GRP QWEN_EP_HC_WIDE QWEN_I_WIDE_LMHEAD QWEN_J_WIDE_FP8LIN \
+    SGLANG_ADAPTIVE_TARGET_AUTOTUNE SGLANG_MOE_BULK_LOAD SGLANG_MOE_BULK_PAGE_CACHE \
+    SGLANG_PENNY_EARLY_DRAFT_SHARE SGLANG_PENNY_GDN_BA_C1 SGLANG_PENNY_GDN_BA_C2 \
+    SGLANG_PENNY_M16_BOTH SGLANG_PENNY_QSA_DIRECT SGLANG_PENNY_RUST_TOKEN_REUSE \
+    SGLANG_PENNY_SHARE_MOE_4096 SGLANG_PENNY_W4_SAMPLER_DIR SGLANG_PLE_EARLY_READ \
+    SGLANG_QSA_META_PAGE_PARALLEL SGLANG_SM12X_PACKED_SCALE_CACHE SGLANG_TRITON_PDL \
+    PENNY_MEM_FRACTION_STATIC PENNY_MOE_RUNNER_BACKEND SGLANG_EXPERIMENTAL_CPP_RADIX_TREE \
+    SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
+  source "$SCRIPT_DIR/flash-next-options.sh"
+  pennyroyal_launch_options lechonk "$@"
+  [[ "$TP_SIZE" == 1 ]] || { echo "LeChonk requires TP_SIZE=1" >&2; return 1; }
+  # The native weight loader glob-matches the checkpoint directory.
+  while [[ "${TARGET_MODEL:-}" == */ && "$TARGET_MODEL" != / ]]; do TARGET_MODEL="${TARGET_MODEL%/}"; done
+  case "${TARGET_MODEL:-}" in
+    *[*?[]*) echo 'TARGET_MODEL cannot contain glob characters' >&2; return 1 ;;
+  esac
+  source "$SCRIPT_DIR/native-setup.sh"
+  local asset
+  for asset in params.json tekken.json consolidated.safetensors.index.json consolidated-0000{1,2,3,4}-of-00004.safetensors; do
+    [[ -f "$TARGET_MODEL/$asset" ]] || { echo "Missing $asset under $TARGET_MODEL" >&2; return 1; }
+  done
+  [[ ! -f "$TARGET_MODEL/tokenizer.json" ]] || { echo "LeChonk requires tekken.json without tokenizer.json" >&2; return 1; }
+
+  MODEL_OVERRIDES='{"pennyroyal_fp8_lm_head":true'
+  case "$DSA_INDEXER" in
+    b12x) MODEL_OVERRIDES+=',"pennyroyal_dsa_indexer":"b12x"' ;;
+    auto) ;;
+    *) echo '--dsa-indexer must be b12x or auto' >&2; return 2 ;;
+  esac
+  case "$MOE_PREFILL_BACKEND" in
+    mxfp8) MODEL_OVERRIDES+=',"pennyroyal_moe_prefill":"mxfp8"' ;;
+    triton) ;;
+    *) echo '--moe-prefill-backend must be mxfp8 or triton' >&2; return 2 ;;
+  esac
+  MODEL_OVERRIDES+='}'
+}

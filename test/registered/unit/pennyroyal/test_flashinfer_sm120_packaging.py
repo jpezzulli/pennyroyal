@@ -928,6 +928,12 @@ def test_the_next_recipes_default_the_accepted_gdn_mode():
             if '"$PYTHON"' in line or '"$SGLANG_EXE"' in line
         )
         assert lines.index(GDN_EXPORT) < first_start, script
+        if script.parent == REPO / "configs/pennyroyal":
+            # Native cache identity is computed in the CLI. The registered launch
+            # test reads both resolved GDN fields from each actual manifest.
+            assert 'exec "$SGLANG_EXE" serve' in text
+            assert "--gdn-mtp-cache-mode none" in text
+            continue
         # The mode changes the computation, so it has to change the persisted
         # identity too: resolved to the mode it actually selects, then named in
         # the recipe's existing namespace field list, before the derivation runs

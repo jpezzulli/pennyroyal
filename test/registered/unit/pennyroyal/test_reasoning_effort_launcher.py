@@ -160,8 +160,10 @@ def test_qualified_launcher_still_produces_json_the_server_parses():
 def test_every_recipe_pins_the_qualified_medium_and_sources_the_helper_first():
     for name in RECIPES:
         source = (CONFIGS / name).read_text()
-        helper = source.index('source "$SCRIPT_DIR/reasoning-effort.sh"')
-        launch = source.index("launch_args=(serve")
+        helper = source.index('source "$SCRIPT_DIR/flash-next-setup.sh"')
+        setup = (CONFIGS / "flash-next-setup.sh").read_text()
+        assert 'source "$SCRIPT_DIR/reasoning-effort.sh"' in setup
+        launch = source.index('exec "$SGLANG_EXE" serve')
         assert helper < launch, name
         # One shared builder instead of three literals: the recipes forward
         # the built JSON, and the qualified default lives in the helper.
@@ -169,9 +171,7 @@ def test_every_recipe_pins_the_qualified_medium_and_sources_the_helper_first():
             '--default-chat-template-kwargs "$DEFAULT_CHAT_TEMPLATE_KWARGS"' in source
         ), name
         assert "reasoning_effort" not in source, name
-        assert "PENNY_REASONING_EFFORT" not in source.replace(
-            'source "$SCRIPT_DIR/reasoning-effort.sh"', ""
-        ), name
+        assert "PENNY_REASONING_EFFORT" not in source + setup, name
     helper_source = (CONFIGS / "reasoning-effort.sh").read_text()
     # The builder's template keeps the other two keys pinned and defaults
     # the effort to the qualified medium before any operator override.
@@ -407,15 +407,21 @@ def test_tp_guard_fails_closed_when_the_device_count_is_unreadable(tmp_path):
 def test_recipes_source_and_run_the_tp_guard():
     for name in RECIPES:
         source = (CONFIGS / name).read_text()
-        assert 'source "$SCRIPT_DIR/tp-devices.sh"' in source, name
+        assert 'source "$SCRIPT_DIR/flash-next-setup.sh"' in source
+        assert (
+            'source "$SCRIPT_DIR/native-setup.sh"'
+            in (CONFIGS / "flash-next-setup.sh").read_text()
+        )
+        native = (CONFIGS / "native-setup.sh").read_text()
+        assert 'source "$SCRIPT_DIR/tp-devices.sh"' in native, name
         # The FR-Spec guard moved into the launcher's one interpreter: the
         # recipe sizes its default device list with the same rule and hands
         # the topology to the launcher, which refuses a grant short of it
         # before the checkpoint is read.
-        required = source.index("pennyroyal_required_devices")
-        assert required < source.index("export CUDA_DEVICE_ORDER"), name
-        assert '--tp-size "$TP_SIZE"' in source, name
-        assert "pennyroyal_check_tp_devices" not in source, name
+        required = native.index("pennyroyal_required_devices")
+        assert required < native.index("export CUDA_DEVICE_ORDER"), name
+        assert '--tp "$TP_SIZE"' in source, name
+        assert "pennyroyal_check_tp_devices" not in source + native, name
     # TP_SIZE does not grant access is said where operators read it.
     readme = (REPO / "docker" / "pennyroyal" / "README.md").read_text()
     run_md = (REPO / "RUN.md").read_text()
@@ -427,24 +433,25 @@ def test_recipes_source_and_run_the_tp_guard():
 def test_frspec_recipe_tp_size_defaults_to_qualified_one_and_validates():
     source = (CONFIGS / "serve-flash-next-frspec.sh").read_text()
     assert 'TP_SIZE="${TP_SIZE:-1}"' in source
-    assert "TP_SIZE must be a positive integer" in source
-    guard = source[
-        source.index('TP_SIZE="${TP_SIZE:-1}"') : source.index("COMPUTE_DTYPE=")
-    ]
     for value, expect_ok in (("1", True), ("2", True), ("0", False), ("x", False)):
-        env = os.environ.copy()
-        env.pop("TP_SIZE", None)
-        # The slice carries the recipe's own execution-helper source, which every
-        # maintained launcher resolves from its own directory; without it the block
-        # below dies on an unbound SCRIPT_DIR before it can validate anything.
-        env["SCRIPT_DIR"] = str(CONFIGS)
-        if value is not None:
-            env["TP_SIZE"] = value
+        # Valid TP values reach the deliberate missing executable and stop there.
         result = subprocess.run(
-            ["bash", "-c", "set -euo pipefail\n" + guard + "printf ok"],
+            ["bash", str(CONFIGS / "serve-flash-next-frspec.sh")],
             text=True,
             capture_output=True,
             check=False,
-            env=env,
+            env={
+                "PATH": os.environ["PATH"],
+                "TP_SIZE": value,
+                "CACHE_BASE": "/missing",
+                "TARGET_MODEL": "/missing",
+                "SGLANG_EXE": "/missing/sglang",
+            },
         )
-        assert (result.returncode == 0) == expect_ok, (value, result.stderr)
+        assert result.returncode != 0
+        reason = (
+            "Required executable missing"
+            if expect_ok
+            else "TP_SIZE must be a positive integer"
+        )
+        assert reason in result.stderr, (value, result.stderr)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by both Flash-Next launchers before topology, namespace and path
-# checks. Only the recipe's own, named inputs are accepted here.
+# Compatibility for the shipped recipe switches. Keep the mounted caller strict.
+# Native-only switches are forwarded to sglang serve for validation.
 
 pennyroyal_flash_next_help() {
   cat <<'HELP'
@@ -70,6 +70,7 @@ Monitoring
   --grafana-live-token-file PATH   absolute path to a readable regular file
                                    (PENNY_GRAFANA_LIVE_TOKEN_FILE)
                                    Give both settings. Never pass the token.
+  --suppress-metrics-access-log    native only, silence successful metrics polls
   -h, --help                   show this help without loading a model or CUDA
 
 Flash-Next keeps 524288 context, 4096-token prefill chunks, FP8 E4M3 KV,
@@ -84,11 +85,24 @@ HELP
 }
 
 pennyroyal_flash_next_options() {
-  local name value
+  pennyroyal_launch_options mounted "$@"
+}
+
+pennyroyal_launch_options() {
+  local caller="$1" name value
+  shift
+  SERVER_OVERRIDES=()
   local -A seen=()
   while (( $# )); do
     case "$1" in
-      -h|--help) pennyroyal_flash_next_help; exit 0 ;;
+      -h|--help)
+        if [[ "$caller" == lechonk ]]; then pennyroyal_lechonk_help; else pennyroyal_flash_next_help; fi
+        exit 0 ;;
+      --suppress-metrics-access-log)
+        [[ "$caller" != mounted ]] || { echo "Unknown option: $1" >&2; return 2; }
+        SERVER_OVERRIDES+=("$1")
+        shift
+        continue ;;
       --*=*) name="${1%%=*}"; value="${1#*=}"; shift ;;
       --*)
         name="$1"; value="${2-}"; shift
@@ -107,6 +121,15 @@ pennyroyal_flash_next_options() {
     if [[ ! "$value" =~ [^[:space:]] || "$value" == -* || "$value" == *[$'\r\n']* ]]; then
       echo "Unknown option or invalid value for $name. Give a nonempty value that does not start with '-'. See --help." >&2
       return 2
+    fi
+    if [[ "$caller" == lechonk ]]; then
+      case "$name" in
+        --dsa-indexer) DSA_INDEXER="$value"; continue ;;
+        --moe-prefill-backend) MOE_PREFILL_BACKEND="$value"; continue ;;
+        --mtp-policy|--online-fp8|--ple-*|--reasoning-effort|--qsa-stall-diagnostics)
+          echo "$name is a Flash-Next option" >&2; return 2 ;;
+        --moe-runner-backend) SERVER_OVERRIDES+=("$name" "$value"); continue ;;
+      esac
     fi
     case "$name" in
       --model-path) TARGET_MODEL="$value" ;;
@@ -172,11 +195,14 @@ pennyroyal_flash_next_options() {
         esac ;;
       --grafana-live-url) export PENNY_GRAFANA_LIVE_URL="$value" ;;
       --grafana-live-token-file) export PENNY_GRAFANA_LIVE_TOKEN_FILE="$value" ;;
+      --port|--host|--context-length|--chunked-prefill-size|--mem-fraction-static|--kv-cache-dtype|--speculative-token-map|--scheduler-launch-cores|--prefill-decode-interval|--watchdog-timeout)
+        [[ "$caller" != mounted ]] || { echo "Unknown option: $name. See --help." >&2; return 2; }
+        SERVER_OVERRIDES+=("$name" "$value") ;;
       *) echo "Unknown option: $name. See --help." >&2; return 2 ;;
     esac
   done
 
-  if [[ -n "${seen[--moe-runner-backend]+set}" ]]; then
+  if [[ "$caller" != lechonk && -n "${seen[--moe-runner-backend]+set}" ]]; then
     case "$PENNY_MOE_RUNNER_BACKEND" in
       flashinfer_cutlass|flashinfer_sm12x_nvfp4_penny) ;;
       flashinfer_sm12x_nvfp4)
