@@ -8,6 +8,7 @@ accepts the original pre-parsed namespace fields.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -150,6 +151,14 @@ def online_fp8_precision(model_path: str) -> str:
 
 def nixl_namespace(options: dict[str, Any], *, native: bool = False) -> tuple[str, str]:
     """Derive and prepare the namespace, in-process, as the helper CLI did."""
+    # NIXL splits a comma-separated list of roots. This launcher creates a
+    # single manifest, so even a comma introduced by a symlink is unsafe.
+    base = Path(options["base_root"]).resolve()
+    if "," in str(base):
+        raise SystemExit(
+            "NIXL FILE requires a single resolved directory without commas"
+        )
+
     import torch
 
     precision = online_fp8_precision(target_model(options))
@@ -171,13 +180,15 @@ def nixl_namespace(options: dict[str, Any], *, native: bool = False) -> tuple[st
     if native:
         slug += "_" + runtime["head"][:10]
     name, digest = namespace.namespace_name(slug, identity)
-    root = Path(options["base_root"]).resolve() / name
+    root = base / name
     namespace.ensure_manifest(root, identity, digest)
     return str(root), precision
 
 
 def check_native_inputs(args) -> None:
     """Check only constraints specific to the shipped startup paths."""
+    if not math.isfinite(args.watchdog_timeout) or args.watchdog_timeout <= 0:
+        raise SystemExit("--watchdog-timeout must be finite and positive")
     if args.tp_size != int(os.environ["TP_SIZE"]):
         raise SystemExit(
             "Set TP_SIZE before CUDA setup or pass --tp-size to the launcher"
