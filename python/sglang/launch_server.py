@@ -17,10 +17,23 @@ suppress_noisy_warnings()
 
 def run_server(server_args):
     """Run the server based on the gRPC flags and server_args.encoder_only."""
+    # Only native Penny Royal launches supply a checkout for the bundled assets.
+    # Select the prebuilt HTTP runtime before validation. Offline Engine and
+    # mounted startup scripts have their own initialization paths.
+    native_root = os.environ.get("PENNYROYAL_NATIVE_ROOT")
+    if native_root:
+        from scripts.pennyroyal import frspec_launch
+
+        envs.SGLANG_RUST_SERVER.set(True)
+        envs.SGLANG_RUST_BUILD_MODE.set("never")
+        frspec_launch.check_native_inputs(server_args)
+
     # The flags dispatched on below are decided by resolution (`--grpc-mode`
     # folds into `smg_grpc_mode`), and `prepare_server_args` returns raw input.
     server_args.resolve_once()
     cfg = resolving_view(server_args)
+    if native_root:
+        frspec_launch.prepare_native(cfg, native_root)
 
     if cfg.encoder_only:
         # For encoder disaggregation
