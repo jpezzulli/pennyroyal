@@ -245,6 +245,43 @@ def _build_mixer(
     )
 
 
+def _wide_residual_prefill_eligible(
+    prefill_device: Optional[torch.device],
+    forward_batch: ForwardBatch,
+    streams: torch.Tensor,
+) -> bool:
+    """Whether an ordinary target EXTEND can use the fused residual passes."""
+    if prefill_device is None:
+        return False
+    mode = forward_batch.forward_mode
+    if getattr(mode, "name", None) != "EXTEND":
+        return False
+    # Import only on this path, not during model discovery or for CPU/unit
+    # stand-ins outside ordinary prefill.
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    if mode is not ForwardMode.EXTEND:
+        return False
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if spec_info is not None:
+        is_draft_input = getattr(spec_info, "is_draft_input", None)
+        if not callable(is_draft_input) or is_draft_input():
+            return False
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        get_tc_piecewise_forward_context,
+    )
+
+    if get_tc_piecewise_forward_context() is not None:
+        return False
+    rows = streams.shape[0]
+    if not 64 <= rows <= 16384:
+        return False
+    device = streams.device
+    if device.type != "cuda" or device.index != getattr(prefill_device, "index", None):
+        return False
+    return True
+
+
 class Mistral5SingleBranchLayer(nn.Module):
     """Standalone GDP ('M'), dense MLP ('-'), or full attention ('*') block."""
 
@@ -255,9 +292,12 @@ class Mistral5SingleBranchLayer(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        prefill_device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.layer_type = layer_type
+        # Nano TP1/SM120 device metadata; None keeps the original ops.
+        self.prefill_device = prefill_device
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = Mistral5WideResidualConnection(config)
         self.is_mlp = layer_type == "mlp"
@@ -306,7 +346,28 @@ class Mistral5SingleBranchLayer(nn.Module):
             update = self.mixer(branch_input, forward_batch)
         else:
             update = self.self_attn(branch_input, forward_batch)
-        return self.residual_connection.write(streams, update)
+        wide = self._wide_residual_prefill_lane(forward_batch, streams)
+        if wide is None:
+            return self.residual_connection.write(streams, update)
+        return wide.write_wide_residual(
+            streams, update, self.residual_connection, prefill=True
+        )
+
+    def _wide_residual_prefill_lane(
+        self, forward_batch: ForwardBatch, streams: torch.Tensor
+    ):
+        """The fused helper for an eligible single-branch prefill, or ``None``."""
+        if not _wide_residual_prefill_eligible(
+            getattr(self, "prefill_device", None), forward_batch, streams
+        ):
+            return None
+        connection = self.residual_connection
+        if connection.num_streams != 3 or connection.out_dtype is not torch.bfloat16:
+            return None
+        # Local import: registry discovery must not import the Triton module.
+        from sglang.srt.layers.attention import mistral5_wide_residual
+
+        return mistral5_wide_residual
 
 
 # ---------------------------------------------------------------------------
@@ -729,33 +790,9 @@ class Mistral5ShortcutMoELayer(nn.Module):
         operands retain the original eager fallback. Prefill routing stays
         serial.
         """
-        if self.alt_stream is None:
-            return None
-        mode = forward_batch.forward_mode
-        if getattr(mode, "name", None) != "EXTEND":
-            return None
-        # Import only on this path, not during model discovery or for CPU/unit
-        # stand-ins outside ordinary prefill.
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
-
-        if mode is not ForwardMode.EXTEND:
-            return None
-        spec_info = getattr(forward_batch, "spec_info", None)
-        if spec_info is not None:
-            is_draft_input = getattr(spec_info, "is_draft_input", None)
-            if not callable(is_draft_input) or is_draft_input():
-                return None
-        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
-            get_tc_piecewise_forward_context,
-        )
-
-        if get_tc_piecewise_forward_context() is not None:
-            return None
-        rows = streams.shape[0]
-        if not 64 <= rows <= 16384:
-            return None
-        device = streams.device
-        if device.type != "cuda" or device.index != self.alt_stream.device.index:
+        if not _wide_residual_prefill_eligible(
+            getattr(self.alt_stream, "device", None), forward_batch, streams
+        ):
             return None
         read = self.shortcut_read
         mixer_connection = self.mixer_residual_connection
@@ -918,6 +955,7 @@ class Mistral5TextModel(nn.Module):
                         layer_id,
                         quant_config,
                         prefix=add_prefix(f"layers.{layer_id}", prefix),
+                        prefill_device=getattr(alt_stream, "device", None),
                     )
                 )
         self.layers = nn.ModuleList(layers)
