@@ -1964,7 +1964,8 @@ def _gemv_header_source():
 
 class TestMistral5NanoGemvGate(CustomTestCase):
     """CPU-only coverage of the SM120 M=1..128 packed-MXFP4 fast path. Rows
-    1/2 are mode-free; rows 3..128 require a live DECODE or TARGET_VERIFY.
+    1/2 are mode-free; rows 3..128 require a live DECODE, TARGET_VERIFY, or
+    MTP-only DRAFT_EXTEND_V2.
     The two pure predicates carry every exclusion (no device call, no import),
     the lazy-JIT wiring is checked statically against the header, and the
     adapted register-unpack decode is simulated exactly here -- the kernels
@@ -2078,8 +2079,8 @@ class TestMistral5NanoGemvGate(CustomTestCase):
 
     def test_wide_rows_need_the_live_decode_mode(self):
         """The real decision path, CPU: rows 1/2 are mode-free, while rows
-        3..128 need a live DECODE or TARGET_VERIFY.  Other modes, an absent
-        mode, and unwound scopes keep the grouped path."""
+        3..128 need a live DECODE, TARGET_VERIFY, or MTP-only DRAFT_EXTEND_V2.
+        Other modes, an absent mode, and unwound scopes keep the grouped path."""
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
         layer = types.SimpleNamespace(
@@ -2126,6 +2127,24 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                     self.assertEqual(decide(2), "STUB", f"{mode} M=2")
             self.assertEqual(decide(1), "STUB", "narrow without any scope")
             self.assertEqual(decide(2), "STUB", "narrow without any scope")
+            # The built-in MTP draft alone proves the wide band, and only
+            # while that exact scope is live.
+            with step(ForwardMode.DRAFT_EXTEND_V2, mtp=True):
+                for m in (3, 24, 128):
+                    self.assertEqual(decide(m), "STUB", f"MTP draft M={m}")
+                self.assertIsNone(decide(129), "MTP draft M=129")
+                with step(ForwardMode.EXTEND):
+                    self.assertIsNone(decide(24))
+                self.assertEqual(decide(24), "STUB", "outer MTP draft restored")
+            self.assertIsNone(decide(24), "MTP draft scope unwound")
+            with step(ForwardMode.EXTEND, mtp=True):
+                self.assertIsNone(decide(24), "ordinary EXTEND with MTP")
+                with self.assertRaises(RuntimeError):
+                    with step(ForwardMode.DRAFT_EXTEND_V2, mtp=True):
+                        self.assertEqual(decide(24), "STUB")
+                        raise RuntimeError("mid-forward failure")
+                self.assertIsNone(decide(24), "outer unproven scope restored")
+            self.assertIsNone(decide(24), "MTP draft scope unwound on exception")
             # Empty and rows past the ceiling stay grouped even with either
             # proven mode.
             for mode in proven_modes:
@@ -2155,6 +2174,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
                 self.assertIsNone(decide(24), f"{mode} scope unwound")
             self.assertFalse(mistral5_quant._NANO_GEMV_DECODE.get())
             self.assertFalse(mistral5_quant._NANO_GEMV_VERIFY.get())
+            self.assertFalse(mistral5_quant._NANO_GEMV_DRAFT_EXTEND.get())
 
     def test_jit_wiring_and_attribution(self):
         """The wrapper must ask the existing JIT layer to build the header that

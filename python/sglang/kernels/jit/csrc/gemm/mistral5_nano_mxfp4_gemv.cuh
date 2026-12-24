@@ -1,9 +1,9 @@
 // Mistral 5 Nano ("LeChonk") packed-MXFP4 routed-expert decode fast path for
 // SM120: the M=1..128, top-10, TP1 case, run directly on the native resident
 // expert banks (U8 E2M1 + U8 UE8M0 block-32 scales, non-gated). M is physical
-// rows, not serving slots: rows past the 1/2 baseline arrive only with the
-// caller's host-side proof of a live ordinary-decode or target-verify step, so
-// this entry point never decides for itself which batch it was handed.
+// rows including padding. The caller checks the forward mode and MTP scope
+// for batches above two rows. See mistral5_quant.nano_gemv_decode_step.
+// This entry point only needs the resulting physical dimensions.
 //
 // Provenance: the register E2M1 decode, its 32-weight block dot, the
 // evict-first weight load and the two expert kernels below are adapted from
@@ -367,11 +367,8 @@ struct NanoMxfp4DecodeKernel {
     // _ROUTED_OVERLAP_MAX_TOKENS (model-side fork gate); the CPU test
     // extracts this literal and pins all four together. It counts physical
     // rows of any eligible step, padded rows included, so a 16-request
-    // verify batch fits at W4 (64) and at W8 (128). Rows past the 1/2
-    // baseline reach here only with the caller's scoped proof of a live
-    // ordinary-decode or target-verify step; wider than this, the caller was
-    // supposed to route to the grouped Triton control -- a failure here is a
-    // dispatch bug, not an unsupported batch.
+    // verify batch fits at W4 (64) and at W8 (128). The caller routes
+    // larger batches to grouped Triton before this entry point.
     static constexpr int64_t kMaxDecodeRows = 128;
     RuntimeCheck(m >= 1 && m <= kMaxDecodeRows, "the Nano MXFP4 decode fast path is M=1..128 only, got M=", m);
     const int64_t pairs = m * KT;

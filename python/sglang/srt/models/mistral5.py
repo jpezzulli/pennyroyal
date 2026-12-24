@@ -321,8 +321,9 @@ class Mistral5SingleBranchLayer(nn.Module):
 # The stream fences cover the whole tensor. The expert bank and layout checks
 # can still select grouped kernels on the side stream.
 _ROUTED_OVERLAP_MAX_TOKENS = 128
-# Keep in sync with nano_gemv_decode_step without importing quantization
-# during model registry discovery.
+# Row ceiling kept in sync with nano_gemv_decode_step, and the mode table kept
+# deliberately narrower than that gate's: the overlapped steps are still an
+# ordinary decode or a live target verify, so a draft extension stays serial.
 _ROUTED_OVERLAP_MODES = {"DECODE": "is_decode", "TARGET_VERIFY": "is_target_verify"}
 
 
@@ -400,24 +401,32 @@ def _join_routed(
 
 
 @contextlib.contextmanager
-def _nano_gemv_decode_scope(forward_batch: Optional[ForwardBatch]):
+def _nano_gemv_decode_scope(forward_batch: Optional[ForwardBatch], mtp: bool = False):
     """Prove this call's live ``forward_batch.forward_mode`` to the packed-
-    MXFP4 wide-row gate (rows 3..128, which accept an ordinary decode step or a
-    live target-verify step) around a block's routed branch; rows 1/2 keep the
-    baseline row-count-only dispatch either way. Per-invocation and host-side:
-    the quantization module resets the proof on exit (also when the body
-    raises), and graph capture bakes the decision in rather than re-reading it
-    on replay -- which is what keeps a captured verify graph replaying through
-    the same kernels it was captured with. The quantization module is imported
-    here, not at file scope: registry discovery imports every models.* module.
+    MXFP4 wide-row gate (rows 3..128, which accept an ordinary decode step, a
+    live target-verify step or -- for the MTP block alone -- a live draft
+    extension) around a block's routed branch; rows 1/2 keep the baseline
+    row-count-only dispatch either way. Per-invocation and host-side: the
+    quantization module resets the proof on exit (also when the body raises),
+    and graph capture bakes the decision in rather than re-reading it on replay
+    -- which is what keeps a captured verify graph replaying through the same
+    kernels it was captured with. ``mtp=True`` is what lets the draft-extension
+    mode count, and only ``Mistral5MTPDecoderLayer`` passes it; every other
+    block asks with the argument list it always used. The quantization module is
+    imported here, not at file scope: registry discovery imports every
+    models.* module.
     """
     from sglang.srt.layers.quantization.mistral5_quant import (
         nano_gemv_decode_step,
     )
 
     mode = forward_batch.forward_mode if forward_batch is not None else None
-    with nano_gemv_decode_step(mode):
-        yield
+    if mtp:
+        with nano_gemv_decode_step(mode, mtp=True):
+            yield
+    else:
+        with nano_gemv_decode_step(mode):
+            yield
 
 
 class Mistral5ShortcutMoELayer(nn.Module):
@@ -591,8 +600,13 @@ class Mistral5MTPDecoderLayer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        # Same per-call decode proof as the shortcut block's routed branch.
-        with _nano_gemv_decode_scope(forward_batch):
+        # Same per-call proof as the shortcut block's routed branch, plus the
+        # MTP-caller half of the draft-extension proof: this block's own
+        # DRAFT_EXTEND_V2 replay (the draft-extend graph's captured width, or
+        # the eager extend when no graph covers it) takes the packed experts at
+        # up to 128 physical rows instead of the grouped pair. See
+        # _nano_gemv_decode_scope.
+        with _nano_gemv_decode_scope(forward_batch, mtp=True):
             routed_input = (
                 self.shortcut_input_layernorm(hidden_states)
                 if self.shortcut_moe
