@@ -56,7 +56,7 @@ class NixlBackendConfig:
         self.config = config or {}
 
     def get_use_direct_io(self) -> bool:
-        """Return True if O_DIRECT should be requested when opening files.
+        """Return True if direct I/O should be requested for FILE registrations.
 
         Checks the top-level ``use_direct_io`` key in the long-form JSON config first,
         then falls back to the ``SGLANG_HICACHE_NIXL_USE_DIRECT_IO`` environment variable
@@ -246,15 +246,13 @@ class NixlFileManager:
         Initialize file manager.
         Args:
             base_dir: Base directory or ordered base directories for tensor files.
-            use_direct_io: If True, open files with O_DIRECT (bypasses OS page cache).
-                Falls back to buffered I/O with a warning when O_DIRECT is unavailable.
+            use_direct_io: If True, request direct I/O for NIXL FILE registrations.
         """
         if isinstance(base_dir, str):
             self.base_dirs = [base_dir] if base_dir else []
         else:
             self.base_dirs = [d for d in base_dir if d]
         self.use_direct_io = use_direct_io
-        self._created_bucket_dirs: set[str] = set()
         if not self.base_dirs:
             logger.debug(
                 f"Initialized file manager without a base directory. Direct I/O: {use_direct_io}"
@@ -287,11 +285,7 @@ class NixlFileManager:
         logger.debug(f"Cleared all files in base directories: {self.base_dirs}")
 
     def ensure_all_bucket_dirs(self) -> None:
-        """Pre-create every possible bucket directory under each base dir.
-
-        Called once when path mode is active so NIXL O_CREAT writes never
-        fail due to a missing parent directory.
-        """
+        """Pre-create every possible bucket directory under each base dir."""
         for base in self.base_dirs:
             for i in range(_BUCKET_MASK + 1):
                 os.makedirs(
@@ -309,41 +303,3 @@ class NixlFileManager:
             return key
         disk_idx, bucket = route_key(key, len(self.base_dirs))
         return os.path.join(self.base_dirs[disk_idx], bucket, key)
-
-    def open_file(self, file_path: str, create: bool = False) -> Optional[int]:
-        """Open a file and return its file descriptor.
-
-        If ``create`` is True, the file is created if it does not exist
-        (mode 0o644, no truncation). When ``self.use_direct_io`` is True,
-        the file is opened with ``O_DIRECT`` (bypasses the OS page cache);
-        falls back to buffered I/O with a warning if ``O_DIRECT`` is
-        unavailable on this platform.
-        """
-        flags = os.O_RDWR | os.O_CREAT if create else os.O_RDWR
-        if self.use_direct_io:
-            if hasattr(os, "O_DIRECT"):
-                flags |= os.O_DIRECT
-            else:
-                logger.warning(
-                    "use_direct_io is True, but O_DIRECT is not available on "
-                    "this system. Falling back to buffered I/O."
-                )
-        try:
-            if create:
-                parent = os.path.dirname(file_path)
-                if parent and parent not in self._created_bucket_dirs:
-                    os.makedirs(parent, exist_ok=True)
-                    self._created_bucket_dirs.add(parent)
-            return os.open(file_path, flags, 0o644)
-        except Exception as e:
-            logger.error(f"Failed to open file {file_path}: {e}")
-            return None
-
-    def close_file(self, fd: int) -> bool:
-        """Close a file descriptor."""
-        try:
-            os.close(fd)
-            return True
-        except Exception as e:
-            logger.error(f"Failed to close file descriptor {fd}: {e}")
-            return False
