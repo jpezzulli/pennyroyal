@@ -797,13 +797,28 @@ class RustServer:
         if dp_rank is not None:
             http_addr = f"{get_serving().host}:{server_args.port + dp_rank}"
 
+        # Resolved counts: what the Rust pools are pinned with, so what the
+        # launch reservation has to leave room for.
+        sa = resolving_view(server_args)
+        requested = sa.scheduler_launch_cores
         launch_cores, server_cores = cls._partition_cores(
             mm_workers=(
                 (server_args.mm_processor_worker_num or NativeMmHost.AUTO_MM_WORKERS)
                 if scheduler.model_config.is_multimodal
                 else 0
-            )
+            ),
+            # None -> keep the automatic placement.
+            launch_cores=requested,
+            tokenizer_worker_num=sa.tokenizer_worker_num,
+            detokenizer_worker_num=sa.detokenizer_worker_num,
         )
+
+        # Every worker created below inherits this thread's affinity, so an
+        # explicit reservation hands the pool slice over first and holds it
+        # through every worker creation, taking the launch cores back only once
+        # they all exist. Refusing here is free: no server is running yet.
+        if requested is not None:
+            cls._pin_verified(server_cores, "the worker pools")
 
         # `--enable-metrics` only: the Rust listener owns the port the Python
         # api-server used to serve Prometheus on, so `/metrics` is served here
@@ -840,12 +855,14 @@ class RustServer:
         # fallback.
         mm_spec = None
         if scheduler.model_config.is_multimodal:
-            # New threads inherit the spawning thread's affinity, and this launch
-            # thread still holds the full mask. Narrow it first so every MM thread
-            # created below (the processor's executors, the Rust MM workers) stays
-            # off the scheduler's reserved cores, where MM preprocessing would
-            # preempt the scheduler loop and inflate inter-token latency.
-            if server_cores is not None:
+            # New threads inherit the spawning thread's affinity, so narrow it
+            # first: every MM thread created below (the processor's executors,
+            # the Rust MM workers) must stay off the scheduler's reserved cores,
+            # where MM preprocessing would preempt the scheduler loop and inflate
+            # inter-token latency. An explicit reservation already holds that
+            # verified pool mask from above, so only the automatic path narrows
+            # here, and best-effort as it always did.
+            if server_cores is not None and requested is None:
                 try:
                     os.sched_setaffinity(0, set(server_cores))
                 except OSError as e:
@@ -921,13 +938,33 @@ class RustServer:
                 preprocess_device or "cpu",
             )
 
-        # Narrow the scheduler thread only after the server threads are launched.
+        # Narrow the scheduler thread only after every worker is up.
         if launch_cores is not None:
-            try:
-                # pid 0 == this thread (the scheduler event-loop / launch thread).
-                os.sched_setaffinity(0, set(launch_cores))
-            except OSError as e:
-                logger.warning("rust server: cannot pin scheduler launch thread: %s", e)
+            if requested is None:
+                try:
+                    # pid 0 == this thread (the scheduler event-loop / launch thread).
+                    os.sched_setaffinity(0, set(launch_cores))
+                except OSError as e:
+                    logger.warning(
+                        "rust server: cannot pin scheduler launch thread: %s", e
+                    )
+            else:
+                try:
+                    cls._pin_verified(launch_cores, "the scheduler launch thread")
+                except ValueError:
+                    # A reservation the kernel would not grant is not a server
+                    # worth keeping: shut down before the success line is logged.
+                    server.shutdown()
+                    raise
+                # The one placement line an explicit reservation gets, and only
+                # now that both masks have been verified.
+                logger.info(
+                    "rust server cores=%s, scheduler launch cores=%s "
+                    "(--scheduler-launch-cores=%s)",
+                    server_cores,
+                    launch_cores,
+                    requested,
+                )
 
         # Under DP every rank runs its own server on its own port, so the rank is
         # what tells two otherwise identical startup lines apart.
@@ -1373,37 +1410,66 @@ class RustServer:
         )
 
     @staticmethod
+    def _pin_verified(cores: List[int], who: str) -> None:
+        """Pin this thread to `cores`, and believe it only after a readback.
+
+        The explicit `--scheduler-launch-cores` path uses this; automatic
+        placement stays best-effort. A mask the kernel refused or shrank is a
+        reservation that was never made, so the caller must not report the cores
+        it asked for nor keep a server running on them.
+        """
+        try:
+            os.sched_setaffinity(0, set(cores))
+            effective = sorted(os.sched_getaffinity(0))
+        except OSError as e:
+            raise ValueError(f"rust server: cannot pin {who} to {cores}: {e}") from e
+        if effective != sorted(set(cores)):
+            raise ValueError(
+                f"rust server: pinned {who} to {cores}, but the kernel granted "
+                f"{effective}."
+            )
+
+    @staticmethod
     def _partition_cores(
         mm_workers: int = 0,
+        launch_cores: Optional[int] = None,
+        tokenizer_worker_num: int = 1,
+        detokenizer_worker_num: int = 1,
     ) -> Tuple[Optional[List[int]], Optional[List[int]]]:
         """Split this rank's allowed cores into ``(launch_cores, server_cores)``.
 
-        Pure computation — no affinity is changed here. Both sets are a subset
-        of this rank's NUMA-local cores (when affinity/NUMA bind is on), so the
+        Pure computation — no affinity is changed here. Both sets are a subset of
+        this rank's NUMA-local cores (when affinity/NUMA bind is on), so the
         partition stays NUMA-local. Returns ``(None, None)`` (server runs
-        unpinned, confined only by the process affinity) when the platform has
-        no affinity API or too few cores to split.
+        unpinned, confined only by the process affinity) when the platform has no
+        affinity API or too few cores to split.
+
+        An explicit ``launch_cores`` (``--scheduler-launch-cores``) takes the
+        first N cores of the sorted mask, however sparse that mask is. The
+        bounded pool slice left behind must still be as wide as the automatic
+        split would have made it, and wide enough for the server to pin; a count
+        that does not fit raises instead of clamping, since a clamped
+        reservation is not the one that was asked for. ``launch`` applies both
+        masks, and reports an explicit one once the kernel has granted it.
         """
-        if not hasattr(os, "sched_getaffinity"):
-            return None, None
-        try:
-            allowed = sorted(os.sched_getaffinity(0))
-        except OSError as e:
-            logger.warning("rust server: cannot read cpu affinity: %s", e)
-            return None, None
 
-        # Need enough cores to reserve launch cores and still pin the pools.
-        if len(allowed) < 4:
-            logger.info(
-                "rust server: only %d cores allowed; running pools unpinned",
-                len(allowed),
+        def refused(why: str) -> ValueError:
+            return ValueError(
+                f"--scheduler-launch-cores {launch_cores}: {why} The count is "
+                "neither clamped nor ignored; drop the flag for automatic "
+                "placement."
             )
-            return None, None
 
-        # Keep a small slice for the launch loop; cap at 2 (the event loop is
-        # effectively serial) and never take more than a quarter of the cores.
-        reserve = min(2, len(allowed) // 4)
-        launch_cores = allowed[:reserve]
+        if launch_cores is not None:
+            if launch_cores < 1:
+                raise ValueError(
+                    f"--scheduler-launch-cores must be a positive integer "
+                    f"(got {launch_cores})."
+                )
+            if not (
+                hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")
+            ):
+                raise refused("this platform exposes no CPU affinity API.")
         # Bound the pool instead of taking the whole remainder: this rank's
         # allowed cores are usually the entire NUMA node, shared with the sibling
         # TP ranks' processes, so an unbounded mask lets MM preprocessing bursts
@@ -1414,10 +1480,66 @@ class RustServer:
         # the I/O-shaped tokenizer/ingress/egress/api ones that are rarely all hot
         # at once) and leaves the rest of the node to the scheduler ranks.
         pool_budget = max(8, mm_workers + 4)
+        if not hasattr(os, "sched_getaffinity"):
+            return None, None
+        try:
+            allowed = sorted(os.sched_getaffinity(0))
+        except OSError as e:
+            if launch_cores is not None:
+                raise refused(f"cannot read this rank's allowed CPUs ({e}).") from e
+            logger.warning("rust server: cannot read cpu affinity: %s", e)
+            return None, None
+
+        # What the automatic split would reserve here, and what it would leave
+        # the pools: an explicit reservation may not cost them those cores.
+        # The launch slice is capped at 2 (the event loop is effectively serial)
+        # and never takes more than a quarter of the cores.
+        auto_reserve = min(2, len(allowed) // 4)
+        auto_pool = min(pool_budget, len(allowed) - auto_reserve)
+
+        if launch_cores is None:
+            # Need enough cores to reserve launch cores and still pin the pools.
+            if len(allowed) < 4:
+                logger.info(
+                    "rust server: only %d cores allowed; running pools unpinned",
+                    len(allowed),
+                )
+                return None, None
+            reserve = auto_reserve
+        else:
+            if launch_cores > len(allowed):
+                raise refused(f"only {len(allowed)} CPUs are allowed to this rank.")
+            # The pools get the bounded slice, not the whole remainder, and that
+            # is what has to clear the floor: under `auto_pool` the reservation
+            # cost them cores they would otherwise have had, and under the
+            # pinning floor `plan_cores` runs every pool unpinned
+            # (rust/sglang-server/src/utils/threads.rs, its api pool from
+            # `http_api_worker_num` in message/config.rs). Either way the launch
+            # cores bought nothing.
+            pool_floor = max(
+                auto_pool,
+                max(4, tokenizer_worker_num, detokenizer_worker_num)
+                + tokenizer_worker_num
+                + detokenizer_worker_num,
+            )
+            pool = min(pool_budget, len(allowed) - launch_cores)
+            if pool < pool_floor:
+                raise refused(
+                    f"of the {len(allowed)} CPUs allowed here the pools would "
+                    f"keep {pool} and need {pool_floor} to stay pinned."
+                )
+            reserve = launch_cores
+
+        # The reservation off the front of the sorted mask, the bounded pool
+        # slice after it: disjoint by construction, whatever the mask looks like.
+        launch = allowed[:reserve]
         server_cores = allowed[reserve : reserve + pool_budget]
-        logger.info(
-            "rust server cores=%s, scheduler launch cores=%s",
-            server_cores,
-            launch_cores,
-        )
-        return launch_cores, server_cores
+        if launch_cores is None:
+            # Automatic placement is what `launch` goes on to apply best-effort;
+            # an explicit one is reported there, after it is verified.
+            logger.info(
+                "rust server cores=%s, scheduler launch cores=%s",
+                server_cores,
+                launch,
+            )
+        return launch, server_cores
