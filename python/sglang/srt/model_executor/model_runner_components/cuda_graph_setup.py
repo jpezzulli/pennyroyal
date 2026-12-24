@@ -247,15 +247,16 @@ def capture_prefill_graph(
         )
 
     if check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
-        logger.info(
-            "Disable prefill CUDA graph because cuda_graph_config "
-            "resolved prefill.backend='disabled' (e.g. via "
-            "--cuda-graph-backend-prefill=disabled or auto-disable rules)."
-        )
         # Prefill cuda graph disabled: route eager prefill through the
         # EagerRunner (its can_run_graph returns False, so _forward_raw's
         # extend branch falls through to the eager path).
         if not model_runner.is_draft_worker:
+            # Target and draft read the same published prefill setting.
+            logger.info(
+                "Disable prefill CUDA graph because cuda_graph_config "
+                "resolved prefill.backend='disabled' (e.g. via "
+                "--cuda-graph-backend-prefill=disabled or auto-disable rules)."
+            )
             return result(eager_runner)
         return result(None)
 
