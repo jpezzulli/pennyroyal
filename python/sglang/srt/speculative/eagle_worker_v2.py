@@ -1042,6 +1042,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_hidden_states: Hidden states from the target model forward
             next_token_ids: Next token ids generated from the target forward.
         """
+        prefill_nonfinal_chunk_index = None
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -1057,13 +1058,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             assert pt == batch.input_ids.numel()
             batch.input_ids = new_input_ids
 
-        # Draft-extend spec_info for the extend forward; carries only
-        # hidden_states + shape info.
+            chunked_req = batch.chunked_req
+            if chunked_req is not None:
+                for i, req in enumerate(batch.reqs):
+                    if req is chunked_req:
+                        prefill_nonfinal_chunk_index = i
+                        break
+
+        # Draft-extend spec_info for the extend forward; carries hidden states,
+        # shape info, and optional non-final chunked-prefill row metadata.
         batch.spec_info = EagleDraftExtendInput(
             hidden_states=target_hidden_states,
             # draft mode is same with decode mode, only 1 token per req
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
+            prefill_nonfinal_chunk_index=prefill_nonfinal_chunk_index,
         )
 
         # Run forward (LAST mode: only the final hidden state per request,
