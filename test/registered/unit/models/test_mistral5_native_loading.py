@@ -2242,10 +2242,11 @@ class TestMistral5NativeLoading(unittest.TestCase):
 
 
 class TestMistral5RoutedExpertOverlap(unittest.TestCase):
-    """The LeChonk decode fork: who may take it, what keeps a block serial, and in
-    what order the overlapped block runs, checked here with no GPU (the two CUDA
-    helpers are stand-ins; ``TestMistral5RoutedOverlapCuda`` below runs them for
-    real where a device exists).
+    """The Nano routed fork: who may take it (DECODE or TARGET_VERIFY), what
+    keeps a block serial, and in what order the overlapped block runs, checked
+    here with no GPU (the two CUDA helpers are stand-ins;
+    ``TestMistral5RoutedOverlapCuda`` below runs them for real where a device
+    exists).
     """
 
     def setUp(self):
@@ -2328,33 +2329,55 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
 
         # The fork gate and the packed-MXFP4 fast path must open and close on
         # exactly the same rows (their own module pins the CUDA-side copies).
+        self.assertEqual(mistral5._ROUTED_OVERLAP_MAX_TOKENS, 128)
         self.assertEqual(
             mistral5._ROUTED_OVERLAP_MAX_TOKENS,
             mistral5_quant._NANO_GEMV_MAX_M,
-            "the side-stream overlap and the decode fast path disagree on rows",
+            "the side-stream overlap and the fast path disagree on rows",
         )
         log = []
         stream = _FakeStream("alt", log, device=torch.device("cuda", 0))
         layer = _shortcut_block("shortcut_moe_gdp", log, alt_stream=stream)
         decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
 
         def rows(count, device=torch.device("cuda", 0)):
             return SimpleNamespace(device=device, shape=(count, 32))
 
-        # 1/2 unchanged; 3..7 (including the padded sizes 4 and 6) newly
-        # overlap alongside the widened fast path.
-        for count in (1, 2, 3, 4, 5, 6, 7):
-            with self.subTest(rows=count):
-                self.assertIs(layer._routed_overlap_stream(rows(count), decode), stream)
+        # Both proven modes overlap every physical row 1..128, including the
+        # mode-free baseline, W4's 24 rows, and the 128-row boundary.
+        for mode, batch in (("decode", decode), ("verify", verify)):
+            for count in range(1, 129):
+                with self.subTest(mode=mode, rows=count):
+                    self.assertIs(
+                        layer._routed_overlap_stream(rows(count), batch), stream
+                    )
+        # Empty and rows past the ceiling stay serial for either proof.
+        for batch in (decode, verify):
+            for count in (0, 129, 256):
+                with self.subTest(mode=batch.forward_mode, rows=count):
+                    self.assertIsNone(layer._routed_overlap_stream(rows(count), batch))
+        # A live proven mode is required even on rows 1/2.  Ordinary prefill,
+        # mixed chunks, draft extension, idle, other modes, and an absent mode
+        # all stay serial on baseline and wide rows alike.
+        for count in (1, 2, 24, 128):
+            for mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DRAFT_EXTEND_V2,
+                ForwardMode.IDLE,
+                ForwardMode.PREBUILT,
+                ForwardMode.SPLIT_PREFILL,
+                ForwardMode.DLLM_EXTEND,
+                None,
+            ):
+                with self.subTest(rows=count, mode=mode):
+                    self.assertIsNone(
+                        layer._routed_overlap_stream(
+                            rows(count), SimpleNamespace(forward_mode=mode)
+                        )
+                    )
         declined = {
-            "eight rows": (rows(8), decode),
-            "empty batch": (rows(0), decode),
-            "prefill": (rows(1), SimpleNamespace(forward_mode=ForwardMode.EXTEND)),
-            "verify": (
-                rows(2),
-                SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
-            ),
-            "idle": (rows(1), SimpleNamespace(forward_mode=ForwardMode.IDLE)),
             "cpu batch": (rows(1, torch.device("cpu")), decode),
             "other device": (rows(1, torch.device("cuda", 1)), decode),
         }
@@ -2367,8 +2390,9 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
     def test_block_forward_proves_the_live_mode_to_the_fast_path(self):
         # The shortcut block must hand its live forward_batch.forward_mode to
         # the quantization module's per-call proof on every forward -- decode,
-        # extend, decode again -- so wide rows fall back on extends without
-        # any mutable state surviving the call.
+        # target verify, extend, mixed, draft extension, idle, decode again --
+        # so wide rows fall back on unproven modes without any mutable state
+        # surviving the call.
         import sglang.srt.layers.quantization.mistral5_quant as quant
 
         log = []
@@ -2381,17 +2405,27 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
             return real_step(mode)
 
         with mock.patch.object(quant, "nano_gemv_decode_step", spy):
-            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.DECODE):
+            modes = (
+                ForwardMode.DECODE,
+                ForwardMode.TARGET_VERIFY,
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DRAFT_EXTEND_V2,
+                ForwardMode.IDLE,
+                ForwardMode.DECODE,
+            )
+            for mode in modes:
                 layer(torch.randn(4, 3 * 32), SimpleNamespace(forward_mode=mode))
         self.assertEqual(
             seen_modes,
-            [ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.DECODE],
+            list(modes),
             "the block must prove the live mode to the wide-row gate per call",
         )
         # Outside every scope the proof is gone: the ContextVar default again
         # leaves wide rows grouped (the decision itself is pinned in the
         # quantization tests).
         self.assertFalse(quant._NANO_GEMV_DECODE.get())
+        self.assertFalse(quant._NANO_GEMV_VERIFY.get())
 
     # -- scheduling --------------------------------------------------------
 
@@ -2430,12 +2464,14 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
         # so its memory cannot be recycled under the consumer.
         self.assertEqual(log, ["partial.record_stream(main)", "main.wait(side)"])
 
-    def _overlap_runs_the_same_block(self, layer_type, tokens=2):
+    def _overlap_runs_the_same_block(
+        self, layer_type, tokens=2, mode=ForwardMode.DECODE
+    ):
         log = []
         stream = _FakeStream("alt", log)
         layer = _shortcut_block(layer_type, log, alt_stream=None)
         streams = torch.randn(tokens, 3 * 32)
-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        batch = SimpleNamespace(forward_mode=mode)
 
         serial = layer(streams.clone(), batch)
         serial_log, serial_seen = list(log), dict(layer.moe.seen)
@@ -2491,13 +2527,15 @@ class TestMistral5RoutedExpertOverlap(unittest.TestCase):
                 self._overlap_runs_the_same_block(layer_type)
 
     def test_every_eligible_width_overlaps_the_same_block(self):
-        # The widened band: the overlapped branch must compute the serial
-        # block's expressions in the serial order at every row count the gate
-        # accepts, not just at the narrow two (3..7 includes the padded
-        # sizes 4 and 6).
-        for tokens in (1, 3, 4, 5, 6, 7):
-            with self.subTest(tokens=tokens):
-                self._overlap_runs_the_same_block("shortcut_moe_gdp", tokens=tokens)
+        # The overlapped branch must compute the serial block's expressions in
+        # the serial order at every physical row the gate accepts, for both
+        # proven modes (including W4's 24 rows and the 128-row boundary).
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            for tokens in range(1, 129):
+                with self.subTest(mode=mode, tokens=tokens):
+                    self._overlap_runs_the_same_block(
+                        "shortcut_moe_gdp", tokens=tokens, mode=mode
+                    )
 
     def test_serial_path_when_the_gate_declines(self):
         log = []
@@ -2553,7 +2591,7 @@ class TestMistral5RoutedOverlapCuda(unittest.TestCase):
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
         side = torch.cuda.Stream()
         block.alt_stream = side
-        # rows 2: the narrow batch as before; rows 5: the widened band (the
+        # rows 2: the baseline batch; rows 5: a wide eligible batch (the
         # fork/join bookkeeping is row-count agnostic -- same fences, same
         # single crossing tensor).
         for rows in (2, 5):
@@ -2590,7 +2628,7 @@ class TestMistral5RoutedOverlapCuda(unittest.TestCase):
 
     def test_graph_replay_over_changing_inputs(self):
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        # rows 2 replays exactly as before; rows 6 replays a widened eligible
+        # rows 2 replays the baseline batch; rows 6 replays a wide eligible
         # batch (the capture contains the same single fork and single join).
         for rows in (2, 6):
             with self.subTest(rows=rows):
