@@ -11,10 +11,14 @@ The host side is pre-registered up front by ``HiCacheNixl`` and is not
 touched per transfer.
 """
 
+import errno
 import logging
+import os
+import tempfile
 import threading
-from contextlib import contextmanager
-from typing import List, Optional
+import time
+from contextlib import ExitStack, contextmanager
+from typing import Callable, List, Optional
 
 from .nixl_utils import NixlFileManager
 
@@ -41,10 +45,14 @@ class NixlRegistry:
         agent,
         mem_type: str,
         file_manager: Optional[NixlFileManager] = None,
+        on_probe_space_error: Optional[Callable[[], bool]] = None,
+        space_retry_interval: Optional[float] = None,
     ):
         self.agent = agent
         self.mem_type = mem_type
         self.file_manager = file_manager
+        self._on_probe_space_error = on_probe_space_error
+        self._space_retry_interval = space_retry_interval
         # OBJ devIds key a process-wide map in the NIXL OBJ plugin
         # (devIdToObjKey_) that is not protected by a lock, so concurrent
         # OBJ registrations must use disjoint devId ranges. Allocate them
@@ -111,29 +119,106 @@ class NixlRegistry:
                     logger.debug("deregister_memory skipped: %s", e)
 
     def _probe_path_mode(self) -> bool:
-        """Probe whether NIXL honours path-mode metaInfo.
+        """Probe whether NIXL uses the path in FILE metaInfo.
 
-        Register a FILE_SEG with a valid path-mode string pointing at a
-        nonexistent path (no 'create' flag). A path-mode-capable NIXL tries
-        to open() the path, fails with NIXL_ERR_BACKEND, and raises. A
-        pre-path-mode NIXL ignores metaInfo and returns NIXL_SUCCESS.
-        Error from register_memory => path mode supported.
+        A legacy registration uses the open fd and ignores metaInfo. A
+        path-mode registration creates the separate path, so inspect the
+        private directory rather than inferring support from exceptions.
         """
-        reg_descs = self.agent.get_reg_descs(
-            [(0, 4096, 1, "rw:/nonexistent-nixl-probe")], "FILE"
+        # Route through a writable bucket, not a traverse-only namespace root.
+        base_dir = (
+            os.path.dirname(self.file_manager.get_file_path("nixl-probe"))
+            if self.file_manager is not None and self.file_manager.base_dirs
+            else None
         )
-        if reg_descs is None:
-            return False
-        try:
+        # Match direct I/O for NIXL and the fallback descriptor.
+        direct = self.file_manager is not None and self.file_manager.use_direct_io
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        if direct and hasattr(os, "O_DIRECT"):
+            flags |= os.O_DIRECT
+
+        # Only scratch setup is retryable; agent and cleanup errors propagate.
+        recovered = False
+        peer_retry = (
+            self._on_probe_space_error is None
+            and self._space_retry_interval is not None
+        )
+        peer_deadline = None
+        first_space_error = None
+        peer_final_attempt = False
+        while True:
+            if (
+                peer_retry
+                and not peer_final_attempt
+                and peer_deadline is not None
+                and time.monotonic() >= peer_deadline
+            ):
+                peer_final_attempt = True
+            stack = ExitStack()
+            space_probe = None
+            try:
+                tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(dir=base_dir))
+                fd = os.open(os.path.join(tmp_dir, "fd"), flags, 0o600)
+                stack.callback(os.close, fd)
+                if not peer_final_attempt and (
+                    (self._on_probe_space_error is not None and not recovered)
+                    or peer_retry
+                ):
+                    space_probe = stack.enter_context(
+                        tempfile.NamedTemporaryFile(dir=tmp_dir)
+                    )
+            except OSError as e:
+                if (
+                    peer_retry
+                    and peer_deadline is None
+                    and e.errno in (errno.ENOSPC, errno.EDQUOT)
+                ):
+                    peer_deadline = time.monotonic() + self._space_retry_interval
+                    first_space_error = e
+                stack.close()
+                if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                if peer_retry:
+                    if peer_final_attempt:
+                        raise first_space_error
+                    remaining = peer_deadline - time.monotonic()
+                    if remaining <= 0:
+                        # Make one final probe with only the required
+                        # scratch directory and fd at the deadline.
+                        peer_final_attempt = True
+                        continue
+                    # Later distributed sync groups are created after this
+                    # initializer; waiting for them here would not work.
+                    time.sleep(min(0.1, remaining))
+                    continue
+                if recovered or self._on_probe_space_error is None:
+                    raise
+                self._on_probe_space_error()
+                recovered = True
+                continue
+            except BaseException:
+                stack.close()
+                raise
+            break
+
+        with stack:
+            if space_probe is not None:
+                space_probe.close()
+            path = os.path.join(tmp_dir, "path")
+            spec = "rw,create,direct" if direct else "rw,create"
+            reg_descs = self.agent.get_reg_descs(
+                [(0, 4096, fd, f"{spec}:{path}")], "FILE"
+            )
+            if reg_descs is None:
+                raise RuntimeError("NIXL returned no FILE registration descriptors")
             reg = self.agent.register_memory(reg_descs)
-            if reg is not None:
-                try:
-                    self.agent.deregister_memory(reg)
-                except Exception:
-                    pass
-            return False
-        except Exception:
-            return True
+            if reg is None:
+                raise RuntimeError("NIXL returned no FILE registration result")
+            try:
+                created = os.path.basename(path) in os.listdir(tmp_dir)
+            finally:
+                self.agent.deregister_memory(reg)
+            return created
 
     def _allocate_file_dev_ids(self, count: int) -> range:
         with self._file_devid_lock:
