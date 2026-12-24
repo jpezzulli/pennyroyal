@@ -2092,7 +2092,11 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         )
         fake = types.ModuleType(_GEMV_MODULE)
         fake.prepare = lambda: None
-        fake.nano_mxfp4_moe_gemv = lambda *a: "STUB"
+
+        def fake_gemv(x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=False):
+            return "GROUPED_W2" if group_w2 else "STUB"
+
+        fake.nano_mxfp4_moe_gemv = fake_gemv
 
         def decide(m, clamp=16.0, scaling=1.0):
             # Allocate exactly the requested physical rows.  In particular,
@@ -2103,7 +2107,12 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             return _nano_gemv_decode(layer, x, ids, wts, clamp, scaling)
 
         step = mistral5_quant.nano_gemv_decode_step
-        proven_modes = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+        # These expected packed flavors are independent literals, not values
+        # derived from the production gates or row constants under test.
+        proven_modes = (
+            (ForwardMode.DECODE, "STUB"),
+            (ForwardMode.TARGET_VERIFY, "GROUPED_W2"),
+        )
         rejected_modes = (
             ForwardMode.EXTEND,
             ForwardMode.MIXED,
@@ -2113,10 +2122,15 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         )
         with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}):
             self.assertIsNone(decide(3), "wide row with no live mode at all")
-            for mode in proven_modes:
+            for mode, expected in proven_modes:
                 with step(mode):
-                    for m in (1, 2, 3, 4, 8, 24, 128):
+                    for m in (1, 2, 3, 4, 8):
                         self.assertEqual(decide(m), "STUB", f"{mode} M={m}")
+                    for m in (24, 128):
+                        self.assertEqual(decide(m), expected, f"{mode} M={m}")
+            with step(ForwardMode.TARGET_VERIFY):
+                self.assertEqual(decide(23), "STUB", "TARGET_VERIFY M=23")
+                self.assertEqual(decide(28), "GROUPED_W2", "TARGET_VERIFY M=28")
             for mode in rejected_modes:
                 with step(mode):
                     for m in (3, 4, 8, 24, 128):
@@ -2147,29 +2161,31 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             self.assertIsNone(decide(24), "MTP draft scope unwound on exception")
             # Empty and rows past the ceiling stay grouped even with either
             # proven mode.
-            for mode in proven_modes:
+            for mode, _ in proven_modes:
                 with step(mode):
                     for m in (0, 129, 256):
                         self.assertIsNone(decide(m), f"{mode} M={m}")
             # Nesting restores the outer proof on exit, in both directions:
             # a proven inner scope must not leak into an unproven outer one,
             # and a weaker inner scope must not erase the outer proof.
-            for mode in proven_modes:
+            for mode, expected in proven_modes:
                 with step(ForwardMode.EXTEND):
                     self.assertIsNone(decide(24))
                     with step(mode):
-                        self.assertEqual(decide(24), "STUB")
+                        self.assertEqual(decide(24), expected)
                     self.assertIsNone(decide(24), "outer unproven scope restored")
                 with step(mode):
                     with step(ForwardMode.EXTEND):
                         self.assertIsNone(decide(24))
-                    self.assertEqual(decide(24), "STUB", "outer proven scope restored")
+                    self.assertEqual(
+                        decide(24), expected, "outer proven scope restored"
+                    )
             # Exception mid-forward unwinds each proven mode's token, so the
             # very next call is unproven again without manual state cleanup.
-            for mode in proven_modes:
+            for mode, expected in proven_modes:
                 with self.assertRaises(RuntimeError):
                     with step(mode):
-                        self.assertEqual(decide(24), "STUB")
+                        self.assertEqual(decide(24), expected)
                         raise RuntimeError("mid-forward failure")
                 self.assertIsNone(decide(24), f"{mode} scope unwound")
             self.assertFalse(mistral5_quant._NANO_GEMV_DECODE.get())
@@ -2655,9 +2671,11 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             grouped_seen.append(tuple(x.shape))
             return real_grouped(layer, x, ids, wts, clamp, scaling)
 
-        def fast_spy(x, *args):
+        def fast_spy(x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=False):
             fast_seen.append(tuple(x.shape))
-            return real_fast(x, *args)
+            return real_fast(
+                x, w13, s13, w2, s2, ids, wts, clamp, scaling, group_w2=group_w2
+            )
 
         def check_fast(m, mode, seed):
             grouped_seen.clear()
