@@ -28,7 +28,10 @@ pinned at ``RubenTorney/Strata@d50d1cb290b4fb4a21dc987c75245852d7915d4f``,
 the same donor's grouped-prefill W2 idea (``k_mxfp4_w2_accum_grouped``,
 pinned at ``RubenTorney/Strata@2e053c3dcf1224de9e33f34135e08a9252e2a86d``,
 ``engine/src/nemochonk/nc_kernels.cu:4616``, whose Nano math matches this
-pinned file) with a device-side map instead of a host-built group plan. See
+pinned file) with a device-side map instead of a host-built group plan, and
+the W1 candidate reuses that same map for the donor's grouped-prefill W1 idea
+(``k_mxfp4_w1_act_grouped``, same pinned revision,
+``engine/src/nemochonk/nc_kernels.cu:4511-4613``). See
 ``jit/csrc/gemm/mistral5_nano_mxfp4_gemv.cuh`` for the full notice and for the
 list of modifications this port makes.
 
@@ -65,7 +68,8 @@ NANO_TOP_K = 10
 # requests x verify width 8 = 128.
 NANO_MAX_M = 128
 
-# Stride of one record in the same-expert W2 group map: a count plus up to
+# Stride of one record in the same-expert group map (grouped W2, and grouped
+# W1 on the candidate path): a count plus up to
 # ``NANO_W2_GROUP_MAX_ROUTES`` pair ids, with the map's int32 0 as the
 # allocation counter. A group always has at least one member, so one step can
 # never need more than one record per (token, slot) pair and the map is
@@ -92,6 +96,10 @@ def _jit_mistral5_nano_gemv_module() -> Module:
                 "run_grouped_w2",
                 f"sglang::NanoMxfp4DecodeKernel<{args}>::run_grouped_w2",
             ),
+            (
+                "run_grouped_w1w2",
+                f"sglang::NanoMxfp4DecodeKernel<{args}>::run_grouped_w1w2",
+            ),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -117,6 +125,7 @@ def nano_mxfp4_moe_gemv(
     clamp_value: float,
     routed_scaling_factor: float = 1.0,
     group_w2: bool = False,
+    group_w1: bool = False,
 ) -> torch.Tensor:
     """Packed-MXFP4 experts for M in 1..NANO_MAX_M physical rows: ``[M, 768]`` BF16
     in, ``[M, 768]`` BF16 out, with the routed scaling factor applied exactly once.
@@ -144,6 +153,14 @@ def nano_mxfp4_moe_gemv(
     control. The extra map is per-call scratch, zero-filled because a step whose
     routing turns out less repetitive than the grid was sized for must read "no
     group here", not the previous step's record.
+
+    ``group_w1`` (default: off) adds the same reuse to FC1: the one map moves
+    before the FC launches, both grouped FCs read it, and each grouped expert's
+    W1 bank is loaded once per group too -- still four launches, no extra
+    mapping. Every inter row keeps the per-pair W1's exact arithmetic, BF16
+    rounding and invalid-route zeroing through the same records. It implies the
+    grouped W2 (``run_grouped_w1w2``), so ``group_w2=True`` alone stays the
+    incumbent W2-only comparison, directly callable for the A/B.
     """
     m, top_k = topk_ids.shape
     pairs = m * top_k
@@ -151,7 +168,7 @@ def nano_mxfp4_moe_gemv(
     part = torch.empty((pairs, NANO_LATENT), dtype=torch.float32, device=x.device)
     out = torch.empty((m, NANO_LATENT), dtype=torch.bfloat16, device=x.device)
     module = _jit_mistral5_nano_gemv_module()
-    if not group_w2:
+    if not (group_w1 or group_w2):
         module.run(
             x,
             w13_packed,
@@ -170,7 +187,8 @@ def nano_mxfp4_moe_gemv(
     grp = torch.zeros(
         1 + NANO_W2_GROUP_RECORD * pairs, dtype=torch.int32, device=x.device
     )
-    module.run_grouped_w2(
+    grouped = module.run_grouped_w1w2 if group_w1 else module.run_grouped_w2
+    grouped(
         x,
         w13_packed,
         w13_scale,
