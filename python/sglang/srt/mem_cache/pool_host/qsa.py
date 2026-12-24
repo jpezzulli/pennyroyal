@@ -47,6 +47,7 @@ class QSACompressedPoolHost(HostKVCache):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        allocation_label: str | None = None,
     ):
         self.device_pool = device_pool
         self.mtp_draft_device_pools = tuple(draft_device_pools)
@@ -85,14 +86,15 @@ class QSACompressedPoolHost(HostKVCache):
         available_bytes = host_memory_budget_bytes()
         if requested_bytes > available_bytes:
             raise ValueError(
-                "Not enough host memory for QSA compressed HiCache. "
+                f"Not enough host memory for {allocation_label or 'QSA compressed HiCache'}. "
                 f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
         logger.info(
-            "Allocating %.2f GB host memory for QSA compressed index keys "
+            "Allocating %.2f GB host memory for %s "
             "(tokens=%d, layers=%d, ratio=%d, layout=%s).",
             requested_bytes / 1e9,
+            allocation_label or "QSA compressed index keys",
             self.size,
             self.layer_num,
             self.compress_ratio,
