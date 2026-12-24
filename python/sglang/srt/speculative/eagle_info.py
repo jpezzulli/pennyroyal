@@ -356,6 +356,8 @@ class EagleDraftExtendInput(SpecInput):
         paged_kernel_lens: torch.Tensor,
         paged_kernel_lens_sum: Optional[int],
         req_to_token: torch.Tensor,
+        *,
+        token_blocks: int = 1,
     ):
         device = req_pool_indices.device
         bs = self.num_correct_drafts.numel()
@@ -377,7 +379,11 @@ class EagleDraftExtendInput(SpecInput):
             paged_kernel_lens_sum, dtype=torch.int32, device=device
         )
 
-        create_flashinfer_kv_indices_triton[(bs,)](
+        prefill_grid = (bs,) if token_blocks == 1 else (bs, token_blocks)
+        prefill_launch_kwargs = (
+            {"TOKEN_BLOCK_PARALLEL": True} if token_blocks > 1 else {}
+        )
+        create_flashinfer_kv_indices_triton[prefill_grid](
             req_to_token,
             req_pool_indices,
             paged_kernel_lens,
@@ -385,5 +391,6 @@ class EagleDraftExtendInput(SpecInput):
             None,
             kv_indices,
             req_to_token.size(1),
+            **prefill_launch_kwargs,
         )
         return kv_indices, cum_kv_seq_len, qo_indptr, None

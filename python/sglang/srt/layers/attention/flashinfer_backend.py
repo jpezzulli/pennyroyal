@@ -27,6 +27,7 @@ from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
     create_flashinfer_kv_indices_triton,
 )
+from sglang.kernels.ops.kvcache.kv_indices import spec_kv_index_token_blocks
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -2153,6 +2154,21 @@ class FlashInferIndicesUpdaterPrefill:
                         kv_start_idx=kv_start_idx,
                     )
                 )
+            elif spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND:
+                token_blocks = spec_kv_index_token_blocks(
+                    table_width=self.req_to_token.size(1),
+                    kv_lens_sum=paged_kernel_lens_sum,
+                    batch_size=bs,
+                )
+                kv_indices, kv_indptr, qo_indptr, custom_mask = (
+                    spec_info.generate_attn_arg_prefill(
+                        req_pool_indices,
+                        paged_kernel_lens,
+                        paged_kernel_lens_sum,
+                        self.req_to_token,
+                        token_blocks=token_blocks,
+                    )
+                )
             else:
                 kv_indices, kv_indptr, qo_indptr, custom_mask = (
                     spec_info.generate_attn_arg_prefill(
@@ -2457,9 +2473,21 @@ class FlashInferMultiStepDraftBackend:
             seq_lens_sum=seq_lens_sum,
         )
 
-        self.generate_draft_decode_kv_indices[
-            (self.speculative_num_steps, num_seqs, self.topk)
-        ](
+        num_token_blocks = spec_kv_index_token_blocks(
+            table_width=self.pool_len,
+            kv_lens_sum=seq_lens_sum,
+            batch_size=num_seqs,
+            base_programs=self.speculative_num_steps * num_seqs * self.topk,
+        )
+        draft_grid = (
+            self.speculative_num_steps * num_token_blocks,
+            num_seqs,
+            self.topk,
+        )
+        draft_launch_kwargs = (
+            {"NUM_STEPS": self.speculative_num_steps} if num_token_blocks > 1 else {}
+        )
+        self.generate_draft_decode_kv_indices[draft_grid](
             forward_batch.req_pool_indices,
             self.req_to_token_pool.req_to_token,
             forward_batch.seq_lens,
@@ -2473,6 +2501,7 @@ class FlashInferMultiStepDraftBackend:
             next_power_of_2(self.speculative_num_steps),
             next_power_of_2(bs),
             self.page_size,
+            **draft_launch_kwargs,
         )
 
         assert forward_batch.spec_info is not None
