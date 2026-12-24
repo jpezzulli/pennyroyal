@@ -446,9 +446,8 @@ pub(super) async fn parse_chat_tool_calls(
         }
         let calls = calls
             .into_iter()
-            .enumerate()
-            .map(|(i, call)| ChatCompletionMessageToolCall {
-                id: format!("call_{i}"),
+            .map(|call| ChatCompletionMessageToolCall {
+                id: call.id,
                 r#type: FunctionType::Function,
                 function: FunctionCall {
                     name: call.name,
@@ -1269,7 +1268,11 @@ mod tests {
             calls[0].function.as_ref().unwrap().arguments.as_deref(),
             Some("{\"city\": \"Paris\"}")
         );
-        assert_eq!(calls[0].id.as_deref(), Some("call_0"));
+        let id = calls[0].id.as_deref().expect("tool call ID");
+        let simple = id.strip_prefix("call_").expect("call_ prefix");
+        assert_eq!(simple.len(), 32);
+        uuid::Uuid::parse_str(simple).expect("simple UUID");
+        assert_eq!(calls[0].index, 0);
     }
 
     /// A truncated streaming call (marker + args, never a complete JSON value)
