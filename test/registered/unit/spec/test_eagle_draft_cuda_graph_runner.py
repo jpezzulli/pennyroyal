@@ -19,6 +19,9 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers.attention.flashinfer_backend import (
+    FlashInferMultiStepDraftBackend,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -42,9 +45,14 @@ class _RecordingDraftBackend:
 
     def __init__(self):
         self.observations = []
+        self.plan_host_indptr = False
 
     def init_forward_metadata_out_graph(self, forward_batch):
         self.observe("metadata_build", forward_batch)
+        if self.plan_host_indptr:
+            self.host_step_indptr = FlashInferMultiStepDraftBackend._host_step_indptr(
+                self.runner, forward_batch, forward_batch.batch_size
+            )
 
     def observe(self, phase, forward_batch):
         seq_lens = forward_batch.seq_lens
@@ -54,6 +62,9 @@ class _RecordingDraftBackend:
                 batch_size=forward_batch.batch_size,
                 seq_lens_sum=forward_batch.seq_lens_sum,
                 seq_lens=None if seq_lens is None else seq_lens.clone(),
+                seq_lens_cpu=forward_batch.seq_lens_cpu.tolist(),
+                positions=forward_batch.positions.tolist(),
+                num_padding=forward_batch.num_padding,
             )
         )
 
@@ -79,6 +90,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         runner.capture_bs = [1, CAPTURE_BS]
         runner.captured_req_width = 1
         runner.speculative_num_steps = NUM_STEPS
+        runner.topk = 1
         runner.seq_len_fill_value = SEQ_LEN_FILL_VALUE
         runner.require_mlp_tp_gather = False
         runner.require_gathered_buffer = False
@@ -97,6 +109,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             return None
 
         runner._replay_graph = replay_graph_stub
+        backend.runner = runner
         return runner
 
     def _build_forward_batch(self, seq_lens, seq_lens_sum):
@@ -120,10 +133,15 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             ),
         )
 
-    def _execute_and_observe(self, seq_lens, seq_lens_sum):
+    def _execute_and_observe(
+        self, seq_lens, seq_lens_sum, positions=None, plan_host_indptr=False
+    ):
         backend = _RecordingDraftBackend()
+        backend.plan_host_indptr = plan_host_indptr
         runner = self._build_runner(backend)
         forward_batch = self._build_forward_batch(seq_lens, seq_lens_sum)
+        if positions is not None:
+            forward_batch.positions = torch.tensor(positions, dtype=torch.int64)
         runner.execute(forward_batch)
         # Both the metadata build and the graph replay must have been observed.
         self.assertEqual(
@@ -193,6 +211,31 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         for observation in backend.observations:
             self.assertIsNone(observation.seq_lens_sum, msg=observation.phase)
         self.assertIsNone(forward_batch.seq_lens_sum)
+
+    def test_host_step_indptr_distinguishes_real_length_one_from_padding(self):
+        backend, _ = self._execute_and_observe(
+            [10, 1], 11, positions=[10, 1], plan_host_indptr=True
+        )
+        # This snapshot is taken at metadata setup, before execute() restores
+        # the raw batch, so it includes the runner's two padding rows.
+        metadata = backend.observations[0]
+        self.assertEqual(metadata.batch_size, CAPTURE_BS)
+        self.assertEqual(metadata.seq_lens.tolist(), [10, 1, 1, 1])
+        self.assertEqual(metadata.seq_lens_cpu, [10, 1, 1, 1])
+        self.assertEqual(metadata.positions, [10, 1, 0, 0])
+        self.assertEqual(metadata.num_padding, 2)
+        self.assertEqual(metadata.seq_lens_sum, 13)
+
+        # The recorder invoked the real host planner while this metadata was
+        # live; only its step count came from the existing top-1 runner.
+        indptr = backend.host_step_indptr
+        self.assertIsNotNone(indptr)
+        self.assertEqual(indptr.dtype, torch.int32)
+        self.assertEqual(indptr.device.type, "cpu")
+        self.assertEqual(
+            indptr.tolist(),
+            [[0, 11, 13, 14, 15], [0, 12, 15, 17, 19]],
+        )
 
 
 if __name__ == "__main__":
