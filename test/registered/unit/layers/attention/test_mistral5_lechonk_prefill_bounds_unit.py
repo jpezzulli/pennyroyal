@@ -57,6 +57,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     Mistral5DsaTokenToKVPool,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -537,6 +538,122 @@ class TestSelectionPreserved(_SelectionFixture):
         )
         self.assertTrue(torch.equal(b_slots, f_slots))
         self.assertTrue(torch.equal(b_valid, f_valid))
+
+    def test_declined_fused_extend_scores_uses_the_cpu_control(self):
+        # 2049/63 are sparse; the short gather includes its page tail at 63,
+        # one column beyond its 63 causal keys.
+        batch = _extend_batch([2048, 62], [1, 1], [1, 0])
+        batch.forward_mode = ForwardMode.EXTEND
+        backend = self.backend
+        backend._init_dsa_metadata(batch)
+        self.assertTrue(backend.is_sparse)
+        width = backend.score_width_step
+        self.assertEqual(width, 2112)
+        q, w = self.q_fp8[:2], self.weights[:2]
+
+        # Different local ladders make scale reuse visible.  The short row's
+        # page-tail key is deliberately its highest finite score.
+        payload = torch.full((width, HEAD_DIM), 1.0)
+        key_fp8, _ = K.quantize_fp8_pow2(payload)
+        positions = torch.arange(width, dtype=torch.float32)
+        ladders = [1.0 + positions / 8192.0, 1.0 + positions / 4096.0]
+        ladders[0][:63] = ladders[0][:63].flip(0)
+        ladders[0][63] = 4.0
+        self.assertFalse(torch.equal(ladders[0][:64], ladders[1][:64]))
+        for row, scales in enumerate(ladders):
+            K.store_index_k(
+                self.packed,
+                self.table[row, :width],
+                key_fp8,
+                scales,
+                index_head_dim=HEAD_DIM,
+            )
+
+        (bounded_slots, bounded_valid), (full_slots, full_valid) = (
+            self._bounded_and_full(backend, batch, backend.rows, width, q, w)
+        )
+        self.assertEqual(full_valid.tolist(), [TOPK, 63])
+        self.assertTrue((full_slots[1, 63:] == -1).all())
+
+        real_is_cuda = torch.Tensor.is_cuda
+        real_fused_scores = B.lechonk.index_scores_from_dots
+
+        def is_cuda(tensor):
+            # Only the caller's query is eligible; dots and all other tensors
+            # retain their real CPU device.
+            return tensor is q or real_is_cuda.__get__(tensor)
+
+        with (
+            patch.object(backend, "_fused_extend_scores", True),
+            patch.object(torch.Tensor, "is_cuda", new=property(is_cuda)),
+            patch.object(
+                B.lechonk, "index_scores_from_dots", wraps=real_fused_scores
+            ) as fused_scores,
+            patch.object(B, "causal_topk", wraps=B.causal_topk) as causal_topk,
+            patch.object(
+                B,
+                "causal_topk_from_causal_scores",
+                wraps=B.causal_topk_from_causal_scores,
+            ) as causal_scores,
+        ):
+            slots, valid, gathers, scores = _observed_select(
+                backend, batch, backend.rows, width, q, w
+            )
+            # Both real EXTEND groups attempt the helper; its CPU-dot decline
+            # must take the same scoring and ranking path as the CPU control.
+            self.assertEqual(fused_scores.call_count, 2)
+            self.assertEqual(gathers, [2112, 64])
+            self.assertEqual(scores, [2112, 64])
+            self.assertTrue(torch.equal(slots, bounded_slots))
+            self.assertTrue(torch.equal(slots, full_slots))
+            self.assertTrue(torch.equal(valid, bounded_valid))
+            self.assertTrue(torch.equal(valid, full_valid))
+            self.assertEqual(valid.tolist(), [TOPK, 63])
+            self.assertTrue((slots[1, :63] >= 0).all())
+            self.assertTrue((slots[1, 63:] == -1).all())
+            self.assertNotIn(int(self.table[0, 63]), slots[1].tolist())
+            for row, req_row in ((0, 1), (1, 0)):
+                own = slots[row][slots[row] >= 0]
+                low = FIRST_SLOT + req_row * TABLE_WIDTH
+                self.assertTrue(bool(((own >= low) & (own < low + TABLE_WIDTH)).all()))
+            causal_scores.assert_not_called()
+            self.assertEqual(causal_topk.call_count, 2)
+            self.assertEqual(
+                [call.args[0].shape[1] for call in causal_topk.call_args_list],
+                [2112, 2112],
+            )
+            short_scores, short_context = causal_topk.call_args_list[1].args[:2]
+            self.assertEqual(short_context.tolist(), [63])
+            self.assertTrue(torch.isfinite(short_scores[0, :64]).all())
+            self.assertTrue(bool(short_scores[0, 63] > short_scores[0, :63].max()))
+            self.assertTrue(torch.isneginf(short_scores[0, 64:]).all())
+            for call, (req_row, group_width, context) in zip(
+                fused_scores.call_args_list,
+                ((1, 2112, 2049), (0, 64, 63)),
+            ):
+                self.assertFalse(call.args[0].is_cuda)
+                _, expected_scales = K.gather_index_k(
+                    self.packed,
+                    self.table[req_row, :group_width],
+                    index_head_dim=HEAD_DIM,
+                )
+                self.assertTrue(torch.equal(call.args[2], expected_scales))
+                self.assertEqual(call.args[3].tolist(), [context])
+                self.assertEqual(call.args[4].shape, (1, 2112))
+
+            # MIXED reuses the same inputs and bounds but is not ordinary EXTEND.
+            fused_scores.reset_mock()
+            batch.forward_mode = ForwardMode.MIXED
+            backend._init_dsa_metadata(batch)
+            mixed_slots, mixed_valid, mixed_gathers, mixed_scores = _observed_select(
+                backend, batch, backend.rows, width, q, w
+            )
+            fused_scores.assert_not_called()
+            causal_scores.assert_not_called()
+            self.assertEqual(mixed_gathers, [2112, 64])
+            self.assertEqual(mixed_scores, [2112, 64])
+            self.assertTrue(torch.equal(mixed_slots, full_slots))
+            self.assertTrue(torch.equal(mixed_valid, full_valid))
 
     def test_chunking_under_the_bound_selects_the_same_slots(self):
         """Per-group chunk sizes may move: rows are scored over their whole

@@ -128,7 +128,15 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.utils.common import add_prefix
 
@@ -339,6 +347,27 @@ def _single_rank_without_replicas() -> bool:
         return parallel.world_size == 1 and parallel.config.dp_size == 1
     except (AssertionError, AttributeError, ValueError):
         return False
+
+
+def _ordinary_eager_step() -> bool:
+    """Whether the forward running right now is an ordinary eager one.
+
+    A pass that launches kernels may not be recorded, recompiled or replayed, and it
+    may not be traced either: ``torch.compile`` tracing (the piecewise
+    warmup-compile pass is a documented subset of it), the prefill runner's dummy
+    forwards -- which that runner wraps in a tc_piecewise forward context precisely
+    so scoring code can tell that no live batch is behind it -- a piecewise or
+    breakable capture or replay, and a bare stream capture each answer no. The trace
+    check comes first because it is the only one a trace may itself answer: every
+    check after it reads state a trace must not touch, capture queries included.
+    """
+    if torch.compiler.is_compiling():
+        return False
+    if get_tc_piecewise_forward_context() is not None:
+        return False
+    if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
+        return False
+    return not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
 
 
 def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
@@ -925,6 +954,25 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # on the stock selection. Injected directly by the CPU mapping tests, so
         # the dispatch reads this attribute and nothing else decides it.
         self._b12x = _new_b12x_indexer(model_runner, text_config)
+        # The fused score-selection pass of ``_select_slots``: the head reduction,
+        # the key scale, the -inf padding and the causal mask folded into the one
+        # write of the score matrix an eager prefill makes. Decided here, once, so
+        # the selection does not pay a device query per layer, and decided for this
+        # launch alone. The router-bias stamp is the model identity, because a
+        # 4 x 128 indexer scoring top-2048 is a shape and not a model, and
+        # ``_single_rank_without_replicas()`` is the rank identity, because attention
+        # data parallel divides ``attn_tp_size`` down to 1 without making the launch
+        # single-rank. Any other model, card or topology keeps the torch scoring
+        # ``_select_slots`` already had.
+        self._fused_extend_scores = (
+            getattr(text_config, "moe_router_bias_space", None) == "score"
+            and _sm120_device(self.device)
+            and get_parallel().attn_tp_size == 1
+            and _single_rank_without_replicas()
+            and self.index_n_heads == 4
+            and self.index_head_dim == 128
+            and self.index_topk == 2048
+        )
 
     # ---------------------------------------------------------------- delegation
 
@@ -1454,6 +1502,22 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         Captured decode and captured uniform verify read each request's live
         keys through paged selection. Ranking still spans the captured width
         and resolves physical slots through the live request table.
+
+        On an *eager* EXTEND step of the launch the fused pass is priced for (see
+        ``_fused_extend_scores``) the dot product is the same shared-key FP32 call
+        and everything after it is one Triton pass: the ReLU of the dots, the head
+        weights, the reduction over heads, the keys' own scales, the ``-inf``
+        padding past the group's bound and the causal mask all land in the score
+        matrix itself, which the ranking then reads as it is
+        (``causal_topk_from_causal_scores``) -- same width, same FP32 values, same
+        tie resolution, no copy of any of them. Any other step keeps the torch
+        scoring below, unchanged: a decode, a verify, a MIXED or SPLIT_PREFILL batch
+        that reports ``is_extend()``, a mode DP attention rewrote, a step a graph,
+        a warmup or a trace is running, a batch scored on another device, and every
+        launch whose checkpoint stamp, indexer, top-k, rank count or card is not the
+        one this pass is written for. The pass itself also declines a dot layout it
+        does not match exactly (see ``index_scores_from_dots``), and a chunk whose
+        dots it declines takes the torch control below.
         """
         if self._b12x_take_over(forward_batch):
             return self._select_slots_b12x(
@@ -1470,6 +1534,18 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         valid = torch.zeros(num_rows, dtype=torch.int32, device=index_q_fp8.device)
         rows_per_chunk = score_row_chunk(
             num_rows, width, max(self.index_n_heads, 1), self.index_topk
+        )
+        # The pass launches work, so an EXTEND that is only the shape a graph, a
+        # warmup or a trace is running -- or that DP attention fabricated by
+        # rewriting ``forward_mode`` over an idle batch -- does not take it. Every
+        # check here is host state, and the CUDA one keeps the torch control on the
+        # CPU oracle builds that read this selection directly.
+        fused = (
+            self._fused_extend_scores
+            and forward_batch.forward_mode is ForwardMode.EXTEND
+            and getattr(forward_batch, "_original_forward_mode", None) is None
+            and index_q_fp8.is_cuda
+            and _ordinary_eager_step()
         )
         offset = 0
         for b, group_start, group_end in rows.groups:
@@ -1515,26 +1591,56 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             )
             for start in range(group_start, group_end, rows_per_chunk):
                 end = min(start + rows_per_chunk, group_end)
-                scores = index_key_scores(
-                    index_q_fp8[start:end],
-                    index_weights[start:end],
-                    keys,
-                    key_scales,
-                )
-                if group_width < rank_width:
-                    # Every column past the bound sits outside every row's causal
-                    # set (the bound is at least the sequence length), where the
-                    # baseline's mask leaves -inf too: right-padding to the width
-                    # full scoring ranked at hands ``causal_topk`` the same array
-                    # it would have ranked, slot for slot and tie for tie. The
-                    # chunk budget priced at the full width above covers this
-                    # padded matrix exactly as it covered the unpadded baseline;
-                    # only the gather and the score GEMM shrank.
-                    scores = F.pad(
-                        scores, (0, rank_width - group_width), value=-float("inf")
-                    )
                 context_lens = rows.context_lens[start:end]
-                positions = causal_topk(scores, context_lens, self.index_topk)
+                scores = None
+                if fused:
+                    # The einsum is the shared-key call ``index_key_scores`` makes
+                    # for these operands, down to the FP32 conversion of the
+                    # query; the pass below is what it does with the result. The
+                    # pass reads the layout that einsum actually returned and
+                    # scores it only when it is the contiguous row-major form, key
+                    # stride 1, page-multiple width it was written against -- any
+                    # other strides mean a different FP32 reduction order, so it
+                    # declines and this chunk falls through to the control below.
+                    scores = lechonk.index_scores_from_dots(
+                        torch.einsum(
+                            "rhd,kd->rhk",
+                            index_q_fp8[start:end].to(torch.float32),
+                            keys,
+                        ),
+                        index_weights[start:end],
+                        key_scales,
+                        context_lens,
+                        torch.empty(
+                            (end - start, rank_width),
+                            dtype=torch.float32,
+                            device=index_q_fp8.device,
+                        ),
+                    )
+                    if scores is not None:
+                        positions = causal_topk_from_causal_scores(
+                            scores, self.index_topk
+                        )
+                if scores is None:
+                    scores = index_key_scores(
+                        index_q_fp8[start:end],
+                        index_weights[start:end],
+                        keys,
+                        key_scales,
+                    )
+                    if group_width < rank_width:
+                        # Every column past the bound sits outside every row's causal
+                        # set (the bound is at least the sequence length), where the
+                        # baseline's mask leaves -inf too: right-padding to the width
+                        # full scoring ranked at hands ``causal_topk`` the same array
+                        # it would have ranked, slot for slot and tie for tie. The
+                        # chunk budget priced at the full width above covers this
+                        # padded matrix exactly as it covered the unpadded baseline;
+                        # only the gather and the score GEMM shrank.
+                        scores = F.pad(
+                            scores, (0, rank_width - group_width), value=-float("inf")
+                        )
+                    positions = causal_topk(scores, context_lens, self.index_topk)
                 selected = (
                     key_slots.unsqueeze(0)
                     .expand(end - start, -1)

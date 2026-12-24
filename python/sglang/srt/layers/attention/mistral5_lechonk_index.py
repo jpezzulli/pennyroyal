@@ -97,9 +97,12 @@ Sources this file follows:
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from sglang.srt.layers.attention.mistral5_dsa_kernels import (
     MISTRAL5_DSA_INDEX_PAGE,
@@ -121,6 +124,7 @@ INDEX_SCORE_PAGES_PER_PROGRAM = 16
 __all__ = [
     "INDEX_SCORE_PAGES_PER_PROGRAM",
     "index_score_scratch_bytes",
+    "index_scores_from_dots",
     "live_slots_for_positions",
     "paged_index_key_scores",
     "paged_index_key_scores_torch",
@@ -388,3 +392,198 @@ def live_slots_for_positions(
         torch.int32
     )
     return torch.where(invalid, torch.full_like(slots, -1), slots)
+
+
+# ---------------------------------------------------------------- prefill tail
+#
+# The eager grouped selection scores a request's rows against one gathered key
+# window, and what made that scoring expensive was not the dot product but what
+# came after it: ``index_key_scores`` materializes the ReLU of the dots, the
+# weighted dots, their head reduction and the scaled reduction, the caller then
+# right-pads that to the ranking width and ``causal_topk`` masks it into another
+# copy -- two heads-wide and three full-width FP32 arrays where the answer is one.
+# Below is the same expression as a single pass over the dots the caller already
+# made, which is the same arithmetic ``index_key_scores`` does and the same one the
+# pinned reference quantizes to; only the temporaries are gone.
+#
+# What the pass may NOT change is the value of a surviving score, because the
+# boundary a request keeps is decided by ranking these numbers: so the head
+# reduction is a left fold from the FP32 +0.0 identity the torch reducer starts
+# from -- ``(((0 + h0) + h1) + h2) + h3``, in head order, a paired/tree sum of four
+# FP32 terms being a different FP32 number, and seeding the accumulator with the
+# first term instead would leave -0.0 where four negative weights on zeroed dots
+# leave +0.0; every multiply and every add is stated as its own round-to-nearest
+# FP32 operation (``libdevice.mul_rn``/``add_rn``) launched with flush-to-zero off,
+# because an FMA that folds a weight multiply into the running sum drops one
+# rounding and FTZ turns a real tiny score into the zero of an absent key; the
+# per-key scale is applied only after the reduction; and ReLU is a comparison
+# rather than ``tl.maximum``, so a NaN dot stays NaN as ``torch.relu`` keeps it
+# instead of collapsing to a selectable zero.
+
+# Columns one program of the fused scoring pass covers. The row width is the
+# request's own page-rounded length, so the pass is tiled along it rather than
+# sized to it.
+SCORE_COLUMNS_PER_PROGRAM = 512
+
+
+@triton.jit
+def _index_scores_from_dots_kernel(
+    dots_ptr,
+    w_ptr,
+    scale_ptr,
+    ctx_ptr,
+    out_ptr,
+    dots_stride_row,
+    dots_stride_head,
+    dots_stride_key,
+    w_stride_row,
+    w_stride_head,
+    scale_stride,
+    ctx_stride,
+    out_stride_row,
+    num_keys,
+    num_cols,
+    HEADS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fold one group's index dots into its causal score row.
+
+    ``dots[r, h, c]`` are the FP32 head logits of query row ``r`` against key
+    column ``c`` -- whatever layout the caller's dot product returned, every
+    stride is read rather than assumed; ``w``/``scale``/``ctx`` are the same
+    group's weights, the keys' own UE8M0 scales and the rows' causal lengths, all
+    read on the device so a step that plans from host metadata still prices this
+    from live data. Row ``r`` writes every column below ``num_cols``: its score
+    for the columns that are both inside the scored key set (``num_keys`` wide) and
+    inside its own causal bound, ``-inf`` for the rest, which is what lets the
+    caller rank the array it gets back instead of masking a copy of it.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    scored = cols < num_keys
+    dots_row = dots_ptr + row * dots_stride_row
+    w_row = w_ptr + row * w_stride_row
+    # The FP32 +0.0 the torch head reduction starts from, with every head added
+    # onto it: no term seeds the accumulator directly and no add is contracted.
+    total = tl.zeros([BLOCK], dtype=tl.float32)
+    for head in tl.static_range(HEADS):
+        dot = tl.load(
+            dots_row + head * dots_stride_head + cols * dots_stride_key,
+            mask=scored,
+            other=0.0,
+        )
+        weight = tl.load(w_row + head * w_stride_head).to(tl.float32)
+        # Not tl.maximum: a NaN dot has to stay NaN the way torch.relu keeps it,
+        # rather than becoming a score of a key no row should be able to select.
+        term = libdevice.mul_rn(tl.where(dot < 0.0, 0.0, dot), weight)
+        total = libdevice.add_rn(total, term)
+    key_scale = tl.load(scale_ptr + cols * scale_stride, mask=scored, other=0.0).to(
+        tl.float32
+    )
+    # The key's own scale is applied only now, to the whole reduction, and the
+    # bound is the row's live length widened rather than narrowed -- an int64
+    # length stays int64 here, since narrowing it would be the one place this step
+    # could lose a length the plan did not mean. A negative length is as empty as a
+    # zero one, since no column index is below either.
+    live = tl.load(ctx_ptr + row * ctx_stride).to(tl.int64)
+    tl.store(
+        out_ptr + row * out_stride_row + cols,
+        tl.where(
+            scored & (cols < live),
+            libdevice.mul_rn(total, key_scale),
+            float("-inf"),
+        ),
+        mask=cols < num_cols,
+    )
+
+
+def index_scores_from_dots(
+    dots: torch.Tensor,
+    weights: torch.Tensor,
+    key_scale: torch.Tensor,
+    context_lens: torch.Tensor,
+    out: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Write ``out`` from the FP32 index dots a group of rows was scored at.
+
+    ``dots`` is ``[rows, heads, keys]`` in the regular contiguous layout -- the
+    ``rhd,kd->rhk`` form the grouped selection makes when it comes back row
+    major, key stride 1 and row stride ``heads * keys`` -- with ``keys`` a
+    positive multiple of ``MISTRAL5_DSA_INDEX_PAGE``; ``weights``
+    ``[rows, heads]``, ``key_scale`` the ``[keys]`` UE8M0 scales of the gathered
+    keys, ``context_lens`` the rows' causal lengths and ``out`` a contiguous
+    FP32 ``[rows, width]`` score matrix with ``width >= keys``. Returns ``out``,
+    every column of it written: the scores of the causal keys and ``-inf``
+    everywhere else, so it can go straight to
+    ``causal_topk_from_causal_scores`` at the width the ranking was always going
+    to run at. Nothing is read back to the host and no operand is copied.
+
+    Returns ``None`` for dots in any other layout (transposed or batched
+    strides, a non-multiple key width, a host or non-FP32 tensor): the pass has
+    no second implementation, and the caller falls back to the torch scoring
+    that layout's einsum reduction order would not match bit for bit anyway.
+
+    This is the CUDA path only: the torch scoring the grouped selection already
+    runs is the CPU control and the one every unsupported shape falls back to.
+    """
+    if (
+        dots.ndim != 3
+        or dots.dtype is not torch.float32
+        or not dots.is_cuda
+        or not dots.is_contiguous()
+        or dots.stride(2) != 1
+        or dots.shape[2] <= 0
+        or dots.shape[2] % MISTRAL5_DSA_INDEX_PAGE
+    ):
+        return None
+    rows, heads, keys = dots.shape
+    if (
+        weights.ndim != 2
+        or tuple(weights.shape) != (rows, heads)
+        or key_scale.ndim != 1
+        or key_scale.shape[0] != keys
+        or context_lens.ndim != 1
+        or context_lens.shape[0] != rows
+    ):
+        raise ValueError(
+            f"a {rows}x{heads}x{keys} dot set needs weights of {tuple((rows, heads))}, "
+            f"{keys} key scales and {rows} causal lengths, got {tuple(weights.shape)}"
+            f" / {tuple(key_scale.shape)} / {tuple(context_lens.shape)}"
+        )
+    if (
+        out.ndim != 2
+        or out.dtype is not torch.float32
+        or not out.is_contiguous()
+        or out.shape[0] != rows
+        or out.shape[1] < keys
+    ):
+        raise ValueError(
+            f"a {rows}x{keys} dot set cannot score into a contiguous FP32 matrix "
+            f"{out.dtype}{tuple(out.shape)}"
+        )
+    # FTZ off, and only here: the default makes libdevice round subnormals away,
+    # which would score a real tiny key as an absent one. See the note above the
+    # kernel for the head order and the contraction this launch has to keep out.
+    _index_scores_from_dots_kernel[
+        (rows, triton.cdiv(out.shape[1], SCORE_COLUMNS_PER_PROGRAM))
+    ](
+        dots,
+        weights,
+        key_scale,
+        context_lens,
+        out,
+        dots.stride(0),
+        dots.stride(1),
+        dots.stride(2),
+        weights.stride(0),
+        weights.stride(1),
+        key_scale.stride(0),
+        context_lens.stride(0),
+        out.stride(0),
+        keys,
+        out.shape[1],
+        HEADS=heads,
+        BLOCK=SCORE_COLUMNS_PER_PROGRAM,
+        enable_reflect_ftz=False,
+    )
+    return out
