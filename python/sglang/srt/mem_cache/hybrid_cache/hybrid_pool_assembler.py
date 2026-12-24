@@ -95,6 +95,200 @@ def _with_mtp_layer_mapping(
     }
 
 
+def _as_mistral5_dsa_pool(pool: Any):
+    """Recognize the native Mistral pool without importing it for other models."""
+    if not hasattr(pool, "index_k_buffer_pool"):
+        return None
+    from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
+        Mistral5DsaTokenToKVPool,
+    )
+
+    return pool if isinstance(pool, Mistral5DsaTokenToKVPool) else None
+
+
+def _mamba_transfer_layer_num(
+    full_layer_mapping: dict[int, int],
+    mamba_layer_mapping: dict[int, int],
+    *,
+    mistral5: bool,
+) -> int:
+    if not mistral5:
+        return len(full_layer_mapping | mamba_layer_mapping)
+    # Mistral's physical IDs are sparse.  The controller and layer wait events
+    # use ID-indexed slots, not the number of populated layers.
+    return max(full_layer_mapping.keys() | mamba_layer_mapping.keys(), default=-1) + 1
+
+
+def _mistral5_draft_pools(draft_pools, kv_pool: Any) -> tuple[Any, ...]:
+    if not draft_pools:
+        return ()
+    if len(draft_pools) != 1:
+        raise ValueError("Mistral5 HiCache supports one packed flat MHA draft")
+    draft = draft_pools[0]
+    if hasattr(draft, "full_kv_pool"):
+        raise ValueError(
+            "Mistral5 HiCache requires a flat MHA draft, not a hybrid pool"
+        )
+    if draft.layer_num != 1:
+        raise ValueError("Mistral5 HiCache requires a one-layer packed draft")
+    for attr in (
+        "head_num",
+        "head_dim",
+        "store_dtype",
+        "dtype",
+        "page_size",
+        "kv_cache_layout",
+    ):
+        if getattr(draft, attr, None) != getattr(kv_pool, attr, None):
+            raise ValueError(f"Mistral5 packed draft has incompatible {attr}")
+    if getattr(draft, "v_head_dim", draft.head_dim) != getattr(
+        kv_pool, "v_head_dim", kv_pool.head_dim
+    ):
+        raise ValueError("Mistral5 packed draft has incompatible v_head_dim")
+    if getattr(draft, "qsa_compressed_k_buffer_pool", None) is not None or getattr(
+        getattr(draft, "quant_method", None), "qsa_packed_kv", False
+    ):
+        raise ValueError("Mistral5 HiCache does not support a QSA packed draft")
+    if getattr(draft, "index_k_buffer_pool", None) or getattr(
+        draft, "kv_scales_page_pool", None
+    ):
+        raise ValueError("Mistral5 packed draft must not have target sidecars")
+    if (
+        getattr(draft, "k_scale_buffer", None) is not None
+        or getattr(draft, "v_scale_buffer", None) is not None
+    ):
+        raise ValueError("Mistral5 packed draft must not have separate KV scales")
+    return (draft,)
+
+
+def _validate_mistral5_native_stack(
+    *,
+    server_args: ServerArgs,
+    storage_backend: Optional[str],
+    params: CacheInitParams,
+    device_pool: Any,
+    kv_pool: Any,
+) -> None:
+    if server_args.hicache_host_memory_mode != "cache":
+        raise ValueError("Mistral5 HiCache requires native cache host mode")
+    if storage_backend not in (None, "nixl"):
+        raise NotImplementedError(
+            "Mistral5 HiCache supports L2 standalone or NIXL FILE storage only"
+        )
+    memory = get_memory()
+    if (
+        memory.hicache_mem_layout != "page_first"
+        or memory.hicache_io_backend != "kernel"
+    ):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires the page_first/kernel transfer path"
+        )
+    if (
+        getattr(params, "draft_swa_device_pool", None) is not None
+        or getattr(device_pool, "swa_kv_pool", None) is not None
+    ):
+        raise NotImplementedError("Mistral5 HiCache does not support an SWA pool")
+    # Real TP/DP/PP topology is checked before tree creation in the builder.
+    if params.page_size != 64 or device_pool.page_size != 64 or kv_pool.page_size != 64:
+        raise ValueError("Mistral5 HiCache requires 64-token KV pages")
+
+    import torch
+
+    if kv_pool.dtype != torch.float8_e4m3fn:
+        raise ValueError("Mistral5 HiCache requires E4M3 KV")
+    if getattr(getattr(kv_pool, "quant_method", None), "qsa_packed_kv", False):
+        raise ValueError("Mistral5 HiCache does not support QSA packed KV")
+    if (
+        getattr(kv_pool, "k_scale_buffer", None) is not None
+        or getattr(kv_pool, "v_scale_buffer", None) is not None
+    ):
+        raise ValueError("Mistral5 HiCache requires KV scales in the outer pool")
+    if (
+        kv_pool.head_num != 1
+        or kv_pool.head_dim != 256
+        or getattr(kv_pool, "v_head_dim", kv_pool.head_dim) != 256
+    ):
+        raise ValueError("Mistral5 HiCache requires one KV head of dimension 256")
+    full_layer_num = kv_pool.layer_num
+    if (
+        not device_pool.index_k_buffer_pool
+        or not device_pool.kv_scales_page_pool
+        or len(device_pool.index_k_buffer_pool) != full_layer_num
+        or len(device_pool.kv_scales_page_pool) != full_layer_num
+    ):
+        raise ValueError(
+            "Mistral5 HiCache requires index and KV-scale sidecars for every full layer"
+        )
+
+
+def _mistral5_fixed_host_pools(
+    *,
+    hicache_size: float,
+    device_pool: Any,
+    kv_pool: Any,
+    draft_pools: tuple[Any, ...],
+    mamba_pool: Any,
+    page_size: int,
+) -> tuple[float, Any]:
+    from sglang.srt.mem_cache.pool_host.mistral5 import Mistral5PagePoolHost
+
+    # The outer pool already prices its two target sidecars.  Include the
+    # packed draft and recurrent pool once in the existing fixed-size split.
+    try:
+        shares = _split_hicache_size(
+            hicache_size, (device_pool, mamba_pool, *draft_pools)
+        )
+    except ZeroDivisionError as exc:
+        raise ValueError(
+            "Mistral5 HiCache has no device bytes to size against"
+        ) from exc
+    mamba_host_size = _bias_mamba_host_size(shares[1])
+    if mamba_host_size <= 0:
+        raise ValueError("Mistral5 HiCache fixed size leaves no recurrent pool budget")
+
+    # These are the actual standard MHA host rows, including the packed draft.
+    kv_bytes_per_token = sum(
+        pool.head_num * pool.head_dim * pool.layer_num * pool.store_dtype.itemsize * 2
+        for pool in (kv_pool, *draft_pools)
+    )
+    sidecar_bytes_per_token = Mistral5PagePoolHost.bytes_per_full_token(
+        device_pool, scales=False
+    ) + Mistral5PagePoolHost.bytes_per_full_token(device_pool, scales=True)
+    row_bytes = kv_bytes_per_token + sidecar_bytes_per_token
+    if row_bytes <= 0:
+        raise ValueError("Mistral5 HiCache has an invalid host row width")
+
+    # MambaPoolHost rounds its slot count up by one.  Construct it once and
+    # price those actual aligned slots (including siblings) before assigning
+    # the remaining bytes to KV and its two target sidecars.
+    mamba_host_pool = MambaPoolHost(
+        mamba_pool,
+        get_memory().hicache_ratio,
+        mamba_host_size,
+        allocator_type=_get_allocator_type(),
+        layout=get_memory().hicache_mem_layout,
+    )
+    remaining_kv_bytes = (
+        hicache_size * 1e9 - mamba_host_pool.size * mamba_host_pool.size_per_token
+    )
+    if remaining_kv_bytes < page_size * row_bytes:
+        mamba_host_pool.destroy()
+        raise ValueError(
+            "Mistral5 HiCache fixed size leaves less than one KV host page"
+        )
+    host_tokens = int(remaining_kv_bytes // row_bytes)
+    rounded_tokens = host_tokens // page_size * page_size
+    # HostKVCache adds one page after flooring the requested slot count.  Ask
+    # for one fewer token than the desired rounded capacity so the anchor and
+    # both anchor-sized sidecars follow that rounded capacity.
+    requested_tokens = rounded_tokens - 1
+    kv_host_size = requested_tokens * kv_bytes_per_token / 1e9
+    if kv_host_size <= 0:
+        mamba_host_pool.destroy()
+        raise ValueError("Mistral5 HiCache fixed size would fall back to ratio sizing")
+    return kv_host_size, mamba_host_pool
+
+
 def build_kv_host_pool(
     *,
     kv_pool: Any,
@@ -789,19 +983,51 @@ def build_hybrid_mamba_stack(
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
 ) -> tuple[HostPoolGroup, HybridCacheController]:
-    transfer_layer_num = len(full_layer_mapping | mamba_layer_mapping)
+    mistral5_pool = _as_mistral5_dsa_pool(kv_pool)
+    target_full_layer_mapping = full_layer_mapping
     mamba_allocator = params.req_to_token_pool.mamba_allocator
-    mtp_draft_device_pools = tuple(
-        pool.full_kv_pool for pool in params.mtp_draft_device_pools
-    )
+    if mistral5_pool is not None:
+        kv_pool = mistral5_pool.full_kv_pool
+        mtp_draft_device_pools = _mistral5_draft_pools(
+            params.mtp_draft_device_pools, kv_pool
+        )
+        _validate_mistral5_native_stack(
+            server_args=server_args,
+            storage_backend=storage_backend,
+            params=params,
+            device_pool=mistral5_pool,
+            kv_pool=kv_pool,
+        )
+        if qsa_pool is not None:
+            raise NotImplementedError("Mistral5 HiCache does not support QSA packing")
+        if use_mla:
+            raise NotImplementedError("Mistral5 HiCache requires the MHA path")
+        transfer_layer_num = _mamba_transfer_layer_num(
+            full_layer_mapping, mamba_layer_mapping, mistral5=True
+        )
+    else:
+        transfer_layer_num = len(full_layer_mapping | mamba_layer_mapping)
+        mtp_draft_device_pools = tuple(
+            pool.full_kv_pool for pool in params.mtp_draft_device_pools
+        )
     mtp_qsa_device_pools = tuple(
         pool
         for pool in params.mtp_draft_device_pools
         if hasattr(pool, "qsa_compressed_k_buffer_pool")
     )
     kv_host_size, mamba_host_size = None, 0
+    mamba_host_pool = None
     if get_memory().hicache_size > 0:
-        if qsa_pool is None:
+        if mistral5_pool is not None:
+            kv_host_size, mamba_host_pool = _mistral5_fixed_host_pools(
+                hicache_size=get_memory().hicache_size,
+                device_pool=mistral5_pool,
+                kv_pool=kv_pool,
+                draft_pools=mtp_draft_device_pools,
+                mamba_pool=mamba_pool,
+                page_size=params.page_size,
+            )
+        elif qsa_pool is None:
             kv_host_size, mamba_host_size = _split_hicache_size(
                 get_memory().hicache_size, (kv_pool, mamba_pool)
             )
@@ -861,13 +1087,14 @@ def build_hybrid_mamba_stack(
             target_device_layer_num=kv_pool.layer_num,
             draft_layer_num=len(mtp_draft_device_pools),
         )
-    mamba_host_pool = MambaPoolHost(
-        mamba_pool,
-        get_memory().hicache_ratio,
-        mamba_host_size,
-        allocator_type=_get_allocator_type(),
-        layout=get_memory().hicache_mem_layout,
-    )
+    if mamba_host_pool is None:
+        mamba_host_pool = MambaPoolHost(
+            mamba_pool,
+            get_memory().hicache_ratio,
+            mamba_host_size,
+            allocator_type=_get_allocator_type(),
+            layout=get_memory().hicache_mem_layout,
+        )
     entries = [
         build_pool_entry(
             name=PoolName.KV,
@@ -908,6 +1135,31 @@ def build_hybrid_mamba_stack(
                 packed_draft_device_pools=mtp_qsa_device_pools,
             )
         )
+    if mistral5_pool is not None:
+        from sglang.srt.mem_cache.pool_host.mistral5 import Mistral5PagePoolHost
+
+        for name, scales in (
+            (PoolName.INDEXER, False),
+            (PoolName.KV_SCALES, True),
+        ):
+            sidecar_host_pool = Mistral5PagePoolHost(
+                mistral5_pool,
+                kv_host_pool,
+                get_memory().hicache_mem_layout,
+                scales=scales,
+                allocator_type=_get_allocator_type(),
+            )
+            entries.append(
+                build_pool_entry(
+                    name=name,
+                    host_pool=sidecar_host_pool,
+                    device_pool=mistral5_pool,
+                    # Only target full layers use these sidecars.  In particular,
+                    # the packed draft has no index or KV-scale sidecar mapping.
+                    layer_mapping=target_full_layer_mapping,
+                    transfer_layer_num=transfer_layer_num,
+                )
+            )
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(
         params.token_to_kv_pool_allocator,
@@ -1452,10 +1704,16 @@ class _MambaStrategy(StackStrategy):
     ):
         full_layer_mapping = dict(kvcache.full_attention_layer_id_mapping)
         mamba_layer_mapping = dict(params.req_to_token_pool.mamba_map)
+        mistral5_pool = _as_mistral5_dsa_pool(kvcache)
+        transfer_layer_num = _mamba_transfer_layer_num(
+            full_layer_mapping,
+            mamba_layer_mapping,
+            mistral5=mistral5_pool is not None,
+        )
         host_pool_group, cache_controller = build_hybrid_mamba_stack(
             params=params,
             server_args=server_args,
-            kv_pool=kvcache.full_kv_pool,
+            kv_pool=kvcache if mistral5_pool is not None else kvcache.full_kv_pool,
             mamba_pool=params.req_to_token_pool.mamba_pool,
             qsa_pool=(
                 kvcache if hasattr(kvcache, "qsa_compressed_k_buffer_pool") else None
@@ -1480,6 +1738,15 @@ class _MambaStrategy(StackStrategy):
                     indices_from_pool=PoolName.KV,
                     hit_policy=PoolHitPolicy.ALL_PAGES,
                 )
+            )
+        if mistral5_pool is not None:
+            sidecars.extend(
+                SidecarPoolSpec(
+                    pool_name=name,
+                    indices_from_pool=PoolName.KV,
+                    hit_policy=PoolHitPolicy.ALL_PAGES,
+                )
+                for name in (PoolName.INDEXER, PoolName.KV_SCALES)
             )
         component_host_pools = {
             ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
@@ -1508,8 +1775,12 @@ class _MambaStrategy(StackStrategy):
             component_host_pools=component_host_pools,
             register_req_to_token_counter=True,
             sidecars=sidecars,
-            transfer_layer_num=len(full_layer_mapping | mamba_layer_mapping),
-            pools_desc=("KV + MAMBA + QSA compressed" if sidecars else "KV + MAMBA"),
+            transfer_layer_num=transfer_layer_num,
+            pools_desc=(
+                "KV + MAMBA + INDEXER + KV_SCALES"
+                if mistral5_pool is not None
+                else ("KV + MAMBA + QSA compressed" if sidecars else "KV + MAMBA")
+            ),
         )
 
 
