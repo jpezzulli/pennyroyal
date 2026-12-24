@@ -2366,6 +2366,7 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
     // Each 1x1 image resizes to 8x8 with four merged vision tokens.
     let ctx = Arc::new(Context {
         mistral5: None,
+        video_metadata: Default::default(),
         family: sglang_mm::registry::pipeline_from_spec(
             r#"{"family":"qwen_vl",
             "image_token_id":1,"patch_size":2,"merge_size":2,"temporal_patch_size":2,

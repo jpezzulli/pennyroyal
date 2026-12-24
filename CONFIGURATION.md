@@ -139,17 +139,49 @@ from the reporter. Choose the route you use.
 This controls PyTorch’s GPU allocator. `SGLANG_HICACHE_TORCH_PINNED_ALLOC`
 controls the pinned HiCache pool in host RAM.
 
+### Image preprocessing device
+
+The default is `cpu`. GPU preprocessing in Rust requires the [native
+development checkout](BUILD.md#development-checkouts) and its matching Rust
+server extension. The 3.3.1 Rust server processes images on the CPU.
+
+In the Flash-Next [launch command](configs/pennyroyal/flash-next.sh.example),
+set `--mm-preprocess-device cpu` or `--mm-preprocess-device cuda:N`.
+The switch overrides `SGLANG_MM_PREPROCESS_DEVICE`. CUDA indices follow
+the order in `CUDA_VISIBLE_DEVICES`. For example, with two visible GPUs
+and `--tp-size 1`, select `cuda:1` to prepare images on the second GPU.
+The model and vision encoder stay on the first GPU. Features return
+through host memory. Selecting a model GPU also uses some of its VRAM.
+
+For a separate image GPU, leave `SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS`
+off (the default). Turning it on hides the other cards from each worker
+and renumbers its one visible GPU to zero. With isolation on, GPU image
+preprocessing requires `cuda:0`, a model starting on logical GPU zero
+and no data parallelism.
+
+The worker pool shares up to 64 MiB of reusable GPU scratch space between
+images. Larger images can use more memory while processing. The pool
+releases excess scratch after the work finishes. CUDA and decoder
+allocations are separate from this budget.
+
+Flash-Next uses nvJPEG for supported JPEGs on CUDA. Other images decode
+on the CPU. The selected GPU resizes, normalizes and packs the pixels.
+With vision enabled, LeChonk beta uses the same environment setting and
+keeps its CPU image decoder. Its selected GPU resizes and normalizes the
+pixels. The stock text-only LeChonk recipe leaves vision off.
+
+An explicit CUDA selection requires a visible device and the CUDA driver
+and NVRTC libraries. Flash-Next also needs nvJPEG. Check the Rust startup
+log for the selected device. If initialization fails, correct the device
+or library setup or select `cpu` explicitly.
+
 ### Shared image preprocessing cache
 
-The Rust server processes images on the CPU. Its image cache
-defaults off. Send images inline or by [HTTP or HTTPS URL](#image-urls).
-
-The setup files still accept the Python preprocessing settings
-`SGLANG_MM_PREPROCESS_DEVICE`, `PENNY_MM_PREPROCESS_CACHE_DIR` and
-`PENNY_MM_PREPROCESS_CACHE_SIZE_MB`. These do not move the Rust worker to
-a second GPU or enable its image cache. Leave the device at `cpu` and
-the cache pair blank for a new installation. A saved directory requires
-a positive budget in MiB.
+The Rust image cache defaults off. Set `--rust-mm-cache-size-mb` on the
+Flash-Next launcher to give it a host memory budget in MiB.
+`PENNY_MM_PREPROCESS_CACHE_DIR` and `PENNY_MM_PREPROCESS_CACHE_SIZE_MB`
+configure the separate Python cache. Leave both blank for a new Rust
+installation. A saved directory requires a positive budget in MiB.
 
 ### Image URLs
 
@@ -182,6 +214,54 @@ If the server uses a proxy, a nonblank `no_proxy` takes precedence over
 is missing or blank. It checks each redirect separately.
 For IPv6, use a bare address such as `2001:db8::1` to bypass the proxy on
 all ports, or `[2001:db8::1]:8443` to match that explicit port only.
+
+### Video input
+
+The [native development build with video support](BUILD.md#optional-video-support)
+accepts `video_url` in user messages on `/v1/chat/completions`. Replace
+the example URL with an MP4 or WebM the server can reach.
+
+```json
+{
+  "model": "pennyroyal",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "video_url", "video_url": {"url": "https://media.example.org/clip.mp4"}},
+      {"type": "text", "text": "What happens in this clip?"}
+    ]
+  }]
+}
+```
+
+Use HTTP, HTTPS or an inline `data:video/mp4;base64,` or
+`data:video/webm;base64,` URL. Local paths are rejected. The
+[image download policy](#image-urls) applies. Requests with video have
+additional limits across all images and clips combined. Send at most
+64 items, 64 MiB per file and 256 MiB of encoded media in total.
+Processed features must fit within 512 MiB and the prompt must fit the
+model context.
+
+The worker samples about two frames per second across the clip, including
+the first and last frames. It selects an even count from 2 to 768 and
+ignores audio. Times use frame indices and average frame rate, so they can
+be approximate on variable-rate clips. Flash-Next sees timestamped frame
+pairs. With vision enabled, LeChonk beta sees individual timestamped
+images in order. Its default launcher is text-only.
+
+For Flash-Next video, omit the `video` section of `--mm-process-config`
+or leave it empty. Leave `VIDEO_MAX_PIXELS` unset or set it to the
+default `90316800`. A nonempty video configuration or a different finite
+pixel limit disables video with a warning and keeps images available.
+An invalid value such as `bad`, `nan` or `inf` can prevent the Qwen
+processor from loading at startup. Unset the variable before restarting.
+
+Video follows the [image preprocessing device](#image-preprocessing-device).
+The default is CPU. Selecting `cuda:1`, for example, requires NVDEC support
+for the clip on the second visible GPU. Unsupported clips fail on that
+device. Sampled frames pass through host memory for color conversion and
+Flash-Next's initial resize. The selected GPU handles the final pixel
+transforms. GPU video decoding remains unverified in this preview.
 
 ## Speculation and precision escape hatches
 

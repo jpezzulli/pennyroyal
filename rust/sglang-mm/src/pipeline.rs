@@ -94,6 +94,69 @@ pub struct Capabilities {
     pub audio: bool,
 }
 
+/// One resized axis, using the same fixed-point coefficients as the CPU resize.
+#[derive(Clone, Copy)]
+pub struct ResizeAxis<'a> {
+    pub bounds: &'a [(usize, usize)],
+    pub weights: &'a [i32],
+    pub ksize: usize,
+    pub precision: u32,
+}
+
+/// Encoded JPEG or packed HWC RGB8, plus Qwen's resize and patch parameters.
+#[derive(Clone, Copy)]
+pub struct QwenImage<'a> {
+    pub bytes: &'a [u8],
+    pub jpeg: bool,
+    pub height: usize,
+    pub width: usize,
+    pub out_h: usize,
+    pub out_w: usize,
+    pub patch: usize,
+    pub merge: usize,
+    pub temporal: usize,
+    pub lut: &'a [[f32; 256]; 3],
+    pub horizontal: Option<ResizeAxis<'a>>,
+    pub vertical: Option<ResizeAxis<'a>>,
+}
+
+/// Four cubic taps for one output coordinate on one axis.
+#[derive(Clone, Copy)]
+pub struct CubicTap {
+    pub indices: [usize; 4],
+    pub weights: [f32; 4],
+}
+
+/// Family-decoded HWC RGB8 and Mistral5's float32 cubic resize/normalize inputs.
+#[derive(Clone, Copy)]
+pub struct MistralImage<'a> {
+    pub rgb: &'a [u8],
+    pub height: usize,
+    pub width: usize,
+    pub horizontal: &'a [CubicTap],
+    pub vertical: &'a [CubicTap],
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+/// Native image transforms. Implementations must explicitly pack their device
+/// inputs; no Rust slice representation is part of this interface.
+pub trait ImageDevice: Send + Sync {
+    /// `Ok(None)` only for an unsupported JPEG format/bitstream. The caller
+    /// then performs the family CPU decode and retries with `jpeg=false`.
+    fn qwen(&self, image: QwenImage<'_>) -> Result<Option<Vec<f32>>, String>;
+    fn mistral(&self, image: MistralImage<'_>) -> Result<Vec<f32>, String>;
+}
+
+/// Domain-separate CUDA outputs from CPU outputs in both cache and scheduler
+/// identities. The domain is part of the digest, not just the processor spec.
+pub(crate) fn cuda_image_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sglang-mm/cuda-image-device/v1\0");
+    hasher.update(bytes);
+    *hasher.finalize().as_bytes()
+}
+
 /// Position scheme of the expanded prompt.
 pub enum PositionOutput {
     /// Plain sequential positions — the scheduler needs nothing extra.
@@ -115,9 +178,38 @@ pub trait MmFamilyProcessor: Send + Sync {
         crate::common::decode_rgb(bytes)
     }
 
+    /// Decode and preprocess one encoded image. Families with a native device
+    /// override this to reuse their existing geometry and tensor construction.
+    fn process_image(&self, bytes: &[u8]) -> Result<ProcessedItem, String> {
+        let (rgb, height, width) = self.decode_image(bytes)?;
+        self.process_item(&DecodedMedia::Image { rgb, height, width })
+    }
+
+    /// Content identity used for cache lookup and the reported image hash.
+    /// CPU remains the original raw-byte BLAKE3 digest; CUDA families override
+    /// this with a domain-separated digest so their outputs cannot be reused
+    /// for CPU results.
+    fn image_digest(&self, bytes: &[u8]) -> [u8; 32] {
+        crate::common::content_digest(bytes)
+    }
+
     /// Modalities beyond images this family accepts. Default: images only.
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    /// Preprocess one decoded video frame. `frame_count` is the sampled clip
+    /// length; families without temporal video support reject it explicitly.
+    fn process_video_frame(
+        &self,
+        rgb: &[u8],
+        height: usize,
+        width: usize,
+        frame_count: usize,
+        video_limits: Option<(usize, usize)>,
+    ) -> Result<ProcessedItem, String> {
+        let _ = (rgb, height, width, frame_count, video_limits);
+        Err("video frame processing is not implemented for this family".into())
     }
 
     /// Preprocess one decoded media item: the model's HF processor

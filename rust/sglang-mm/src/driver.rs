@@ -7,7 +7,7 @@
 
 use crate::cache::{ItemKey, MmPreprocessCache};
 use crate::common::{self, fetch, par, token_layout};
-use crate::pipeline::{DecodedMedia, MmFamilyProcessor, PositionOutput, ProcessedItem};
+use crate::pipeline::{MmFamilyProcessor, PositionOutput, ProcessedItem};
 
 /// Per-request bounds: together with [`fetch::MAX_FETCH_BYTES`] they cap what
 /// one request can make the pipeline buffer.
@@ -35,10 +35,10 @@ pub struct MmInput {
 pub struct OutputItem {
     pub feature: crate::pipeline::Tensor,
     pub aux: crate::pipeline::NamedTensors,
-    /// [`common::content_hash_u64`] of the raw encoded source bytes — the same
-    /// identity role as the Python path's `hash_feature`, but a different
-    /// algorithm, so hashes are consistent within the server pipeline and
-    /// never comparable across the two paths.
+    /// The family's content digest hash (raw BLAKE3 on CPU, domain-separated
+    /// on CUDA) — the same identity role as the Python path's `hash_feature`,
+    /// but a different algorithm, so hashes are consistent within the server
+    /// pipeline and never comparable across the two paths.
     pub hash: u64,
 }
 
@@ -53,7 +53,7 @@ pub struct Output {
 
 /// Resolve one image source to raw encoded bytes, borrowing when the request
 /// already carries them.
-fn resolve(source: &ImageSource) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+pub fn resolve(source: &ImageSource) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     match source {
         ImageSource::String(source) => Ok(fetch::fetch_bytes(source)?.into()),
         ImageSource::Bytes(bytes) => Ok(bytes.as_slice().into()),
@@ -76,7 +76,7 @@ pub fn process(
 /// `cache`.
 ///
 /// The only difference is that a resident `(processor fingerprint, content
-/// hash)` pair skips decode → resize → normalize → patchify. Everything
+/// digest)` pair skips image preprocessing. Everything
 /// request-shaped — prompt expansion, per-item offsets, positions, item order,
 /// content hashes — is computed exactly as it is uncached, and a family that
 /// has not opted in to fingerprinting is never cached. So a warm cache is
@@ -134,7 +134,7 @@ pub fn process_cached_with_slots(
         par::try_map(&fetched, |bytes| -> Result<(ProcessedItem, u64), String> {
             // One digest per item: the full 32 bytes key the cache, the first 8
             // are the hash the request reports (unchanged by the cache).
-            let digest = common::content_digest(bytes);
+            let digest = family.image_digest(bytes);
             let hash = common::hash_u64_of(&digest);
             let key = fingerprint.map(|processor| ItemKey {
                 processor,
@@ -145,8 +145,7 @@ pub fn process_cached_with_slots(
                     return Ok((item, hash));
                 }
             }
-            let (rgb, height, width) = family.decode_image(bytes)?;
-            let item = family.process_item(&DecodedMedia::Image { rgb, height, width })?;
+            let item = family.process_image(bytes)?;
             if let (Some(cache), Some(key)) = (cache, key) {
                 // The cache keeps its own copy rather than an `Arc` handed to
                 // the request, which is what lets a hit hand back a fresh
@@ -192,6 +191,7 @@ pub fn process_cached_with_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::DecodedMedia;
     use crate::registry::pipeline_from_spec;
 
     const SPEC: &str = r#"{"family":"qwen_vl","image_token_id":1,"patch_size":2,

@@ -332,7 +332,11 @@ defaults. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 For Chat Completions, send an `image_url` part in a user message. Use a
 base64 data URL or an HTTP or HTTPS URL the server can reach. The Rust
-worker processes images on the CPU. [Image formats, download limits and allowed hosts](CONFIGURATION.md#image-urls)
+worker processes images on the CPU by default. The native development
+preview also supports [video input](CONFIGURATION.md#video-input) and
+[GPU preprocessing](CONFIGURATION.md#image-preprocessing-device).
+
+[Image formats, download limits and allowed hosts](CONFIGURATION.md#image-urls)
 · [Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code)
 
 ## Optional host and launcher controls

@@ -1,6 +1,8 @@
 //! The worker pool: drain MM requests, run the `sglang-mm` pipeline, park
 //! the result buffers.
 
+mod video;
+
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::sidecar::{FeatureStore, MmSidecarEntry, Sidecar, park_features_in_shm};
@@ -49,11 +51,22 @@ fn parse_caller_hash(entry: &str) -> Option<u64> {
 /// publishes its own worker context here without keeping the pool alive.
 pub(crate) type ContextSlot = Arc<OnceLock<Weak<Context>>>;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VideoMetadata {
+    pub video: Option<crate::message::config::VideoSpec>,
+    pub qwen_image_token_id: Option<i32>,
+    pub qwen_patch_size: Option<usize>,
+    pub qwen_temporal_patch_size: Option<usize>,
+    pub merge_size: Option<usize>,
+    pub device: Option<u32>,
+}
+
 /// Shared state of the mm path, built once at `start_mm_workers`.
 pub struct Context {
     pub family: Box<dyn sglang_mm::pipeline::MmFamilyProcessor>,
     /// Native v15 drains CHW pixels and row spans, not a Qwen M-RoPE grid.
     pub(crate) mistral5: Option<sglang_mm::mistral5::Mistral5Spec>,
+    pub(crate) video_metadata: VideoMetadata,
     /// `None` under `skip_tokenizer_init` (requests must carry `input_ids`).
     pub tokenizer: Option<Arc<dyn TextTokenizer>>,
     pub sidecar: Sidecar,
@@ -89,6 +102,26 @@ impl Context {
         tokenizer: Option<Arc<dyn TextTokenizer>>,
         sidecar: Sidecar,
     ) -> Result<Self, String> {
+        Self::new_inner(spec, tokenizer, sidecar, None)
+    }
+
+    /// CUDA startup shares one native image device across the whole MM pool.
+    /// CPU startup takes the `None` branch and never probes a driver/library.
+    pub fn new_cuda(
+        spec: MmSpec,
+        tokenizer: Option<Arc<dyn TextTokenizer>>,
+        sidecar: Sidecar,
+        device: u32,
+    ) -> Result<Self, String> {
+        Self::new_inner(spec, tokenizer, sidecar, Some(device))
+    }
+
+    fn new_inner(
+        spec: MmSpec,
+        tokenizer: Option<Arc<dyn TextTokenizer>>,
+        sidecar: Sidecar,
+        device: Option<u32>,
+    ) -> Result<Self, String> {
         use crate::tokenizer_manager::tekken::special;
         use sglang_mm::registry::PipelineSpec;
         let mistral5 = match &spec.pipeline {
@@ -105,9 +138,36 @@ impl Context {
                 Some(*v)
             }
         };
+        let (qwen_image_token_id, qwen_patch_size, qwen_temporal_patch_size, merge_size) =
+            match &spec.pipeline {
+                PipelineSpec::QwenVl(v) => (
+                    Some(v.image_token_id),
+                    Some(v.patch_size),
+                    Some(v.temporal_patch_size),
+                    Some(v.merge_size),
+                ),
+                PipelineSpec::Mistral5(_) => (None, None, None, None),
+            };
+        let video_metadata = VideoMetadata {
+            video: spec.video,
+            qwen_image_token_id,
+            qwen_patch_size,
+            qwen_temporal_patch_size,
+            merge_size,
+            device,
+        };
+        let family = match device {
+            Some(device) => {
+                let qwen = matches!(&spec.pipeline, PipelineSpec::QwenVl(_));
+                let images = Arc::new(super::image_cuda::CudaImages::new(device, qwen)?);
+                sglang_mm::registry::build_pipeline_with_device(spec.pipeline, images)?
+            }
+            None => sglang_mm::registry::build_pipeline(spec.pipeline)?,
+        };
         Ok(Self {
             mistral5,
-            family: sglang_mm::registry::build_pipeline(spec.pipeline)?,
+            video_metadata,
+            family,
             tokenizer,
             sidecar,
             feature_shm: spec.feature_shm,
@@ -146,7 +206,6 @@ impl Context {
 /// buffers already parked; `Err` rejects the request back to the client.
 fn process(ctx: &Context, rid: &Rid, mut work: MmWorkItem) -> Result<Vec<i32>, String> {
     let caller_hashes = std::mem::take(&mut work.mm_hashes);
-    let output = ctx.preprocess(work)?;
     let store = |features: Vec<f32>, shapes: &[[u32; 3]]| {
         if ctx.feature_shm {
             park_features_in_shm(&features, shapes)
@@ -154,6 +213,33 @@ fn process(ctx: &Context, rid: &Rid, mut work: MmWorkItem) -> Result<Vec<i32>, S
             FeatureStore::Inline(features)
         }
     };
+    if work.video_plan.is_some() {
+        let video::WorkerOutput {
+            input_ids,
+            features,
+            grids,
+            hashes,
+            offsets,
+            row_offsets,
+            image_sizes,
+            mrope,
+            mrope_delta,
+        } = video::process(ctx, work)?;
+        let mut entry = MmSidecarEntry {
+            features: store(features, &grids),
+            grids,
+            hashes,
+            offsets,
+            row_offsets,
+            image_sizes,
+            mrope,
+            mrope_delta,
+        };
+        apply_caller_hashes(&mut entry.hashes, &caller_hashes);
+        ctx.sidecar.park(rid.as_str().to_owned(), entry);
+        return Ok(input_ids);
+    }
+    let output = ctx.preprocess(work)?;
     let (input_ids, mut entry) = if let Some(spec) = ctx.mistral5 {
         let drain = sglang_mm::mistral5::pack_drain(spec, output)?;
         (

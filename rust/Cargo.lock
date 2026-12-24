@@ -3773,6 +3773,7 @@ dependencies = [
  "axum 0.8.9",
  "bytemuck",
  "bytes",
+ "cc",
  "constant_time_eq",
  "core_affinity",
  "dynamo-parsers",
