@@ -654,6 +654,21 @@ def build_gdp_track_plan(
 # ==============================================================================
 
 
+def _reject_irregular_verify(forward_batch: ForwardBatch) -> None:
+    """Refuse verify trees that cannot use the fixed-chain recurrence plan."""
+    if not forward_batch.forward_mode.is_target_verify():
+        return
+    spec = getattr(forward_batch, "spec_info", None)
+    # Older compatible inputs have only topk (or no tree metadata).  Their
+    # existing topk/shape guards still apply; an explicit tree_topk is authoritative.
+    tree_topk = getattr(spec, "tree_topk", 1)
+    if tree_topk != 1:
+        raise NotImplementedError(
+            "Mistral 5 GDP target-verify supports fixed chain drafts only; "
+            f"irregular NGRAM/tree metadata has tree_topk={tree_topk!r}."
+        )
+
+
 class Mistral5GDPAttnBackend(MambaAttnBackendBase):
     """Attention backend for Mistral 5's Gated Delta Product layers.
 
@@ -767,10 +782,12 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
+        _reject_irregular_verify(forward_batch)
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._refresh_prefill_state(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        _reject_irregular_verify(forward_batch)
         super().init_forward_metadata(forward_batch)
         if not self._refresh_prefill_state(forward_batch):
             return
@@ -989,6 +1006,7 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
     # -- target verify (MTP, chain drafts only) --------------------------------
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        _reject_irregular_verify(forward_batch)
         _, _, fused_recurrent = _fla_kernels()
         _, causal_conv1d_update = _conv_kernels()
         metadata = self.forward_metadata
