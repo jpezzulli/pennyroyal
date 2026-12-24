@@ -14,11 +14,12 @@
 
 Adapted from upstream SGLang PR #59465 ("[Model] Add Day-0 support for Mistral 5",
 ``sgl-project/sglang`` @ 3ea0f99cd82dbb57b98f2470368cc75175ec2aaf,
-``python/sglang/srt/models/mistral5_mtp.py``) to this tree's TP1 interfaces. The
-draft math is unchanged; what is dropped is the optional sequence-parallel /
-sliced-last-token extend branch, which needs
-``layers/mistral5_sp_collectives`` (upstream-only, and this build is TP1): the
-draft therefore always runs the full unsliced prefill through every module.
+``python/sglang/srt/models/mistral5_mtp.py``) to this tree's TP1 interfaces.
+The draft math is unchanged. Upstream PR #59465 slices after attention, which
+still pays full dense attention; this tree instead keeps the optional
+sequence-parallel branch out of the TP1 build and, for eligible eager draft
+EXTEND batches, writes every K/V but runs dense attention only on
+finishing tails. Other modes retain the full unsliced path.
 
 One repeated layer (``mtp_layers.0``) serves every speculative step: the previous
 step's final-normed hidden state and the next token's embedding are RMS-normed
@@ -41,7 +42,9 @@ a missing QKV shard cannot boot silently.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
+from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -51,12 +54,20 @@ from transformers import PretrainedConfig
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    ForwardMode,
+)
 from sglang.srt.models.mistral5 import (
     _TOP_LEVEL_TEXT_KEYS,
     MISTRAL5_VISION_PREFIXES,
@@ -64,12 +75,14 @@ from sglang.srt.models.mistral5 import (
     _check_parallel_layout,
     _load_linear_tensor,
     _load_simple_param,
+    _nano_gemv_decode_scope,
     _WeightLoadCoverage,
+    _wide_native_draft,
     load_mistral5_block_weight,
     warn_unloaded_params,
 )
 from sglang.srt.runtime_context import get_parallel, get_spec
-from sglang.srt.utils import add_prefix
+from sglang.srt.utils import add_prefix, is_sm120
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization import QuantizationConfig
@@ -93,8 +106,357 @@ _SKIPPED_BLOCK_SUBKEY_PREFIX = "attention.indexer."
 _QSCALE_BLOCK = 32
 # Namespaces of the same checkpoint that another entry point loads: the target's
 # text blocks, the Pixtral tower, and any draft block beyond the one this model
-# is built from (``mtp_n_layers`` > 1: one physical block serves every step).
+# is built from (``mtp_n_layers == 1``: one physical block serves every
+# prediction step; ``depth`` is separate from the physical layer count).
 _TARGET_ONLY_PREFIXES = ("layers.", "mtp_layers.") + MISTRAL5_VISION_PREFIXES
+
+logger = logging.getLogger(__name__)
+_tail_prefill_logged_paths: set[str] = set()
+
+
+def _is_native_eagle(algorithm) -> bool:
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if isinstance(algorithm, str):
+        return algorithm.upper() in ("EAGLE", "NEXTN")
+    return algorithm is SpeculativeAlgorithm.EAGLE
+
+
+def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
+    """Whether this is the bundled Nano draft eligible for tail prefill."""
+    try:
+        if not _is_native_eagle(get_spec().speculative_algorithm):
+            return False
+        if not _wide_native_draft(config):
+            return False
+        from sglang.srt.layers.attention.mistral5_dsa_backend import (
+            _single_rank_without_replicas,
+        )
+
+        parallel = get_parallel()
+        # Heretic Nano has mtp_n_layers=1 (one physical block); depth=3
+        # prediction steps reuse it.
+        return (
+            int(getattr(config, "mtp_n_layers", 0) or 0) == 1
+            and bool(getattr(config, "mtp_shortcut_moe", False))
+            and int(getattr(config, "num_key_value_heads", 0) or 0) == 1
+            and parallel.attn_tp_size == 1
+            and parallel.tp_size == 1
+            and _single_rank_without_replicas()
+            and is_sm120()
+        )
+    except (
+        AssertionError,
+        AttributeError,
+        ValueError,
+        RuntimeError,
+        TypeError,
+        ImportError,
+        KeyError,
+    ):
+        return False
+
+
+def _cpu_ints(value) -> Optional[list[int]]:
+    """Read host metadata without ever synchronizing a device tensor."""
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu":
+            return None
+        value = value.detach().tolist()
+    elif isinstance(value, (list, tuple)) and all(isinstance(x, int) for x in value):
+        value = list(value)
+    else:
+        return None
+    if not isinstance(value, list):
+        return None
+    try:
+        return [int(x) for x in value]
+    except (TypeError, ValueError):
+        return None
+
+
+def _device_indices(values: list[int], device: torch.device) -> torch.Tensor:
+    """Copy host indices without a blocking host-to-device upload."""
+    if not values:
+        return torch.empty(0, dtype=torch.long, device=device)
+    host = torch.tensor(values, dtype=torch.long, pin_memory=torch.cuda.is_available())
+    return host.to(device, non_blocking=True)
+
+
+def _log_tail_prefill_dispatch(
+    path: str, input_rows: int, finishing_queries: int, marker_supplied: bool
+) -> None:
+    """Log each eligible tail-prefill path exactly once per process."""
+    if path in _tail_prefill_logged_paths:
+        return
+    _tail_prefill_logged_paths.add(path)
+    logger.info(
+        "LeChonk MTP %s: input_rows=%d finishing_queries=%d nonfinal_marker=%s",
+        path,
+        input_rows,
+        finishing_queries,
+        "yes" if marker_supplied else "no",
+    )
+
+
+def _tail_prefill_plan(forward_batch: ForwardBatch, num_tokens: int):
+    """Return the private paged-decode plan inputs, or decline the fast path."""
+    if num_tokens == 0 or forward_batch.forward_mode != ForwardMode.EXTEND:
+        return None
+    if not _is_native_eagle(getattr(forward_batch, "spec_algorithm", None)):
+        return None
+    if (
+        forward_batch.return_logprob
+        or getattr(forward_batch, "is_prefill_only", False)
+        or getattr(forward_batch, "return_hidden_states_before_norm", False)
+        or forward_batch.capture_hidden_mode != CaptureHiddenMode.LAST
+        or getattr(forward_batch, "num_padding", None) is not None
+        or getattr(forward_batch, "can_run_dp_prefill_cuda_graph", False)
+    ):
+        return None
+    if (
+        getattr(forward_batch, "extend_num_tokens", None) is not None
+        and forward_batch.extend_num_tokens != num_tokens
+    ):
+        return None
+    if getattr(forward_batch, "num_token_non_padded_cpu", None) not in (
+        None,
+        num_tokens,
+    ):
+        return None
+
+    hidden_states = getattr(
+        getattr(forward_batch, "spec_info", None), "hidden_states", None
+    )
+    batch_size = forward_batch.batch_size
+    if (
+        hidden_states is None
+        or hidden_states.shape[0] != num_tokens
+        or batch_size <= 0
+        or forward_batch.input_ids.shape[0] != num_tokens
+        or forward_batch.out_cache_loc.shape[0] != num_tokens
+        or forward_batch.positions.shape[0] != num_tokens
+        or forward_batch.req_pool_indices.shape[0] != batch_size
+        or forward_batch.seq_lens.shape[0] != batch_size
+    ):
+        return None
+
+    extend_lens = _cpu_ints(getattr(forward_batch, "extend_seq_lens_cpu", None))
+    seq_lens = _cpu_ints(getattr(forward_batch, "seq_lens_cpu", None))
+    if (
+        extend_lens is None
+        or seq_lens is None
+        or len(extend_lens) != batch_size
+        or len(seq_lens) != batch_size
+        or any(length <= 0 for length in extend_lens)
+        or sum(extend_lens) != num_tokens
+        or any(seq < extend for seq, extend in zip(seq_lens, extend_lens))
+    ):
+        return None
+    prefix_lens = _cpu_ints(getattr(forward_batch, "extend_prefix_lens_cpu", None))
+    if prefix_lens is not None and (
+        len(prefix_lens) != batch_size
+        or any(
+            seq - prefix != extend
+            for seq, prefix, extend in zip(seq_lens, prefix_lens, extend_lens)
+        )
+    ):
+        return None
+
+    # A private eager wrapper is valid only outside every graph replay path.
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.attention.mistral5_dsa_backend import (
+        _ordinary_eager_step,
+    )
+
+    if is_batch_invariant_mode_enabled() or not _ordinary_eager_step():
+        return None
+
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    try:
+        backend = get_attn_backend()
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
+    dense_backend = getattr(backend, "_dense_backend", None)
+    if dense_backend is None:
+        dense_backend = getattr(backend, "full_attn_backend", backend)
+    try:
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+        )
+    except ImportError:
+        return None
+    if not isinstance(dense_backend, FlashInferAttnBackend):
+        return None
+
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if (
+        getattr(backend, "enable_mis", False)
+        or getattr(dense_backend, "enable_mis", False)
+        or getattr(spec_info, "custom_mask", None) is not None
+        or getattr(forward_batch, "cross_attention_custom_mask", None) is not None
+    ):
+        return None
+
+    metadata = getattr(dense_backend, "forward_metadata", None)
+    pool = getattr(dense_backend, "token_to_kv_pool", None)
+    if (
+        dense_backend.prefill_backend != "fa2"
+        or dense_backend.decode_backend != "fa2"
+        or dense_backend.flashinfer_kv_cache_dtype != torch.float8_e4m3fn
+        or dense_backend.page_size != 64
+        or dense_backend.num_wrappers != 1
+        or dense_backend.dispatch_reason is not None
+        or dense_backend.use_sliding_window_kv_pool
+        or dense_backend.prefill_uses_dequant_workspace
+        or dense_backend.decode_uses_dequant_workspace
+        or dense_backend.skip_prefill
+        or metadata is None
+        or getattr(metadata, "use_ragged", True)
+        or getattr(pool, "dtype", None) != torch.float8_e4m3fn
+    ):
+        return None
+
+    multi_item_params = getattr(metadata, "multi_item_params", None)
+    prefill_wrappers = getattr(metadata, "prefill_wrappers", None)
+    if (
+        (multi_item_params is not None and multi_item_params.is_enabled())
+        or not prefill_wrappers
+        or any(
+            getattr(wrapper, "_kv_layout", None) != "NHD"
+            or getattr(wrapper, "_custom_mask_buf", None) is not None
+            or getattr(wrapper, "_mask_indptr_buf", None) is not None
+            for wrapper in prefill_wrappers
+        )
+    ):
+        return None
+
+    # None means that the producer has not supplied an unfinished-row identity:
+    # conservatively attend one tail for every request instead of guessing.
+    nonfinal = getattr(
+        getattr(forward_batch, "spec_info", None),
+        "prefill_nonfinal_chunk_index",
+        None,
+    )
+    if nonfinal is not None and (
+        isinstance(nonfinal, bool)
+        or not isinstance(nonfinal, int)
+        or not 0 <= nonfinal < batch_size
+    ):
+        return None
+    finish_requests = [index for index in range(batch_size) if index != nonfinal]
+    tail_rows = []
+    offset = 0
+    for index, length in enumerate(extend_lens):
+        if index != nonfinal:
+            tail_rows.append(offset + length - 1)
+        offset += length
+    return (
+        dense_backend,
+        finish_requests,
+        tail_rows,
+        [seq_lens[index] for index in finish_requests],
+        nonfinal is not None,
+    )
+
+
+def _write_tail_kv(
+    backend, layer, forward_batch: ForwardBatch, k: torch.Tensor, v: torch.Tensor
+) -> None:
+    from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+
+    backend.token_to_kv_pool.set_kv_buffer(
+        layer,
+        KVWriteLoc(
+            forward_batch.out_cache_loc,
+            getattr(backend.forward_metadata, "swa_out_cache_loc", None),
+        ),
+        k,
+        v,
+        *backend._kv_write_scales(layer),
+    )
+
+
+def _paged_tail_attention(
+    backend,
+    layer,
+    q: torch.Tensor,
+    forward_batch: ForwardBatch,
+    tail_requests: torch.Tensor,
+    seq_lens_host: list[int],
+) -> torch.Tensor:
+    """One-query decode over each finisher's complete token-index history."""
+    from flashinfer import BatchDecodeWithPagedKVCacheWrapper
+
+    from sglang.kernels.ops.attention.utils import (
+        create_flashinfer_kv_indices_triton,
+    )
+
+    count = len(seq_lens_host)
+    device = q.device
+    req_pool_indices = forward_batch.req_pool_indices[tail_requests]
+    seq_lens = forward_batch.seq_lens[tail_requests]
+    kv_indptr = torch.zeros(count + 1, dtype=torch.int32, device=device)
+    kv_indptr[1:] = torch.cumsum(seq_lens, dim=0).to(torch.int32)
+    kv_indices = torch.empty(sum(seq_lens_host), dtype=torch.int32, device=device)
+    create_flashinfer_kv_indices_triton[(count,)](
+        backend.req_to_token_pool.req_to_token,
+        req_pool_indices,
+        seq_lens,
+        kv_indptr,
+        None,
+        kv_indices,
+        backend.req_to_token_pool.req_to_token.shape[1],
+    )
+
+    # SGLang's FlashInfer indices are token slots, so its paged wrapper uses
+    # page_size=1 even though the allocator pages are 64 tokens.
+    pin_memory = torch.cuda.is_available()
+    kv_indptr_host = torch.tensor(
+        [0, *accumulate(seq_lens_host)],
+        dtype=torch.int32,
+        pin_memory=pin_memory,
+    )
+    kv_last_page_len_host = torch.ones(count, dtype=torch.int32, pin_memory=pin_memory)
+    wrapper = BatchDecodeWithPagedKVCacheWrapper(
+        backend.workspace_buffer,
+        "NHD",
+        backend="fa2",
+        use_tensor_cores=True,
+    )
+    wrapper.begin_forward(
+        kv_indptr_host,
+        kv_indices,
+        kv_last_page_len_host,
+        layer.tp_q_head_num,
+        layer.tp_k_head_num,
+        layer.head_dim,
+        1,
+        q_data_type=q.dtype,
+        kv_data_type=torch.float8_e4m3fn,
+        non_blocking=True,
+        fixed_split_size=getattr(backend, "decode_split_tile_size", None),
+        disable_split_kv=bool(getattr(backend, "disable_cuda_graph_kv_split", False)),
+    )
+    kv_cache = backend.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+    return wrapper.forward(
+        q,
+        kv_cache,
+        sm_scale=layer.scaling,
+        logits_soft_cap=layer.logit_cap,
+        k_scale=layer.k_scale_float,
+        v_scale=layer.v_scale_float,
+    ).view(-1, layer.tp_q_head_num * layer.head_dim)
+
+
+def _effective_logits_width(lm_head, processor_vocab_size: int) -> int:
+    weight = getattr(lm_head, "weight", None)
+    if weight is not None and weight.ndim > 0 and weight.shape[0] > 0:
+        return min(int(weight.shape[0]), int(processor_vocab_size))
+    return int(processor_vocab_size)
 
 
 class Mistral5MTPLayer(nn.Module):
@@ -190,6 +552,7 @@ class Mistral5ForCausalLMMTP(nn.Module):
             prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(text_config)
+        self._native_tail_prefill: Optional[bool] = None
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -233,6 +596,126 @@ class Mistral5ForCausalLMMTP(nn.Module):
 
         return FlashInferMultiStepDraftBackend, FlashInferAttnBackend
 
+    def _forward_tail(self, input_embeds: torch.Tensor, forward_batch: ForwardBatch):
+        if (
+            input_embeds.shape[0] == 0
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+        ):
+            return None
+        if not self._native_tail_prefill:
+            self._native_tail_prefill = _native_tail_prefill_config(self.text_config)
+        if not self._native_tail_prefill:
+            return None
+        plan = _tail_prefill_plan(forward_batch, input_embeds.shape[0])
+        if plan is None:
+            return None
+        backend, finish_requests, tail_rows, seq_lens_host, marker_supplied = plan
+
+        mtp = self.mtp
+        block = mtp.block
+        hidden_states = forward_batch.spec_info.hidden_states
+        x, _ = mtp.eh_proj(
+            torch.cat((mtp.enorm(input_embeds), mtp.hnorm(hidden_states)), dim=-1)
+        )
+        # Every real row keeps the existing fused QKV projection and cache
+        # write, including rows whose attention and post-attention work is skipped.
+        with _nano_gemv_decode_scope(forward_batch, mtp=True):
+            norm_x = block.input_layernorm(x)
+            qkv, _ = block.self_attn.qkv_proj(norm_x)
+            q, k, v = qkv.split(
+                [
+                    block.self_attn.q_size,
+                    block.self_attn.kv_size,
+                    block.self_attn.kv_size,
+                ],
+                dim=-1,
+            )
+            attn = block.self_attn.attn
+            k = k.view(-1, attn.tp_k_head_num, attn.qk_head_dim)
+            v = v.view(-1, attn.tp_v_head_num, attn.v_head_dim)
+            _write_tail_kv(backend, attn, forward_batch, k, v)
+
+        tail_requests = _device_indices(finish_requests, x.device)
+        tail_rows_tensor = _device_indices(tail_rows, x.device)
+        if not finish_requests:
+            return (
+                x.new_empty((0, x.shape[1])),
+                tail_requests,
+                0,
+                marker_supplied,
+            )
+
+        tail_x = x[tail_rows_tensor]
+        with _nano_gemv_decode_scope(forward_batch, mtp=True):
+            # The routed branch reads the pre-attention source; the shared
+            # branch reads the residual after the attention projection.
+            routed_input = (
+                block.shortcut_input_layernorm(tail_x) if block.shortcut_moe else None
+            )
+            q_tail = (
+                q[tail_rows_tensor]
+                .view(-1, attn.tp_q_head_num, attn.head_dim)
+                .contiguous()
+            )
+            attn_out = _paged_tail_attention(
+                backend,
+                attn,
+                q_tail,
+                forward_batch,
+                tail_requests,
+                seq_lens_host,
+            )
+            attn_out, _ = block.self_attn.o_proj(attn_out)
+            tail_x = tail_x + attn_out
+            shared_input = block.pre_moe_layernorm(tail_x)
+            if routed_input is None:
+                routed_input = shared_input
+            update = block.moe.finish_routed(
+                block.moe.forward_routed_local(routed_input)
+            ) + block.moe.shared_experts(shared_input)
+            tail_x = tail_x + update
+        return (
+            mtp.final_layernorm(tail_x),
+            tail_requests,
+            len(finish_requests),
+            marker_supplied,
+        )
+
+    def _tail_logits_output(
+        self,
+        forward_batch: ForwardBatch,
+        compact_hidden: torch.Tensor,
+        tail_requests: torch.Tensor,
+    ) -> LogitsProcessorOutput:
+        batch_size = forward_batch.batch_size
+        compact_hidden = compact_hidden.contiguous()
+        hidden = compact_hidden.new_zeros((batch_size, compact_hidden.shape[1]))
+        if compact_hidden.shape[0] > 0:
+            hidden.index_copy_(0, tail_requests, compact_hidden)
+            # Decode-mode metadata makes _get_logits project the compact rows
+            # directly; no EXTEND cumsum indices are applied to compact hidden.
+            metadata = LogitsMetadata(
+                forward_mode=ForwardMode.DECODE,
+                capture_hidden_mode=CaptureHiddenMode.LAST,
+            )
+            compact_logits = self.logits_processor._get_logits(
+                compact_hidden, self.lm_head, metadata
+            )
+            width = compact_logits.shape[-1]
+        else:
+            compact_logits = None
+            width = _effective_logits_width(
+                self.lm_head, self.logits_processor.vocab_size
+            )
+        logits = compact_hidden.new_zeros((batch_size, width), dtype=torch.float32)
+        if compact_logits is not None:
+            logits.index_copy_(0, tail_requests, compact_logits)
+        return LogitsProcessorOutput(
+            next_token_logits=logits,
+            hidden_states=hidden,
+            mm_input_embeds=getattr(forward_batch, "mm_input_embeds", None),
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -253,6 +736,24 @@ class Mistral5ForCausalLMMTP(nn.Module):
                 input_ids,
             )
             input_embeds = self.embed_tokens(input_ids)
+        tail = self._forward_tail(input_embeds, forward_batch)
+        if tail is not None:
+            (
+                compact_hidden,
+                tail_requests,
+                finishing_queries,
+                marker_supplied,
+            ) = tail
+            output = self._tail_logits_output(
+                forward_batch, compact_hidden, tail_requests
+            )
+            _log_tail_prefill_dispatch(
+                "kv-only" if finishing_queries == 0 else "tail-read",
+                input_embeds.shape[0],
+                finishing_queries,
+                marker_supplied,
+            )
+            return output
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
         )
