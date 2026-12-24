@@ -12,6 +12,8 @@ touched per transfer.
 """
 
 import logging
+import os
+import tempfile
 import threading
 from contextlib import contextmanager
 from typing import List, Optional
@@ -111,29 +113,43 @@ class NixlRegistry:
                     logger.debug("deregister_memory skipped: %s", e)
 
     def _probe_path_mode(self) -> bool:
-        """Probe whether NIXL honours path-mode metaInfo.
+        """Probe whether NIXL uses the path in FILE metaInfo.
 
-        Register a FILE_SEG with a valid path-mode string pointing at a
-        nonexistent path (no 'create' flag). A path-mode-capable NIXL tries
-        to open() the path, fails with NIXL_ERR_BACKEND, and raises. A
-        pre-path-mode NIXL ignores metaInfo and returns NIXL_SUCCESS.
-        Error from register_memory => path mode supported.
+        A legacy registration uses the open fd and ignores metaInfo. A
+        path-mode registration creates the separate path, so inspect the
+        private directory rather than inferring support from exceptions.
         """
-        reg_descs = self.agent.get_reg_descs(
-            [(0, 4096, 1, "rw:/nonexistent-nixl-probe")], "FILE"
+        # Route through a writable bucket, not a traverse-only namespace root.
+        base_dir = (
+            os.path.dirname(self.file_manager.get_file_path("nixl-probe"))
+            if self.file_manager is not None and self.file_manager.base_dirs
+            else None
         )
-        if reg_descs is None:
-            return False
-        try:
-            reg = self.agent.register_memory(reg_descs)
-            if reg is not None:
+        with tempfile.TemporaryDirectory(dir=base_dir) as tmp_dir:
+            # Match direct I/O for NIXL and the fallback descriptor.
+            direct = self.file_manager is not None and self.file_manager.use_direct_io
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+            if direct and hasattr(os, "O_DIRECT"):
+                flags |= os.O_DIRECT
+            fd = os.open(os.path.join(tmp_dir, "fd"), flags, 0o600)
+            path = os.path.join(tmp_dir, "path")
+            try:
+                spec = "rw,create,direct" if direct else "rw,create"
+                reg_descs = self.agent.get_reg_descs(
+                    [(0, 4096, fd, f"{spec}:{path}")], "FILE"
+                )
+                if reg_descs is None:
+                    raise RuntimeError("NIXL returned no FILE registration descriptors")
+                reg = self.agent.register_memory(reg_descs)
+                if reg is None:
+                    raise RuntimeError("NIXL returned no FILE registration result")
                 try:
+                    created = os.path.basename(path) in os.listdir(tmp_dir)
+                finally:
                     self.agent.deregister_memory(reg)
-                except Exception:
-                    pass
-            return False
-        except Exception:
-            return True
+                return created
+            finally:
+                os.close(fd)
 
     def _allocate_file_dev_ids(self, count: int) -> range:
         with self._file_devid_lock:
