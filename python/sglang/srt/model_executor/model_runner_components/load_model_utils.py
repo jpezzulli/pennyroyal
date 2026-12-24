@@ -42,6 +42,14 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+_LECHONK_MODEL_CLASSES = frozenset(
+    {
+        ("sglang.srt.models.mistral5", "Mistral5ForCausalLM"),
+        ("sglang.srt.models.mistral5", "Mistral5ForConditionalGeneration"),
+        ("sglang.srt.models.mistral5_mtp", "Mistral5ForCausalLMMTP"),
+    }
+)
+
 
 UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
 
@@ -105,6 +113,89 @@ def maybe_trigger_remote_instance_nccl_send_group(
             t.start()
 
 
+def _is_lechonk_model(model) -> bool:
+    cls = type(model)
+    return (cls.__module__, cls.__name__) in _LECHONK_MODEL_CLASSES
+
+
+def _warn_missing_kv_cache_scales() -> None:
+    logger.warning(
+        "Using FP8 KV cache but no scaling factors "
+        "provided. Defaulting to scaling factors of 1.0. "
+        "This may lead to less accurate results!"
+    )
+
+
+def _has_active_mistral5_dsa(backend) -> bool:
+    if getattr(backend, "supports_mistral5_dsa", False):
+        return True
+    for name in (
+        "_dense_backend",
+        "full_attn_backend",
+        "prefill_backend",
+        "decode_backend",
+        "primary",
+    ):
+        child = getattr(backend, name, None)
+        if child is not None and _has_active_mistral5_dsa(child):
+            return True
+    return False
+
+
+def _report_lechonk_kv_cache_scales(*, model_runner) -> None:
+    """Report the no-file scale strategy after backend selection."""
+    model = model_runner.model
+    if not _is_lechonk_model(model):
+        return
+    pool = model_runner.token_to_kv_pool
+    if (
+        getattr(model_runner, "kv_cache_dtype_str", None) != "fp8_e4m3"
+        or getattr(model_runner, "kv_cache_dtype", None) != torch.float8_e4m3fn
+        or getattr(pool, "dtype", None) != torch.float8_e4m3fn
+        or (
+            get_model().kv_cache_dtype == "fp8_e4m3"
+            and get_model().quantization_param_path is not None
+        )
+    ):
+        return
+
+    model_name = type(model).__name__
+    pool_name = type(pool).__name__
+    if (
+        not model_runner.is_draft_worker
+        and model_name in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration")
+        and pool_name == "Mistral5DsaTokenToKVPool"
+        and _has_active_mistral5_dsa(getattr(model_runner, "attn_backend", None))
+    ):
+        logger.info(
+            "LeChonk Mistral5 E4M3 DSA target: K/V use dynamic per-token "
+            "block-128 scales; no external scale file is needed."
+        )
+        return
+
+    if model_runner.is_draft_worker and model_name == "Mistral5ForCausalLMMTP":
+        # Keep these imports out of module scope: model registry discovery
+        # imports every model, while this report is only needed for a draft.
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.models.mistral5 import _wide_native_draft
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        if (
+            isinstance(pool, MHATokenToKVPool)
+            and model_runner.spec_algorithm is SpeculativeAlgorithm.EAGLE
+            and _wide_native_draft(model.text_config)
+        ):
+            logger.warning(
+                "LeChonk NEXTN draft uses uncalibrated FP8 E4M3 KV scales "
+                "(K=1.0, V=1.0)."
+            )
+            return
+
+    # Unproven Mistral5 E4M3 paths retain the generic warning. The runner and
+    # pool dtype checks above exclude BF16 and other non-FP8 overrides.
+    _warn_missing_kv_cache_scales()
+
+
 def load_kv_cache_scales(
     *, model, server_args: ServerArgs, kv_cache_dtype: str
 ) -> None:
@@ -126,11 +217,8 @@ def load_kv_cache_scales(
                     model.__class__,
                 )
         else:
-            logger.warning(
-                "Using FP8 KV cache but no scaling factors "
-                "provided. Defaulting to scaling factors of 1.0. "
-                "This may lead to less accurate results!"
-            )
+            if not _is_lechonk_model(model):
+                _warn_missing_kv_cache_scales()
 
 
 def resolve_sliding_window_size(model, model_config: ModelConfig) -> Optional[int]:
