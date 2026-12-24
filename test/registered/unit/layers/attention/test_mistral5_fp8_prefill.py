@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The FP8 EXTEND direct tile reader for Mistral 5 ("LeChonk FP8 prefill").
+"""The FP8 direct tile reader for Mistral 5 ("LeChonk FP8 attention").
 
 ``mistral5_fp8_prefill`` replaces one thing: the BF16 workspace that
 ``mistral5_fp8_kv.sparse_mqa_attention_fp8`` materializes once per query row when
@@ -23,7 +23,7 @@ SM120 box is in reach, the cases split by what CPU can settle and what it cannot
   own live count all reach the tile as ``-1`` before any load or softmax), the
   geometry/stride/dtype/device guard and the hardware-E4M3 clause (everything it
   rejects runs the prior reader, which stays the reference on every non-claim
-  path), the dispatch (EXTEND routes here, decode never does, BF16 never does),
+  path), the dispatch (FP8 EXTEND and decode share this reader, BF16 never does),
   and that the launcher is handed the cleaned selection, reinterpreted (not
   expanded) caches and contiguous int64 lengths — whatever strides the inputs
   carry, the launch operands are normalized for ``row * keys + col`` addressing.
@@ -632,7 +632,7 @@ class TestGeometryGuard(unittest.TestCase):
 
 
 class TestDispatch(unittest.TestCase):
-    """EXTEND routes to the tile, decode and every rejected input do not."""
+    """FP8 EXTEND and decode use the shared reader; BF16 does not."""
 
     def setUp(self):
         self.pool = _pool()
@@ -803,30 +803,108 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(args[6].tolist(), [3, 5, 4, 7])
         self.assertEqual(args[6].stride(), (1,))
 
-    def test_decode_never_routes_through_the_new_reader(self):
-        batch = _decode_batch(self.table, [SMALL_TOPK + 1])
+    def test_decode_uses_the_shared_reader_and_its_device_guard(self):
+        lengths = [SMALL_TOPK + 1, 7]
+        batch = _decode_batch(self.table, lengths)
         self.backend.init_forward_metadata(batch)
-        q = torch.zeros(1, Q_HEADS * KV_HEAD_DIM, dtype=torch.bfloat16)
-        tile = []
-        workspace = []
+        q = torch.zeros(len(lengths), Q_HEADS * KV_HEAD_DIM, dtype=torch.bfloat16)
+        index = _index_inputs(len(lengths))
+        k_cache, v_cache = self.pool.get_kv_buffer(DSA_LAYERS[0])
+        scales = self.pool.get_kv_scale_rows(DSA_LAYERS[0])
+        expected_slots, expected_lens = self.backend._select_slots(
+            self.layer,
+            batch,
+            index["dsa_index_q_fp8"],
+            index["dsa_index_weights"],
+            self.backend.rows,
+            self.backend.score_width_step,
+        )
+        self.assertEqual(expected_slots.shape, (len(lengths), SMALL_TOPK))
+        self.assertEqual(expected_lens.tolist(), [SMALL_TOPK, 7])
+        first = set(expected_slots[0].tolist())
+        self.assertEqual(len(first), SMALL_TOPK)
+        self.assertTrue(first.issubset(set(self.table[0, : SMALL_TOPK + 1].tolist())))
+        self.assertTrue(all(slot >= INDEX_PAGE for slot in first))
+        short = set(self.table[1, :7].tolist())
 
-        def tile_spy(*args, **kwargs):
-            tile.append(1)
-            return torch.zeros(args[0].shape[0], args[0].shape[1], args[0].shape[2])
+        def check_selection(slots):
+            self.assertEqual(slots.shape, (len(lengths), SMALL_TOPK))
+            rows = slots.tolist()
+            self.assertEqual(set(rows[0]), first)
+            self.assertEqual(set(rows[1][:7]), short)
+            self.assertEqual(rows[1][7:], [-1] * (SMALL_TOPK - 7))
 
-        def workspace_spy(*args, **kwargs):
-            workspace.append(kwargs["kv_lens"])
-            return torch.zeros(args[0].shape)
+        check_selection(expected_slots)
 
-        with (
-            patch.object(B.fp8_prefill, "sparse_mqa_attention_fp8_extend", tile_spy),
-            patch.object(B.mistral5_fp8_kv, "sparse_mqa_attention_fp8", workspace_spy),
-        ):
-            self.backend.forward_decode(
-                q, q, q, self.layer, batch, False, **_index_inputs(1)
-            )
-        self.assertEqual(tile, [], "decode reached the EXTEND reader")
-        self.assertEqual(len(workspace), 1)
+        def run_decode(claimed):
+            launches = []
+            workspaces = []
+
+            class Recorder:
+                def __getitem__(self, grid):
+                    def fire(*args, **kwargs):
+                        launches.append((grid, args, kwargs))
+
+                    return fire
+
+            def workspace_spy(*args, **kwargs):
+                workspaces.append((args, kwargs))
+                return torch.zeros(args[0].shape)
+
+            # Observe the real shared entry; do not replace its guard or dispatch.
+            original = P.sparse_mqa_attention_fp8_extend
+            with (
+                patch.object(P, "_device_claimed", lambda _device: claimed),
+                patch.object(P, "_fp8_extend_tile", Recorder()),
+                patch.object(
+                    P, "sparse_mqa_attention_fp8_extend", wraps=original
+                ) as reader,
+                patch.object(
+                    P.mistral5_fp8_kv,
+                    "sparse_mqa_attention_fp8",
+                    workspace_spy,
+                ),
+            ):
+                self.backend.forward_decode(q, q, q, self.layer, batch, False, **index)
+            return reader, launches, workspaces
+
+        reader, launches, workspaces = run_decode(True)
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(workspaces, [])
+        reader_args, reader_kwargs = reader.call_args
+        check_selection(reader_args[4])
+        self.assertTrue(torch.equal(reader_kwargs["kv_lens"], expected_lens))
+        self.assertEqual(reader_kwargs["page_size"], INDEX_PAGE)
+        self.assertEqual(reader_args[1].data_ptr(), k_cache.data_ptr())
+        self.assertEqual(reader_args[2].data_ptr(), v_cache.data_ptr())
+        self.assertEqual(reader_args[3].data_ptr(), scales.data_ptr())
+        grid, launch_args, launch_kwargs = launches[0]
+        self.assertEqual(grid, (2,))
+        check_selection(launch_args[5])
+        self.assertTrue(torch.equal(launch_args[6], expected_lens.to(torch.int64)))
+        self.assertEqual(launch_args[2].data_ptr(), k_cache.data_ptr())
+        self.assertEqual(launch_args[3].data_ptr(), v_cache.data_ptr())
+        self.assertEqual(launch_args[4].data_ptr(), scales.data_ptr())
+        self.assertEqual(launch_args[13], k_cache.stride(0))
+        self.assertEqual(launch_args[15], scales.stride(0))
+        self.assertEqual(launch_kwargs["GROUP"], KV.MISTRAL5_FP8_SCALE_GROUP)
+
+        reader, launches, workspaces = run_decode(False)
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(launches, [])
+        self.assertEqual(len(workspaces), 1)
+        reader_args, reader_kwargs = reader.call_args
+        workspace_args, workspace_kwargs = workspaces[0]
+        self.assertEqual(len(workspace_args), len(reader_args))
+        for reader_arg, workspace_arg in zip(reader_args, workspace_args):
+            self.assertIs(reader_arg, workspace_arg)
+        self.assertIs(workspace_kwargs["kv_lens"], reader_kwargs["kv_lens"])
+        self.assertEqual(workspace_kwargs["page_size"], INDEX_PAGE)
+        self.assertEqual(workspace_kwargs["page_size"], reader_kwargs["page_size"])
+        self.assertEqual(workspace_kwargs["sm_scale"], reader_kwargs["sm_scale"])
+        check_selection(workspace_args[4])
+        self.assertTrue(torch.equal(workspace_kwargs["kv_lens"], expected_lens))
 
     def test_both_extend_branches_route_through_the_new_reader(self):
         # First the dense (at-or-below-top-k) prefix branch, then the sparse one.
