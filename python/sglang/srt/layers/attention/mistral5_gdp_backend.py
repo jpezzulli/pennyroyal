@@ -109,19 +109,13 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   Every rejection keeps the original linear call untouched, and packing, the
   local-row padding, the FP32 gate math, the conv, the recurrence, the output gate,
   weight storage and projection order are the same on both paths.
-* on the same experimentally eligible steps the mixer may instead take the
-  FP8 input projection (``mistral5_gdp_fp8_in_proj``: the 18432 bulk rows as
-  rowwise FP8, the 96 gate rows kept BF16, activations never quantized) for
-  1..64 physical rows, and the fused gated RMSNorm + ``out_proj``
-  (``mistral5_gdp_norm_proj``) for 1..16. The FP8 weight is prepared by
-  :meth:`Mistral5GDPMixer.refresh_cached_weights` once all six ``in_proj``
-  components are loaded and outside any graph capture; every decline keeps
-  the BF16 GEMV / linear path above, and on this TP1 Nano geometry the two
-  weight shapes equal the ``_GEMV_SHAPES`` contract the BF16 screen already
-  checks. Flash-Next's fused-norm GEMV is untouched: this norm fusion is the
-  separate GDP kernel, not that prologue. The first successful dispatch of
-  each route logs one INFO line off capture (the narrow FP8 bulk shares its
-  kernel name with the BF16 path and is otherwise shape-identifiable only).
+* for decode and target verification with 1–64 physical rows, eligible
+  Nano TP1 calls can use ``mistral5_gdp_fp8_in_proj``. The 18,432 bulk
+  weight rows use rowwise FP8. The 96 gate rows and activations stay BF16.
+  :meth:`Mistral5GDPMixer.refresh_cached_weights` prepares the weights
+  outside graph capture after all six ``in_proj`` components load.
+  Ineligible calls retain the original input projection. The output
+  always uses the existing gated normalization and separate projection.
 * :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
   wide-residual collectives module, which is not part of this serial TP1 scope;
   it raises rather than half-working.
@@ -1242,14 +1236,10 @@ _DISPATCH_LOGGED: set = set()
 
 
 def _log_gdp_dispatch(route: str, rows: int) -> None:
-    """Once-per-route host evidence that a new projection route really ran.
+    """Log the first successful FP8 input dispatch outside graph capture.
 
-    The fused-norm kernel and the wide FP8 launch already have distinct profiler
-    kernel names (the wide patch logs its tile choice once per shape under the
-    ``gdp_in_proj_fp8`` tag itself), but the narrow FP8 bulk shares
-    ``_w8a16_gemv_kernel`` with the BF16 path and is separable only by shape --
-    so the first eager/warmup dispatch of each route says so once and never
-    again: no per-call logging, no sync, no capture-time line, no new control.
+    The narrow FP8 bulk shares the ``_w8a16_gemv_kernel`` profiler name
+    with the BF16 path, so the name alone cannot distinguish the two.
     """
     if route in _DISPATCH_LOGGED or torch.cuda.is_current_stream_capturing():
         return  # in capture: say nothing and do not mark; the next eager step tells
@@ -1421,23 +1411,6 @@ class Mistral5GDPMixer(nn.Module):
             else {}
         )
         self._gdp_fp8_in_proj = None
-        # The fused gated RMSNorm + out_proj kernel is written for exactly this
-        # recurrence (24 heads, rank 3, 64x128 per head) and the norm semantics
-        # constructed above (one weight per channel, group_size 64, no bias,
-        # swish gate BEFORE the norm). _GEMV_SHAPES alone could also be
-        # produced by another (heads, rank, head-dim) factorization of the same
-        # 1536 rows, so the factorization is checked directly.
-        self._fused_norm_proj_ok = bool(
-            self._gemv_shapes
-            and self.num_householder == 3
-            and self.num_heads == 24
-            and self.value_head_dim == 64
-            and self.key_head_dim == 128
-            and self.norm.group_size == self.value_head_dim
-            and self.norm.bias is None
-            and self.norm.activation == "swish"
-            and self.norm.norm_before_gate is False
-        )
 
     def refresh_cached_weights(self) -> None:
         if (
@@ -1646,38 +1619,6 @@ class Mistral5GDPMixer(nn.Module):
             b=b,
         )
         core = core.reshape(-1, self.value_dim)
-        fused = None
-        if self._fused_norm_proj_ok and _gdp_gemv_supported(
-            "out_proj",
-            self._gemv_shapes,
-            self.out_proj,
-            core,
-            forward_batch.forward_mode,
-            skip_all_reduce=skip_all_reduce,
-        ):
-            # The fused kernel replaces the norm + projection pair below, so it
-            # runs behind the SAME eligibility the accepted out_proj GEMV
-            # requires -- screened against the real RowParallelLinear (bias,
-            # unquantized method, TP, use_decode_attn_tp) with the caller's
-            # skip flag passed through, never a bypass of those semantics.
-            # One gate, one norm, one projection on the raw core, at the
-            # config's exact eps; every decline (rows past 16, layouts, the
-            # standalone norm's z stride) falls through to the pair below.
-            from sglang.srt.layers.attention.mistral5_gdp_norm_proj import (
-                try_gdp_norm_proj,
-            )
-
-            fused = try_gdp_norm_proj(
-                core,
-                z,
-                self.norm.weight,
-                self.out_proj.weight,
-                self.norm.eps,
-            )
-            if fused is not None and "norm_proj_fused" not in _DISPATCH_LOGGED:
-                _log_gdp_dispatch("norm_proj_fused", core.shape[0])
-        if fused is not None:
-            return fused
         core = self.norm(core, z if projected.is_cuda else z.contiguous())
         out = self._gemv_projection(
             "out_proj",
