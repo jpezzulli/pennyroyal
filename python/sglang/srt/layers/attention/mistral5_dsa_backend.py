@@ -142,7 +142,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.common import add_prefix
 
@@ -2348,6 +2348,37 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         slots, valid_lens = self._select_slots(
             layer, forward_batch, index_q_fp8, index_weights, rows, width
         )
+        if (
+            getattr(self, "_verify_b12x_w4", False)
+            and forward_batch.forward_mode.is_target_verify()
+            and self.is_fp8_kv
+            and num_heads == 16
+            and head_dim == 256
+        ):
+            num_splits = {4: 32, 8: 22, 12: 15, 16: 23}.get(num_rows)
+            if num_splits is not None:
+                # Split-KV changes softmax reduction order; deterministic mode
+                # retains the direct reader with the selected slots and lengths.
+                if get_exec().deterministic.enable_deterministic_inference:
+                    return self._attend(q, layer, slots, valid_lens)
+                # C4's tested 23-way W4 split; C5+ keeps the current reader.
+                from sglang.kernels.ops.attention.mistral5_w4_splitkv import (
+                    sparse_mqa_attention_fp8_w4,
+                )
+
+                k_cache, v_cache = self._kv_pool.get_kv_buffer(layer.layer_id)
+                out = sparse_mqa_attention_fp8_w4(
+                    q.reshape(num_rows, num_heads, head_dim),
+                    k_cache,
+                    v_cache,
+                    self._kv_pool.get_kv_scale_rows(layer.layer_id),
+                    slots,
+                    sm_scale=layer.scaling,
+                    kv_lens=valid_lens,
+                    page_size=self._kv_pool.page_size,
+                    num_splits=num_splits,
+                )
+                return out.reshape(num_rows, num_heads * head_dim)
         return self._attend(q, layer, slots, valid_lens)
 
     def _attend(
