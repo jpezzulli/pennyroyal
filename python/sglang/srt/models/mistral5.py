@@ -68,7 +68,13 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_model,
+    get_parallel,
+    get_spec,
+    get_stream,
+)
 from sglang.srt.utils import add_prefix, is_sm120
 
 if TYPE_CHECKING:
@@ -429,6 +435,35 @@ def _nano_gemv_decode_scope(forward_batch: Optional[ForwardBatch], mtp: bool = F
             yield
 
 
+def _wide_native_draft(config: PretrainedConfig) -> bool:
+    """Static proof that this target's draft is the MTP block bundled in its own
+    checkpoint, resolved once at layer construction.
+
+    The step's shape cannot say: STANDALONE defaults to the same
+    ``(steps, topk, width)`` as the native draft, EAGLE3 can match it, and a
+    width-4 DFLASH verify reaches the same ``EagleVerifyInput``, so width and
+    topk do not identify the bundled draft. Read what resolution published
+    instead, following ``configs/model_config.py`` and the
+    ``mistral5_dsa_backend`` bundled-draft precedent without importing either:
+    a nonempty draft path that IS the target's own, and a draft revision pin
+    equal to the target's -- equality, never truthiness, so the un-pinned
+    native launch passes on ``None`` on both sides and a separately pinned
+    draft declines. The config half is the checkpoint's own ``mtp`` section:
+    a params.json without ``mtp`` yields 0 here and cannot be the native
+    draft. Missing or unpublished metadata declines.
+    """
+    try:
+        spec, model = get_spec(), get_model()
+        return (
+            int(getattr(config, "mtp_n_layers", 0) or 0) > 0
+            and bool(spec.speculative_draft_model_path)
+            and spec.speculative_draft_model_path == model.model_path
+            and spec.speculative_draft_model_revision == model.revision
+        )
+    except (AssertionError, AttributeError, ValueError):
+        return False
+
+
 class Mistral5ShortcutMoELayer(nn.Module):
     """Fused mixer (GDP or DSA-MQA) + Latent Shortcut MoE block.
 
@@ -459,6 +494,10 @@ class Mistral5ShortcutMoELayer(nn.Module):
         # The model's side stream for the overlapped routed branch, or None to
         # keep this block serial. See ``_routed_side_stream``.
         self.alt_stream = alt_stream
+        # Static half of the fused wide-residual gate: host metadata only, so
+        # per-call dispatch never re-reads the config or the published bags
+        # (see ``_wide_native_draft``).
+        self._wide_native_draft = _wide_native_draft(config)
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
         self.shortcut_read = Mistral5WideResidualRead(config)
         self.shortcut_input_layernorm = RMSNorm(
@@ -500,13 +539,32 @@ class Mistral5ShortcutMoELayer(nn.Module):
         # either way it runs in this thread -- carries the live decode proof
         # for the wide fast-path band; see _nano_gemv_decode_scope.
         with _nano_gemv_decode_scope(forward_batch):
+            wide = self._wide_residual_lane(forward_batch, streams.shape[0])
             # Pre-mixer read: routed experts see the residual as it was before
             # this block's mixer ran, which is what makes the shortcut MoE
-            # "shortcut".
-            routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
-            mixer_input = self.input_layernorm(
-                self.mixer_residual_connection.read(streams)
+            # "shortcut". On the verified step both reads share one pass over
+            # the FP32 streams; the helper declines operands it was not proven
+            # on, before any launch, and then this block reads the eager way.
+            reads = (
+                wide.wide_residual_double_read(
+                    streams,
+                    self.shortcut_read.read_weight,
+                    self.mixer_residual_connection.read_weight,
+                )
+                if wide is not None
+                else None
             )
+            if reads is None:
+                routed_input = self.shortcut_input_layernorm(
+                    self.shortcut_read(streams)
+                )
+                mixer_input = self.input_layernorm(
+                    self.mixer_residual_connection.read(streams)
+                )
+            else:
+                routed_read, mixer_read = reads
+                routed_input = self.shortcut_input_layernorm(routed_read)
+                mixer_input = self.input_layernorm(mixer_read)
             mixer = self.mixer if self.uses_gdp else self.self_attn
             side_stream = self._routed_overlap_stream(routed_input, forward_batch)
             overlapped = side_stream is not None
@@ -515,12 +573,31 @@ class Mistral5ShortcutMoELayer(nn.Module):
                     self.moe, routed_input, side_stream
                 )
             if not forward_batch.forward_mode.is_idle():
-                streams = self.mixer_residual_connection.write(
-                    streams, mixer(mixer_input, forward_batch)
+                mixer_update = mixer(mixer_input, forward_batch)
+                # Mixer write + the shared expert's read of the new streams in
+                # one pass; None (an operand outside the verified geometry,
+                # layout or factor set) keeps the eager pair -- same order,
+                # write then read.
+                written = (
+                    wide.write_wide_residual_read(
+                        streams,
+                        mixer_update,
+                        self.mixer_residual_connection,
+                        self.moe_residual_connection,
+                    )
+                    if wide is not None
+                    else None
                 )
-            shared_input = self.pre_moe_layernorm(
-                self.moe_residual_connection.read(streams)
-            )
+                if written is None:
+                    streams = self.mixer_residual_connection.write(
+                        streams, mixer_update
+                    )
+                    shared_read = self.moe_residual_connection.read(streams)
+                else:
+                    streams, shared_read = written
+            else:
+                shared_read = self.moe_residual_connection.read(streams)
+            shared_input = self.pre_moe_layernorm(shared_read)
             if not overlapped:
                 update = self.moe.finish_routed(
                     self.moe.forward_routed_local(routed_input)
@@ -531,7 +608,91 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 shared_partial = self.moe.shared_experts(shared_input)
                 _join_routed(routed_local, main_stream, side_stream)
                 update = self.moe.finish_routed(routed_local) + shared_partial
-            return self.moe_residual_connection.write(streams, update)
+            if wide is None:
+                return self.moe_residual_connection.write(streams, update)
+            # Write-only fast path for the terminal residual write; the helper
+            # itself falls back to the connection's write on any operand it
+            # was not verified against.
+            return wide.write_wide_residual(
+                streams, update, self.moe_residual_connection
+            )
+
+    def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
+        """The fused wide-residual helper for this call, or ``None`` to keep
+        the original ops.
+
+        The positive gate only: a Nano launch verified single-rank on SM120
+        (the same fact that handed this block its side stream) whose draft is
+        the MTP block bundled in the target's own checkpoint -- the static
+        half proven once at construction (``_wide_native_draft``) and the
+        step's algorithm read as the exact resolved
+        ``SpeculativeAlgorithm.EAGLE`` (NEXTN is EAGLE by now; the broad
+        ``is_eagle`` also admits EAGLE3 and FROZEN_KV_MTP, and shape proves
+        nothing: STANDALONE, EAGLE3 and a width-4 DFLASH reach the same verify
+        input) -- carrying a live uniform W4 chain TARGET_VERIFY: an explicit
+        ``topk`` of exactly 1 (a real EAGLE-family chain verify input carries
+        it, an ngram verify input has no topk at all and a tree carries more
+        than one), ``draft_token_num`` 4, no ragged verify layout, every
+        request contributing exactly its 4 physical rows, at a row count
+        inside the measured window, and this block's own modules saying BF16
+        out and three streams. Ordinary
+        prefill, MIXED chunks, draft and decode steps, idle workers, tree,
+        ragged or ngram verifies, non-native drafts, multi-replica launches
+        and CPU all keep the PyTorch
+        ops, which stay the unsupported path and the control. The
+        dtype proof is never the ambient default: the model loader restores
+        the FP32 default right after construction, so at forward time
+        ``torch.get_default_dtype`` is not the answer. What the live operands
+        are is the helper's own metadata check, per call.
+        """
+        mode = forward_batch.forward_mode
+        name = getattr(mode, "name", None)
+        if (
+            name != "TARGET_VERIFY"
+            or not getattr(mode, "is_target_verify", lambda: False)()
+        ):
+            return None
+        if self.alt_stream is None or not 4 <= rows <= 64 or rows % 4:
+            return None
+        if not self._wide_native_draft:
+            return None
+        # Exact identity, not ``is_eagle()``: EAGLE3 and FROZEN_KV_MTP share
+        # the verify input, and a plugin's stand-in object is not the builtin
+        # enum. Both the captured and the eager verify batch carry the
+        # runner's resolved algorithm, so the two intended paths gate alike.
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        if (
+            getattr(forward_batch, "spec_algorithm", None)
+            is not SpeculativeAlgorithm.EAGLE
+        ):
+            return None
+        spec = getattr(forward_batch, "spec_info", None)
+        if (
+            spec is None
+            or getattr(spec, "ragged_verify_layout", None) is not None
+            or getattr(spec, "topk", None) != 1
+            or getattr(spec, "draft_token_num", None) != 4
+            or rows != getattr(forward_batch, "batch_size", 0) * 4
+        ):
+            return None
+        read = self.shortcut_read
+        mixer_connection = self.mixer_residual_connection
+        moe_connection = self.moe_residual_connection
+        if (
+            read.num_streams != 3
+            or mixer_connection.num_streams != 3
+            or moe_connection.num_streams != 3
+            or read.out_dtype is not torch.bfloat16
+            or mixer_connection.out_dtype is not torch.bfloat16
+            or moe_connection.out_dtype is not torch.bfloat16
+        ):
+            return None
+        # Local import, like the other lane resolutions in this file: registry
+        # discovery imports every models.* module, and this one pulls in Triton.
+        from sglang.srt.layers.attention import mistral5_wide_residual
+
+        return mistral5_wide_residual
 
     def _routed_overlap_stream(
         self, routed_input: torch.Tensor, forward_batch: ForwardBatch
