@@ -1322,10 +1322,11 @@ class RustServer:
         """The typed launch handoff for the scheduler's embedded Rust server:
         the ``server_args`` fields it reads, the already-resolved
         ``model_config``, and launch-time facts — as the Rust extension's own
-        ``ServerArgs`` class. Its constructor takes every field as a required
-        keyword (see ``rust/sglang-server/src/message/config.rs``), so a
-        missing, extra or mistyped field fails here at boot rather than
-        running on a silently-defaulted knob."""
+        ``ServerArgs`` class. Its constructor takes required fields as typed
+        keywords (see ``rust/sglang-server/src/message/config.rs``), so drift
+        fails here at boot rather than running on a silently-defaulted knob.
+        The optional suppression keyword is omitted when false for older
+        extension binaries."""
         from sglang.srt.rust_extensions import load_rust_extension
 
         ext = load_rust_extension("sglang.srt.rust_extensions._server")
@@ -1337,7 +1338,7 @@ class RustServer:
             "prefill": ext.DisaggregationMode.Prefill,
             "decode": ext.DisaggregationMode.Decode,
         }[sa.disaggregation_mode]
-        return ext.ServerArgs(
+        kwargs = dict(
             model_path=sa.model_path,
             served_model_name=sa.served_model_name,
             tokenizer_path=sa.tokenizer_path,
@@ -1408,6 +1409,10 @@ class RustServer:
             version=__version__,
             max_total_num_tokens=scheduler.max_total_num_tokens,
         )
+        suppress_metrics_access_log = getattr(sa, "suppress_metrics_access_log", False)
+        if suppress_metrics_access_log:
+            kwargs["suppress_metrics_access_log"] = suppress_metrics_access_log
+        return ext.ServerArgs(**kwargs)
 
     @staticmethod
     def _pin_verified(cores: List[int], who: str) -> None:

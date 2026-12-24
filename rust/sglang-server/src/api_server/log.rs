@@ -7,7 +7,10 @@
 //! are aggregated: the first is logged normally, then a count and actual
 //! elapsed-time summary is logged about once per minute while polls continue.
 //! There is no timer or shutdown flush, so a final partial window remains
-//! pending until another successful poll.
+//! pending until another successful poll. `--suppress-metrics-access-log`
+//! instead suppresses every successful GET of exactly those paths, including
+//! query variants, without updating the counters. Non-200 responses and every
+//! other request are still logged individually.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,7 +34,10 @@ struct MetricsLogState {
 pub(super) fn apply(app: Router, server_args: &ServerArgs) -> Router {
     if server_args.http_access_log_enabled() {
         app.layer(axum::middleware::from_fn_with_state(
-            Arc::new(Mutex::new(MetricsLogState::default())),
+            (
+                Arc::new(Mutex::new(MetricsLogState::default())),
+                server_args.suppress_metrics_access_log,
+            ),
             access_log,
         ))
     } else {
@@ -39,11 +45,11 @@ pub(super) fn apply(app: Router, server_args: &ServerArgs) -> Router {
     }
 }
 
-/// Other requests and the first successful metrics poll use uvicorn's
+/// Logged requests use uvicorn's
 /// `127.0.0.1:54232 - "GET /model_info HTTP/1.1" 200 OK` format. Logging happens
 /// when the response head is ready (stream start for SSE), as before.
 async fn access_log(
-    State(state): State<Arc<Mutex<MetricsLogState>>>,
+    State((state, suppress_metrics)): State<(Arc<Mutex<MetricsLogState>>, bool)>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -51,12 +57,16 @@ async fn access_log(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let version = req.version();
-    let metrics_poll = method == Method::GET
-        && matches!(uri.path(), "/metrics" | "/metrics/")
-        && uri.query().is_none();
+    let metrics_request = method == Method::GET && matches!(uri.path(), "/metrics" | "/metrics/");
     let res = next.run(req).await;
     let status = res.status();
 
+    // Suppression bypasses the aggregation state entirely, including queries.
+    if suppress_metrics && metrics_request && status == StatusCode::OK {
+        return res;
+    }
+
+    let metrics_poll = metrics_request && uri.query().is_none();
     if metrics_poll && status == StatusCode::OK {
         let mut state = state.lock().unwrap();
         let now = Instant::now();

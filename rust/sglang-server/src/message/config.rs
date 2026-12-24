@@ -8,9 +8,11 @@
 //! also `#[pyclass]`es: the Python scheduler (`RustServer._build_server_args`
 //! / `_build_mm_spec`) constructs them directly by keyword and hands them to
 //! `Server`. There is one schema — this file — and
-//! pyo3 enforces it at construction: every field is a required, typed
-//! constructor argument, so a drifted caller fails at boot rather than running
-//! on a silently-defaulted knob. The `#[pyo3::pymethods]` constructors below
+//! pyo3 enforces it at construction: required fields are typed constructor
+//! arguments, so a drifted caller fails at boot rather than running on a
+//! silently-defaulted knob. The additive `suppress_metrics_access_log` keyword
+//! alone defaults to false so older Python callers remain compatible. The
+//! `#[pyo3::pymethods]` constructors below
 //! each struct — plus the one hand-written extraction,
 //! [`PreferredSamplingParams`] — are the only Python-facing code in this file;
 //! the rest is pure Rust.
@@ -151,6 +153,9 @@ pub struct ServerArgs {
     /// `log_level_http or log_level` (see [`Self::http_access_log_enabled`]).
     pub log_level: String,
     pub log_level_http: Option<String>,
+    /// `--suppress-metrics-access-log`: native Rust HTTP only. The PyO3
+    /// keyword is optional and defaults to false for older Python callers.
+    pub suppress_metrics_access_log: bool,
     /// Optional built-in chat-template name or path to a Jinja/legacy JSON
     /// template file. Without an override, uses the tokenizer config template.
     pub chat_template: Option<String>,
@@ -262,8 +267,9 @@ impl ServerArgs {
         num_reserved_tokens,
         version,
         max_total_num_tokens,
+        suppress_metrics_access_log = false,
     ))]
-    // The parameter list IS the schema; one keyword per field, all required.
+    // All prior keywords are required; only suppression is optional.
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         model_path: String,
@@ -296,6 +302,7 @@ impl ServerArgs {
         num_reserved_tokens: u64,
         version: String,
         max_total_num_tokens: u64,
+        suppress_metrics_access_log: bool,
     ) -> Self {
         Self {
             model_path,
@@ -308,6 +315,7 @@ impl ServerArgs {
             port,
             log_level,
             log_level_http,
+            suppress_metrics_access_log,
             chat_template,
             tool_call_parser,
             reasoning_parser,
@@ -335,7 +343,7 @@ impl ServerArgs {
 impl Default for ServerArgs {
     /// A standalone (test) config: no model, no tokenizer, unified role, but a
     /// complete `model_config` so the runtime boots. Real launches never use
-    /// this — Python supplies every field.
+    /// this — Python supplies the required launch fields.
     fn default() -> Self {
         Self {
             model_path: String::new(),
@@ -348,6 +356,7 @@ impl Default for ServerArgs {
             port: 30000,
             log_level: "info".into(),
             log_level_http: None,
+            suppress_metrics_access_log: false,
             chat_template: None,
             tool_call_parser: None,
             reasoning_parser: None,
