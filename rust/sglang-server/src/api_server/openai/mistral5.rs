@@ -202,7 +202,7 @@ pub enum Role {
 pub struct Msg {
     pub role: Role,
     pub content: Option<String>,
-    /// Ordered user text and image slots, or assistant reasoning and text.
+    /// Ordered user text and image/video slots, or assistant reasoning and text.
     /// Each assistant message contributes reasoning before its text, and
     /// merging adjacent assistants preserves that interleaving.
     pub segments: Vec<Seg>,
@@ -220,6 +220,9 @@ pub enum Seg {
     Text(String),
     /// A validated user image whose source travels separately in MmData.
     Image,
+    /// A validated user clip; it emits the same structural IMG id as a still,
+    /// with the parallel media kinds distinguishing it downstream.
+    Video,
 }
 
 impl Seg {
@@ -243,7 +246,7 @@ impl Seg {
                 };
                 ids.extend(raw(enc, text)?);
             }
-            Seg::Image => ids.push(special::IMG),
+            Seg::Image | Seg::Video => ids.push(special::IMG),
         }
         Ok(())
     }
@@ -281,7 +284,7 @@ impl Msg {
 }
 
 /// Parse normalized OpenAI messages into [`Msg`]s. The chat route validates
-/// image sources before parsing; only user `image_url` parts create slots.
+/// media sources before parsing; only user image/video parts create slots.
 pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
     let rows = messages
         .as_array()
@@ -436,19 +439,21 @@ fn user_segments(value: Option<&Value>) -> Result<Vec<Seg>, String> {
     };
     let mut segments = Vec::new();
     for part in parts {
-        if part.get("type").and_then(Value::as_str) == Some("image_url") {
-            segments.push(Seg::Image);
-        } else {
-            let text = content_part_text(part)?;
-            if text.is_empty() {
-                continue;
-            }
-            if let Some(Seg::Text(run)) = segments.last_mut() {
-                // Adjacent text within one message is one BPE run. An image
-                // ends that run, and the text after it starts a new one.
-                run.push_str(text);
-            } else {
-                segments.push(Seg::Text(text.to_owned()));
+        match part.get("type").and_then(Value::as_str) {
+            Some("image_url") => segments.push(Seg::Image),
+            Some("video_url") | Some("video") => segments.push(Seg::Video),
+            _ => {
+                let text = content_part_text(part)?;
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(Seg::Text(run)) = segments.last_mut() {
+                    // Adjacent text within one message is one BPE run. A media
+                    // segment ends that run; text after it starts a new one.
+                    run.push_str(text);
+                } else {
+                    segments.push(Seg::Text(text.to_owned()));
+                }
             }
         }
     }

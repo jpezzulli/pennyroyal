@@ -3,11 +3,13 @@
 
 mod pixels;
 
+use std::sync::Arc;
+
 use crate::common::token_layout;
 use crate::driver::Output;
 use crate::pipeline::{
-    DecodedMedia, Geometry, MmFamilyProcessor, PositionOutput, ProcessedItem, Segment, Tensor,
-    TensorData, TokenLayout, TokenPattern,
+    DecodedMedia, Geometry, ImageDevice, MistralImage, MmFamilyProcessor, PositionOutput,
+    ProcessedItem, Segment, Tensor, TensorData, TokenLayout, TokenPattern,
 };
 
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -23,10 +25,22 @@ pub struct Mistral5Spec {
 pub struct Mistral5Processor {
     spec: Mistral5Spec,
     stride: usize,
+    device: Option<Arc<dyn ImageDevice>>,
 }
 
 impl Mistral5Processor {
     pub fn new(spec: Mistral5Spec) -> Result<Self, String> {
+        Self::new_inner(spec, None)
+    }
+
+    pub(crate) fn new_with_device(
+        spec: Mistral5Spec,
+        device: Arc<dyn ImageDevice>,
+    ) -> Result<Self, String> {
+        Self::new_inner(spec, Some(device))
+    }
+
+    fn new_inner(spec: Mistral5Spec, device: Option<Arc<dyn ImageDevice>>) -> Result<Self, String> {
         let stride = spec
             .patch_size
             .checked_mul(spec.merge_size)
@@ -54,7 +68,11 @@ impl Mistral5Processor {
         {
             return Err("mistral5: invalid image marker IDs".into());
         }
-        Ok(Self { spec, stride })
+        Ok(Self {
+            spec,
+            stride,
+            device,
+        })
     }
 
     /// Match mistral-common ImageEncoder._image_to_num_tokens. Scaling only
@@ -71,22 +89,56 @@ impl Mistral5Processor {
         };
         (extent(height), extent(width))
     }
-}
 
-impl MmFamilyProcessor for Mistral5Processor {
-    fn decode_image(&self, bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
-        pixels::decode_rgb(bytes)
-    }
-
-    fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem, String> {
-        let DecodedMedia::Image { rgb, height, width } = media;
-        let (h, w) = (*height, *width);
-        if h == 0 || w == 0 || h.checked_mul(w).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
+    fn grid_for_rgb(
+        &self,
+        rgb: &[u8],
+        height: usize,
+        width: usize,
+    ) -> Result<(usize, usize, usize, usize), String> {
+        if height == 0
+            || width == 0
+            || height.checked_mul(width).and_then(|n| n.checked_mul(3)) != Some(rgb.len())
+        {
             return Err("mistral5: invalid RGB image dimensions".into());
         }
-        let (rows, cols) = self.grid(h, w);
-        let (out_h, out_w) = (rows * self.stride, cols * self.stride);
-        let pixels = pixels::transform(rgb, h, w, out_h, out_w);
+        let (rows, cols) = self.grid(height, width);
+        let out_h = rows
+            .checked_mul(self.stride)
+            .ok_or("mistral5: output height overflow")?;
+        let out_w = cols
+            .checked_mul(self.stride)
+            .ok_or("mistral5: output width overflow")?;
+        out_h
+            .checked_mul(out_w)
+            .and_then(|area| area.checked_mul(3))
+            .ok_or("mistral5: output pixel buffer overflow")?;
+        Ok((rows, cols, out_h, out_w))
+    }
+
+    fn processed(
+        &self,
+        pixels: Vec<f32>,
+        height: usize,
+        width: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<ProcessedItem, String> {
+        let out_h = rows
+            .checked_mul(self.stride)
+            .ok_or("mistral5: output height overflow")?;
+        let out_w = cols
+            .checked_mul(self.stride)
+            .ok_or("mistral5: output width overflow")?;
+        let expected = out_h
+            .checked_mul(out_w)
+            .and_then(|area| area.checked_mul(3))
+            .ok_or("mistral5: output pixel buffer overflow")?;
+        u32::try_from(rows).map_err(|_| "mistral5: output rows do not fit u32")?;
+        u32::try_from(cols).map_err(|_| "mistral5: output columns do not fit u32")?;
+        if pixels.len() != expected {
+            return Err("mistral5: device pixel buffer has unexpected length".into());
+        }
         Ok(ProcessedItem {
             feature: Tensor {
                 shape: vec![3, out_h, out_w],
@@ -96,11 +148,81 @@ impl MmFamilyProcessor for Mistral5Processor {
                 "image_sizes".into(),
                 Tensor {
                     shape: vec![1, 2],
-                    data: TensorData::I64(vec![h as i64, w as i64]),
+                    data: TensorData::I64(vec![height as i64, width as i64]),
                 },
             )],
             geometry: Geometry::Grid([1, rows as u32, cols as u32]),
         })
+    }
+
+    fn process_rgb(
+        &self,
+        rgb: &[u8],
+        height: usize,
+        width: usize,
+        use_device: bool,
+    ) -> Result<ProcessedItem, String> {
+        let (rows, cols, out_h, out_w) = self.grid_for_rgb(rgb, height, width)?;
+        if use_device {
+            if let Some(device) = self.device.as_deref() {
+                let horizontal = pixels::axis_samples(width, out_w);
+                let vertical = pixels::axis_samples(height, out_h);
+                let image = MistralImage {
+                    rgb,
+                    height,
+                    width,
+                    horizontal: &horizontal,
+                    vertical: &vertical,
+                    mean: pixels::MEAN,
+                    std: pixels::STD,
+                };
+                let pixel_values = device.mistral(image)?;
+                return self.processed(pixel_values, height, width, rows, cols);
+            }
+        }
+        let pixels = pixels::transform(rgb, height, width, out_h, out_w);
+        self.processed(pixels, height, width, rows, cols)
+    }
+}
+
+impl MmFamilyProcessor for Mistral5Processor {
+    fn decode_image(&self, bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        pixels::decode_rgb(bytes)
+    }
+
+    fn image_digest(&self, bytes: &[u8]) -> [u8; 32] {
+        if self.device.is_some() {
+            crate::pipeline::cuda_image_digest(bytes)
+        } else {
+            crate::common::content_digest(bytes)
+        }
+    }
+
+    fn process_image(&self, bytes: &[u8]) -> Result<ProcessedItem, String> {
+        // Mistral5's decoder is deliberately not replaced by the generic image
+        // decoder, including its alpha and sixteen-bit PNG conventions.
+        let (rgb, height, width) = self.decode_image(bytes)?;
+        self.process_rgb(&rgb, height, width, true)
+    }
+
+    fn process_video_frame(
+        &self,
+        rgb: &[u8],
+        height: usize,
+        width: usize,
+        frame_count: usize,
+        video_limits: Option<(usize, usize)>,
+    ) -> Result<ProcessedItem, String> {
+        if frame_count < 2 || frame_count % 2 != 0 {
+            return Err("mistral5: video frame_count must be a positive even length".into());
+        }
+        let _ = video_limits;
+        self.process_rgb(rgb, height, width, true)
+    }
+
+    fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem, String> {
+        let DecodedMedia::Image { rgb, height, width } = media;
+        self.process_rgb(rgb, *height, *width, false)
     }
 
     fn layout(

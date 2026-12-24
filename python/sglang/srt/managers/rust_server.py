@@ -77,9 +77,18 @@ class NativeMmSpec(msgspec.Struct, frozen=True, kw_only=True):
     vision_start_token_id: Optional[int]
     vision_end_token_id: Optional[int]
     video_token_id: Optional[int]
+    # Video-only pixel limits. None keeps the image-only spec unchanged.
+    video_min_pixels: Optional[int] = None
+    video_max_pixels: Optional[int] = None
 
-    # Used by the drain adapter only; every other field goes to Rust.
-    DRAIN_ONLY = ("vision_start_token_id", "vision_end_token_id", "video_token_id")
+    # Excluded from the image parity JSON; video limits use with_video.
+    DRAIN_ONLY = (
+        "vision_start_token_id",
+        "vision_end_token_id",
+        "video_token_id",
+        "video_min_pixels",
+        "video_max_pixels",
+    )
 
     @property
     def feature_dim(self) -> int:
@@ -251,6 +260,105 @@ class NativeMmHost:
         max_pixels = image_overrides.get(
             "max_pixels", getattr(ip, "max_pixels", None) or size.get("longest_edge")
         )
+
+        def video_pixel_limits(vp, ip, hf_config):
+            """Return compatible native video limits, or None for image-only."""
+            if vp is None or type(vp).__name__ != "Qwen3VLVideoProcessor":
+                return None
+            try:
+                markers = (
+                    hf_config.image_token_id,
+                    hf_config.vision_start_token_id,
+                    hf_config.vision_end_token_id,
+                    hf_config.video_token_id,
+                )
+                video_resample = getattr(vp, "resample", 3)
+                if video_resample is not None:
+                    video_resample = getattr(video_resample, "value", video_resample)
+                if (
+                    vp.temporal_patch_size != 2
+                    or ip.temporal_patch_size != 2
+                    or vp.patch_size != ip.patch_size
+                    or vp.merge_size != ip.merge_size
+                    or vp.patch_size <= 0
+                    or vp.merge_size <= 0
+                    or not all(
+                        getattr(vp, stage, True)
+                        for stage in (
+                            "do_resize",
+                            "do_rescale",
+                            "do_normalize",
+                            "do_convert_rgb",
+                        )
+                    )
+                    or getattr(vp, "rescale_factor", 1 / 255) != 1 / 255
+                    or tuple(float(x) for x in vp.image_mean)
+                    != tuple(float(x) for x in ip.image_mean)
+                    or tuple(float(x) for x in vp.image_std)
+                    != tuple(float(x) for x in ip.image_std)
+                    or video_resample is None
+                    or (
+                        video_resample != 3 and str(video_resample).lower() != "bicubic"
+                    )
+                    or not all(
+                        type(marker) is int and marker >= 0 for marker in markers
+                    )
+                    or len(set(markers)) != len(markers)
+                ):
+                    return None
+                video_size = vp.size
+                shortest_edge = (
+                    video_size.get("shortest_edge")
+                    if hasattr(video_size, "get")
+                    else getattr(video_size, "shortest_edge", None)
+                )
+                longest_edge = (
+                    video_size.get("longest_edge")
+                    if hasattr(video_size, "get")
+                    else getattr(video_size, "longest_edge", None)
+                )
+                min_pixels = int(shortest_edge)
+                max_pixels = int(longest_edge)
+                if not 0 < min_pixels <= max_pixels:
+                    return None
+                return min_pixels, max_pixels
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return None
+
+        # A missing or mismatched video processor must not take down the
+        # already-valid image pipeline. Only Flash-Next opts into video.
+        video_min_pixels = video_max_pixels = None
+        if getattr(hf_config, "model_type", None) == "qwen4_exp":
+            video_overrides = (get_mm().mm_process_config or {}).get("video") or {}
+            video_total_pixels = os.environ.get("VIDEO_MAX_PIXELS")
+            unsupported = []
+            if video_overrides:
+                unsupported.append(
+                    f"mm_process_config['video']={video_overrides!r} "
+                    "(remove the mapping or use defaults)"
+                )
+            if video_total_pixels is not None:
+                try:
+                    if float(video_total_pixels) != 90_316_800:
+                        unsupported.append(
+                            f"VIDEO_MAX_PIXELS={video_total_pixels!r} "
+                            "(unset it or use the native default 90316800)"
+                        )
+                except (TypeError, ValueError, OverflowError):
+                    unsupported.append(
+                        f"VIDEO_MAX_PIXELS={video_total_pixels!r} "
+                        "(invalid; unset it or use 90316800)"
+                    )
+            if unsupported:
+                logger.warning(
+                    "rust server: native video disabled by unsupported setting(s): %s; "
+                    "the viable image pipeline remains enabled",
+                    "; ".join(unsupported),
+                )
+            else:
+                video_min_pixels, video_max_pixels = video_pixel_limits(
+                    getattr(self._processor, "video_processor", None), ip, hf_config
+                ) or (None, None)
         try:
             spec = NativeMmSpec(
                 family=family.name,
@@ -267,6 +375,8 @@ class NativeMmHost:
                 vision_start_token_id=getattr(hf_config, "vision_start_token_id", None),
                 vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
                 video_token_id=getattr(hf_config, "video_token_id", None),
+                video_min_pixels=video_min_pixels,
+                video_max_pixels=video_max_pixels,
             )
         except (AttributeError, TypeError):  # missing/odd processor attrs
             return None
@@ -401,6 +511,7 @@ class NativeMmHost:
                     item_hash,
                     offsets,
                     {"image_sizes": torch.tensor([size], dtype=torch.long)},
+                    Modality.IMAGE,
                 )
                 for shape, item_hash, offsets, size in zip(
                     entry.grids,
@@ -412,35 +523,180 @@ class NativeMmHost:
             )
             position_fields = {}
         else:
-            item_specs = (
-                (
-                    (t * h * w, spec.feature_dim),
-                    item_hash,
-                    [offset],
-                    {"image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)},
+
+            def cleanup_shm(names):
+                from multiprocessing import shared_memory
+
+                for name in names:
+                    try:
+                        shm = shared_memory.SharedMemory(name=name)
+                        try:
+                            shm.unlink()
+                        except FileNotFoundError:
+                            pass
+                        finally:
+                            shm.close()
+                    except FileNotFoundError:
+                        pass
+                    except Exception:
+                        logger.warning(
+                            "Failed to clean up multimodal SHM segment %s",
+                            name,
+                            exc_info=True,
+                        )
+
+            try:
+                # Legacy Qwen entries have no row_offsets (or an empty outer
+                # list). A populated outer list is parallel to grids; empty
+                # inner lists are images and nonempty lists are videos.
+                row_offsets = getattr(entry, "row_offsets", None)
+                if row_offsets:
+                    if len(row_offsets) != len(entry.grids):
+                        raise ValueError("Qwen row_offsets must be parallel to grids")
+                else:
+                    row_offsets = [[] for _ in entry.grids]
+                video_min_pixels = getattr(spec, "video_min_pixels", None)
+                video_max_pixels = getattr(spec, "video_max_pixels", None)
+                video_capable = (
+                    video_min_pixels is not None or video_max_pixels is not None
                 )
-                for (t, h, w), item_hash, offset in zip(
-                    entry.grids, entry.hashes, entry.offsets
+                if video_capable and (
+                    video_min_pixels is None or video_max_pixels is None
+                ):
+                    raise ValueError("incomplete native video pixel limits")
+                has_video = any(row_offsets)
+                if has_video and not video_capable:
+                    raise ValueError("video row_offsets require video settings")
+                prompt_len = None
+                if has_video:
+                    if entry.mrope.size % 3:
+                        raise ValueError("Qwen M-RoPE length must be divisible by 3")
+                    prompt_len = entry.mrope.size // 3
+
+                item_specs = []
+                previous_end = -1
+                for index, ((t, h, w), item_hash, offset) in enumerate(
+                    zip(entry.grids, entry.hashes, entry.offsets, strict=True)
+                ):
+                    rows = row_offsets[index]
+                    if rows is None:
+                        raise ValueError("Qwen row_offsets entries must be lists")
+                    first_offset = tuple(offset)
+                    if rows:
+                        merge = spec.merge_size
+                        if (
+                            t <= 0
+                            or h <= 0
+                            or w <= 0
+                            or merge <= 0
+                            or h % merge
+                            or w % merge
+                        ):
+                            raise ValueError(
+                                "video grid must be positive and merge-aligned"
+                            )
+                        if len(rows) != t:
+                            raise ValueError(
+                                "video row_offsets count must equal its temporal grid"
+                            )
+                        try:
+                            spans = [tuple(span) for span in rows]
+                        except TypeError:
+                            raise ValueError("invalid video row_offsets") from None
+                        item_offsets = spans
+                        model_specific_data = {
+                            "video_grid_thw": torch.tensor(
+                                [[t, h, w]], dtype=torch.long
+                            )
+                        }
+                        modality = Modality.VIDEO
+                    else:
+                        if t != 1:
+                            raise ValueError("video grid is missing row_offsets")
+                        spans = [first_offset]
+                        item_offsets = spans
+                        model_specific_data = {
+                            "image_grid_thw": torch.tensor(
+                                [[t, h, w]], dtype=torch.long
+                            )
+                        }
+                        modality = Modality.IMAGE
+
+                    # Only video-bearing entries need the new prompt and
+                    # cross-item ordering checks; legacy images stay untouched.
+                    if has_video:
+                        if any(
+                            len(span) != 2
+                            or not all(type(value) is int for value in span)
+                            for span in spans
+                        ):
+                            raise ValueError("invalid multimodal row_offsets")
+                        for start_offset, end_offset in spans:
+                            if (
+                                start_offset < 0
+                                or end_offset < start_offset
+                                or end_offset >= prompt_len
+                                or start_offset <= previous_end
+                            ):
+                                raise ValueError(
+                                    "multimodal spans must be ordered, disjoint, "
+                                    "and inside the prompt"
+                                )
+                            previous_end = end_offset
+                    if rows:
+                        if spans[0] != first_offset:
+                            raise ValueError(
+                                "video offsets must start with its first row_offset"
+                            )
+                        pad_len = h * w // (merge * merge)
+                        if any(
+                            end_offset - start_offset + 1 != pad_len
+                            for start_offset, end_offset in spans
+                        ):
+                            raise ValueError(
+                                "video row_offsets pad length does not match grid"
+                            )
+                    item_specs.append(
+                        (
+                            (t * h * w, spec.feature_dim),
+                            item_hash,
+                            item_offsets,
+                            model_specific_data,
+                            modality,
+                        )
+                    )
+                position_fields = dict(
+                    im_start_id=spec.vision_start_token_id,
+                    im_end_id=spec.vision_end_token_id,
+                    video_token_id=spec.video_token_id,
+                    mrope_positions=torch.from_numpy(entry.mrope.reshape(3, -1)),
+                    mrope_position_delta=torch.tensor(
+                        [[entry.mrope_delta]], dtype=torch.long
+                    ),
                 )
-            )
-            position_fields = dict(
-                im_start_id=spec.vision_start_token_id,
-                im_end_id=spec.vision_end_token_id,
-                video_token_id=spec.video_token_id,
-                mrope_positions=torch.from_numpy(entry.mrope.reshape(3, -1)),
-                mrope_position_delta=torch.tensor(
-                    [[entry.mrope_delta]], dtype=torch.long
-                ),
-            )
+            except Exception:
+                if getattr(entry, "shm_names", None) is not None:
+                    try:
+                        cleanup_shm(entry.shm_names)
+                    except Exception:
+                        logger.warning(
+                            "Failed to clean up transferred multimodal SHM",
+                            exc_info=True,
+                        )
+                raise
 
         shm_names = entry.shm_names
         if shm_names is None:
             features = torch.from_numpy(entry.features.reshape(-1))
         items = []
         start = 0
-        for index, (shape, item_hash, offsets, model_specific_data) in enumerate(
-            item_specs
-        ):
+        for index, (
+            shape,
+            item_hash,
+            offsets,
+            model_specific_data,
+            modality,
+        ) in enumerate(item_specs):
             end = start + prod(shape)
             if shm_names is None:
                 feature = features[start:end].view(shape)
@@ -461,7 +717,7 @@ class NativeMmHost:
                 )
             items.append(
                 MultimodalDataItem(
-                    modality=Modality.IMAGE,
+                    modality=modality,
                     feature=feature,
                     hash=item_hash,
                     offsets=[tuple(offset) for offset in offsets],
@@ -614,7 +870,56 @@ class RustServer:
                     f"(supported: {', '.join(supported)}; "
                     "images only). Unset SGLANG_RUST_SERVER to serve this model."
                 )
-            server.start_mm_workers(cls._build_mm_spec(mm_spec), mm_host.mm_workers)
+            from sglang.srt.utils.common import resolve_mm_preprocess_device
+
+            preprocess_device = resolve_mm_preprocess_device()
+            image_cuda_device = None
+            if preprocess_device is not None and preprocess_device != "cpu":
+                if server_args.rl_on_policy_target is not None:
+                    raise ValueError(
+                        "SGLANG_MM_PREPROCESS_DEVICE cannot select CUDA when "
+                        "rl_on_policy_target requires CPU preprocessing."
+                    )
+                if (
+                    not isinstance(mm_spec, NativeMistral5MmSpec)
+                    and mm_spec.resample == "pil"
+                ):
+                    raise ValueError(
+                        "SGLANG_MM_PREPROCESS_DEVICE selects CUDA, but the PIL image "
+                        "processor backend is configured. Enable the supported fast "
+                        "torchvision image processor backend or select 'cpu'."
+                    )
+                image_cuda_device = int(preprocess_device.split(":", 1)[1])
+            if (
+                image_cuda_device is not None
+                and envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get()
+            ):
+                if (
+                    server_args.base_gpu_id != 0
+                    or scheduler.ps.dp_size != 1
+                    or image_cuda_device != 0
+                ):
+                    raise ValueError(
+                        "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1 makes CUDA "
+                        "indices process-local; "
+                        f"SGLANG_MM_PREPROCESS_DEVICE={preprocess_device!r} with "
+                        f"image index {image_cuda_device} is ambiguous for "
+                        f"base_gpu_id={server_args.base_gpu_id} and "
+                        f"dp_size={scheduler.ps.dp_size}. Disable isolation for a "
+                        "secondary device or select 'cpu'."
+                    )
+            if image_cuda_device is None:
+                server.start_mm_workers(cls._build_mm_spec(mm_spec), mm_host.mm_workers)
+            else:
+                server.start_mm_workers(
+                    cls._build_mm_spec(mm_spec),
+                    mm_host.mm_workers,
+                    image_cuda_device=image_cuda_device,
+                )
+            logger.info(
+                "rust server: image preprocessing device=%s",
+                preprocess_device or "cpu",
+            )
 
         # Narrow the scheduler thread only after the server threads are launched.
         if launch_cores is not None:
@@ -929,7 +1234,7 @@ class RustServer:
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample
         ]
-        return ext.MmSpec(
+        mm_spec = ext.MmSpec(
             family=family,
             feature_shm=spec.feature_shm,
             image_token_id=spec.image_token_id,
@@ -942,6 +1247,38 @@ class RustServer:
             image_std=spec.image_std,
             resample=resample,
         )
+        video_min_pixels = getattr(spec, "video_min_pixels", None)
+        video_max_pixels = getattr(spec, "video_max_pixels", None)
+        if video_min_pixels is not None or video_max_pixels is not None:
+            if video_min_pixels is None or video_max_pixels is None:
+                raise ValueError("incomplete native video pixel limits")
+            if not 0 < video_min_pixels <= video_max_pixels:
+                raise ValueError("invalid native video pixel limits")
+            markers = (
+                spec.image_token_id,
+                spec.vision_start_token_id,
+                spec.vision_end_token_id,
+                spec.video_token_id,
+            )
+            if not all(type(marker) is int and marker >= 0 for marker in markers):
+                raise ValueError("invalid native video markers")
+            if len(set(markers)) != len(markers):
+                raise ValueError("native video markers must be distinct")
+            with_video = getattr(mm_spec, "with_video", None)
+            if with_video is None:
+                logger.warning(
+                    "rust server: native video needs the matching rebuilt Rust "
+                    "extension with MmSpec.with_video; using the image-only pipeline"
+                )
+            else:
+                mm_spec = with_video(
+                    video_token_id=spec.video_token_id,
+                    vision_start_token_id=spec.vision_start_token_id,
+                    vision_end_token_id=spec.vision_end_token_id,
+                    min_pixels=video_min_pixels,
+                    max_pixels=video_max_pixels,
+                )
+        return mm_spec
 
     @staticmethod
     def _build_server_args(scheduler: Scheduler) -> ServerArgs:

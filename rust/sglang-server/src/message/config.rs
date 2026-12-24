@@ -531,10 +531,21 @@ impl DefaultSamplingParams {
     }
 }
 
+/// Typed video settings carried alongside the Qwen image pipeline. The
+/// constructor remains image-only; Python opts in through `MmSpec::with_video`.
+#[derive(Debug, Copy, Clone)]
+pub struct VideoSpec {
+    pub video_token_id: i32,
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+}
+
 /// The native MM pipeline handoff, built by `RustServer._build_mm_spec` from
 /// the resolved `NativeMmSpec` and passed to `Server.start_mm_workers`. Same
-/// contract as [`ServerArgs`]: every field is a required, typed constructor
-/// keyword, so a drifted Python caller fails at boot.
+/// contract as [`ServerArgs`]: constructor fields are required, typed keywords;
+/// optional video settings are attached only by `with_video`.
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct MmSpec {
@@ -544,6 +555,8 @@ pub struct MmSpec {
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_mm::registry::PipelineSpec,
+    /// Optional native video settings; `None` is the image-only path.
+    pub video: Option<VideoSpec>,
 }
 
 #[pyo3::pymethods]
@@ -594,7 +607,30 @@ impl MmSpec {
         Self {
             feature_shm,
             pipeline,
+            video: None,
         }
+    }
+
+    /// Return a new spec with typed video settings, preserving the frozen
+    /// image constructor and allowing older extensions to remain image-only.
+    #[pyo3(signature = (*, video_token_id, vision_start_token_id, vision_end_token_id, min_pixels, max_pixels))]
+    pub fn with_video(
+        &self,
+        video_token_id: i32,
+        vision_start_token_id: i32,
+        vision_end_token_id: i32,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> Self {
+        let mut spec = self.clone();
+        spec.video = Some(VideoSpec {
+            video_token_id,
+            vision_start_token_id,
+            vision_end_token_id,
+            min_pixels,
+            max_pixels,
+        });
+        spec
     }
 
     /// The native v15 tokenizer defines the merged image grid and three
@@ -622,6 +658,7 @@ impl MmSpec {
                     max_image_size,
                 },
             ),
+            video: None,
         }
     }
 }

@@ -57,6 +57,28 @@ The preview prints `Penny Royal DEV` and the short source revision at startup.
 Include the full output of `git rev-parse HEAD` in bug reports and mention
 any local modifications.
 
+### Optional video support
+
+For [video in Chat Completions](CONFIGURATION.md#video-input), install
+FFmpeg development headers **before** building the native Rust server.
+On Debian or Ubuntu the packages are `libavformat-dev`, `libavcodec-dev`,
+`libavutil-dev` and `libswscale-dev`. Check what the build can find with
+
+```bash
+pkg-config --modversion libavformat libavcodec libavutil libswscale
+```
+
+For headers outside the standard search paths, set `C_INCLUDE_PATH` to
+the directory containing `libavformat/` and its siblings before building.
+The worker loads the matching shared library major versions on video
+requests. It never runs an FFmpeg executable. Codec support depends on
+the installed libraries.
+
+Without headers, the server builds with video disabled. Text and images
+remain available. If you add headers later or change library majors,
+rebuild the Rust extension using the [native steps](#native-build-steps)
+with a fresh Cargo target directory.
+
 ### Existing native environments
 
 The preview builds libjpeg-turbo from the source bundled in the locked

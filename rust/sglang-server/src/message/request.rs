@@ -525,6 +525,23 @@ fn split_mm_column(
     }
 }
 
+/// The source type aligned with each entry in `MmData::image_data` for typed
+/// Chat Completions media. Native `/generate` keeps its separate `video_data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+/// Ordered media kinds and the independent video-placeholder mask. `None` for
+/// `video_slots` means every rendered video slot is real; literal pads are
+/// recorded as false entries just as they are for `image_slots`.
+#[derive(Debug)]
+pub struct VideoPlan {
+    pub kinds: Vec<MediaKind>,
+    pub video_slots: Option<Vec<bool>>,
+}
+
 /// One request handed to the MM worker pool: the rid to correlate the result,
 /// plus the owned inputs from [`GenerateRequest::take_mm_work`].
 #[derive(Debug)]
@@ -548,6 +565,8 @@ pub struct MmWorkItem {
     pub mm_hashes: Vec<String>,
     /// See [`MmData::image_slots`].
     pub image_slots: Option<Vec<bool>>,
+    /// See [`MmData::video_plan`].
+    pub video_plan: Option<Arc<VideoPlan>>,
 }
 
 /// Whether an optional mm field counts as multimodal input, via the same
@@ -739,6 +758,9 @@ pub struct MmData {
     /// `sglang_mm::common::token_layout::layout_by_placeholder`. Internal:
     /// set by chat/render, never a wire field.
     pub image_slots: Option<Vec<bool>>,
+    /// Ordered source kinds for typed Chat media and the independent video
+    /// placeholder mask. `None` when the request has no typed videos.
+    pub video_plan: Option<Arc<VideoPlan>>,
 }
 
 impl GenerateRequest {
@@ -754,6 +776,7 @@ impl GenerateRequest {
             mm_value_present(&mm.image_data)
                 || mm_value_present(&mm.video_data)
                 || mm_value_present(&mm.audio_data)
+                || mm.video_plan.is_some()
         })
     }
 
@@ -773,6 +796,7 @@ impl GenerateRequest {
             work.prefetched = std::mem::take(&mut m.prefetched);
             work.mm_hashes = std::mem::take(&mut m.mm_hashes);
             work.image_slots = m.image_slots.take();
+            work.video_plan = m.video_plan.take();
         }
         work
     }

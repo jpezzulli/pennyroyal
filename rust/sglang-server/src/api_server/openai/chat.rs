@@ -46,12 +46,15 @@ use super::{
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
-use crate::message::request::{GenerateRequest, HeapBytes, MmData, check_broadcast_budget};
+use crate::message::request::{
+    GenerateRequest, HeapBytes, MediaKind, MmData, VideoPlan, check_broadcast_budget,
+};
 use crate::message::response::{ChunkExtras, ResponseItem};
 use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 
 const IMAGE_PAD: &str = "<|image_pad|>";
+const VIDEO_PAD: &str = "<|video_pad|>";
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/chat/completions", post(chat_completions))
@@ -482,6 +485,7 @@ async fn chat_completions(
         mut assistant_prefix,
         image_data,
         mut image_slots,
+        mut video_plan,
     } = match render_chat_request(
         &state,
         request,
@@ -516,12 +520,39 @@ async fn chat_completions(
         && let ChatPrompt::Text(prompt) = &mut prompt
         && let Some(prefix) = assistant_prefix.take()
     {
+        let image_count = video_plan.as_ref().map_or_else(
+            || {
+                image_data
+                    .as_ref()
+                    .and_then(rmpv::Value::as_array)
+                    .map_or(0, |sources| sources.len())
+            },
+            |plan| {
+                plan.kinds
+                    .iter()
+                    .filter(|&&kind| kind == MediaKind::Image)
+                    .count()
+            },
+        );
         let literal_slots = prefix.matches(IMAGE_PAD).count();
-        if literal_slots != 0
-            && let Some(images) = image_data.as_ref().and_then(rmpv::Value::as_array)
-        {
-            let slots = image_slots.get_or_insert_with(|| vec![true; images.len()]);
+        if literal_slots != 0 {
+            let slots = image_slots.get_or_insert_with(|| vec![true; image_count]);
             slots.resize(slots.len() + literal_slots, false);
+        }
+        let literal_video_slots = prefix.matches(VIDEO_PAD).count();
+        if literal_video_slots != 0
+            && let Some(plan) = video_plan.as_mut()
+        {
+            let plan = Arc::get_mut(plan).expect("video plan is uniquely owned before fanout");
+            let video_count = plan
+                .kinds
+                .iter()
+                .filter(|&&kind| kind == MediaKind::Video)
+                .count();
+            let slots = plan
+                .video_slots
+                .get_or_insert_with(|| vec![true; video_count]);
+            slots.resize(slots.len() + literal_video_slots, false);
         }
         prompt.push_str(&prefix);
     }
@@ -608,7 +639,7 @@ async fn chat_completions(
     // bumps `Bytes` refcounts rather than copying buffers. Runs after the
     // budget check and validation, before the first submission; a failed
     // fetch is this route's plain 400.
-    let mut base_mm = image_data.map(|data| chat_mm(data, image_slots));
+    let mut base_mm = image_data.map(|data| chat_mm(data, image_slots, video_plan));
     if let Some(mm) = base_mm.as_mut()
         && let Err(error) = crate::api_server::prefetch::prefetch(mm).await
     {
@@ -721,35 +752,32 @@ enum ImageRoles {
     UserAndTool,
 }
 
-/// Ordered image sources of an OpenAI chat request, ready for
-/// `GenerateRequest::mm.image_data` (the native `/generate` MM pipeline takes
-/// `data:` URLs as plain strings).
-///
-/// Takes the serialized `messages` so the walk is the same one
-/// [`super::contains_media`] already performs, and so a caller can pass either
-/// the parsed request or raw JSON. Only image parts of the permitted roles are
-/// accepted, and only as inline `data:` URLs of GIF/PNG/JPEG/WEBP bytes or
-/// `http(s)`
-/// URLs; file URLs and disk paths are never fetched. A URL source stays a
-/// plain string in the list — the route fetches it once through the prefetch
-/// step, after this walk, before anything is submitted.
-/// The route checks only the declared content type; the worker decodes the
-/// actual bytes and applies its own format policy.
-///
-/// The order of the returned sources is the order the chat template emits its
-/// image placeholders (message order, then part order), which is
-/// what the MM worker's placeholder expansion requires.
+/// Image-only compatibility walk used by the existing image helpers and
+/// tests. Typed Chat uses [`chat_media_data`] so images and clips share one
+/// ordered source array.
+#[cfg(test)]
 fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, String> {
-    let mut images = Vec::new();
-    // Text-only turns — every request this endpoint served before images — take
-    // the same cheap walk `contains_media` already performed.
+    chat_media_data(messages, roles, false, usize::MAX).map(|(sources, _)| sources)
+}
+
+/// Walk the serialized messages once in render order. The returned sources are
+/// packed into the existing `image_data` array; `kinds` has one entry per source.
+/// Videos are enabled only for the typed Chat route, never for Responses or
+/// Anthropic translations or for the image-only helper above.
+fn chat_media_data(
+    messages: &Value,
+    roles: ImageRoles,
+    allow_videos: bool,
+    item_limit: usize,
+) -> Result<(Vec<String>, Vec<MediaKind>), String> {
+    let mut sources = Vec::new();
+    let mut kinds = Vec::new();
     if !contains_media(messages) {
-        return Ok(images);
+        return Ok((sources, kinds));
     }
     for message in messages.as_array().into_iter().flatten() {
         let parts = match message.get("content") {
             Some(serde_json::Value::Array(parts)) => parts.as_slice(),
-            // A string (or absent) content carries no media.
             _ => continue,
         };
         let role = message.get("role").and_then(Value::as_str);
@@ -757,8 +785,6 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
             let Some(part) = part.as_object() else {
                 continue;
             };
-            // The `type` tag is the discriminator (`#[serde(tag = "type")]`);
-            // a bare payload key is the fallback the template itself sniffs.
             let kind = part
                 .get("type")
                 .and_then(serde_json::Value::as_str)
@@ -767,69 +793,139 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
                     ["image_url", "image"]
                         .into_iter()
                         .find(|key| part.contains_key(*key))
+                        .or_else(|| {
+                            if allow_videos {
+                                ["video_url", "video"]
+                                    .into_iter()
+                                    .find(|key| part.contains_key(*key))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .unwrap_or("text");
             if kind == "text" {
                 continue;
             }
-            if kind != "image_url" && kind != "image" {
-                // `video_url` / `input_audio` / `audio_url` / `file` and any
-                // other part all land here: this pipeline has one media kind.
+            let media_kind = match kind {
+                "image_url" | "image" => MediaKind::Image,
+                "video_url" | "video" if allow_videos => MediaKind::Video,
+                _ => return Err(format!("{kind} message content is not supported")),
+            };
+            if media_kind == MediaKind::Image {
+                if role != Some("user")
+                    && !(roles == ImageRoles::UserAndTool && role == Some("tool"))
+                {
+                    return Err(match roles {
+                        ImageRoles::User => "images are only supported in user messages",
+                        ImageRoles::UserAndTool => {
+                            "images are only supported in user messages and tool results"
+                        }
+                    }
+                    .into());
+                }
+            } else if role != Some("user") {
+                return Err("videos are only supported in user messages".into());
+            }
+            let url = match media_kind {
+                MediaKind::Image => part
+                    .get("image_url")
+                    .and_then(|image| image.get("url"))
+                    .or_else(|| part.get("image"))
+                    .and_then(serde_json::Value::as_str),
+                MediaKind::Video => part
+                    .get("video_url")
+                    .and_then(|video| {
+                        video
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| video.as_str())
+                    })
+                    .or_else(|| {
+                        part.get("video").and_then(|video| {
+                            video
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| video.as_str())
+                        })
+                    }),
+            };
+            let Some(url) = url else {
+                return Err(match media_kind {
+                    MediaKind::Image => "image message content must carry a URL".into(),
+                    // Keep the legacy empty-object rejection wording.
+                    MediaKind::Video => format!("{kind} message content is not supported"),
+                });
+            };
+            if media_kind == MediaKind::Video && url.is_empty() {
                 return Err(format!("{kind} message content is not supported"));
             }
-            if role != Some("user") && !(roles == ImageRoles::UserAndTool && role == Some("tool")) {
-                return Err(match roles {
-                    ImageRoles::User => "images are only supported in user messages",
-                    ImageRoles::UserAndTool => {
-                        "images are only supported in user messages and tool results"
+            match media_kind {
+                MediaKind::Image => {
+                    if !is_inline_image_data_url(url) && !is_http_image_url(url) {
+                        return Err(
+                            "unsupported image source: only inline data:image/gif, data:image/jpeg, \
+                             data:image/png and data:image/webp base64 URLs and http(s) URLs are \
+                             supported; file URLs are never fetched"
+                                .to_string(),
+                        );
                     }
                 }
-                .into());
+                MediaKind::Video => {
+                    let inline = inline_video_data_url(url);
+                    if inline.is_none() && !is_http_image_url(url) {
+                        return Err("unsupported video source: only inline data:video/mp4 or \
+                             data:video/webm base64 URLs and http(s) URLs are supported; \
+                             file URLs are never fetched"
+                            .to_string());
+                    }
+                    // Charge the encoded size before cloning the source into
+                    // image_data and then into each n-choice request. This is
+                    // the same pre-decode ceiling used by media fetch.
+                    if let Some(encoded) = inline
+                        && encoded.len() as u64 / 4 * 3 > sglang_mm::common::fetch::MAX_FETCH_BYTES
+                    {
+                        return Err(format!(
+                            "video source exceeds the inline media size limit of {} bytes",
+                            sglang_mm::common::fetch::MAX_FETCH_BYTES
+                        ));
+                    }
+                }
             }
-            let url = part
-                .get("image_url")
-                .and_then(|image| image.get("url"))
-                .or_else(|| part.get("image"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "image message content must carry a URL".to_string())?;
-            if !is_inline_image_data_url(url) && !is_http_image_url(url) {
-                return Err(
-                    "unsupported image source: only inline data:image/gif, data:image/jpeg, \
-                     data:image/png and data:image/webp base64 URLs and http(s) URLs are \
-                     supported; file URLs are never fetched"
-                        .to_string(),
-                );
+            // Reject the next source before cloning a potentially large URL.
+            if sources.len() >= item_limit {
+                return Err(format!(
+                    "multimodal request exceeds {item_limit} media items"
+                ));
             }
-            images.push(url.to_owned());
+            sources.push(url.to_owned());
+            kinds.push(media_kind);
         }
     }
-    Ok(images)
+    Ok((sources, kinds))
 }
 
-fn validated_chat_images(
+fn validated_chat_media(
     state: &AppState,
     messages: &Value,
     roles: ImageRoles,
-) -> Result<Vec<String>, Response> {
-    let images = chat_image_data(messages, roles)
+    allow_videos: bool,
+) -> Result<(Vec<String>, Vec<MediaKind>), Response> {
+    let (sources, kinds) = chat_media_data(messages, roles, allow_videos, MAX_ITEMS_PER_REQUEST)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    if images.len() > MAX_ITEMS_PER_REQUEST {
+    if !sources.is_empty() && !state.server_args.model_is_multimodal() {
+        let has_videos = kinds.iter().any(|kind| *kind == MediaKind::Video);
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
-            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
+            if has_videos {
+                "video content requires a multimodal model"
+            } else {
+                "image content requires a multimodal model"
+            },
             false,
         ));
     }
-    // Intake only processes image_data for a multimodal model. Reject before
-    // prefetch or submission so the template's image slots always have sources.
-    if !images.is_empty() && !state.server_args.model_is_multimodal() {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "image content requires a multimodal model",
-            false,
-        ));
-    }
-    Ok(images)
+    Ok((sources, kinds))
 }
 
 /// An in-memory GIF/PNG/JPEG/WEBP `data:` URL — the only image source this endpoint
@@ -845,6 +941,18 @@ pub(super) fn is_inline_image_data_url(url: &str) -> bool {
         && rest[mime.len()..]
             .strip_prefix(";base64,")
             .is_some_and(|base64| !base64.is_empty())
+}
+
+/// Return the nonempty base64 payload of an allowed inline video URL.
+fn inline_video_data_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("data:video/")?;
+    let mime = rest.split([';', ',']).next()?;
+    if !matches!(mime, "mp4" | "webm") {
+        return None;
+    }
+    rest[mime.len()..]
+        .strip_prefix(";base64,")
+        .filter(|base64| !base64.is_empty())
 }
 
 /// The ordered image sources in the shape a native `/generate` body's
@@ -869,10 +977,15 @@ pub(in crate::api_server) fn is_http_image_url(url: &str) -> bool {
 /// One choice's packed sources. A text request keeps `mm` unset. URL sources
 /// are still plain strings here; the route's prefetch step fills `prefetched`
 /// before the request is submitted.
-fn chat_mm(image_data: rmpv::Value, image_slots: Option<Vec<bool>>) -> Box<MmData> {
+fn chat_mm(
+    image_data: rmpv::Value,
+    image_slots: Option<Vec<bool>>,
+    video_plan: Option<Arc<VideoPlan>>,
+) -> Box<MmData> {
     Box::new(MmData {
         image_data: Some(image_data),
         image_slots,
+        video_plan,
         ..Default::default()
     })
 }
@@ -883,6 +996,7 @@ fn copy_mm(mm: &MmData) -> Box<MmData> {
     Box::new(MmData {
         image_data: mm.image_data.clone(),
         image_slots: mm.image_slots.clone(),
+        video_plan: mm.video_plan.clone(),
         prefetched: mm.prefetched.clone(),
         ..Default::default()
     })
@@ -952,6 +1066,7 @@ pub(in crate::api_server) fn prepare_chat_with_media(
         prompt,
         image_data,
         image_slots,
+        video_plan,
         ..
     } = render_chat_request(
         state,
@@ -961,7 +1076,7 @@ pub(in crate::api_server) fn prepare_chat_with_media(
         ImageRoles::UserAndTool,
         false,
     )?;
-    let mm = image_data.map(|data| chat_mm(data, image_slots));
+    let mm = image_data.map(|data| chat_mm(data, image_slots, video_plan));
     Ok((request, prompt, mm))
 }
 
@@ -971,6 +1086,7 @@ struct RenderedChat {
     assistant_prefix: Option<String>,
     image_data: Option<rmpv::Value>,
     image_slots: Option<Vec<bool>>,
+    video_plan: Option<Arc<VideoPlan>>,
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
@@ -1034,7 +1150,8 @@ fn render_chat_request(
         } else {
             None
         };
-    let images = validated_chat_images(state, &history_messages, roles)?;
+    let (sources, kinds) =
+        validated_chat_media(state, &history_messages, roles, roles == ImageRoles::User)?;
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
@@ -1053,29 +1170,46 @@ fn render_chat_request(
             false,
         )
     })?;
-    // With tool truncation an image can be dropped while an equal number
+    // With tool truncation a media marker can be dropped while an equal number
     // of literal placeholders survive. Count alone cannot prove association.
-    let check_truncation = !images.is_empty()
+    let check_truncation = !sources.is_empty()
         && roles == ImageRoles::UserAndTool
         && input
             .template_kwargs
             .get("max_tool_response_chars")
             .and_then(Value::as_u64)
             .is_some_and(|limit| limit > 0);
-    let image_slots = image_slot_mask(
-        &formatter,
-        &mut input,
-        &prompt,
-        images.len(),
-        check_truncation,
-    )
-    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let image_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Image)
+        .count();
+    let video_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Video)
+        .count();
+    let has_videos = video_count != 0;
+    let (image_slots, video_slots) = if has_videos {
+        video_slot_masks(&formatter, &mut input, &prompt, &kinds)
+            .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?
+    } else {
+        let image_slots = image_slot_mask(
+            &formatter,
+            &mut input,
+            &prompt,
+            image_count,
+            check_truncation,
+        )
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+        (image_slots, None)
+    };
+    let video_plan = has_videos.then(|| Arc::new(VideoPlan { kinds, video_slots }));
     Ok(RenderedChat {
         request,
         prompt: ChatPrompt::Text(prompt),
         assistant_prefix,
-        image_data: chat_image_payload(images),
+        image_data: chat_image_payload(sources),
         image_slots,
+        video_plan,
     })
 }
 
@@ -1090,8 +1224,9 @@ fn render_mistral5_request(
 ) -> Result<RenderedChat, Response> {
     let messages = normalized_chat_messages(&request, false)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    let images = validated_chat_images(state, &messages, roles)?;
-    if !images.is_empty() && roles == ImageRoles::UserAndTool {
+    let (sources, kinds) =
+        validated_chat_media(state, &messages, roles, roles == ImageRoles::User)?;
+    if !sources.is_empty() && roles == ImageRoles::UserAndTool {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
             "Mistral5 image inputs require Chat Completions",
@@ -1138,14 +1273,25 @@ fn render_mistral5_request(
         .unwrap_or(super::mistral5::Effort::High);
     let ids = super::mistral5::render_prompt_ids(&msgs, raw_tools.as_ref(), effort, enc.as_ref())
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let has_videos = kinds.iter().any(|kind| *kind == MediaKind::Video);
+    let video_plan = has_videos.then(|| {
+        Arc::new(VideoPlan {
+            kinds,
+            // Native Mistral5 emits one structural IMG per typed source, in
+            // source order; unlike Qwen's text render there are no literal
+            // textual pads to mask here.
+            video_slots: None,
+        })
+    });
     Ok(RenderedChat {
         request,
         prompt: ChatPrompt::NativeIds(ids),
         assistant_prefix: None,
         // The native renderer inserts structural IMG ids directly, so every
         // slot belongs to its corresponding source without a literal mask.
-        image_data: chat_image_payload(images),
+        image_data: chat_image_payload(sources),
         image_slots: None,
+        video_plan,
     })
 }
 
@@ -1269,6 +1415,134 @@ fn image_slot_mask(
         return Err(AMBIGUOUS.into());
     }
     Ok((slots.len() > image_count).then_some(slots))
+}
+
+/// Bind all typed media in one tagged render. Tags are distinct and appear in
+/// source order; removing them must reproduce the original prompt exactly.
+fn video_slot_masks(
+    formatter: &ChatFormatter,
+    input: &mut TemplatedChatRequest<'_>,
+    prompt: &str,
+    kinds: &[MediaKind],
+) -> Result<(Option<Vec<bool>>, Option<Vec<bool>>), String> {
+    const AMBIGUOUS: &str = "cannot associate rendered media placeholders with typed sources";
+    const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+    const VIDEO: &str = "<|vision_start|><|video_pad|><|vision_end|>";
+    if kinds.is_empty() {
+        return Ok((None, None));
+    }
+
+    let mut tags = Vec::with_capacity(kinds.len());
+    for _ in kinds {
+        tags.push(uuid::Uuid::new_v4().simple().to_string());
+    }
+    let tag_len = tags[0].len();
+    let mut tag_indices = std::collections::HashMap::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        tag_indices.insert(tag.as_str().to_owned(), index);
+    }
+    let media_part = |part: &Value| {
+        if part.get("image_url").is_some() || part.get("image").is_some() {
+            Some(MediaKind::Image)
+        } else if part.get("video_url").is_some() || part.get("video").is_some() {
+            Some(MediaKind::Video)
+        } else {
+            None
+        }
+    };
+    let mut source_index = 0;
+    for message in input.messages.as_array_mut().ok_or(AMBIGUOUS)? {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < parts.len() {
+            if let Some(kind) = media_part(&parts[i]) {
+                if kinds.get(source_index) != Some(&kind) {
+                    return Err(AMBIGUOUS.into());
+                }
+                let tag = &tags[source_index];
+                parts.insert(i + 1, serde_json::json!({"type":"text", "text":tag}));
+                source_index += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if source_index != kinds.len() {
+        return Err(AMBIGUOUS.into());
+    }
+
+    let probe = formatter.render(input).map_err(|_| AMBIGUOUS)?;
+    // Scan once for all tags, reconstructing the original prompt at the same
+    // time. This avoids one full find/replace pass per media source.
+    let mut reconstructed = String::with_capacity(prompt.len());
+    let mut found = Vec::with_capacity(tags.len());
+    let mut cursor = 0;
+    let mut offset = 0;
+    while offset + tag_len <= probe.len() {
+        if let Some(tag) = probe.get(offset..offset + tag_len)
+            && let Some(&source) = tag_indices.get(tag)
+        {
+            reconstructed.push_str(&probe[cursor..offset]);
+            found.push((offset, source));
+            cursor = offset + tag_len;
+            offset = cursor;
+        } else {
+            offset += 1;
+        }
+    }
+    reconstructed.push_str(&probe[cursor..]);
+    if reconstructed != prompt
+        || found.len() != tags.len()
+        || !found
+            .iter()
+            .enumerate()
+            .all(|(expected, (_, actual))| expected == *actual)
+    {
+        return Err(AMBIGUOUS.into());
+    }
+
+    let mut image_slots = Vec::new();
+    let mut video_slots = Vec::new();
+    let mut cursor = 0;
+    for (position, source) in found {
+        let before = &probe[cursor..position];
+        let kind = kinds[source];
+        let marker = match kind {
+            MediaKind::Image => IMAGE,
+            MediaKind::Video => VIDEO,
+        };
+        let text = before.strip_suffix(marker).ok_or(AMBIGUOUS)?;
+        image_slots.extend(text.matches(IMAGE_PAD).map(|_| false));
+        video_slots.extend(text.matches(VIDEO_PAD).map(|_| false));
+        match kind {
+            MediaKind::Image => image_slots.push(true),
+            MediaKind::Video => video_slots.push(true),
+        }
+        cursor = position + tag_len;
+    }
+    let rest = &probe[cursor..];
+    image_slots.extend(rest.matches(IMAGE_PAD).map(|_| false));
+    video_slots.extend(rest.matches(VIDEO_PAD).map(|_| false));
+
+    let image_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Image)
+        .count();
+    let video_count = kinds.len() - image_count;
+    if image_slots.iter().filter(|&&real| real).count() != image_count
+        || video_slots.iter().filter(|&&real| real).count() != video_count
+        || image_slots.len() != prompt.matches(IMAGE_PAD).count()
+        || video_slots.len() != prompt.matches(VIDEO_PAD).count()
+    {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok((
+        (image_slots.len() > image_count).then_some(image_slots),
+        (video_slots.len() > video_count).then_some(video_slots),
+    ))
 }
 
 /// The request's function tools as Dynamo definitions — the shape the

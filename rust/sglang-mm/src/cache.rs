@@ -1,13 +1,15 @@
 //! Byte-bounded reuse of per-image CPU preprocessing outputs.
 //!
 //! The cacheable slice of [`crate::driver::process`] is exactly its per-item
-//! stage: decode → `smart_resize` → resize → normalize → patchify depends on
-//! nothing but one image's encoded bytes and the processor's own settings.
+//! stage: decode/device transforms → `smart_resize` → resize → normalize →
+//! patchify depends on nothing but one image's encoded bytes and the processor's
+//! own settings.
 //! Prompt expansion, per-item offsets and M-RoPE positions depend on the
 //! request and are recomputed on every one, cached or not.
 //!
-//! * **Identity** is [`ItemKey`]: the family's processor fingerprint plus the
-//!   full BLAKE3 digest of the raw encoded bytes — never a caller-supplied hash
+//! * **Identity** is [`ItemKey`]: the family's processor fingerprint plus its
+//!   full 32-byte content digest (raw BLAKE3 on CPU, domain-separated on CUDA)
+//!   — never a caller-supplied hash
 //!   (those are request metadata, overlaid on the drain afterwards by
 //!   `sglang-server`) and never a URL or a file path. The digest is the whole
 //!   32 bytes, not the 64-bit hash a request reports, because a collision here
@@ -39,7 +41,8 @@ use crate::pipeline::{ProcessedItem, Tensor, TensorData};
 pub struct ItemKey {
     /// `MmFamilyProcessor::processor_fingerprint` of the processor settings.
     pub processor: u64,
-    /// `common::content_digest` of the raw encoded image bytes.
+    /// The family's content digest: raw encoded bytes on CPU or the
+    /// domain-separated equivalent on CUDA.
     pub content: [u8; 32],
 }
 

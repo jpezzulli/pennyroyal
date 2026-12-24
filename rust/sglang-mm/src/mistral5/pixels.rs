@@ -1,5 +1,5 @@
-const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+pub(super) const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub(super) const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 /// PIL's RGB conversion in mistral-common composites alpha over white.
 fn over_white([r, g, b, a]: [u8; 4]) -> [u8; 3] {
@@ -153,12 +153,9 @@ pub(super) fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String
     Ok((rgb, h, w))
 }
 
-struct CubicSample {
-    indices: [usize; 4],
-    weights: [f32; 4],
-}
+use crate::pipeline::CubicTap;
 
-fn axis_samples(input: usize, output: usize) -> Vec<CubicSample> {
+pub(super) fn axis_samples(input: usize, output: usize) -> Vec<CubicTap> {
     // Match OpenCV's generic float INTER_CUBIC: four taps centered at
     // half-pixel coordinates, with edge replication and fixed support.
     let scale = 1.0 / (output as f64 / input as f64);
@@ -170,7 +167,7 @@ fn axis_samples(input: usize, output: usize) -> Vec<CubicSample> {
             let indices = [start - 1, start, start + 1, start + 2]
                 .map(|tap| tap.clamp(0, input as isize - 1) as usize);
             let weights = cubic_weights(x);
-            CubicSample { indices, weights }
+            CubicTap { indices, weights }
         })
         .collect()
 }

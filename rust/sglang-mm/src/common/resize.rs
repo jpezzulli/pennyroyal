@@ -91,14 +91,14 @@ fn bicubic(x: f64) -> f64 {
     }
 }
 
-struct Coeffs {
+pub(crate) struct Coeffs {
     bounds: Vec<(usize, usize)>,
     kk: Vec<i32>,
     ksize: usize,
     prec: u32,
 }
 
-fn precompute_coeffs(in_size: usize, out_size: usize, resample: Resample) -> Coeffs {
+pub(crate) fn precompute_coeffs(in_size: usize, out_size: usize, resample: Resample) -> Coeffs {
     let filter = resample.filter();
     let scale = in_size as f64 / out_size as f64;
     let filterscale = if scale < 1.0 { 1.0 } else { scale };
@@ -151,6 +151,17 @@ fn precompute_coeffs(in_size: usize, out_size: usize, resample: Resample) -> Coe
         kk,
         ksize,
         prec,
+    }
+}
+
+/// Borrow the existing coefficients for a native device without re-deriving
+/// the CPU resize algorithm.
+pub(crate) fn device_axis(coeffs: &Coeffs) -> crate::pipeline::ResizeAxis<'_> {
+    crate::pipeline::ResizeAxis {
+        bounds: &coeffs.bounds,
+        weights: &coeffs.kk,
+        ksize: coeffs.ksize,
+        precision: coeffs.prec,
     }
 }
 

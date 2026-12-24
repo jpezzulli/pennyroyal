@@ -260,12 +260,26 @@ impl Server {
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely
     /// in Rust and parked for [`Server::take_mm`]; anything the pipeline cannot
     /// serve is rejected back to the client — there is no Python fallback.
-    fn start_mm_workers(&self, spec: MmSpec, workers: usize) -> PyResult<()> {
-        let ctx = multi_modality::worker::Context::new(
-            spec,
-            self.rt.tokenizer.clone(),
-            self.rt.mm_sidecar.clone(),
-        )
+    #[pyo3(signature = (spec, workers, image_cuda_device = None))]
+    fn start_mm_workers(
+        &self,
+        spec: MmSpec,
+        workers: usize,
+        image_cuda_device: Option<u32>,
+    ) -> PyResult<()> {
+        let ctx = match image_cuda_device {
+            Some(device) => multi_modality::worker::Context::new_cuda(
+                spec,
+                self.rt.tokenizer.clone(),
+                self.rt.mm_sidecar.clone(),
+                device,
+            ),
+            None => multi_modality::worker::Context::new(
+                spec,
+                self.rt.tokenizer.clone(),
+                self.rt.mm_sidecar.clone(),
+            ),
+        }
         .map_err(|e| value_error("mm spec", e))?;
         self.rt.spawn_mm_pool(workers, std::sync::Arc::new(ctx));
         Ok(())
