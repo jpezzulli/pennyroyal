@@ -98,16 +98,20 @@ binding validation — are the donor's.
   `msa.py`, `_position_sort.py` and `_ops.py` are not carried: LeChonk's index
   cache is FP8 keys with FP32 row scales, in the packed `[64 * (128 + 4)]` layout
   `mistral5_dsa_kernels.index_key_views` already writes. The donor's fused
-  indexer serves MXFP4 through them, so four MXFP4-only paths raise
+  indexer serves MXFP4 through them, so the MXFP4-only paths here fail with a
   `NotImplementedError` naming what is missing rather than importing a module
   this tree does not have: `dsa_indexer/scratch.py`'s `cache_format="mxfp4"`
   branch of `plan_indexer_scratch`, `dsa_indexer/_impl.py`'s MXFP4 compile-cache
-  clear, and in `dsa_indexer/fused_indexer.py` the candidate fast-lookup default,
-  the `mxfp4=True` construction (which needs `_TensorCorePagedScore`), the
-  `self.mxfp4` query staging inside the kernel, and
-  `_check_mxfp4_cooperative_residency` (called only by `_mxfp4_preparation`, and
-  asking for a `b12x.preparation.types.CandidateResourceIneligibleError` stock
-  does not define).
+  clear, and in `dsa_indexer/fused_indexer.py` the candidate fast-lookup default
+  and the `mxfp4=True` construction (which needs `_TensorCorePagedScore`) -- the
+  latter rejecting explicit MXFP4 on the host, before any kernel is traced. The
+  donor's `self.mxfp4` query staging is dropped from the kernel body rather than
+  left as a raise there: an early exit inside a traced region is rejected by the
+  CuTe DSL frontend (`UNSUP_EARLY_EXIT`) even in a `const_expr` arm it omits, so
+  only the FP8 staging arms compile. `_check_mxfp4_cooperative_residency` (called
+  only by `_mxfp4_preparation`, and asking for a
+  `b12x.preparation.types.CandidateResourceIneligibleError` stock does not define)
+  is likewise not carried.
 * **Tuning stack** — `attention/dsa_indexer/_tuning.py`, `_preparation.py` and
   `api.py` are the donor's knob space, and this tree passes its route and its
   streamed supertile width explicitly, so the only part that has to exist is the
@@ -145,6 +149,14 @@ bump the `version` at the `KernelCompileSpec` call sites that reach it (the dono
 bumps the same way, which is the first bullet above). The stock fingerprint does
 not cover this tree either, so a `pip install -U flashinfer` moves the key only
 for the helpers taken from stock.
+
+The local FP8 fix removed the MXFP4 query-staging branch from
+`DSAFusedIndexerKernel.kernel`. FlashInfer fingerprints
+`DSAFusedIndexerKernel.__call__`, which stayed unchanged when the nested
+kernel changed. To prevent reuse of an older compiled binary, our
+`_launch_fused` wrapper raises the donor's `attention.indexer.fused_indexer`
+compile spec version from 3 to 4 and updates all four variant names from
+`fused_indexer_v15_*` to `fused_indexer_v16_*`.
 
 ## Environment
 

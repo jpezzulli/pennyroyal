@@ -57,12 +57,13 @@ SM120 attention support and limits
   ``i // draft_token_num``, a per-row causal bound of ``positions[i] + 1``
   read from the buffers a replay updates, this step's K/V, index keys and
   block scales stored through every spec-V2-mapped location *before*
-  selection, and a captured step ranked through the paged selection exactly
-  like a captured decode. Upstream ports this through its DeepGEMM/TRT-LLM
+  selection. Stock captured steps use the paged selection; eligible bundled
+  W4 verifiers use grouped b12x selection. Upstream ports this through its
+  DeepGEMM/TRT-LLM
   verify readers, which ship no SM120 builds, so the adaptation is to this
   tree's own scoring, selection and cache. A tree (top-k>1) or ragged verify
-  layout, metadata that does not describe the uniform chain, and verify
-  through a ``b12x`` index all raise (see ``_init_verify_metadata``). On the
+  layout, metadata that does not describe the uniform chain, and unsupported
+  ``b12x`` verifies raise (see ``_init_verify_metadata``). On the
   single-GPU consumer-Blackwell Nano launch this path is built for, over the
   standard FlashInfer dense child and with the MTP block bundled in its own
   checkpoint as its draft, the out-of-graph half of that child's prep is
@@ -914,6 +915,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # took back.
         self._verify_plan = False
         self._verify_row_width = 0
+        self._verify_b12x_w4 = False
+        self._verify_w4_logged = False
         self._verify_request_maps: dict = {}
         self._verify_context_buffers: dict = {}
         # The launch this skip is audited on: the standard FlashInfer child by exact
@@ -953,6 +956,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # are written for (see ``_new_b12x_indexer``); ``None`` keeps every step
         # on the stock selection. Injected directly by the CPU mapping tests, so
         # the dispatch reads this attribute and nothing else decides it.
+        self._b12x_bundled = _dsa_indexer_choice(model_runner) == DSA_INDEXER_B12X
         self._b12x = _new_b12x_indexer(model_runner, text_config)
         # The fused score-selection pass of ``_select_slots``: the head reduction,
         # the key scale, the -inf padding and the causal mask folded into the one
@@ -1092,6 +1096,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._paged_decode_step = False
         self._verify_plan = False
         self._verify_row_width = 0
+        self._verify_b12x_w4 = False
         self._dense_prep_skipped = False
         self._reset_slot_window()
         if mode.is_target_verify():
@@ -1186,19 +1191,125 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         ``forward_extend``), so the columns the plan writes this step are live
         keys for the later rows of the same request.
 
-        Like a captured decode, a captured verify step plans for the whole
-        clamped table and ranks through the paged selection; its per-row bounds
+        Like a captured decode, a captured stock verify step plans for the whole
+        clamped table and ranks through the paged selection. An eligible bundled
+        W4 plan uses grouped b12x selection instead; its per-row bounds
         are copied out of the graph, from the batch's ``positions`` buffer into
         this backend's per-bucket buffer, at every plan -- capture, each
         replay's out-of-graph init after the replay refreshed the buffers, and
         eager alike -- so the recorded kernels read the bounds the replay wrote
         rather than the values the warmup computed eagerly. A tree (top-k>1)
         or ragged verify layout, a batch whose rows are not that uniform
-        product, missing verify metadata, and a launched ``b12x`` selection
-        (whose ``select`` is qualified for decode and prefill rows only, and
-        whose take-over could not flip between a capture and its replay) all
-        raise -- verify is never silently handed to the dense backend.
+        product, missing verify metadata, malformed rows, and unsupported
+        ``b12x`` selections raise -- verify is never silently handed to the
+        dense backend.
         """
+        if self._b12x is not None or self._b12x_bundled:
+            if not self._b12x_bundled:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection does not run through the "
+                    f"{DSA_INDEXER_B12X} index on this build: that selection is "
+                    "qualified for decode and prefill rows only, and which "
+                    "selection a step runs cannot flip between a capture and its "
+                    f"replays. Remove the {DSA_INDEXER_OVERRIDE} choice to verify "
+                    "with the selection this tree already runs."
+                )
+            spec = getattr(forward_batch, "spec_info", None)
+            draft_token_num = int(getattr(spec, "draft_token_num", 0) or 0)
+            if draft_token_num <= 0:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection needs the uniform verify "
+                    "width: forward_batch.spec_info carries no draft_token_num. The "
+                    "row mapping below is the fixed-chain shape (every request "
+                    "verifies the same number of tokens, bonus included); a verify "
+                    "step without that metadata is refused, not scored on a "
+                    "guessed layout."
+                )
+            if (
+                int(getattr(spec, "topk", 1) or 1) > 1
+                or getattr(spec, "ragged_verify_layout", None) is not None
+            ):
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection is uniform-width only: "
+                    "a tree (top-k>1) or ragged verify layout neither row-maps "
+                    "through i // draft_token_num nor keeps the chain's contiguous "
+                    "per-request positions its causal bounds assume."
+                )
+            if (
+                forward_batch.seq_lens.ndim != 1
+                or forward_batch.positions.ndim != 1
+                or forward_batch.req_pool_indices.ndim != 1
+            ):
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection needs rank-1 row metadata."
+                )
+            num_requests = int(forward_batch.seq_lens.shape[0])
+            num_rows = int(forward_batch.positions.shape[0])
+            if forward_batch.req_pool_indices.shape[0] < num_requests:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection needs one live pool row "
+                    f"per request; got {forward_batch.req_pool_indices.shape[0]} "
+                    f"pool rows for {num_requests} requests."
+                )
+            if num_rows != num_requests * draft_token_num:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection is uniform-width only: "
+                    f"{num_rows} query rows over {num_requests} requests at width "
+                    f"{draft_token_num} is not that product; a ragged or tree "
+                    "verify layout reaches this shape."
+                )
+            use_b12x_w4 = (
+                self._b12x is not None
+                and draft_token_num == 4
+                and self.is_fp8_kv
+                and self.page_size == MISTRAL5_DSA_INDEX_PAGE
+                and self._dense_verify_prep_is_dead
+                and _draft_revision_pin_matches()
+                and self.index_n_heads == 4
+                and self.index_head_dim == 128
+                and self.index_topk == 2048
+            )
+            if not use_b12x_w4:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection does not run through the "
+                    f"{DSA_INDEXER_B12X} index on this launch: only the explicitly "
+                    "bundled FP8-KV, 64-page native uniform W4 SM120 TP1 launch is "
+                    "supported. Another draft, a tree, ragged or missing metadata, "
+                    "another width, or malformed rows are refused; remove the "
+                    f"{DSA_INDEXER_OVERRIDE} choice to use the selection this tree "
+                    "already runs."
+                )
+            self._verify_plan = True
+            self._verify_row_width = draft_token_num
+            self._verify_b12x_w4 = True
+            request_map = self._verify_request_map(num_rows, draft_token_num)
+            self.rows = _Mistral5DsaRows(
+                requests=request_map,
+                context_lens=self._verify_context_bounds(forward_batch, num_rows),
+                spans=[draft_token_num] * num_requests,
+            )
+            if num_rows == 0:
+                self.score_width_step = score_width(0, MISTRAL5_DSA_INDEX_PAGE)
+                self.is_sparse = False
+                return
+            if in_capture:
+                # Grouped b12x ranks inside the indexer; do not allocate the
+                # stock paged score scratch.
+                self._paged_decode_step = False
+                max_len = self.score_width
+            elif forward_batch.seq_lens_cpu is not None:
+                max_len = int(forward_batch.seq_lens_cpu.max()) + draft_token_num
+            else:
+                # No host mirror: use the conservative bound without a CUDA readback.
+                max_len = self.score_width
+            self.score_width_step = score_width(max_len, MISTRAL5_DSA_INDEX_PAGE)
+            self.is_sparse = extend_is_sparse(max_len, self.index_topk)
+            pool_rows = forward_batch.req_pool_indices[request_map.to(torch.long)]
+            self.rows.context_lens.masked_fill_(pool_rows == 0, 0)
+            physical_width = min(self.score_width_step, self._paged_score_width())
+            self.rows.context_lens.clamp_(max=physical_width)
+            return
+
         if self._b12x is not None:
             raise NotImplementedError(
                 "Mistral 5 DSA target-verify selection does not run through the "
@@ -1519,6 +1630,29 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         does not match exactly (see ``index_scores_from_dots``), and a chunk whose
         dots it declines takes the torch control below.
         """
+        if forward_batch.forward_mode.is_target_verify():
+            if self._verify_b12x_w4:
+                slots, valid = self._select_slots_b12x_w4(
+                    self._b12x,
+                    layer,
+                    forward_batch,
+                    index_q_fp8,
+                    index_weights,
+                    rows,
+                    width,
+                )
+                if not self._verify_w4_logged:
+                    logger.info(
+                        "Mistral 5 DSA target-verify W4: bundled b12x grouped "
+                        "selection succeeded"
+                    )
+                    self._verify_w4_logged = True
+                return slots, valid
+            if self._b12x_bundled or self._b12x is not None:
+                raise NotImplementedError(
+                    "Mistral 5 DSA target-verify selection has no eligible "
+                    "bundled W4 b12x route; check the verify plan."
+                )
         if self._b12x_take_over(forward_batch):
             return self._select_slots_b12x(
                 layer, forward_batch, index_q_fp8, index_weights, rows, width
@@ -1674,12 +1808,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         eager or captured -- and eager (non-captured) EXTEND go b12x; a captured
         EXTEND keeps the existing gathered path (the donor's prefill kernel is
         not built for a piecewise-graph segment and the gathered window already
-        prices it exactly). The planner rejects target verification when the
-        bundled b12x indexer is selected.
+        prices it exactly). Target verification is handled before this helper:
+        only an eligible bundled W4 plan uses grouped selection; unsupported
+        b12x verifies are refused by the planner.
         """
         if self._b12x is None:
             return False
         mode = forward_batch.forward_mode
+        if mode.is_target_verify():
+            return False
         if mode.is_extend():
             return not (
                 torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
@@ -1728,6 +1865,89 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             .reshape(-1, 1)
         )
         return torch.where(pages < live_pages, page_table, torch.zeros_like(page_table))
+
+    def _select_slots_b12x_w4(
+        self,
+        indexer,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        index_q_fp8: torch.Tensor,
+        index_weights: torch.Tensor,
+        rows: _Mistral5DsaRows,
+        width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select four consecutive query rows per request in one grouped call.
+
+        ``rows.requests`` is a compact request id, whereas the page table and
+        the final slot gather use the live pool rows in ``req_pool_indices``.
+        The page bound is the maximum of each four-row group's device lengths;
+        the indexer still receives every row's own causal length. No full-width
+        score matrix or per-query page table is needed.
+
+        The caller owns padding and bounds: padded rows must have length zero,
+        and lengths must not exceed the clamped scoring width. In particular,
+        position zero is a real first token, not a padding sentinel.
+        """
+        num_rows = index_q_fp8.shape[0]
+        if num_rows == 0:
+            return (
+                index_q_fp8.new_empty((0, self.index_topk), dtype=torch.int32),
+                torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
+            )
+        if num_rows % 4:
+            raise ValueError(
+                f"W4 b12x selection needs four rows per request, got {num_rows}"
+            )
+        num_requests = num_rows // 4
+        if (
+            len(rows.spans) != num_requests
+            or any(span != 4 for span in rows.spans)
+            or rows.requests.ndim != 1
+            or rows.context_lens.ndim != 1
+            or forward_batch.req_pool_indices.ndim != 1
+            or rows.requests.shape[0] < num_rows
+            or rows.context_lens.shape[0] < num_rows
+            or forward_batch.req_pool_indices.shape[0] < num_requests
+        ):
+            raise ValueError(
+                "W4 b12x selection needs [4]*B rows and matching live row "
+                f"metadata; got {num_rows} query rows, spans={rows.spans}, "
+                f"requests={tuple(rows.requests.shape)}, "
+                f"lengths={tuple(rows.context_lens.shape)}, "
+                f"pool_rows={forward_batch.req_pool_indices.shape[0]}"
+            )
+        lengths = rows.context_lens
+        request_ids = rows.requests
+        if lengths.shape[0] != num_rows:
+            lengths = lengths[:num_rows]
+        if request_ids.shape[0] != num_rows:
+            request_ids = request_ids[:num_rows]
+        lengths = lengths.to(torch.int32).contiguous()
+        request_ids = request_ids.to(torch.int32).contiguous()
+        table_rows = forward_batch.req_pool_indices[:num_requests]
+        page_lengths = lengths.reshape(num_requests, 4).max(dim=1).values
+        width = min(width, self._paged_score_width())
+        page_table = self._b12x_page_table(table_rows, width, page_lengths).contiguous()
+        packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
+        positions = indexer.select(
+            q_fp8=index_q_fp8.contiguous(),
+            weights=index_weights.contiguous(),
+            packed=packed,
+            page_table=page_table,
+            lengths=lengths,
+            mode="grouped",
+            request_ids=request_ids,
+        )
+        # Out-of-range ids are padding for the donor and produce -1 positions;
+        # clamp only the lookup so those rows cannot index past the pool slice.
+        query_rows = table_rows[
+            request_ids.to(torch.long).clamp(min=0, max=num_requests - 1)
+        ]
+        slots = lechonk.live_slots_for_positions(
+            self.req_to_token, query_rows, positions
+        )
+        valid = lengths.clamp(max=self.index_topk).to(torch.int32)
+        return slots, valid
 
     def _select_slots_b12x(
         self,
