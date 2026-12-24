@@ -317,15 +317,24 @@ class Mistral5SingleBranchLayer(nn.Module):
 # and the eligibility gate is ``_routed_side_stream`` plus the per-call check in
 # ``Mistral5ShortcutMoELayer._routed_overlap_stream``.
 
-# Same row ceiling as the SM120 packed-MXFP4 fast path (_NANO_GEMV_MAX_M /
-# NANO_MAX_M / kMaxDecodeRows; pinned together by the CPU tests), and this
-# gate already requires ordinary decode, so the two widen together. Overlap
-# does not imply the fast kernel: the bank, build and per-layer flag checks
-# independently fall this branch back to the grouped kernels. M>=8 keeps the
-# serial order as the control band. The fork/join itself is row-count
-# agnostic: one fence pair per branch, the whole routed tensor crossing
-# together.
-_ROUTED_OVERLAP_MAX_TOKENS = 7
+# Match the packed expert capacity in physical rows, including graph padding.
+# The stream fences cover the whole tensor. The expert bank and layout checks
+# can still select grouped kernels on the side stream.
+_ROUTED_OVERLAP_MAX_TOKENS = 128
+# Keep in sync with nano_gemv_decode_step without importing quantization
+# during model registry discovery.
+_ROUTED_OVERLAP_MODES = {"DECODE": "is_decode", "TARGET_VERIFY": "is_target_verify"}
+
+
+def _routed_overlap_mode(forward_mode) -> bool:
+    """Whether this live forward mode is one of the two overlapped steps. The
+    name picks the predicate, and the predicate has to agree, so a mode object
+    that merely claims a proven name stays serial."""
+    name = getattr(forward_mode, "name", None) if forward_mode is not None else None
+    predicate = _ROUTED_OVERLAP_MODES.get(name) if name is not None else None
+    if predicate is None:
+        return False
+    return bool(getattr(forward_mode, predicate, lambda: False)())
 
 
 def _routed_side_stream(config: PretrainedConfig) -> Optional[torch.cuda.Stream]:
@@ -393,12 +402,14 @@ def _join_routed(
 @contextlib.contextmanager
 def _nano_gemv_decode_scope(forward_batch: Optional[ForwardBatch]):
     """Prove this call's live ``forward_batch.forward_mode`` to the packed-
-    MXFP4 wide-row gate (rows 3..7) around a block's routed branch; rows 1/2
-    keep the baseline row-count-only dispatch either way. Per-invocation and
-    host-side: the quantization module resets the proof on exit (also when
-    the body raises), and graph capture bakes the decision in rather than
-    re-reading it on replay. The quantization module is imported here, not
-    at file scope: registry discovery imports every models.* module.
+    MXFP4 wide-row gate (rows 3..128, which accept an ordinary decode step or a
+    live target-verify step) around a block's routed branch; rows 1/2 keep the
+    baseline row-count-only dispatch either way. Per-invocation and host-side:
+    the quantization module resets the proof on exit (also when the body
+    raises), and graph capture bakes the decision in rather than re-reading it
+    on replay -- which is what keeps a captured verify graph replaying through
+    the same kernels it was captured with. The quantization module is imported
+    here, not at file scope: registry discovery imports every models.* module.
     """
     from sglang.srt.layers.quantization.mistral5_quant import (
         nano_gemv_decode_step,
@@ -520,12 +531,16 @@ class Mistral5ShortcutMoELayer(nn.Module):
         serially.
 
         The model already decided the launch is eligible by handing this block a
-        stream; what is left is per-call: ordinary decode (not prefill, verify or
-        idle) of at most ``_ROUTED_OVERLAP_MAX_TOKENS`` rows, on the stream's own
+        stream; what is left is per-call: one of the two proven steps in
+        ``_ROUTED_OVERLAP_MODES`` (an ordinary decode or a live target verify --
+        not an ordinary prefill, mixed chunk, idle worker or draft extension) of
+        at most ``_ROUTED_OVERLAP_MAX_TOKENS`` physical rows, on the stream's own
         device. Everything else keeps the serial path, which is also the control
         for the overlapped one.
         """
-        if self.alt_stream is None or not forward_batch.forward_mode.is_decode():
+        if self.alt_stream is None or not _routed_overlap_mode(
+            forward_batch.forward_mode
+        ):
             return None
         if not 0 < routed_input.shape[0] <= _ROUTED_OVERLAP_MAX_TOKENS:
             return None

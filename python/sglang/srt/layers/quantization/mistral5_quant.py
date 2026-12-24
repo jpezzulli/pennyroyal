@@ -1147,20 +1147,32 @@ _NANO_GEMV_GEOMETRY = (512, 768, 4096, 10)
 _NANO_GEMV_CAPABILITY = (12, 0)
 # One row ceiling for the whole path, restated (never derived) at every
 # dispatch layer: here, NANO_MAX_M in the JIT wrapper, kMaxDecodeRows in the
-# CUDA host guard and _ROUTED_OVERLAP_MAX_TOKENS in models/mistral5.py; the
-# CPU tests pin them together. Up to _NANO_GEMV_MODE_FREE_M rows keep the
-# baseline row-count-only dispatch (narrow extends included); wider rows
-# (3..7, including the padded/capture sizes 4 and 6) additionally require the
-# live ordinary-decode proof of nano_gemv_decode_step and default to grouped
-# when unproven. M>=8 stays the grouped Triton control. The kernels
-# themselves are row-count agnostic (pairs land in gridDim.y, whose own bound
-# the host guard checks), so these two lines are the whole threshold knob.
-_NANO_GEMV_MAX_M = 7
+# CUDA host guard and _ROUTED_OVERLAP_MAX_TOKENS in models/mistral5.py.
+# Count physical rows, including graph padding. At C16 the verifier sends
+# 64 rows at width four and 128 at width eight. The limit describes capacity.
+# A lower performance crossover needs measurements at each batch size.
+_NANO_GEMV_MAX_M = 128
 _NANO_GEMV_MODE_FREE_M = 2
 _NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
+# Only these modes may use the packed path above two rows. Verify also
+# satisfies is_extend(), so keep it separate from ordinary grouped prefill.
+_NANO_GEMV_WIDE_MODES = {"DECODE": "is_decode", "TARGET_VERIFY": "is_target_verify"}
 
 _NANO_GEMV_DECODE = contextvars.ContextVar("mistral5_nano_gemv_decode", default=False)
+_NANO_GEMV_VERIFY = contextvars.ContextVar("mistral5_nano_gemv_verify", default=False)
 _M5_GROUPED_EXTEND = contextvars.ContextVar("mistral5_grouped_extend", default=False)
+
+
+def _nano_gemv_proven_mode(forward_mode) -> Optional[str]:
+    """The wide-band proof carried by a live ``forward_mode``, as its name, or
+    ``None`` when the mode is unproven. The name picks the predicate and the
+    predicate has to agree, so an object that merely claims a proven name stays
+    unproven and defaults to the grouped path."""
+    name = getattr(forward_mode, "name", None) if forward_mode is not None else None
+    predicate = _NANO_GEMV_WIDE_MODES.get(name) if name is not None else None
+    if predicate is None:
+        return None
+    return name if bool(getattr(forward_mode, predicate, lambda: False)()) else None
 
 
 @contextlib.contextmanager
@@ -1177,25 +1189,33 @@ def nano_gemv_decode_step(forward_mode):
     imports -- and an absent mode is simply unproven, which keeps the grouped
     path.
 
+    Ordinary decode and live target verify are recorded as the two separate
+    facts they are (``_NANO_GEMV_DECODE`` / ``_NANO_GEMV_VERIFY``): the wide-row
+    gate needs either one, and nothing has to pretend a verify step is a decode
+    step to get it.
+
     The same scope also records the grouped prefill proof, without changing
     the decode decision it was built for: ``_M5_GROUPED_EXTEND`` is true only
     for a positively identified ordinary EXTEND (``is_extend`` alone admits
     MIXED, TARGET_VERIFY, SPLIT_PREFILL and DLLM_EXTEND, and a row count is
     no proof of prefill -- grouped decode lives past the packed fast path's
-    row cap and the CLI allows wider concurrency), so speculative, mixed,
-    idle and every decode step keep the shipped grouped mode."""
-    proven = forward_mode is not None and bool(forward_mode.is_decode())
+    row cap and the CLI allows wider concurrency), so ordinary prefill, mixed,
+    idle, draft-extension, verify and every other step keep the shipped grouped
+    mode."""
+    proven = _nano_gemv_proven_mode(forward_mode)
     extend = (
         forward_mode is not None
         and getattr(forward_mode, "name", None) == "EXTEND"
         and bool(forward_mode.is_extend())
     )
-    token = _NANO_GEMV_DECODE.set(proven)
+    token = _NANO_GEMV_DECODE.set(proven == "DECODE")
+    vtoken = _NANO_GEMV_VERIFY.set(proven == "TARGET_VERIFY")
     etoken = _M5_GROUPED_EXTEND.set(extend)
     try:
         yield
     finally:
         _M5_GROUPED_EXTEND.reset(etoken)
+        _NANO_GEMV_VERIFY.reset(vtoken)
         _NANO_GEMV_DECODE.reset(token)
 
 
@@ -1237,16 +1257,21 @@ def nano_gemv_call_ok(
     contiguous: bool,
     aligned: bool,
     decode: bool = False,
+    verify: bool = False,
 ) -> bool:
     """Pure per-call half of the decision: rows up to ``_NANO_GEMV_MODE_FREE_M``
     go by row count only -- the baseline dispatch, narrow extends included --
-    while wider rows up to ``_NANO_GEMV_MAX_M`` additionally need ``decode``,
-    the live ordinary-decode proof of :func:`nano_gemv_decode_step`, and fall
-    back to grouped when unproven. In both bands: Nano's top-10, BF16
-    activations, I32 device ids and FP32 route weights, contiguous and with
-    the 16B alignment the vector loads need. Cheaper than the grouped launch's
-    own bookkeeping, so it stays on the hot path; the device capability and
-    the banks are checked once, at weight preparation."""
+    while wider rows up to ``_NANO_GEMV_MAX_M`` additionally need a live proven
+    mode: ``decode`` (ordinary decode) or ``verify`` (target verify), the two
+    separate proofs of :func:`nano_gemv_decode_step`. Either one opens the wide
+    band, neither is assumed, and an unproven wide row -- ordinary prefill,
+    mixed, idle, a draft extension, an unknown mode, no scope at all, or a
+    nesting/exception that already unwound the proof -- falls back to grouped
+    exactly as it did when the band stopped at seven. In both bands: Nano's
+    top-10, BF16 activations, I32 device ids and FP32 route weights, contiguous
+    and with the 16B alignment the vector loads need. Cheaper than the grouped
+    launch's own bookkeeping, so it stays on the hot path; the device capability
+    and the banks are checked once, at weight preparation."""
     if not (
         1 <= m <= _NANO_GEMV_MAX_M
         and top_k == _NANO_GEMV_GEOMETRY[3]
@@ -1255,7 +1280,7 @@ def nano_gemv_call_ok(
         and aligned
     ):
         return False
-    return m <= _NANO_GEMV_MODE_FREE_M or decode
+    return m <= _NANO_GEMV_MODE_FREE_M or decode or verify
 
 
 def _nano_gemv_bank_facts(layer: torch.nn.Module) -> tuple:
@@ -1340,8 +1365,8 @@ def _nano_gemv_decode(
     routed_scaling_factor: float,
 ) -> Optional[torch.Tensor]:
     """The fast path, or ``None`` when this call must take the grouped kernels
-    (batch/top-k/dtype/layout miss, an unproven decode mode on wide rows, or a
-    layer prepared without the flag)."""
+    (batch/top-k/dtype/layout miss, an unproven mode on wide rows, or a layer
+    prepared without the flag)."""
     if not getattr(layer, "_mistral5_nano_gemv", False):
         return None
     if not nano_gemv_call_ok(
@@ -1351,6 +1376,7 @@ def _nano_gemv_decode(
         x.is_contiguous() and topk_ids.is_contiguous() and topk_weights.is_contiguous(),
         x.data_ptr() % _NANO_GEMV_ALIGN == 0,
         _NANO_GEMV_DECODE.get(),
+        _NANO_GEMV_VERIFY.get(),
     ):
         return None
     from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import nano_mxfp4_moe_gemv
@@ -1545,12 +1571,16 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     ``square(relu(x))`` epilogue, no tanh clamp) are not implemented for
     this model; ``triton_kernels`` expands the bank to BF16 at load.
 
-    On top of that, an SM120 TP1 Nano gets a narrow decode fast path: steps of
-    one or two rows (baseline, extends included) and ordinary decode steps of
-    up to seven rows run the adapted Strata batched register-unpack kernels on
-    the resident packed banks (see
-    ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``), and
-    every other shape, environment or unsupported layout keeps the grouped
+    On top of that, an SM120 TP1 Nano gets a packed fast path on the resident
+    banks: steps of one or two rows (baseline, extends included), and
+    ordinary-decode or live target-verify steps of up to 128 physical rows --
+    padding included, so a full 16-request verify batch at width 4 (64 rows) or
+    width 8 (128) runs here too -- on the adapted Strata batched register-unpack
+    kernels (see
+    ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``). Every other row count,
+    every unproven mode (ordinary prefill, mixed, idle, the draft's own
+    extension, an unknown mode), every other environment and every unsupported
+    layout keeps the grouped
     Triton kernels above. The fast path is decided once while the weights are
     prepared, so a step either reads a cached flag or never imports the
     extension at all.
