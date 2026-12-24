@@ -16,6 +16,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from typing import Callable, List, Optional
 
@@ -45,11 +46,13 @@ class NixlRegistry:
         mem_type: str,
         file_manager: Optional[NixlFileManager] = None,
         on_probe_space_error: Optional[Callable[[], bool]] = None,
+        space_retry_interval: Optional[float] = None,
     ):
         self.agent = agent
         self.mem_type = mem_type
         self.file_manager = file_manager
         self._on_probe_space_error = on_probe_space_error
+        self._space_retry_interval = space_retry_interval
         # OBJ devIds key a process-wide map in the NIXL OBJ plugin
         # (devIdToObjKey_) that is not protected by a lock, so concurrent
         # OBJ registrations must use disjoint devId ranges. Allocate them
@@ -136,24 +139,59 @@ class NixlRegistry:
 
         # Only scratch setup is retryable; agent and cleanup errors propagate.
         recovered = False
+        peer_retry = (
+            self._on_probe_space_error is None
+            and self._space_retry_interval is not None
+        )
+        peer_deadline = None
+        first_space_error = None
+        peer_final_attempt = False
         while True:
+            if (
+                peer_retry
+                and not peer_final_attempt
+                and peer_deadline is not None
+                and time.monotonic() >= peer_deadline
+            ):
+                peer_final_attempt = True
             stack = ExitStack()
             space_probe = None
             try:
                 tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(dir=base_dir))
                 fd = os.open(os.path.join(tmp_dir, "fd"), flags, 0o600)
                 stack.callback(os.close, fd)
-                if self._on_probe_space_error is not None and not recovered:
+                if not peer_final_attempt and (
+                    (self._on_probe_space_error is not None and not recovered)
+                    or peer_retry
+                ):
                     space_probe = stack.enter_context(
                         tempfile.NamedTemporaryFile(dir=tmp_dir)
                     )
             except OSError as e:
-                stack.close()
                 if (
-                    recovered
-                    or e.errno not in (errno.ENOSPC, errno.EDQUOT)
-                    or self._on_probe_space_error is None
+                    peer_retry
+                    and peer_deadline is None
+                    and e.errno in (errno.ENOSPC, errno.EDQUOT)
                 ):
+                    peer_deadline = time.monotonic() + self._space_retry_interval
+                    first_space_error = e
+                stack.close()
+                if e.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                if peer_retry:
+                    if peer_final_attempt:
+                        raise first_space_error
+                    remaining = peer_deadline - time.monotonic()
+                    if remaining <= 0:
+                        # Make one final probe with only the required
+                        # scratch directory and fd at the deadline.
+                        peer_final_attempt = True
+                        continue
+                    # Later distributed sync groups are created after this
+                    # initializer; waiting for them here would not work.
+                    time.sleep(min(0.1, remaining))
+                    continue
+                if recovered or self._on_probe_space_error is None:
                     raise
                 self._on_probe_space_error()
                 recovered = True

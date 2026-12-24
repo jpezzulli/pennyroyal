@@ -210,6 +210,16 @@ class HiCacheNixl(HiCacheStorage):
             on_probe_space_error=(
                 probe_cleaner._run_initial_tick if probe_cleaner is not None else None
             ),
+            space_retry_interval=(
+                self._l3_cleaner.interval_sec
+                if (
+                    self.backend_selector.mem_type == "FILE"
+                    and tp_rank != 0
+                    and tp_size > 1
+                    and self._l3_cleaner is not None
+                )
+                else None
+            ),
         )
         if self._l3_cleaner is not None:
             self._l3_cleaner.start()
