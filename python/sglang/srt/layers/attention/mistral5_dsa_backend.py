@@ -139,6 +139,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.common import add_prefix
 
 if TYPE_CHECKING:
@@ -333,6 +334,26 @@ def _draft_revision_pin_matches() -> bool:
     try:
         spec, model = get_spec(), get_model()
         return spec.speculative_draft_model_revision == model.revision
+    except (AssertionError, AttributeError, ValueError):
+        return False
+
+
+def _native_w4_target_verify_launch(model_runner: ModelRunner) -> bool:
+    """Whether this is the target runner for the native uniform W4 chain.
+
+    ``DecodeCudaGraphRunner`` chooses ``TARGET_VERIFY`` for a speculative
+    target. Requiring resolved EAGLE and a target (not draft) runner therefore
+    supplies the capture-mode evidence; dimensions alone do not. Missing
+    runtime state declines.
+    """
+    try:
+        spec = get_spec()
+        return (
+            not model_runner.is_draft_worker
+            and model_runner.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            and spec.speculative_eagle_topk == 1
+            and spec.speculative_num_draft_tokens == 4
+        )
     except (AssertionError, AttributeError, ValueError):
         return False
 
@@ -958,6 +979,21 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # the dispatch reads this attribute and nothing else decides it.
         self._b12x_bundled = _dsa_indexer_choice(model_runner) == DSA_INDEXER_B12X
         self._b12x = _new_b12x_indexer(model_runner, text_config)
+        # Dense FlashInfer graph storage is unused only when the actual W4
+        # verify plan can take the bundled b12x route. Keep this launch proof
+        # separate from _verify_b12x_w4, which metadata planning sets later.
+        self._dense_graph_state_is_dead = (
+            self._dense_verify_prep_is_dead
+            and self._b12x_bundled
+            and self._b12x is not None
+            and self.is_fp8_kv
+            and self.page_size == MISTRAL5_DSA_INDEX_PAGE
+            and _draft_revision_pin_matches()
+            and self.index_n_heads == 4
+            and self.index_head_dim == 128
+            and self.index_topk == 2048
+            and _native_w4_target_verify_launch(model_runner)
+        )
         # The fused score-selection pass of ``_select_slots``: the head reduction,
         # the key scale, the -inf padding and the causal mask folded into the one
         # write of the score matrix an eager prefill makes. Decided here, once, so
@@ -1047,6 +1083,15 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._reset_slot_window()
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if (
+            self._dense_graph_state_is_dead
+            and max_bs > 0
+            and max_num_tokens == max_bs * 4
+        ):
+            # W4 is four rows per request at every capture bucket. The target
+            # EAGLE runner captures TARGET_VERIFY only; eager dense callers use
+            # the dense backend's non-graph wrappers.
+            return None
         return self._dense_backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
     def get_cuda_graph_seq_len_fill_value(self):
