@@ -76,17 +76,24 @@ pub struct Context {
     pub feature_shm: bool,
     /// Reusable per-image preprocessing outputs, shared by the whole pool (one
     /// `Context` per pool, so its byte budget bounds the pool rather than a
-    /// thread). `None` unless the private `SGL_MM_RS_CACHE_BYTES` knob is set:
-    /// the production default stays uncached.
+    /// thread). `None` unless the private `SGL_MM_RS_CACHE_BYTES` knob (or its
+    /// `SGLANG_MM_RS_CACHE_BYTES` replacement) is set: the production default
+    /// stays uncached. The legacy key wins when both are set.
     pub cache: Option<sglang_mm::cache::MmPreprocessCache>,
 }
 
 /// Byte budget for the shared preprocessing cache, from the private
-/// `SGL_MM_RS_CACHE_BYTES` knob (unset, invalid or `0` → off, as
+/// `SGL_MM_RS_CACHE_BYTES` knob or, when that key is absent,
+/// `SGLANG_MM_RS_CACHE_BYTES` (unset, invalid or `0` → off, as
 /// `SGL_MM_RS_THREADS` is read by `sglang-mm`). Deliberately not a `MmSpec`
 /// field: the comparison runs before anything about it is public configuration.
 fn cache_from_env() -> Option<sglang_mm::cache::MmPreprocessCache> {
-    cache_from_budget(crate::utils::environ::env_u64("SGL_MM_RS_CACHE_BYTES", 0))
+    let key = if std::env::var_os("SGL_MM_RS_CACHE_BYTES").is_none() {
+        "SGLANG_MM_RS_CACHE_BYTES"
+    } else {
+        "SGL_MM_RS_CACHE_BYTES"
+    };
+    cache_from_budget(crate::utils::environ::env_u64(key, 0))
 }
 
 /// The knob's value → cache mapping. `0` is off; a budget too wide for `usize`
