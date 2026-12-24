@@ -2352,9 +2352,7 @@ class FlashInferMultiStepDraftBackend:
             self.topk,
         )
         draft_launch_kwargs = (
-            {"NUM_STEPS": self.speculative_num_steps}
-            if num_token_blocks > 1
-            else {}
+            {"NUM_STEPS": self.speculative_num_steps} if num_token_blocks > 1 else {}
         )
         self.generate_draft_decode_kv_indices[draft_grid](
             forward_batch.req_pool_indices,
