@@ -53,6 +53,10 @@
 //     copied; the vendored CUTLASS SM120 block-scaled atoms
 //     (cute/arch/mma_sm120.hpp, cute/atom/mma_traits_sm120.hpp, BSD-3-Clause)
 //     encode the identical layouts and were used to cross-check them.
+//   * https://github.com/local-inference-lab/flashinfer @84fa0d615efcf8432e3884a4983c3f2909bc15b6
+//     flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase2.py
+//     (source-half with adjacent output strips) inspired FC2's custom 3-slice
+//     mapping; this scheduling experiment makes no speed claim.
 //
 // Our modifications (all of them material, none of them optional):
 //   * Resident banks, not repacked tiles or device pointer plans. b12x consumes
@@ -339,6 +343,7 @@ struct TileRows {
 template <uint32_t kExperts>
 __device__ __forceinline__ bool tile_prologue(
     TileRows<kExperts>& rows,  //
+    uint32_t pair_tile,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
     const int32_t* __restrict__ num_post_padded,
@@ -357,9 +362,9 @@ __device__ __forceinline__ bool tile_prologue(
   // here would call a padding slot real and store out of bounds). The padded count
   // is the device-side tile bound, and reading it here rather than passing it is
   // what keeps the launch free of a host sync.
-  const uint32_t m0 = blockIdx.x * kTileM;
+  const uint32_t m0 = pair_tile * kTileM;
   const int32_t num_padded = __ldg(num_post_padded);
-  const int32_t expert = __ldg(expert_ids + blockIdx.x);
+  const int32_t expert = __ldg(expert_ids + pair_tile);
   const int32_t anchor = __ldg(sorted_ids + m0);  // in range whenever the tile proceeds
   rows.m0 = m0;
   rows.sg = sg;
@@ -416,7 +421,8 @@ __global__ void __launch_bounds__(kThreads) mxfp8_grouped_fc1(
   // test can see: every value it does write is correct.
   const uint32_t col0 = blockIdx.y * kTileN + warp * kWarpN;
   TileRows<kExperts> rows;
-  const bool proceed = tile_prologue(rows, sorted_ids, expert_ids, num_post_padded, num_pairs, wts, 0.0f, lane);
+  const bool proceed =
+      tile_prologue(rows, blockIdx.x, sorted_ids, expert_ids, num_post_padded, num_pairs, wts, 0.0f, lane);
   int32_t token[kSubtiles][2];
 #pragma unroll
   for (uint32_t mi = 0; mi < kSubtiles; ++mi) {
@@ -512,8 +518,11 @@ __global__ void __launch_bounds__(kThreads) mxfp8_grouped_fc1(
 /// cross-tile reads). The router weight and the routed scaling factor are applied
 /// here, once, in FP32; the partials are FP32 and get reduced in order by the
 /// combine kernel, so the sum over slots is independent of CTA order.
+// FC2-only launch bound: baseline 136 regs x 256 threads leaves too few of SM120's
+// 65,536 for a second resident FC2 block; the second argument targets two. Recheck
+// occupancy and timing on device.
 template <uint32_t kExperts, uint32_t kLatent, uint32_t kInter, uint32_t kTopK>
-__global__ void __launch_bounds__(kThreads) mxfp8_grouped_fc2(
+__global__ void __launch_bounds__(kThreads, 2) mxfp8_grouped_fc2(
     const uint8_t* __restrict__ w2,  //            [E, kLatent, kInter/2] packed down
     const uint8_t* __restrict__ s2,  //            [E, kLatent, kInter/32]
     const int32_t* __restrict__ sorted_ids,
@@ -526,9 +535,17 @@ __global__ void __launch_bounds__(kThreads) mxfp8_grouped_fc2(
     const uint8_t* __restrict__ ys,  //             [pairs, kInter/32]
     float* __restrict__ part) {      //                 [pairs, kLatent] one writer per element
   const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+  constexpr uint32_t kColumnTiles = kLatent / kTileN;
+  static_assert(kColumnTiles != 0 && kLatent % kTileN == 0, "kLatent must be a nonzero multiple of kTileN");
+  // Transpose the x-fastest physical index so each pair tile's three latent
+  // slices are adjacent in launch order (not guaranteed execution order);
+  // uint64_t keeps wide grids from wrapping.
+  const uint64_t linear = uint64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+  const uint32_t pair_tile = static_cast<uint32_t>(linear / kColumnTiles);
+  const uint32_t column_tile = static_cast<uint32_t>(linear % kColumnTiles);
   TileRows<kExperts> rows;
-  tile_prologue(rows, sorted_ids, expert_ids, num_post_padded, num_pairs, wts, scaling, lane);
-  const uint32_t n0 = blockIdx.y * kTileN + warp * kWarpN;  // this warp's 32 columns
+  tile_prologue(rows, pair_tile, sorted_ids, expert_ids, num_post_padded, num_pairs, wts, scaling, lane);
+  const uint32_t n0 = column_tile * kTileN + warp * kWarpN;  // this warp's 32 columns
   const BankView<kLatent, kInter> fc2{w2, s2};
   float acc[kSubtiles][kNtok][4] = {};  // zeros become the published partials if !proceed
   if (rows.proceed) {
