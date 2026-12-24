@@ -24,7 +24,11 @@ pair, and keeps the grouped path's scratch layout and FP32 per-slot combine, so
 the two paths are the same function of the checkpoint. The kernels are adapted
 from Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors,
 pinned at ``RubenTorney/Strata@d50d1cb290b4fb4a21dc987c75245852d7915d4f``,
-``engine/src/nemochonk/nc_kernels.cu``); see
+``engine/src/nemochonk/nc_kernels.cu``); the optional same-expert W2 reuse is
+the same donor's grouped-prefill W2 idea (``k_mxfp4_w2_accum_grouped``,
+pinned at ``RubenTorney/Strata@2e053c3dcf1224de9e33f34135e08a9252e2a86d``,
+``engine/src/nemochonk/nc_kernels.cu:4616``, whose Nano math matches this
+pinned file) with a device-side map instead of a host-built group plan. See
 ``jit/csrc/gemm/mistral5_nano_mxfp4_gemv.cuh`` for the full notice and for the
 list of modifications this port makes.
 
@@ -61,6 +65,17 @@ NANO_TOP_K = 10
 # requests x verify width 8 = 128.
 NANO_MAX_M = 128
 
+# Stride of one record in the same-expert W2 group map: a count plus up to
+# ``NANO_W2_GROUP_MAX_ROUTES`` pair ids, with the map's int32 0 as the
+# allocation counter. A group always has at least one member, so one step can
+# never need more than one record per (token, slot) pair and the map is
+# ``1 + NANO_W2_GROUP_RECORD * pairs`` int32s -- the same ceiling the W2 grid's
+# group dimension uses. ``m5nano::kGroupMaxRoutes`` in the header is the same
+# four: the record is written by that kernel and sized here, so the two numbers
+# travel together.
+NANO_W2_GROUP_MAX_ROUTES = 4
+NANO_W2_GROUP_RECORD = 1 + NANO_W2_GROUP_MAX_ROUTES
+
 CUDA_HEADER = "gemm/mistral5_nano_mxfp4_gemv.cuh"
 
 
@@ -71,7 +86,13 @@ def _jit_mistral5_nano_gemv_module() -> Module:
         "mistral5_nano_mxfp4_gemv",
         *args,
         cuda_files=[CUDA_HEADER],
-        cuda_wrappers=[("run", f"sglang::NanoMxfp4DecodeKernel<{args}>::run")],
+        cuda_wrappers=[
+            ("run", f"sglang::NanoMxfp4DecodeKernel<{args}>::run"),
+            (
+                "run_grouped_w2",
+                f"sglang::NanoMxfp4DecodeKernel<{args}>::run_grouped_w2",
+            ),
+        ],
         extra_cuda_cflags=["-O3"],
     )
 
@@ -95,6 +116,7 @@ def nano_mxfp4_moe_gemv(
     topk_weights: torch.Tensor,
     clamp_value: float,
     routed_scaling_factor: float = 1.0,
+    group_w2: bool = False,
 ) -> torch.Tensor:
     """Packed-MXFP4 experts for M in 1..NANO_MAX_M physical rows: ``[M, 768]`` BF16
     in, ``[M, 768]`` BF16 out, with the routed scaling factor applied exactly once.
@@ -108,12 +130,47 @@ def nano_mxfp4_moe_gemv(
     padding uses ``-1``) contribute exactly zero without addressing a bank.
     No host sync, no host-side plan, so this is CUDA-graph replay safe with
     changed ids over reused buffers.
+
+    ``group_w2`` (default: off) replaces the W2 launch with the same-expert
+    reuse: one extra launch builds the group map on this stream from the live
+    ``topk_ids`` alone, and the W2 grid rows become groups of up to
+    ``NANO_W2_GROUP_MAX_ROUTES`` pairs of one expert instead of single pairs, so
+    the bank is loaded and decoded once for the whole group. Every pair keeps
+    its own FP32 accumulator, its own slot partial and the control's exact
+    arithmetic and epilogue, so W1, the BF16 intermediate, the invalid-route
+    zeroing and the ordered combine are untouched -- the same function of the
+    checkpoint, read fewer times. Off is the incumbent path and stays directly
+    callable (``group_w2=False``, or the ``run`` entry point) as the comparison
+    control. The extra map is per-call scratch, zero-filled because a step whose
+    routing turns out less repetitive than the grid was sized for must read "no
+    group here", not the previous step's record.
     """
     m, top_k = topk_ids.shape
-    inter = torch.empty((m * top_k, NANO_INTER), dtype=torch.bfloat16, device=x.device)
-    part = torch.empty((m * top_k, NANO_LATENT), dtype=torch.float32, device=x.device)
+    pairs = m * top_k
+    inter = torch.empty((pairs, NANO_INTER), dtype=torch.bfloat16, device=x.device)
+    part = torch.empty((pairs, NANO_LATENT), dtype=torch.float32, device=x.device)
     out = torch.empty((m, NANO_LATENT), dtype=torch.bfloat16, device=x.device)
-    _jit_mistral5_nano_gemv_module().run(
+    module = _jit_mistral5_nano_gemv_module()
+    if not group_w2:
+        module.run(
+            x,
+            w13_packed,
+            w13_scale,
+            w2_packed,
+            w2_scale,
+            topk_ids,
+            topk_weights,
+            inter,
+            part,
+            out,
+            float(clamp_value),
+            float(routed_scaling_factor),
+        )
+        return out
+    grp = torch.zeros(
+        1 + NANO_W2_GROUP_RECORD * pairs, dtype=torch.int32, device=x.device
+    )
+    module.run_grouped_w2(
         x,
         w13_packed,
         w13_scale,
@@ -123,6 +180,7 @@ def nano_mxfp4_moe_gemv(
         topk_weights,
         inter,
         part,
+        grp,
         out,
         float(clamp_value),
         float(routed_scaling_factor),

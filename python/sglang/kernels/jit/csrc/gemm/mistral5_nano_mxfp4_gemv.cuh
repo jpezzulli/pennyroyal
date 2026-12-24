@@ -21,9 +21,14 @@
 // Donor pieces used: the register-only E2M1 decode and its 32-weight block dot
 // (`dot8_mxfp4_2x_bf16x8` / `dot32_mxfp4_bf16` and the `nc_prmt_u32` /
 // `nc_ld_cs_u4` / `nc_fadd_rn` / `nc_fmul_rn` helpers near line 136 and 4165),
-// and the small-M batched W1/W2 kernels with ordered slot partials
+// the small-M batched W1/W2 kernels with ordered slot partials
 // (`k_mxfp4_w1_act_batched`, `k_mxfp4_w2_accum_batched`,
-// `k_moe_slot_reduce_add`, lines 4220-4351). Copyright + permission notice:
+// `k_moe_slot_reduce_add`, lines 4220-4351), and the grouped-prefill W2 idea of
+// reusing one loaded/decoded weight block across the routes that picked the
+// same expert (`k_mxfp4_w2_accum_grouped`, read from a later donor revision:
+// RubenTorney/Strata@2e053c3dcf1224de9e33f34135e08a9252e2a86d, engine/src/
+// nemochonk/nc_kernels.cu:4616 -- the Nano-branch math there matches this
+// pinned file). Copyright + permission notice:
 //
 //   MIT License
 //
@@ -74,6 +79,20 @@
 //   * Routing weights / clamp / routed scale arrive as launch arguments and
 //     are applied exactly where the bundled Triton kernels apply them, so the
 //     fast path and the grouped path stay the same function of the checkpoint.
+//   * Same-expert W2 reuse (`w2_group_map_kernel` + `w2_slot_grouped_kernel`)
+//     keeps the donor's *idea* and replaces its plan: the donor's groups are a
+//     `GpuExpertGroup` array plus a token-id/weight list built by the host (or
+//     by a preceding grouping pass) and read through `grp.w2_packed` pointers,
+//     with `cnt` up to 8, a `latent_accum` atomicAdd fallback and a
+//     `d_e8m0_to_f32` scale decode. Here the map is built on the device, on the
+//     live stream, from the `topk_ids` tensor alone (no host plan, nothing to
+//     go stale on graph replay), the group size is bounded at four, every group
+//     addresses the resident bank by the shared expert id, every member keeps
+//     its own slot partial (no atomics), and the block dot is this file's
+//     `dot32_block`, so a one-member group costs exactly what
+//     `w2_slot_kernel` costs for the same pair and a multi-member group is
+//     bit-identical to the per-pair control apart from how often the same bytes
+//     are read.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -98,6 +117,12 @@ constexpr uint32_t kRowsPerBlockW1 = kThreads / kLanesPerRowW1;
 constexpr uint32_t kLanesPerRowW2 = 32;
 constexpr uint32_t kRowsPerBlockW2 = kThreads / kLanesPerRowW2;
 constexpr uint32_t kCombineThreads = 256;
+
+// Routes of one expert that may share a single W2 weight load/decode, and the
+// group-record stride in the device map (one count + that many pair ids). The
+// Python wrapper sizes the map from the same two numbers.
+constexpr uint32_t kGroupMaxRoutes = 4;
+constexpr uint32_t kGroupRecord = 1 + kGroupMaxRoutes;
 
 /// Branchless 3-instruction E2M1 -> 2*|E2M1| BF16 pair LUT (donor
 /// `nc_prmt_u32`; no constant-memory load to serialize on).
@@ -244,6 +269,165 @@ __global__ void __launch_bounds__(kThreads) w1_act_kernel(
   }
 }
 
+/// The same-expert groups for one step, from the route ids alone: grid row
+/// `bucket` is an expert id, plus one last bucket for every id outside
+/// [0, kExperts) (EP/DP padding, which must reach a zero partial without ever
+/// addressing a bank). Each bucket ranks its pairs in `ids` order modulo the
+/// shared-atomic interleaving, packs them into groups of at most
+/// `kGroupMaxRoutes`, and allocates those groups densely from `grp[0]` -- so
+/// every pair lands in exactly one group, every group holds at most four pairs
+/// of one bucket, the total is <= `pairs`, and the records past the last group
+/// keep the zero count they were allocated with. `rank` is dynamic shared
+/// memory (`pairs` int32s) so no second row ceiling constant enters the file.
+///
+/// Which pairs share a group depends on the atomic order and may vary between
+/// replays; that is not a numerical property, because every pair keeps its own
+/// accumulator and its own slot, and the per-pair math below does not read the
+/// group at all.
+template <uint32_t kExperts>
+__global__ void __launch_bounds__(kThreads) w2_group_map_kernel(
+    const int32_t* __restrict__ ids,  // [pairs] flat route ids
+    int32_t* __restrict__ grp,        // [0] next group, then [grp{1+5g}..+5) records
+    uint32_t pairs) {
+  extern __shared__ int32_t rank[];  // [pairs]: this pair's rank in its bucket, -1 if not mine
+  __shared__ int32_t count;
+  __shared__ int32_t base;
+  const int32_t bucket = static_cast<int32_t>(blockIdx.x);
+  const bool invalid_bucket = (bucket == static_cast<int32_t>(kExperts));
+  if (threadIdx.x == 0) {
+    count = 0;
+  }
+  __syncthreads();
+  for (uint32_t q = threadIdx.x; q < pairs; q += kThreads) {
+    const int32_t id = ids[q];
+    // (uint32_t)id >= kExperts is exactly "outside [0, kExperts)", negatives
+    // included -- the same predicate the W2 kernels use for `live`.
+    const bool mine = invalid_bucket ? (static_cast<uint32_t>(id) >= kExperts) : (id == bucket);
+    rank[q] = mine ? atomicAdd(&count, 1) : -1;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int32_t groups = (count + static_cast<int32_t>(kGroupMaxRoutes) - 1) / static_cast<int32_t>(kGroupMaxRoutes);
+    base = (groups == 0) ? 0 : atomicAdd(grp, groups);
+  }
+  __syncthreads();
+  for (uint32_t q = threadIdx.x; q < pairs; q += kThreads) {
+    const int32_t r = rank[q];
+    if (r >= 0) {
+      const int32_t g = base + r / static_cast<int32_t>(kGroupMaxRoutes);
+      const int32_t slot = r % static_cast<int32_t>(kGroupMaxRoutes);
+      if (slot == 0) {
+        const int32_t left = count - r;  // >= 1: this rank exists
+        grp[1 + kGroupRecord * g] =
+            (left < static_cast<int32_t>(kGroupMaxRoutes)) ? left : static_cast<int32_t>(kGroupMaxRoutes);
+      }
+      grp[2 + kGroupRecord * g + slot] = static_cast<int32_t>(q);
+    }
+  }
+}
+
+/// FC2 + router weight + routed scale, one weight load/decode per (4 latent
+/// rows, group) and one FP32 accumulator + one slot partial per member pair:
+/// the W2 path above with the same expert's routes folded together, so `cnt`
+/// routes of one expert read the bank once instead of `cnt` times. Every other
+/// rule is the control's: block-uniform liveness with no bank access for an
+/// invalid id, the same block order, `dot32_block` unchanged (hence a bit-
+/// identical partial per pair), the same `acc * (route_weight * scaling)
+/// epilogue, one hard zero per invalid pair, no atomics, no reordering of the
+/// slots. A group with one member costs the control's work; a group the step no
+/// longer needs has count 0 and returns.
+template <uint32_t kExperts, uint32_t kLatent, uint32_t kInter, uint32_t kTopK>
+__global__ void __launch_bounds__(kThreads) w2_slot_grouped_kernel(
+    const bf16_t* __restrict__ inter,  // [M * kTopK, kInter]
+    const uint8_t* __restrict__ w2,    // [kExperts, kLatent, kInter/2]
+    const uint8_t* __restrict__ s2,    // [kExperts, kLatent, kInter/32]
+    const int32_t* __restrict__ ids,   // [M, kTopK]
+    const float* __restrict__ wts,     // [M, kTopK] FP32 router weights
+    const int32_t* __restrict__ grp,   // the map w2_group_map_kernel just wrote
+    float* __restrict__ part,          // [M * kTopK, kLatent]
+    float scaling) {
+  static_assert(kInter % 32 == 0, "UE8M0 block-32 scales");
+  static_assert((kInter / 32) % kLanesPerRowW2 == 0, "W2 needs an exact lane tiling of the scale blocks");
+  static_assert(kLatent % kRowsPerBlockW2 == 0, "W2 needs an exact row tiling");
+  static_assert((kInter / 2) % 16 == 0, "packed W2 rows must be 16B aligned and vector sized");
+  static_assert(kGroupMaxRoutes == 4, "the member loops below are unrolled to four");
+
+  constexpr uint32_t kBlocksPerRow = kInter / 32;
+  constexpr uint32_t kIters = kBlocksPerRow / kLanesPerRowW2;
+
+  const uint32_t group = blockIdx.y;
+  const uint32_t row = blockIdx.x * kRowsPerBlockW2 + (threadIdx.x / kLanesPerRowW2);
+  const uint32_t lane = threadIdx.x % kLanesPerRowW2;
+
+  // Count 0 means the step has no group here (gridDim.y is the pair-count
+  // ceiling), so nothing is read and nothing is written -- `part` rows belong
+  // to a group by construction, so this cannot drop a route.
+  const int32_t cnt = grp[1 + kGroupRecord * group];
+  if (cnt <= 0) {
+    return;
+  }
+  int32_t member[kGroupMaxRoutes];
+#pragma unroll
+  for (uint32_t m = 0; m < kGroupMaxRoutes; ++m) {
+    member[m] = (m < static_cast<uint32_t>(cnt)) ? grp[2 + kGroupRecord * group + m] : 0;
+  }
+  // Block-uniform, as in the control, and homogeneous by construction: the map
+  // only puts a pair in an expert's bucket when its id equals that bucket, and
+  // the last bucket holds exactly the out-of-range ids. So the first member's
+  // id is the group's expert, and when it is out of range the whole group is
+  // and no thread may address a bank.
+  const int32_t eid = ids[member[0]];
+  const bool live = (eid >= 0) && (eid < static_cast<int32_t>(kExperts));
+
+  float acc[kGroupMaxRoutes] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (live) {
+    const uint4* wp = reinterpret_cast<const uint4*>(
+        w2 + static_cast<size_t>(eid) * (kLatent * (kInter / 2)) + static_cast<size_t>(row) * (kInter / 2));
+    const uint8_t* sp =
+        s2 + static_cast<size_t>(eid) * (kLatent * kBlocksPerRow) + static_cast<size_t>(row) * kBlocksPerRow;
+    const uint4* ap[kGroupMaxRoutes];
+#pragma unroll
+    for (uint32_t m = 0; m < kGroupMaxRoutes; ++m) {
+      ap[m] = reinterpret_cast<const uint4*>(inter + static_cast<size_t>(member[m]) * kInter);
+    }
+#pragma unroll
+    for (uint32_t it = 0; it < kIters; ++it) {
+      const uint32_t blk = lane + it * kLanesPerRowW2;
+      const uint4 wv = ld_cs_u4(wp + blk);  // one weight block for the whole group
+      const float sc_half = 0.5f * ue8m0_expert_f32(sp[blk]);
+#pragma unroll
+      for (uint32_t m = 0; m < kGroupMaxRoutes; ++m) {
+        if (m >= static_cast<uint32_t>(cnt)) {
+          break;  // warp-uniform: cnt is block-uniform
+        }
+        acc[m] = fadd_rn(acc[m], dot32_block(wv, sc_half, ap[m] + (blk << 2)));
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t off = kLanesPerRowW2 / 2; off > 0; off >>= 1) {
+#pragma unroll
+    for (uint32_t m = 0; m < kGroupMaxRoutes; ++m) {
+      if (m >= static_cast<uint32_t>(cnt)) {
+        break;  // warp-uniform, so the full-mask shuffle stays legal
+      }
+      acc[m] = fadd_rn(acc[m], __shfl_xor_sync(0xffffffffu, acc[m], off));
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (uint32_t m = 0; m < kGroupMaxRoutes; ++m) {
+      if (m >= static_cast<uint32_t>(cnt)) {
+        break;
+      }
+      const int32_t pair = member[m];
+      // The control's epilogue, per member, in the member's own slot: an
+      // invalid pair is a hard zero even against a NaN/Inf router weight.
+      part[static_cast<size_t>(pair) * kLatent + row] = live ? fmul_rn(acc[m], fmul_rn(wts[pair], scaling)) : 0.0f;
+    }
+  }
+}
+
 /// FC2 + router weight + routed scale, writing one FP32 slot partial per pair
 /// (no atomics). One CTA per (4 latent rows, pair); `part` is the grouped
 /// path's [M, kTopK, kLatent] combine buffer, and pair == m * kTopK + slot is
@@ -325,6 +509,16 @@ __global__ void __launch_bounds__(kCombineThreads) combine_kernel(
 /// use one grid row per token/expert pair, or per token for the combine.
 /// The host guard below bounds the number of physical rows.
 ///
+/// ``run_grouped_w2`` is the same call with the donor's same-expert W2 reuse:
+/// two more launches (a zero-filled record table from the wrapper and the
+/// device-side map) and a W2 launch whose grid rows are groups rather than
+/// pairs. W1, the combine, the scratch and every other launch argument are
+/// identical, so the two entry points differ only in how often the same W2
+/// bytes are read and ``run`` stays the directly callable control for exactly
+/// that comparison. Both take every grid from the row count alone -- no host
+/// read of the routing, no data-dependent launch, nothing to re-tune -- so a
+/// captured graph replays the same launches when the ids change underneath it.
+///
 /// All shapes, dtypes, strides (hence contiguity) and devices are verified,
 /// and the pointers that feed 16B vector loads are checked for 16B alignment;
 /// the Python wrapper has already applied the same gate, so a failure here is
@@ -342,6 +536,49 @@ struct NanoMxfp4DecodeKernel {
       const tvm::ffi::TensorView inter,
       const tvm::ffi::TensorView part,
       const tvm::ffi::TensorView out,
+      double clamp_value,
+      double routed_scaling_factor) {
+    // The control passes no map: `part` stands in for the unused argument, and
+    // nothing verifies or reads it once ``group_w2`` is false (a default-
+    // constructed TensorView would be the other option, and is more to reason
+    // about than a tensor this call already owns).
+    launch_all(x, w13, s13, w2, s2, ids, wts, inter, part, part, out, false, clamp_value, routed_scaling_factor);
+  }
+
+  /// Same step, same scratch, W2 with up to ``kGroupMaxRoutes`` routes of one
+  /// expert sharing a weight load/decode. ``grp`` is the wrapper's zero-filled
+  /// record table, filled by ``w2_group_map_kernel`` on this very stream.
+  static void run_grouped_w2(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView s13,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView s2,
+      const tvm::ffi::TensorView ids,
+      const tvm::ffi::TensorView wts,
+      const tvm::ffi::TensorView inter,
+      const tvm::ffi::TensorView part,
+      const tvm::ffi::TensorView grp,
+      const tvm::ffi::TensorView out,
+      double clamp_value,
+      double routed_scaling_factor) {
+    launch_all(x, w13, s13, w2, s2, ids, wts, inter, part, grp, out, true, clamp_value, routed_scaling_factor);
+  }
+
+ private:
+  static void launch_all(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView w13,
+      const tvm::ffi::TensorView s13,
+      const tvm::ffi::TensorView w2,
+      const tvm::ffi::TensorView s2,
+      const tvm::ffi::TensorView ids,
+      const tvm::ffi::TensorView wts,
+      const tvm::ffi::TensorView inter,
+      const tvm::ffi::TensorView part,
+      const tvm::ffi::TensorView grp,
+      const tvm::ffi::TensorView out,
+      bool group_w2,
       double clamp_value,
       double routed_scaling_factor) {
     using namespace host;
@@ -389,6 +626,18 @@ struct NanoMxfp4DecodeKernel {
     RuntimeCheck(
         vec16(x) && vec16(w13) && vec16(w2) && vec16(inter) && vec16(part) && vec16(out),
         "the Nano MXFP4 decode fast path needs 16B-aligned expert/activation buffers");
+    if (group_w2) {
+      // One allocation counter plus one record per group that could ever exist
+      // (a group always has at least one member, so ``pairs`` records is the
+      // ceiling). The wrapper zeroes it per call, which is what keeps an unused
+      // record reading count 0 on a replay whose routing turned out less
+      // repetitive than the routing this grid was sized for.
+      TensorMatcher({1 + static_cast<int64_t>(m5nano::kGroupRecord) * pairs})
+          .with_dtype<int32_t>()
+          .with_device(device)
+          .verify(grp);
+      RuntimeCheck(vec16(grp), "the Nano MXFP4 grouped W2 map must be 16B-aligned like the rest of the scratch");
+    }
 
     const DLDevice dev = device.unwrap();
     const auto clamp = static_cast<float>(clamp_value);
@@ -404,16 +653,42 @@ struct NanoMxfp4DecodeKernel {
         static_cast<bf16_t*>(inter.data_ptr()),
         clamp);
 
-    LaunchKernel(
-        dim3(static_cast<uint32_t>(L / m5nano::kRowsPerBlockW2), static_cast<uint32_t>(pairs)), m5nano::kThreads, dev)(
-        m5nano::w2_slot_kernel<kExperts, kLatent, kInter, kTopK>,
-        static_cast<const bf16_t*>(inter.data_ptr()),
-        static_cast<const uint8_t*>(w2.data_ptr()),
-        static_cast<const uint8_t*>(s2.data_ptr()),
-        static_cast<const int32_t*>(ids.data_ptr()),
-        static_cast<const float*>(wts.data_ptr()),
-        static_cast<float*>(part.data_ptr()),
-        scaling);
+    if (group_w2) {
+      // One bucket per expert plus one for the out-of-range ids, one int32 of
+      // rank scratch per pair: a fixed grid over the routing, not a plan built
+      // from it.
+      LaunchKernel(dim3(kExperts + 1), m5nano::kThreads, dev, static_cast<std::size_t>(pairs) * sizeof(int32_t))(
+          m5nano::w2_group_map_kernel<kExperts>,
+          static_cast<const int32_t*>(ids.data_ptr()),
+          static_cast<int32_t*>(grp.data_ptr()),
+          static_cast<uint32_t>(pairs));
+      LaunchKernel(
+          dim3(static_cast<uint32_t>(L / m5nano::kRowsPerBlockW2), static_cast<uint32_t>(pairs)),
+          m5nano::kThreads,
+          dev)(
+          m5nano::w2_slot_grouped_kernel<kExperts, kLatent, kInter, kTopK>,
+          static_cast<const bf16_t*>(inter.data_ptr()),
+          static_cast<const uint8_t*>(w2.data_ptr()),
+          static_cast<const uint8_t*>(s2.data_ptr()),
+          static_cast<const int32_t*>(ids.data_ptr()),
+          static_cast<const float*>(wts.data_ptr()),
+          static_cast<const int32_t*>(grp.data_ptr()),
+          static_cast<float*>(part.data_ptr()),
+          scaling);
+    } else {
+      LaunchKernel(
+          dim3(static_cast<uint32_t>(L / m5nano::kRowsPerBlockW2), static_cast<uint32_t>(pairs)),
+          m5nano::kThreads,
+          dev)(
+          m5nano::w2_slot_kernel<kExperts, kLatent, kInter, kTopK>,
+          static_cast<const bf16_t*>(inter.data_ptr()),
+          static_cast<const uint8_t*>(w2.data_ptr()),
+          static_cast<const uint8_t*>(s2.data_ptr()),
+          static_cast<const int32_t*>(ids.data_ptr()),
+          static_cast<const float*>(wts.data_ptr()),
+          static_cast<float*>(part.data_ptr()),
+          scaling);
+    }
 
     LaunchKernel(
         dim3(static_cast<uint32_t>(L / m5nano::kCombineThreads), static_cast<uint32_t>(m)),

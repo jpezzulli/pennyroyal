@@ -1154,6 +1154,17 @@ _NANO_GEMV_CAPABILITY = (12, 0)
 _NANO_GEMV_MAX_M = 128
 _NANO_GEMV_MODE_FREE_M = 2
 _NANO_GEMV_ALIGN = 16  # the kernels load the banks and rows as uint4
+# The same-expert W2 reuse (``run_grouped_w2`` in the JIT module, off by
+# default there) is bounded to the step class it was approved for: a proven
+# live target verify at this many physical rows or more. Everything else keeps
+# the incumbent per-pair W2 launch -- M4 C1 and the other narrow verify
+# profiles, ordinary decode, the MTP draft extension, prefill and every
+# unproven wide row -- because below this the pairs are too few for the extra
+# map launch to pay for itself, and a repetitive-enough batch is the only case
+# where reading one expert's bank once instead of four times matters. Measured
+# per batch size, this is a crossover, not a property of the math; 24 rows is
+# the narrowest approved shape (6 requests x width 4).
+_NANO_GEMV_GROUPED_W2_MIN_M = 24
 # Only these modes may use the packed path above two rows. Verify also
 # satisfies is_extend(), so keep it separate from ordinary grouped prefill.
 # The draft extension is the third, separate fact and needs the MTP caller too
@@ -1390,6 +1401,7 @@ def _nano_gemv_decode(
     no mode is inferred from another."""
     if not getattr(layer, "_mistral5_nano_gemv", False):
         return None
+    verify = _NANO_GEMV_VERIFY.get()
     if not nano_gemv_call_ok(
         x.shape[0],
         topk_ids.shape[1],
@@ -1397,13 +1409,13 @@ def _nano_gemv_decode(
         x.is_contiguous() and topk_ids.is_contiguous() and topk_weights.is_contiguous(),
         x.data_ptr() % _NANO_GEMV_ALIGN == 0,
         _NANO_GEMV_DECODE.get(),
-        _NANO_GEMV_VERIFY.get(),
+        verify,
         draft_extend=_NANO_GEMV_DRAFT_EXTEND.get(),
     ):
         return None
     from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import nano_mxfp4_moe_gemv
 
-    return nano_mxfp4_moe_gemv(
+    args = (
         x,
         layer.w13_weight.data,
         layer.w13_weight_scale.data,
@@ -1414,6 +1426,15 @@ def _nano_gemv_decode(
         clamp_value,
         routed_scaling_factor,
     )
+    # The W2 reuse gate is not a new switch: it follows from the verify proof
+    # this call already consulted above, and CUDA graph capture bakes the
+    # choice in with the rest of the launch shape. It is passed only when it is
+    # on, so every step that did not ask for the candidate -- M4 C1 and the
+    # other narrow verify profiles, ordinary decode, the draft extension,
+    # prefill -- makes exactly the call it made before.
+    if verify and x.shape[0] >= _NANO_GEMV_GROUPED_W2_MIN_M:
+        return nano_mxfp4_moe_gemv(*args, group_w2=True)
+    return nano_mxfp4_moe_gemv(*args)
 
 
 # ---------------------------------------------------------------------------
