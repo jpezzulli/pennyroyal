@@ -750,6 +750,68 @@ def is_bare_tekken_checkpoint(tokenizer_name, revision=None) -> bool:
     return not _remote_file_exists(tokenizer_name, "tokenizer.json", revision)
 
 
+def is_native_tekken_checkpoint(tokenizer_name) -> bool:
+    """Whether *tokenizer_name* is the supported local native Tekken layout.
+
+    HF sidecars, explicit mappings, remote inputs, and unreadable metadata are
+    uncertain for this optimization and keep the standard loading routes.
+    """
+    local_dir = Path(tokenizer_name)
+    if not local_dir.is_dir():
+        return False
+    params_file = local_dir / "params.json"
+    if not params_file.is_file() or not (local_dir / "tekken.json").is_file():
+        return False
+
+    sidecars = (
+        "config.json",
+        "processor_config.json",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "tokenizer.model",
+        "spiece.model",
+        "chat_template.jinja",
+        "chat_template.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "generation_config.json",
+    )
+    try:
+        if any((local_dir / name).exists() for name in sidecars):
+            return False
+        with params_file.open() as f:
+            params = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(params, dict):
+        return False
+
+    override_keys = (
+        "auto_map",
+        "processor_config",
+        "preprocessor_config",
+        "video_preprocessor_config",
+        "tokenizer_config",
+        "processor_class",
+        "tokenizer_class",
+        "feature_extractor_type",
+        "image_processor_type",
+        "video_processor_type",
+        "chat_template",
+        "special_tokens_map",
+        "added_tokens",
+        "model_override_args",
+        "language_model_only",
+        "architectures",
+        "model_type",
+    )
+    return _is_mistral5_params_dict(params) and not any(
+        params.get(key) for key in override_keys
+    )
+
+
 def retry_without_mistral_common_kwargs(tokenizer_name, *args, **common_kwargs):
     """Retry ``AutoTokenizer.from_pretrained`` without kwargs that MistralCommon rejects.
 

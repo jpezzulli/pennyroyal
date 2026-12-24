@@ -41,6 +41,7 @@ from .gguf_native import build_gguf_tokenizer, has_native_gguf_support
 from .mistral_utils import (
     _MISTRAL_TOKENIZER_REDIRECTS,
     is_bare_tekken_checkpoint,
+    is_native_tekken_checkpoint,
     patch_mistral_common_tokenizer,
     retry_without_mistral_common_kwargs,
 )
@@ -423,13 +424,17 @@ def _fix_special_tokens_pattern(tokenizer):
         tokenizer.special_tokens_pattern = "none"
 
 
-def _apply_post_load_fixes(tokenizer, tokenizer_name, revision):
+def _apply_post_load_fixes(
+    tokenizer, tokenizer_name, revision, *, skip_hf_v5_fixes=False
+):
     """Apply all post-load patches and return the final tokenizer."""
     _install_tokenizer_warnings_filter(tokenizer)
-    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
-    _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision)
+    if not skip_hf_v5_fixes:
+        _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
+        _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision)
 
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+    # Bare Tekken uses mistral-common/tiktoken, not a slow HF tokenizer.
+    if not skip_hf_v5_fixes and not isinstance(tokenizer, PreTrainedTokenizerFast):
         warnings.warn(
             "Using a slow tokenizer. This might cause a significant "
             "slowdown. Consider using a fast tokenizer instead."
@@ -518,7 +523,8 @@ def get_tokenizer(
     )
 
     try:
-        if is_bare_tekken_checkpoint(tokenizer_name, tokenizer_revision):
+        bare_tekken = is_bare_tekken_checkpoint(tokenizer_name, tokenizer_revision)
+        if bare_tekken:
             from transformers.tokenization_mistral_common import (
                 MistralCommonTokenizer,
             )
@@ -550,7 +556,14 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-        return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
+        return _apply_post_load_fixes(
+            tokenizer,
+            tokenizer_name,
+            tokenizer_revision,
+            skip_hf_v5_fixes=(
+                bare_tekken and is_native_tekken_checkpoint(tokenizer_name)
+            ),
+        )
     except Exception as e:
         if tokenizer_backend == "fastokens":
             raise RuntimeError(
