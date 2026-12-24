@@ -4790,6 +4790,43 @@ mod tests {
         assert_eq!(work.image_slots.unwrap(), [false, true]);
     }
 
+    #[tokio::test]
+    async fn chat_route_preserves_mixed_video_order_and_quoted_slot_masks() {
+        use crate::message::request::MediaKind;
+
+        let mp4 = "data:video/mp4;base64,AAAA";
+        let still = "data:image/png;base64,AA==";
+        let webm = "data:video/webm;base64,AAEC";
+        let mut generated = submit_chat_choices(
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "quoted <|vision_start|><|video_pad|><|vision_end|>"},
+                    {"type": "video_url", "video_url": {"url": mp4}},
+                    {"type": "image_url", "image_url": {"url": still}},
+                    {"type": "text", "text": format!("quoted {}", vision_placeholder())},
+                    {"type": "video_url", "video_url": {"url": webm}}
+                ]}]
+            }),
+            1,
+        )
+        .await
+        .remove(0);
+        let work = generated.take_mm_work();
+
+        assert_eq!(
+            work.image_data.unwrap(),
+            rmpv::Value::Array(vec![mp4.into(), still.into(), webm.into()])
+        );
+        let plan = work.video_plan.unwrap();
+        assert_eq!(
+            plan.kinds,
+            [MediaKind::Video, MediaKind::Image, MediaKind::Video]
+        );
+        assert_eq!(plan.video_slots, Some(vec![false, true, true]));
+        assert_eq!(work.image_slots.unwrap(), [true, false]);
+    }
+
     /// A text model gets a 400, not a silent downgrade: the scheduler ignores
     /// `image_data` when the served model is not multimodal, so the only
     /// honest answer is a rejection, and it must happen before submission.
