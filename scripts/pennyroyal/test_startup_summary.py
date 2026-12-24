@@ -350,7 +350,7 @@ class StartupSummaryTest(unittest.TestCase):
                     base_source, 'exec "$SGLANG_EXE" serve'
                 )
                 current_block = self._from_last_line(
-                    current_source, "launch_args=(serve"
+                    current_source, 'exec "$SGLANG_EXE" serve'
                 )
 
                 base_argv, base_output = self._run_launch_block(
@@ -360,14 +360,12 @@ class StartupSummaryTest(unittest.TestCase):
                     current_block,
                     executable,
                     current_capture,
-                    # The chosen RAM cache size is now a variable the recipe
-                    # guards; with no choice made it must expand to the same
-                    # qualified literal the base block still hardcodes, so the
-                    # two argvs stay byte-identical.
-                    hicache_size=self._qualified_hicache_size(current_source),
                 )
                 self.assertNotIn("Pennyroyal startup — requested settings", base_output)
-                self.assertIn("Pennyroyal startup — requested settings", current_output)
+                # Native startup reports the resolved settings in Python, once.
+                self.assertNotIn(
+                    "Pennyroyal startup — requested settings", current_output
+                )
                 # The approved 3.0 default swaps the Next launchers' static
                 # NEXTN 3/1/4 profile for the adaptive one; the accepted 3.2
                 # execution stack swaps the loader to FastSafetensors and, for
@@ -460,19 +458,6 @@ class StartupSummaryTest(unittest.TestCase):
         return updated
 
     @staticmethod
-    def _qualified_hicache_size(current_source: str) -> str:
-        import re
-
-        match = re.search(
-            r'^HICACHE_SIZE_GB="\$\{PENNY_HICACHE_SIZE_GB:-([0-9]+)\}"$',
-            current_source,
-            re.MULTILINE,
-        )
-        if not match:
-            raise AssertionError("the recipe lost its qualified HiCache default")
-        return match.group(1)
-
-    @staticmethod
     def _from_last_line(source: str, prefix: str) -> str:
         lines = source.splitlines()
         matches = [index for index, line in enumerate(lines) if line.startswith(prefix)]
@@ -485,15 +470,9 @@ class StartupSummaryTest(unittest.TestCase):
         block: str,
         executable: Path,
         capture: Path,
-        hicache_size: str = "",
     ) -> tuple[list[str], str]:
         scalar_values = {
             "SGLANG_EXE": str(executable),
-            # The FR-Spec block execs its launcher with the venv interpreter, so
-            # the same recording stub stands in for it; the flags ahead of the
-            # '--' separator are dropped below.
-            "PYTHON": str(executable),
-            "FRSPEC_LAUNCHER": str(ROOT / "scripts/pennyroyal/frspec_launch.py"),
             "SCRIPT_DIR": str(ROOT / "configs" / "pennyroyal"),
             "TARGET_MODEL": "/models/target model [v1]",
             "DRAFT_MODEL": "/models/draft model (small)",
@@ -516,7 +495,7 @@ class StartupSummaryTest(unittest.TestCase):
             "PAGE_SIZE": "64",
             "PREFILL_CHUNK_SIZE": "4096",
             "MAMBA_SSM_DTYPE": "bfloat16",
-            "MAMBA_TRACK_INTERVAL": "256",
+            "MAMBA_TRACK_INTERVAL": "64",
             # The Next recipes read these from request-capacity.sh, whose
             # defaults are the literals the older block still hardcodes, so
             # giving the fixture the same values compares identical argv.
@@ -531,7 +510,7 @@ class StartupSummaryTest(unittest.TestCase):
             # comparison expects; the empty string resolves to the qualified
             # default so the launch line stays unchanged.
             "SERVED_MODEL_NAME": "",
-            "TOKEN_MAP": "/maps/token map [FR Spec].npy",
+            "TOKEN_MAP": str(ROOT / "configs/pennyroyal/frspec/flash-next-64k.pt"),
             "ADAPTIVE_CONFIG": "/configs/adaptive policy [approved].json",
             # The launch width comes from the shared width selector, which the
             # extracted block cannot source; these are the values tiered (the
@@ -544,31 +523,21 @@ class StartupSummaryTest(unittest.TestCase):
             "DRAFT_TOKENS": "8",
             "DRAFT_WINDOW_SIZE": "32",
         }
-        if hicache_size:
-            scalar_values["HICACHE_SIZE_GB"] = hicache_size
         lines = ["set -euo pipefail"]
         lines.extend(
             f"{name}={shlex.quote(value)}" for name, value in scalar_values.items()
         )
         lines.extend(
             (
-                # The extracted blocks end with the shared startup summary, so
-                # the fixture loads that library: without it the current blocks
-                # fail on a missing function, and with it the summary output the
-                # recipes promise is what this check observes.
-                f"source {shlex.quote(str(SUMMARY))}",
+                "unset PENNY_HICACHE_SIZE_GB",
                 # No KV-token preset any more: an unset cap expands to nothing in
                 # the extracted blocks, so the comparison covers the real default
                 # launch. The explicit-cap path is checked by the recipe
                 # launches in test_request_capacity.py and
                 # test_frspec_kv_capacity.py.
                 "TOKEN_CAP_ARGS=()",
-                # The FR-Spec recipe's launcher flags: the entry the recipe builds
-                # before it adds the namespace group. Their values are the
-                # launcher's own contract (scripts/pennyroyal/test_frspec_launch.py)
-                # and are cut from the captured argv below, so the comparison stays
-                # what it always was: the server's own launch line.
-                'LAUNCHER_ARGS=(--tp-size "$TP_SIZE")',
+                "SERVER_OVERRIDES=()",
+                "PENNY_FRSPEC_TESTED_ARGS=()",
                 # The optional image preprocessing cache expands to nothing when
                 # the pair is unset, which is the default launch this comparison
                 # is about; the flag pairs themselves are launched for real in
@@ -600,8 +569,6 @@ class StartupSummaryTest(unittest.TestCase):
         payload = capture.read_bytes()
         self.assertTrue(payload.endswith(b"\0"))
         argv = [item.decode() for item in payload[:-1].split(b"\0")]
-        if argv and argv[0] != "serve" and "--" in argv:
-            argv = argv[argv.index("--") + 1 :]
         return argv, result.stdout
 
 

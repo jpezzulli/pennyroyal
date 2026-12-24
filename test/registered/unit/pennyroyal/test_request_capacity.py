@@ -110,14 +110,15 @@ def test_the_frspec_defaults_leave_every_wider_topology_the_qualified_pair(tp):
     assert run_frspec_capacity(tp).stdout.strip() == "4 24"
 
 
-def test_the_next_recipe_binds_capacity_to_arguments_and_namespace():
+def test_the_next_recipe_binds_capacity_to_arguments():
+    # The full launch fixture checks these values in the resulting FILE manifest.
     source = (CONFIGS / "serve-flash-next-frspec.sh").read_text()
-    assert 'source "$SCRIPT_DIR/request-capacity.sh"' in source
+    assert 'source "$SCRIPT_DIR/flash-next-setup.sh"' in source
+    setup = (CONFIGS / "flash-next-setup.sh").read_text()
+    assert 'source "$SCRIPT_DIR/request-capacity.sh"' in setup
     assert '--max-running-requests "$MAX_RUNNING_REQUESTS"' in source
     assert '--max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE"' in source
-    assert '--field "max_running_requests=$MAX_RUNNING_REQUESTS"' in source
-    assert '--field "max_mamba_cache_size=$MAX_MAMBA_CACHE_SIZE"' in source
-    assert "CONTEXT_LENGTH=524288" in source
+    assert "--context-length 524288" in source
 
 
 def test_compose_leaves_capacity_to_the_selected_profile_recipe():

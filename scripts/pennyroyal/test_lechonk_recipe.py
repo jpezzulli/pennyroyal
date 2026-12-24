@@ -1,22 +1,8 @@
-"""CPU-only checks for the opt-in LeChonk native launch recipe.
+"""Run the native LeChonk recipe up to the real CLI boundary on CPU.
 
-configs/pennyroyal/serve-lechonk.sh boots one Mistral-format text checkpoint on
-one GPU through the ordinary SGLang CLI and the prebuilt embedded Rust server.
-These checks pin the launch line the recipe hands the CLI, the two Rust-server
-exports it must carry, every Flash-Next (QFN) profile export it must not carry
-even when the calling environment preaches them, and the refusals that must
-happen before the CLI is reached at all.
-
-Every check runs the real recipe in a throwaway workspace against a stand-in
-install: a `sglang` that records the environment it was exec'd with and the argv
-it was handed, and a `python` that answers only the consolidated-index probe, so
-an extra interpreter step anywhere else in the launch is a failure. The recipe is
-run both with a bare environment and with real argv, because the operator's
-controls are long options as well as settings, and an argument the recipe does
-not understand has to be refused rather than dropped. The environment is built
-rather than inherited, so nothing a developer's shell exports can decide what a
-check sees, and every success-path fixture path carries a space to prove the
-quoting.
+Record every argument and inherited profile setting without starting a server.
+The registered launch tests exercise the SGLang parser and native preflight
+on this same recipe. This script also runs with just the standard library.
 """
 
 import json
@@ -24,7 +10,6 @@ import os
 import re
 import shlex
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = ROOT / "configs" / "pennyroyal"
 RECIPE = CONFIGS / "serve-lechonk.sh"
 QFN_HELPER = CONFIGS / "qfn-execution.sh"
-SERVER_ARGS = ROOT / "python" / "sglang" / "srt" / "server_args.py"
 ENVIRON = ROOT / "python" / "sglang" / "srt" / "environ.py"
 VERSION = (CONFIGS / "pennyroyal.version").read_text().strip()
 
@@ -49,7 +33,6 @@ CHECKPOINT_NAME = "lechonk checkpoint (baseline)"
 QFN_EXPORTS = tuple(
     sorted(set(re.findall(r"export ([A-Z0-9_]+)", QFN_HELPER.read_text())))
 )
-PINNED_RUST = {"SGLANG_RUST_SERVER": "1", "SGLANG_RUST_BUILD_MODE": "never"}
 CACHE_DIRS = (
     ("HF_HOME", "huggingface"),
     ("TORCH_HOME", "torch"),
@@ -63,83 +46,101 @@ CACHE_DIRS = (
 REPORTED_ENV = tuple(
     sorted(
         set(QFN_EXPORTS)
-        | {"SGLANG_MAMBA_CONV_DTYPE", "CUDA_VISIBLE_DEVICES", "TORCH_CUDA_ARCH_LIST"}
+        | {
+            "SGLANG_MAMBA_CONV_DTYPE",
+            "CUDA_VISIBLE_DEVICES",
+            "TORCH_CUDA_ARCH_LIST",
+            "PENNYROYAL_NATIVE_ROOT",
+            "NIXL_STORAGE_BASE",
+            "TP_SIZE",
+            "SGLANG_MM_PREPROCESS_DEVICE",
+            "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+        }
         | {"MAX_JOBS"}
         | {name for name, _ in CACHE_DIRS}
     )
 )
 
 
-def expected_argv(
-    checkpoint: str,
-    cap: str = "",
-    context: str = "8192",
-    served: str = "pennyroyal",
-    requests: str = "2",
-    chunk: str = "2048",
-    kv_dtype: str = "auto",
-    fraction: str = "",
-) -> list[str]:
-    """The one launch line this recipe is allowed to produce, in order.
-
-    The KV pool carries no preset, so ``--max-total-tokens`` appears only when a
-    check exports a cap: unset or blank MAX_TOTAL_TOKENS leaves the flag off the
-    line entirely and the runtime sizes the pool from the memory it has. The
-    memory fraction is the same kind of opt-in, and an opted-in fraction is only
-    ever the fraction.
-    """
+def default_argv(checkpoint: str) -> list[str]:
+    """The qualified beta request. Graph sizes, context and pool capacity are automatic."""
     return [
         "serve",
         "--model-path",
         checkpoint,
         "--tokenizer-path",
         checkpoint,
-        "--model-config-parser",
-        "mistral",
-        "--load-format",
-        "mistral",
-        "--json-model-override-args",
-        '{"language_model_only":true}',
         "--served-model-name",
-        served,
+        "pennyroyal",
         "--host",
         "0.0.0.0",
         "--port",
         "8001",
         "--enable-metrics",
+        "--device",
+        "cuda",
         "--tp-size",
         "1",
+        "--scheduler-launch-cores",
+        "8",
+        "--model-config-parser",
+        "mistral",
+        "--load-format",
+        "mistral",
+        "--json-model-override-args",
+        '{"pennyroyal_fp8_lm_head":true,"pennyroyal_dsa_indexer":"b12x","pennyroyal_moe_prefill":"mxfp8"}',
         "--dtype",
         "bfloat16",
-        "--enable-fp32-lm-head",
         "--quantization",
         "mistral5_mxfp4",
+        "--enable-fp32-lm-head",
         "--moe-runner-backend",
         "triton",
         "--attention-backend",
         "flashinfer",
+        "--image-processor-backend",
+        "pil",
         "--page-size",
         "64",
         "--kv-cache-dtype",
-        kv_dtype,
+        "fp8_e4m3",
+        "--speculative-algorithm",
+        "NEXTN",
+        "--speculative-draft-kv-cache-dtype",
+        "fp8_e4m3",
         "--mamba-ssm-dtype",
         "float32",
+        "--mamba-radix-cache-strategy",
+        "extra_buffer",
+        "--mamba-track-interval",
+        "256",
+        "--max-running-requests",
+        "8",
+        "--max-mamba-cache-size",
+        "40",
+        "--mem-fraction-static",
+        "0.95",
+        "--chunked-prefill-size",
+        "5888",
+        "--prefill-decode-interval",
+        "16",
+        "--enable-hierarchical-cache",
+        "--hicache-size",
+        "48",
+        "--hicache-host-memory-mode",
+        "cache",
+        "--hicache-write-policy",
+        "write_through",
+        "--hicache-io-backend",
+        "kernel",
+        "--hicache-mem-layout",
+        "page_first",
         "--reasoning-parser",
         "mistral",
         "--tool-call-parser",
         "mistral",
-        "--context-length",
-        context,
-        "--max-running-requests",
-        requests,
-        *(["--max-total-tokens", cap] if cap else []),
-        *(["--mem-fraction-static", fraction] if fraction else []),
-        "--chunked-prefill-size",
-        chunk,
-        "--disable-radix-cache",
-        "--disable-overlap-schedule",
-        "--disable-prefill-cuda-graph",
-        "--disable-decode-cuda-graph",
+        "--default-chat-template-kwargs",
+        '{"reasoning_effort":"xhigh"}',
         "--watchdog-timeout",
         "1800",
     ]
@@ -175,7 +176,12 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             else json.dumps({"metadata": {"total_size": 4}, "weight_map": mapping})
         )
         for shard in {v for v in mapping.values() if isinstance(v, str)}:
-            (model / shard).write_text("weight bytes")
+            # A tiny safetensors header lets the real FILE identity reader hash
+            # all four shards without loading a checkpoint.
+            header = b'{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}'
+            (model / shard).write_bytes(
+                len(header).to_bytes(8, "little") + header + b"\0\0"
+            )
 
     def _launch(
         self,
@@ -186,14 +192,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         args: tuple[str, ...] = (),
         cwd: Path | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[str], list[str]]:
-        """Run the recipe in one workspace, and report what the server was given.
-
-        The interpreter answers the index probe by handing the script to the
-        interpreter running this check, and refuses every other call; the CLI
-        records the environment it was exec'd with and each argument it got, and
-        tells an unset name from an empty one. An empty argv therefore means the
-        launch was refused before the CLI.
-        """
+        """Intercept exec. Any separate Python probe fails and is recorded."""
         bin_dir = temp / "bin"
         bin_dir.mkdir(exist_ok=True)
         capture = temp / "capture"
@@ -202,8 +201,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             f"CAP={shlex.quote(str(capture))}\n"
-            'if [[ "${1:-}" == "-" ]]; then exec '
-            f'{shlex.quote(sys.executable)} "$@"; fi\n'
             'printf "python\\0%s\\0" "$*" >> "$CAP"\n'
             "exit 7\n"
         )
@@ -265,7 +262,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
     @staticmethod
     def _flag(argv: list[str], flag: str) -> str:
         assert flag in argv, argv
-        return argv[argv.index(flag) + 1]
+        # Native server overrides follow the editable defaults.
+        last = max(i for i, arg in enumerate(argv) if arg == flag)
+        return argv[last + 1]
 
     def _refused(
         self,
@@ -282,36 +281,16 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
         self.assertTrue(run.stderr.strip(), run.stdout)
         return run.stderr
 
-    def test_the_recipe_is_an_executable_bash_recipe_and_stands_alone(self):
+    def test_the_recipe_is_executable_and_uses_the_native_cli(self):
         self.assertTrue(RECIPE.is_file(), f"launch recipe missing: {RECIPE}")
         self.assertTrue(os.access(RECIPE, os.X_OK), "the recipe lost its exec bit")
         syntax = subprocess.run(
             ["bash", "-n", str(RECIPE)], capture_output=True, text=True
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
-        # It may read the shared release identity, and nothing else: no QFN
-        # execution helper, no width selector, no FR-Spec launcher, no disk tier.
-        text = RECIPE.read_text()
-        self.assertEqual(
-            re.findall(r'source "([^"]+)"', text), ["$SCRIPT_DIR/startup-summary.sh"]
-        )
-        self.assertIn("pennyroyal_version_banner", text)
-        for foreign in (
-            "frspec_launch.py",
-            "NIXL_STORAGE_BASE",
-            "--hicache",
-            "--speculative",
-            "--enable-strict-thinking",
-            "PENNY_MTP",
-        ):
-            self.assertNotIn(foreign, text, foreign)
-        # The QFN opt-outs are exactly the helper's export surface, listed rather
-        # than sourced, so a new selection there has to be answered here.
-        cleared = re.search(r"qfn_profile_exports=\(([^)]*)\)", text, re.S)
-        self.assertIsNotNone(cleared, "the recipe lost its QFN clear list")
-        self.assertEqual(sorted(set(cleared.group(1).split())), list(QFN_EXPORTS))
+        self.assertIn('exec "$SGLANG_EXE" serve', RECIPE.read_text())
 
-    def test_a_default_boot_hands_the_cli_the_text_only_launch_line(self):
+    def test_a_default_boot_requests_native_vision_and_nextn(self):
         with tempfile.TemporaryDirectory() as raw:
             run, served, argv, probes = self._launch(Path(raw))
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -320,15 +299,13 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             self.assertEqual(Path(checkpoint).name, CHECKPOINT_NAME)
             self.assertEqual(
                 argv,
-                expected_argv(checkpoint),
+                default_argv(checkpoint),
                 "\n".join(shlex.quote(argument) for argument in argv),
             )
-            # No KV pool preset: the sizing the runtime profiles from the free
-            # memory is in charge, and the report says so rather than a number
-            # this launch never passed.
-            self.assertNotIn("--max-total-tokens", argv, argv)
-            self.assertIn("total tokens auto", run.stdout, run.stdout)
-            # One selected model, local, text-only, one device.
+            self.assertNotIn("--max-total-tokens", argv)
+            self.assertNotIn("--context-length", argv)
+            self.assertEqual(served["PENNYROYAL_NATIVE_ROOT"], str(ROOT))
+            self.assertEqual(served["SGLANG_HICACHE_MAMBA_EXTRA_GB"], "2.34")
             self.assertEqual(self._flag(argv, "--tokenizer-path"), checkpoint)
             self.assertNotIn("--language-model-only", argv, argv)
             self.assertNotIn("--trust-remote-code", argv, argv)
@@ -338,13 +315,13 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             # The conv-state name is spelled as this source declares it, and the
             # release identity is printed before any preflight step can fail.
             self.assertIn("SGLANG_MAMBA_CONV_DTYPE", ENVIRON.read_text())
-            self.assertIn(f"Penny Royal {VERSION} |", run.stdout)
+            self.assertRegex(
+                run.stdout, rf"Penny Royal (?:DEV|{re.escape(VERSION)}) \|"
+            )
             # The side-car the index does not name did not reach the launch.
             self.assertNotIn("consolidated.00.00.pt", run.stdout)
 
-    def test_a_preached_qfn_environment_stays_out_and_the_rust_choice_stays_pinned(
-        self,
-    ):
+    def test_flash_next_exports_are_cleared_before_native_runtime_selection(self):
         # A startup file or service unit carried over from the Flash-Next launch
         # exports its whole qualified stack, and the fallback spellings of the
         # server choice too: none of them may reach the process that serves, while
@@ -365,10 +342,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertTrue(argv, "the launch never reached the CLI")
             for name in QFN_EXPORTS:
-                if name in PINNED_RUST:
-                    self.assertEqual(served[name], PINNED_RUST[name], name)
-                else:
-                    self.assertEqual(served[name], "__absent__", name)
+                self.assertEqual(served[name], "__absent__", name)
             self.assertEqual(served["CUDA_VISIBLE_DEVICES"], "3")
             self.assertEqual(served["MAX_JOBS"], "9")
 
@@ -385,7 +359,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
 
     def test_an_operator_may_move_the_limits_without_editing_the_recipe(self):
         with tempfile.TemporaryDirectory() as raw:
-            run, _, argv, _ = self._launch(
+            run, served, argv, _ = self._launch(
                 Path(raw),
                 {
                     "CONTEXT_LENGTH": "32768",
@@ -408,7 +382,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 ("--mamba-ssm-dtype", "float32"),
             ):
                 self.assertEqual(self._flag(argv, flag), value, flag)
-            self.assertIn("mamba conv float16", run.stdout)
+            self.assertEqual(served["SGLANG_MAMBA_CONV_DTYPE"], "float16")
             # The baseline itself does not move with them.
             for flag, value in (
                 ("--tp-size", "1"),
@@ -419,7 +393,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 ("--tool-call-parser", "mistral"),
                 ("--moe-runner-backend", "triton"),
                 ("--attention-backend", "flashinfer"),
-                ("--kv-cache-dtype", "auto"),
+                ("--kv-cache-dtype", "fp8_e4m3"),
                 ("--dtype", "bfloat16"),
             ):
                 self.assertEqual(self._flag(argv, flag), value, flag)
@@ -463,52 +437,26 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                     "--mem-fraction-static",
                     "0.9",
                     "--kv-cache-dtype",
-                    "fp8_e4m3",
+                    "auto",
                 ),
             )
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(probes, [], "the launch ran an extra interpreter step")
-            self.assertEqual(
-                argv,
-                expected_argv(
-                    str(model),
-                    cap="65536",
-                    context="32768",
-                    served="lechonk test",
-                    requests="4",
-                    chunk="4096",
-                    kv_dtype="fp8_e4m3",
-                    fraction="0.9",
-                ),
-                "\n".join(shlex.quote(argument) for argument in argv),
-            )
-            # One value per option, and the option this recipe keeps for itself
-            # never reaches the CLI at all.
-            for option in (
-                "--model-path",
-                "--served-model-name",
-                "--context-length",
-                "--max-running-requests",
-                "--max-total-tokens",
-                "--chunked-prefill-size",
-                "--mem-fraction-static",
-                "--kv-cache-dtype",
+            for option, expected in (
+                ("--model-path", str(model)),
+                ("--tokenizer-path", str(model)),
+                ("--served-model-name", "lechonk test"),
+                ("--context-length", "32768"),
+                ("--max-running-requests", "4"),
+                ("--max-total-tokens", "65536"),
+                ("--chunked-prefill-size", "4096"),
+                ("--mem-fraction-static", "0.9"),
+                ("--kv-cache-dtype", "auto"),
+                ("--speculative-draft-kv-cache-dtype", "fp8_e4m3"),
             ):
-                self.assertEqual(argv.count(option), 1, option)
-            self.assertNotIn("--cache-base", argv, argv)
-            # The tokenizer is the checkpoint, from whichever source named it.
-            self.assertEqual(self._flag(argv, "--tokenizer-path"), str(model))
-            # The report says what this boot asked for, in the same words.
-            for phrase in (
-                "KV dtype fp8_e4m3",
-                "context 32768",
-                "total tokens 65536",
-                "memory fraction 0.9",
-                "requests 4",
-                "chunked prefill 4096",
-                "served as lechonk test",
-            ):
-                self.assertIn(phrase, run.stdout, run.stdout)
+                self.assertEqual(self._flag(argv, option), expected)
+            self.assertNotIn("--cache-base", argv)
+            self.assertTrue((cache_base / "sglang/jit").is_dir())
 
     def test_the_model_and_the_cache_root_can_be_named_without_exporting_them(self):
         # The two settings that were only ever environment variables, with the
@@ -533,8 +481,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(self._flag(argv, "--model-path"), str(model))
             self.assertEqual(self._flag(argv, "--tokenizer-path"), str(model))
-            self.assertIn(f"{model} (4 shards)", run.stdout, run.stdout)
-            self.assertIn(str(cache_base), run.stdout, run.stdout)
             for name, suffix in CACHE_DIRS:
                 self.assertEqual(served[name], f"{cache_base}/{suffix}", name)
                 self.assertTrue((cache_base / suffix).is_dir(), suffix)
@@ -549,20 +495,14 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 Path(raw), args=("--mem-fraction-static=0.94",)
             )
             self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertEqual(
-                argv,
-                expected_argv(self._flag(argv, "--model-path"), fraction="0.94"),
-            )
-            self.assertNotIn("--max-total-tokens", argv, argv)
-            self.assertIn("memory fraction 0.94", run.stdout, run.stdout)
-            self.assertIn("total tokens auto", run.stdout, run.stdout)
+            self.assertEqual(self._flag(argv, "--mem-fraction-static"), "0.94")
+            self.assertNotIn("--max-total-tokens", argv)
         for exported in ("PENNY_MEM_FRACTION_STATIC", "MEM_FRACTION_STATIC"):
             with self.subTest(setting=exported):
                 with tempfile.TemporaryDirectory() as raw:
                     run, _, argv, _ = self._launch(Path(raw), {exported: "0.94"})
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertNotIn("--mem-fraction-static", argv, argv)
-                    self.assertIn("memory fraction auto", run.stdout, run.stdout)
+                    self.assertEqual(self._flag(argv, "--mem-fraction-static"), "0.95")
         # The two cache formats this bring-up is measured on, weights unchanged.
         for kv_dtype in ("auto", "fp8_e4m3"):
             with self.subTest(kv_cache_dtype=kv_dtype):
@@ -571,13 +511,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                         Path(raw), args=("--kv-cache-dtype", kv_dtype)
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(
-                        argv,
-                        expected_argv(
-                            self._flag(argv, "--model-path"), kv_dtype=kv_dtype
-                        ),
-                    )
-                    self.assertIn(f"KV dtype {kv_dtype}", run.stdout, run.stdout)
+                    self.assertEqual(self._flag(argv, "--kv-cache-dtype"), kv_dtype)
 
     def test_help_names_every_option_without_a_model_or_a_cache(self):
         # An operator's first call has to answer "what can I set?" before any of it
@@ -602,62 +536,33 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                         "--chunked-prefill-size",
                         "--mem-fraction-static",
                         "--kv-cache-dtype",
+                        "--max-mamba-cache-size",
+                        "--hicache-size",
+                        "--nixl",
+                        "--dsa-indexer",
+                        "--moe-prefill-backend",
+                        "--speculative-token-map",
                         "fp8_e4m3",
                     ):
                         self.assertIn(option, run.stdout, run.stdout)
 
     def test_a_command_line_this_recipe_cannot_honor_is_refused_before_the_cli(self):
-        # An argument that is not understood is an error, not a hint: nothing is
-        # forwarded to the server unfiltered, a value that cannot be honored is
-        # refused by the same guard that has always refused it from the
-        # environment, and a value that names nothing at all is refused rather
-        # than quietly replaced by the export behind it.
         for label, args, phrase in (
-            ("a typo", ("--contxt-length", "4096"), "not an option"),
-            ("a flag of the server alone", ("--tp-size=2",), "not an option"),
-            ("an argument that is not an option", ("serve",), "Unexpected argument"),
-            ("nothing after the option", ("--context-length",), "needs a value"),
+            ("a typo", ("--contxt-length", "4096"), "Unknown option"),
+            ("more than one rank", ("--tp-size=2",), "TP_SIZE=1"),
+            ("positional", ("serve",), "Unexpected positional"),
+            ("missing value", ("--context-length",), "invalid value"),
+            ("Flash-Next option", ("--mtp-policy", "tiered"), "Flash-Next option"),
+            ("invalid indexer", ("--dsa-indexer", "unknown"), "--dsa-indexer"),
             (
-                "an option where a value belongs",
-                ("--context-length", "--max-running-requests", "4"),
-                "needs a value",
+                "invalid prefill",
+                ("--moe-prefill-backend", "unknown"),
+                "--moe-prefill-backend",
             ),
             (
                 "the same option twice",
                 ("--context-length", "4096", "--context-length", "8192"),
                 "more than once",
-            ),
-            ("a count, not a number", ("--context-length", "abc"), "CONTEXT_LENGTH"),
-            (
-                "requests below one",
-                ("--max-running-requests", "0"),
-                "MAX_RUNNING_REQUESTS",
-            ),
-            (
-                "a ceiling off the page grid",
-                ("--max-total-tokens", "16032"),
-                "page size",
-            ),
-            (
-                "a ceiling that cannot hold a request",
-                ("--context-length", "32768", "--max-total-tokens", "16384"),
-                "CONTEXT_LENGTH",
-            ),
-            (
-                "a chunk off the page grid",
-                ("--chunked-prefill-size", "2049"),
-                "PREFILL_CHUNK_SIZE",
-            ),
-            (
-                "a percent rather than a fraction",
-                ("--mem-fraction-static", "94"),
-                "0.N",
-            ),
-            ("the whole card", ("--mem-fraction-static", "1"), "0.N"),
-            (
-                "a format nobody measured here",
-                ("--kv-cache-dtype", "fp8_e5m2"),
-                "auto or fp8_e4m3",
             ),
         ):
             with self.subTest(refusal=label):
@@ -711,7 +616,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                             },
                             args=args,
                         )
-                    self.assertIn("needs a value", stderr)
+                    self.assertIn("invalid value", stderr)
 
     def test_a_relative_path_named_on_the_command_line_is_used_as_it_says(self):
         # A value that starts with a dot is a value: the loader gets the spelling
@@ -736,9 +641,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             )
 
     def test_an_explicit_kv_cap_is_an_opt_in_ceiling_and_a_blank_one_is_auto(self):
-        # Every spelling of "no cap" reaches the same launch line as no cap at
-        # all, and an exported one is still the only thing that can put the flag
-        # on the line or decide the number in the report.
+        # An explicit context length alone must never set the KV ceiling.
         for label, presets, cap in (
             ("unset", {}, ""),
             ("blank", {"MAX_TOTAL_TOKENS": ""}, ""),
@@ -749,52 +652,42 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as raw:
                     run, _, argv, _ = self._launch(Path(raw), presets)
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    expected = expected_argv(
-                        self._flag(argv, "--model-path"),
-                        cap,
-                        presets.get("CONTEXT_LENGTH", "8192"),
-                    )
-                    self.assertEqual(argv, expected, expected)
-                    reported = cap if cap else "auto"
-                    self.assertIn(f"total tokens {reported}", run.stdout, run.stdout)
-        # A cap that is there but cannot be what the server divides by the page
-        # size, cannot hold one request, or is not a count at all is refused
-        # before the CLI, with the setting the operator set named in the message.
-        for label, presets, phrase in (
-            ("not a count", {"MAX_TOTAL_TOKENS": "16k"}, "positive integer"),
-            ("negative", {"MAX_TOTAL_TOKENS": "-131072"}, "positive integer"),
-            ("zero", {"MAX_TOTAL_TOKENS": "0"}, "positive integer"),
-            ("not page aligned", {"MAX_TOTAL_TOKENS": "1048600"}, "page size"),
-            (
-                "below one request",
-                {"CONTEXT_LENGTH": "1048576", "MAX_TOTAL_TOKENS": "524288"},
-                "CONTEXT_LENGTH",
-            ),
-            # And the prefill chunk is checked on its own, with no cap in sight.
-            ("prefill alone", {"PREFILL_CHUNK_SIZE": "100"}, "PREFILL_CHUNK_SIZE"),
-        ):
-            with self.subTest(refusal=label):
-                with tempfile.TemporaryDirectory() as raw:
-                    stderr = self._refused(Path(raw), label, presets)
-                self.assertIn(phrase, stderr)
+                    if cap:
+                        self.assertEqual(self._flag(argv, "--max-total-tokens"), cap)
+                    else:
+                        self.assertNotIn("--max-total-tokens", argv)
+                    if "CONTEXT_LENGTH" in presets:
+                        self.assertEqual(
+                            self._flag(argv, "--context-length"),
+                            presets["CONTEXT_LENGTH"],
+                        )
+                    else:
+                        self.assertNotIn("--context-length", argv)
 
-    def test_every_flag_the_recipe_passes_is_a_server_argument_of_this_source(self):
-        # Every long option is the dashed form of a ServerArgs field, so the launch
-        # line cannot name a flag this source has never heard of.
-        source = SERVER_ARGS.read_text()
+    def test_beta_backend_choices_remain_independent(self):
         with tempfile.TemporaryDirectory() as raw:
-            run, _, argv, _ = self._launch(Path(raw))
-        self.assertEqual(run.returncode, 0, run.stderr)
-        for argument in argv:
-            if not argument.startswith("--"):
-                continue
-            self.assertIn(f"\n    {argument[2:].replace('-', '_')}: ", source, argument)
-        # And the flag the recipe deliberately does not pass exists, so the JSON
-        # override is a choice rather than a workaround for a missing name.
-        self.assertIn("\n    language_model_only: ", source)
-        # And the one option this recipe takes for itself is not a server argument:
-        # --cache-base is the launcher's own setting, never a pass-through.
-        self.assertNotIn("\n    cache_base: ", source)
+            for indexer in ("auto", "b12x"):
+                for prefill in ("triton", "mxfp8"):
+                    with self.subTest(indexer=indexer, prefill=prefill):
+                        run, _, argv, _ = self._launch(
+                            Path(raw),
+                            args=(
+                                "--dsa-indexer",
+                                indexer,
+                                "--moe-prefill-backend",
+                                prefill,
+                            ),
+                        )
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        expected = {"pennyroyal_fp8_lm_head": True}
+                        if indexer == "b12x":
+                            expected["pennyroyal_dsa_indexer"] = "b12x"
+                        if prefill == "mxfp8":
+                            expected["pennyroyal_moe_prefill"] = "mxfp8"
+                        self.assertEqual(
+                            json.loads(self._flag(argv, "--json-model-override-args")),
+                            expected,
+                        )
 
     def test_a_missing_native_asset_is_refused_before_the_cli(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -825,64 +718,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             stderr = self._refused(temp, "tokenizer.json", model=model)
             self.assertIn("tokenizer.json", stderr)
             self.assertIn("tekken.json", stderr)
-
-    def test_an_index_that_is_not_the_released_layout_is_refused_before_the_cli(self):
-        # The released layout is four shards and the index maps every weight to
-        # exactly those names: nothing missing, nothing extra, nothing unnamed.
-        with tempfile.TemporaryDirectory() as raw:
-            temp = Path(raw)
-            model = self._fixture(temp)
-            released = {
-                f"layers.{index}.w": LECHONK_SHARDS[index % len(LECHONK_SHARDS)]
-                for index in range(12)
-            }
-            for label, weight_map, text, phrase in (
-                ("an index naming no weight", {}, None, "maps no weight"),
-                ("an index with no weight map", None, "{}", "cannot read"),
-                ("an index that is not json", None, '{"weight_map": ', "cannot read"),
-                (
-                    "a shard mapped by nothing",
-                    {k: v for k, v in released.items() if v != LECHONK_SHARDS[3]},
-                    None,
-                    "maps only",
-                ),
-                (
-                    "a shard replaced by an extra file",
-                    {
-                        k: ("extra.safetensors" if v == LECHONK_SHARDS[3] else v)
-                        for k, v in released.items()
-                    },
-                    None,
-                    "unexpected shard",
-                ),
-                (
-                    "a null entry beside the released four",
-                    dict(released, extra_w=None),
-                    None,
-                    "unexpected shard",
-                ),
-                (
-                    "a fifth shard name",
-                    dict(
-                        released,
-                        layers_9="consolidated-00005-of-00005.safetensors",
-                    ),
-                    None,
-                    "unexpected shard",
-                ),
-            ):
-                with self.subTest(refusal=label):
-                    self._write_index(model, weight_map, text)
-                    stderr = self._refused(temp, label, model=model)
-                    self.assertIn(CHECKPOINT_NAME, stderr)
-                    self.assertIn(phrase, stderr)
-                    for stray in (
-                        *LECHONK_SHARDS,
-                        "extra.safetensors",
-                        "consolidated-00005-of-00005.safetensors",
-                    ):
-                        (model / stray).unlink(missing_ok=True)
-                    self._write_index(model)
 
     def test_a_checkpoint_path_the_loader_cannot_glob_is_refused(self):
         # The mistral load format globs the checkpoint path unescaped, so the glob
@@ -926,8 +761,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                     self.assertEqual(run.returncode, 0, run.stderr)
                     for flag in ("--model-path", "--tokenizer-path"):
                         self.assertEqual(self._flag(argv, flag), str(linked), flag)
-                    self.assertIn(f"{linked} (4 shards)", run.stdout)
-                    self.assertNotIn(f"{linked}/ ", run.stdout)
             # The one path whose only separator has to survive: the refusal names
             # the root, not an empty string it trimmed past it.
             stderr = self._refused(
@@ -957,7 +790,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                     for name, suffix in CACHE_DIRS:
                         self.assertEqual(served[name], f"{cache_base}/{suffix}", name)
                         self.assertTrue((cache_base / suffix).is_dir(), suffix)
-                    self.assertIn(str(cache_base), run.stdout)
 
     def test_a_bad_path_or_missing_setting_is_refused_before_the_cli(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -971,35 +803,17 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 ),
                 ("no checkpoint named at all", {}, ("TARGET_MODEL",)),
                 ("no cache root named at all", {}, ("CACHE_BASE",)),
-                ("no interpreter", {"PYTHON": str(temp / "gone-python")}, ()),
+                (
+                    "no interpreter",
+                    {"PYTHON": str(temp / "gone-python")},
+                    ("SGLANG_EXE",),
+                ),
                 ("no CLI", {"SGLANG_EXE": str(temp / "gone-sglang")}, ()),
             ):
                 with self.subTest(refusal=label):
                     self._refused(temp, label, presets, missing, model=model)
 
-    def test_an_impossible_capacity_choice_is_refused_before_the_cli(self):
-        refusals = {
-            "MAX_TOTAL_TOKENS": ("16032", "page size"),
-            "PREFILL_CHUNK_SIZE": ("2049", "page size"),
-            "CONTEXT_LENGTH": ("abc", "CONTEXT_LENGTH"),
-            "MAX_RUNNING_REQUESTS": ("0", "MAX_RUNNING_REQUESTS"),
-            "WATCHDOG_TIMEOUT": ("soon", "WATCHDOG_TIMEOUT"),
-            "SGLANG_MAMBA_CONV_DTYPE": ("float8", "SGLANG_MAMBA_CONV_DTYPE"),
-        }
-        for name, (value, phrase) in refusals.items():
-            with self.subTest(setting=name):
-                with tempfile.TemporaryDirectory() as raw:
-                    stderr = self._refused(Path(raw), name, {name: value})
-                self.assertIn(phrase, stderr)
-        # One request has to fit the pool the launch asks for, and a wider
-        # topology belongs to the Flash-Next launch, not this one.
-        with tempfile.TemporaryDirectory() as raw:
-            stderr = self._refused(
-                Path(raw),
-                "pool",
-                {"CONTEXT_LENGTH": "32768", "MAX_TOTAL_TOKENS": "16384"},
-            )
-        self.assertIn("MAX_TOTAL_TOKENS", stderr)
+    def test_only_a_single_model_rank_is_accepted(self):
         for tp_size in ("2", "eight"):
             with self.subTest(tp_size=tp_size):
                 with tempfile.TemporaryDirectory() as raw:
@@ -1008,27 +822,6 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             run, _, argv, _ = self._launch(Path(raw), {"TP_SIZE": "1"})
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(self._flag(argv, "--tp-size"), "1")
-
-    def test_the_startup_report_is_compact_and_names_nothing_it_did_not_pass(self):
-        with tempfile.TemporaryDirectory() as raw:
-            run, _, _, _ = self._launch(Path(raw))
-        self.assertEqual(run.returncode, 0, run.stderr)
-        report = run.stdout
-        self.assertLessEqual(len(report.splitlines()), 20, report)
-        for phrase in (
-            "mistral5_mxfp4",
-            "flashinfer",
-            "(4 shards)",
-            "context 8192",
-            "requests 2",
-            "http://0.0.0.0:8001",
-            CHECKPOINT_NAME,
-        ):
-            self.assertIn(phrase, report, report)
-        # Nothing the Flash-Next launch has an answer for is claimed here, and no
-        # environment dump can hide a credential in the service journal.
-        for phrase in ("FR-Spec", "HiCache", "NIXL", "draft", "HF_HOME", "TOKEN"):
-            self.assertNotIn(phrase, report, report)
 
 
 if __name__ == "__main__":

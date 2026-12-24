@@ -56,6 +56,17 @@ NEXT_LAUNCHERS = (
 )
 
 
+def launch_source(launcher: Path) -> str:
+    """Follow the native recipe's two setup includes at their call sites."""
+    source = launcher.read_text()
+    if launcher.parent == CONFIGS:
+        for helper in ("flash-next-setup.sh", "native-setup.sh"):
+            include = f'source "$SCRIPT_DIR/{helper}"'
+            assert source.count(include) == 1
+            source = source.replace(include, (CONFIGS / helper).read_text())
+    return source
+
+
 class AdaptiveLaunchRecipeTest(unittest.TestCase):
     def text(self, path: Path) -> str:
         self.assertTrue(path.is_file(), f"launch recipe missing: {path}")
@@ -68,7 +79,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
 
     def test_every_next_launcher_adaptive_widths_the_launch(self):
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 # One setting picks the policy file AND the launch width that can
                 # carry it, so the pair cannot drift apart between a native
@@ -181,27 +192,38 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
 
     def test_every_next_launcher_pins_the_policy_in_the_namespace(self):
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 # The runtime policy file is an image/repo asset, never a
                 # copy of the host-mounted config directory.
                 self.assertRegex(
                     text, r'source ".*(IMAGE_CONFIGS|SCRIPT_DIR)/mtp-policy\.sh"'
                 )
-                self.assertIn('--field "speculative_adaptive=true"', text)
-                self.assertRegex(
-                    text, r'--field "speculative_adaptive[a-z_]*_sha256=\$ADAPTIVE'
-                )
-                # Namespace fields follow the launch line, so an incompatible
-                # old namespace can never alias the adaptive one. The approved
-                # identities themselves live in the shared selector, once.
-                self.assertIn(
-                    '--field "speculative_num_steps=$PENNY_MTP_SPEC_STEPS"', text
-                )
-                self.assertIn(
-                    '--field "speculative_num_draft_tokens=$PENNY_MTP_DRAFT_TOKENS"',
-                    text,
-                )
+                if launcher.parent == CONFIGS:
+                    # The native CLI hashes the selected policy after argument resolution.
+                    native = (ROOT / "scripts/pennyroyal/frspec_launch.py").read_text()
+                    self.assertIn("Path(cfg.speculative_adaptive_config)", native)
+                    for field in (
+                        "speculative_adaptive",
+                        "speculative_num_steps",
+                        "speculative_num_draft_tokens",
+                    ):
+                        self.assertIn(f'"{field}": cfg.{field}', native)
+                else:
+                    self.assertIn('--field "speculative_adaptive=true"', text)
+                    self.assertRegex(
+                        text, r'--field "speculative_adaptive[a-z_]*_sha256=\$ADAPTIVE'
+                    )
+                    # Namespace fields follow the launch line, so an incompatible
+                    # old namespace can never alias the adaptive one. The approved
+                    # identities themselves live in the shared selector, once.
+                    self.assertIn(
+                        '--field "speculative_num_steps=$PENNY_MTP_SPEC_STEPS"', text
+                    )
+                    self.assertIn(
+                        '--field "speculative_num_draft_tokens=$PENNY_MTP_DRAFT_TOKENS"',
+                        text,
+                    )
                 # The hash is namespace identity and nothing else: no launcher and
                 # not the shared selector carries a POLICY checksum to refuse a
                 # boot with (3.1.1 compared one hard-coded hash, which could not
@@ -281,16 +303,22 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         # validates the token IDs. Both paths still say plainly when the map or
         # the checkpoint tokenizer is not there to launch with.
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn("--speculative-token-map", text)
-                self.assertIn('[[ -f "$TOKEN_MAP" ]]', text)
+                token_map = (
+                    "$SCRIPT_DIR/frspec/flash-next-64k.pt"
+                    if launcher.parent == CONFIGS
+                    else "$TOKEN_MAP"
+                )
+                self.assertIn(f'[[ -f "{token_map}" ]]', text)
+                self.assertIn(f'--speculative-token-map "{token_map}"', text)
                 self.assertIn("tokenizer.json", text)
         pinned = self.text(LAUNCH / "config" / "start-flash-next-frspec.sh")
         self.assertIn(TOKEN_MAP_SHA256, pinned)
         recipe = self.text(CONFIGS / "serve-flash-next-frspec.sh")
         self.assertNotIn(TOKEN_MAP_SHA256, recipe)
-        self.assertIn('--token-map "$TOKEN_MAP"', recipe)
+        self.assertIn('exec "$SGLANG_EXE" serve', recipe)
         self.assertNotIn("tokenizer differs", recipe)
 
     def test_every_frspec_launcher_selects_the_target_runner_by_topology(self):
@@ -306,7 +334,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
         self.assertIn("${requested:-flashinfer_sm12x_nvfp4_penny}", helper)
         self.assertIn("PENNY_MOE_RUNNER_BACKEND=flashinfer_cutlass", helper)
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('pennyroyal_frspec_moe_runner "$TP_SIZE"', text)
                 self.assertIn('--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"', text)
@@ -531,7 +559,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
             with self.subTest(tp=tp):
                 self.assertEqual(self._resolve_fraction(tp), "0.97")
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn('pennyroyal_frspec_mem_fraction "$TP_SIZE"', text)
                 self.assertIn(
@@ -680,7 +708,7 @@ class AdaptiveLaunchRecipeTest(unittest.TestCase):
                 self.assertEqual(self._resolved_capacity(tp), "4 24 tiered")
         # And both FR-Spec entry points make that call ahead of both files.
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertLess(
                     text.index("pennyroyal_frspec_tp1_defaults"),
@@ -936,7 +964,7 @@ class SharedImageCacheLaunchPathTest(unittest.TestCase):
     def test_every_launch_path_builds_the_same_argument_array(self):
         for launcher in self.LAUNCHERS:
             with self.subTest(launcher=str(launcher)):
-                text = launcher.read_text()
+                text = launch_source(launcher)
                 # The helper is read, resolved and spliced; no launch path states the
                 # flags of its own, so none can drift from the others. A recipe is
                 # always read from the tree it ships with; a mounted startup file is
@@ -954,10 +982,9 @@ class SharedImageCacheLaunchPathTest(unittest.TestCase):
                     )
                     self.assertIn("which this image does not carry", text)
                 else:
-                    self.assertRegex(
-                        text,
-                        r'source ".*\$SCRIPT_DIR/mm-preprocess-cache\.sh"\n'
-                        r"pennyroyal_mm_preprocess_cache_args\n",
+                    self.assertIn('source "$SCRIPT_DIR/mm-preprocess-cache.sh"', text)
+                    self.assertIn(
+                        "LC_ALL=C.UTF-8 pennyroyal_mm_preprocess_cache_args", text
                     )
                 self.assertIn('"${PENNY_MM_PREPROCESS_CACHE_ARGS[@]}"', text)
 
@@ -1079,7 +1106,7 @@ class RetiredRoutingProfileAssetTest(unittest.TestCase):
         # helper -- the measured 0.97 on the single device and the 0.94 the
         # two-card report ran at -- rather than hardcoding one of its own.
         for launcher in NEXT_LAUNCHERS:
-            text = self.text(launcher)
+            text = launch_source(launcher)
             with self.subTest(launcher=str(launcher)):
                 self.assertIn("--speculative-algorithm NEXTN", text)
                 self.assertIn('--speculative-num-steps "$PENNY_MTP_SPEC_STEPS"', text)
