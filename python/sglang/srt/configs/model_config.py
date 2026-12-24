@@ -1703,9 +1703,33 @@ class ModelConfig:
                     f"supported in ROCm."
                 )
             if self.quantization not in optimized_quantization_methods:
-                # Don't warn for MXFP4/MXFP8 on SM100 since they have optimized kernels
+                # Don't warn for MXFP4/MXFP8 on SM100 since they have optimized
+                # kernels. Native Mistral5 reports its actual expert routes instead.
+                native_arch = _hf_arch(self.hf_config)
+                native_module = (
+                    "mistral5_mtp"
+                    if native_arch == "Mistral5ForCausalLMMTP"
+                    else "mistral5"
+                )
+                native_mistral5 = (
+                    self.quantization == "mistral5_mxfp4"
+                    and native_arch
+                    in (
+                        "Mistral5ForCausalLM",
+                        "Mistral5ForConditionalGeneration",
+                        "Mistral5ForCausalLMMTP",
+                    )
+                    and getattr(self, "model_impl", None)
+                    in (ModelImpl.AUTO, ModelImpl.SGLANG)
+                    and getattr(self, "_resolved_model_impl", ModelImpl.SGLANG)
+                    in (ModelImpl.AUTO, ModelImpl.SGLANG)
+                    and not _hf_attr(self.hf_config, "auto_map")
+                    and native_module not in envs.SGLANG_DISABLED_MODEL_ARCHS.get()
+                    and not envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get()
+                )
                 if not (
-                    self.quantization in ["mxfp4", "mxfp8"] and is_sm100_supported()
+                    (self.quantization in ["mxfp4", "mxfp8"] and is_sm100_supported())
+                    or native_mistral5
                 ):
                     logger.warning(
                         "%s quantization is not fully "
