@@ -85,6 +85,11 @@ class Mistral5PagePoolHost(QSACompressedPoolHost):
             pin_memory=pin_memory,
             device=device,
             allocator_type=allocator_type,
+            allocation_label=(
+                "Mistral 5 FP8 KV scales"
+                if scales
+                else "Mistral 5 DSA index keys and row scales"
+            ),
         )
         # QSA initialization used the adapter for its geometry and pointer
         # tables.  Keep the real Mistral pool as the public device_pool and
