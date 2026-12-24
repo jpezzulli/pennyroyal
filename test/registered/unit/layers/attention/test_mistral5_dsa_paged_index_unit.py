@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     Mistral5DsaTokenToKVPool,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -560,7 +561,10 @@ class TestPagedSelectionMatchesTheBase(unittest.TestCase):
         ].to(torch.int64)
         fb.forward_mode = ForwardMode.TARGET_VERIFY
         fb.spec_info = SimpleNamespace(
-            draft_token_num=width, topk=1, ragged_verify_layout=None
+            draft_token_num=width,
+            topk=1,
+            ragged_verify_layout=None,
+            tree_topk=1,
         )
         q, w = _index_inputs(2 * width)
         captured = self.fx.capture(fb)
@@ -597,6 +601,52 @@ class TestPagedSelectionMatchesTheBase(unittest.TestCase):
                 # Each row includes its current token and excludes every later
                 # proposal, however populated, plus the other request's slots.
                 self.assertEqual(_kept(slots, valid), expected)
+
+    def test_irregular_ngram_verify_is_refused_before_planning(self):
+        """A uniform row product does not make NGRAM's sibling tree a chain."""
+        prefixes = [65, 70]
+        width, requests = 3, len(prefixes)
+        fb = _decode_batch(self.fx.table, [0, 2], prefixes)
+        fb.positions = torch.tensor(
+            [[p, p + 1, p + 1] for p in prefixes], dtype=torch.int64
+        ).reshape(-1)
+        # Siblings share logical positions, but physical outputs use p, p+1, p+2.
+        output_positions = torch.tensor(
+            [[p, p + 1, p + 2] for p in prefixes], dtype=torch.int64
+        ).reshape(-1)
+        fb.out_cache_loc = self.fx.table[
+            torch.tensor([0, 0, 0, 2, 2, 2]), output_positions
+        ].to(torch.int64)
+        fb.forward_mode = ForwardMode.TARGET_VERIFY
+
+        # Root -> {1, 2}; NgramVerifyInput supplies tree_topk=-1 itself.
+        tree_mask = torch.tensor([[1, 0, 0], [1, 1, 0], [1, 0, 1]], dtype=torch.bool)
+        fb.spec_info = NgramVerifyInput(
+            custom_mask=tree_mask.repeat(requests, 1, 1).reshape(-1),
+            positions=fb.positions,
+            retrieve_index=torch.arange(requests * width, dtype=torch.int64).reshape(
+                requests, width
+            ),
+            retrieve_next_token=torch.tensor([[1, -1, -1]] * requests),
+            retrieve_next_sibling=torch.tensor([[-1, 2, -1]] * requests),
+            draft_token_num=width,
+        )
+
+        backend = self.fx.backend
+        dense = backend._dense_backend
+        with patch.object(dense, "init_forward_metadata") as eager_prep:
+            with self.assertRaisesRegex(
+                NotImplementedError, "fixed chain drafts only.*tree_topk=-1"
+            ):
+                backend.init_forward_metadata(fb)
+            eager_prep.assert_not_called()
+        with self.assertRaisesRegex(
+            NotImplementedError, "fixed chain drafts only.*tree_topk=-1"
+        ):
+            backend.init_forward_metadata_out_graph(fb, in_capture=True)
+        self.assertIsNone(backend.rows)
+        self.assertIsNone(backend._index_scratch)
+        self.assertEqual(backend._dense_backend.out_graph_prep_calls, 0)
 
     def test_native_w4_replay_clears_stale_score_tails(self):
         """The native W4 fast path reuses scores without admitting stale tails."""

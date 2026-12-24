@@ -396,6 +396,21 @@ def _ordinary_eager_step() -> bool:
     return not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
 
 
+def _reject_irregular_verify(forward_batch: ForwardBatch) -> None:
+    """Refuse verify trees that cannot use the fixed-chain row/recurrence plan."""
+    if not forward_batch.forward_mode.is_target_verify():
+        return
+    spec = getattr(forward_batch, "spec_info", None)
+    # Older compatible inputs have only topk (or no tree metadata).  Their
+    # existing topk/shape guards still apply; an explicit tree_topk is authoritative.
+    tree_topk = getattr(spec, "tree_topk", 1)
+    if tree_topk != 1:
+        raise NotImplementedError(
+            "Mistral 5 DSA target-verify supports fixed chain drafts only; "
+            f"irregular NGRAM/tree metadata has tree_topk={tree_topk!r}."
+        )
+
+
 def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
     """The b12x index selection for this build, or ``None`` to keep the baseline.
 
@@ -1057,12 +1072,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         return declared
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        _reject_irregular_verify(forward_batch)
         self._dense_backend.init_forward_metadata(forward_batch)
         self._init_dsa_metadata(forward_batch)
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
+        _reject_irregular_verify(forward_batch)
         if (
             self._dense_verify_prep_is_dead
             and forward_batch.forward_mode.is_target_verify()
@@ -1145,6 +1162,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         recorded and the address the kernels are captured against stays valid for
         the life of the backend.
         """
+        _reject_irregular_verify(forward_batch)
         mode = forward_batch.forward_mode
         self.rows = None
         self.is_sparse = False
@@ -2523,6 +2541,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         dsa_index_k_raw: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        _reject_irregular_verify(forward_batch)
         if dsa_index_q_fp8 is None:
             return self._dense_fallback(
                 layer, forward_batch, q, k, v, "extend", save_kv_cache

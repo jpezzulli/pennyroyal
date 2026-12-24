@@ -1647,7 +1647,15 @@ class TestVerify(GDPTestCase):
         prompts.append(Fixture(3, 603, same_layer_as=prompts[0].layer_params()))
         return prompts
 
-    def _run(self, fixtures, prompts, slots, req_pool_indices, envelope=False):
+    def _run(
+        self,
+        fixtures,
+        prompts,
+        slots,
+        req_pool_indices,
+        envelope=False,
+        tree_topk=None,
+    ):
         draft = self.DRAFT
         batch = len(slots)
         backend, pool = make_backend(8, intermediate_steps=draft, envelope=envelope)
@@ -1663,14 +1671,17 @@ class TestVerify(GDPTestCase):
         )
         meta = metadata_of(slots, [i * draft for i in range(batch + 1)])
         backend.forward_metadata = meta
+        spec_info = types.SimpleNamespace(
+            draft_token_num=draft, ragged_verify_layout=None
+        )
+        if tree_topk is not None:
+            spec_info.tree_topk = tree_topk
         out = backend.forward_extend(
             prompts[0].layer(),
             batch_of(
                 meta,
                 "verify",
-                spec_info=types.SimpleNamespace(
-                    draft_token_num=draft, ragged_verify_layout=None
-                ),
+                spec_info=spec_info,
                 req_pool_indices=torch.tensor(req_pool_indices, dtype=torch.int64),
             ),
             torch.stack([f.conv_in[0] for f in fixtures]),
@@ -1700,7 +1711,9 @@ class TestVerify(GDPTestCase):
         prompts = self._prompts()
         slots = [5, 2, -1]
         fixtures, windows = self._draft_fixtures(prompts, self.DRAFT)
-        _, pool, out, live_before = self._run(fixtures, prompts, slots, [6, 3, 7])
+        _, pool, out, live_before = self._run(
+            fixtures, prompts, slots, [6, 3, 7], tree_topk=1
+        )
         states, outs = self._reference_chain(fixtures, prompts[:2])
 
         for row in range(2):  # rows with a live slot; row 2 is padding
@@ -1802,6 +1815,55 @@ class TestVerify(GDPTestCase):
             atol=0,
             msg="request 1 committed nothing: conv window must be intact too",
         )
+
+    def test_irregular_ngram_verify_is_refused_before_mutating(self):
+        """NGRAM's irregular marker is refused with a uniform fixed-width batch."""
+        prompts = self._prompts()[:2]
+        fixtures, _ = self._draft_fixtures(prompts, self.DRAFT)
+        slots = [5, 2]
+        width = self.DRAFT
+        requests = len(prompts)
+        # NGRAM's exact irregular marker; no topk is invented.
+        spec = types.SimpleNamespace(
+            draft_token_num=width, ragged_verify_layout=None, tree_topk=-1
+        )
+
+        # Keep the legacy chain signals clear: topk=1 and no parent-link marker.
+        backend, pool = make_backend(8, intermediate_steps=width, topk=1)
+        for row, prompt in enumerate(prompts):
+            pool.cache.temporal[slots[row]] = prompt.reference()[0]
+            pool.cache.conv[0][slots[row]] = prompt.window_left().to(
+                pool.cache.conv[0].dtype
+            )
+        live_before = (pool.cache.temporal.clone(), pool.cache.conv[0].clone())
+        meta = metadata_of(slots, [0, width, requests * width])
+        backend.forward_metadata = meta
+        with self.assertRaisesRegex(
+            NotImplementedError, "fixed chain drafts only.*tree_topk=-1"
+        ):
+            backend.forward_extend(
+                prompts[0].layer(),
+                batch_of(
+                    meta,
+                    "verify",
+                    spec_info=spec,
+                    req_pool_indices=torch.tensor([6, 3], dtype=torch.int64),
+                ),
+                torch.stack([f.conv_in[0] for f in fixtures]),
+                torch.stack([f.a_in[0] for f in fixtures]),
+                torch.stack([f.b_in[0] for f in fixtures]),
+            )
+
+        # The NaN scratch sentinels and both live state halves must be untouched.
+        self.assertTrue(bool(torch.isnan(pool.cache.intermediate_ssm).all()))
+        self.assertTrue(
+            torch.equal(
+                pool.cache.intermediate_conv_window[0],
+                torch.zeros_like(pool.cache.intermediate_conv_window[0]),
+            )
+        )
+        torch.testing.assert_close(pool.cache.temporal, live_before[0], rtol=0, atol=0)
+        torch.testing.assert_close(pool.cache.conv[0], live_before[1], rtol=0, atol=0)
 
     def test_tree_draft_config_refuses_before_mutating(self):
         """topk > 1 is a tree draft even when the parent-link buffer is still None
