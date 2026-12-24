@@ -68,7 +68,7 @@ from sglang.srt.models.mistral5 import (
     load_mistral5_block_weight,
     warn_unloaded_params,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import add_prefix
 
 if TYPE_CHECKING:
@@ -208,6 +208,30 @@ class Mistral5ForCausalLMMTP(nn.Module):
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
         torch.cuda.empty_cache()
+
+    def get_mtp_flashinfer_draft_backends(self):
+        if (
+            getattr(self.text_config, "moe_router_bias_space", None) == "score"
+            and getattr(self.text_config, "mtp_shortcut_moe", None) is True
+            and getattr(self.text_config, "mtp_n_layers", None) == 1
+            and getattr(get_spec(), "enable_multi_layer_eagle", None) is False
+        ):
+            from sglang.srt.layers.attention.mistral5_flashinfer_draft import (
+                Mistral5FlashInferAttnBackend,
+                Mistral5FlashInferMultiStepDraftBackend,
+            )
+
+            return (
+                Mistral5FlashInferMultiStepDraftBackend,
+                Mistral5FlashInferAttnBackend,
+            )
+
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+            FlashInferMultiStepDraftBackend,
+        )
+
+        return FlashInferMultiStepDraftBackend, FlashInferAttnBackend
 
     @torch.no_grad()
     def forward(
