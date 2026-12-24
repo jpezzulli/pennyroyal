@@ -128,6 +128,7 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
     resolve_layer_indices,
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+    _report_lechonk_kv_cache_scales,
     build_load_config,
     dist_barrier_after_load,
     load_kv_cache_scales,
@@ -974,6 +975,7 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().config.dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        _report_lechonk_kv_cache_scales(model_runner=self)
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
