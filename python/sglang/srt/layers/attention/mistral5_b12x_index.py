@@ -545,11 +545,11 @@ class B12XIndexer:
         name = route if bucket == 0 else f"{route}@{bucket}"
         self.routing[name] = {"q_rows": rows, "pages": width, "scratch_bytes": nbytes}
         logger.info(
-            "b12x indexer planned %s for %d rows x %d pages (%.1f MiB)",
+            "b12x indexer allocated private %s for %d rows x %d pages (%d bytes)",
             name,
             rows,
             width,
-            nbytes / 2**20,
+            self._storage_bytes(storage),
         )
         return arena
 
@@ -626,7 +626,13 @@ class B12XIndexer:
             )
         spec = plan.scratch_specs()[0]
         nbytes = int(spec.shape[0]) * spec.dtype.itemsize
+        old_capacity = None
+        workspace_key = (device, stream)
         if spec.dtype is torch.uint8:
+            if workspace_key in self._prefill_workspaces:
+                old_capacity = self._storage_bytes(
+                    self._prefill_workspaces[workspace_key]
+                )
             backing = self._prefill_storage(device, nbytes, stream)
             storage = backing[:nbytes]
         else:
@@ -660,8 +666,39 @@ class B12XIndexer:
             "pages": pages,
             "scratch_bytes": nbytes,
         }
-        logger.info(
-            "b12x indexer planned %s for %d rows x %d pages (%.1f MiB)",
+        if backing is not None:
+            new_capacity = self._storage_bytes(backing)
+            if old_capacity is None or new_capacity > old_capacity:
+                workspace = list(self._prefill_workspaces).index(workspace_key) + 1
+                if old_capacity is None:
+                    logger.info(
+                        "b12x indexer allocated prefill backing on %s workspace %d: "
+                        "0 -> %d bytes",
+                        device,
+                        workspace,
+                        new_capacity,
+                    )
+                else:
+                    logger.info(
+                        "b12x indexer grew prefill backing on %s workspace %d: "
+                        "%d -> %d bytes (+%d bytes)",
+                        device,
+                        workspace,
+                        old_capacity,
+                        new_capacity,
+                        new_capacity - old_capacity,
+                    )
+        else:
+            logger.info(
+                "b12x indexer allocated private prefill %s for %d rows x %d pages "
+                "(%d bytes)",
+                route,
+                q_rows,
+                pages,
+                self._storage_bytes(storage),
+            )
+        logger.debug(
+            "b12x indexer planned prefill %s for %d rows x %d pages (%.1f MiB)",
             name,
             q_rows,
             pages,
