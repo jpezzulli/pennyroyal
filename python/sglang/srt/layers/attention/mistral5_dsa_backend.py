@@ -142,7 +142,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.common import add_prefix
 
@@ -2333,6 +2333,10 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         ):
             num_splits = {4: 32, 8: 22, 12: 15, 16: 23}.get(num_rows)
             if num_splits is not None:
+                # Split-KV changes softmax reduction order; deterministic mode
+                # retains the direct reader with the selected slots and lengths.
+                if get_exec().deterministic.enable_deterministic_inference:
+                    return self._attend(q, layer, slots, valid_lens)
                 # C4's tested 23-way W4 split; C5+ keeps the current reader.
                 from sglang.kernels.ops.attention.mistral5_w4_splitkv import (
                     sparse_mqa_attention_fp8_w4,
