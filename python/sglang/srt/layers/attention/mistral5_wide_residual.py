@@ -10,19 +10,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused wide-residual passes for the verified Nano W4 target verify (SM120).
+"""Fused wide-residual passes for verified Nano W4 verify and prefill (SM120).
 
 The shortcut-MoE block touches the FP32 wide residual six times per step: two
 pre-mixer reads, a mixer write followed by the shared expert's read, and the
 terminal write. Each read materializes a ``[rows, 3 * hidden]`` FP32 read and
 each write allocates a new one, so the block pays for the streams again and
-again on the one step this launch was measured on. This file replaces those
-passes on exactly the verified configuration -- a uniform W4 chain target
-verify, physical rows 4..64, contiguous CUDA FP32 ``[M, 3 * 3072]`` streams,
-BF16 out_dtype, FP32 contiguous factor vectors on the streams' device and a
-BF16 row-major update -- and nothing else; every other step, and any operand
-this file declines on its own metadata check, keeps the plain PyTorch ops in
-``models/mistral5.py``, which stay the reference and the unsupported path.
+again on the measured steps. This file replaces those passes on exactly the
+screened configurations -- a uniform W4 chain target verify at physical rows
+4..64, or ordinary target EXTEND prefill at physical rows 64..16384 (including
+uneven row counts), with contiguous CUDA FP32 ``[M, 3 * 3072]`` streams, BF16
+out_dtype, FP32 contiguous factor vectors on the streams' device and a BF16
+row-major update. Every other step, and any operand this file declines on its
+own metadata check, keeps the plain PyTorch ops in ``models/mistral5.py``,
+which stay the reference and the unsupported path.
 Nothing here raises on the dispatch path and nothing consults the ambient
 default dtype: the model loader restores the FP32 default right after
 construction, so the modules' own ``out_dtype``/``num_streams`` are the facts.
@@ -41,14 +42,20 @@ geometries:
   ``fma(s1, f1, acc)``. The stream-2 term at the measured W4 physical rows
   (``rows = batch * 4``) rounds as ``add_rn(acc, mul_rn(s2, f2))`` for
   ``rows <= 36`` and as a single ``fma(s2, f2, acc)`` for ``rows >= 40``; the
-  choice passes as a constexpr derived from the tensor's actual row count, so
-  the fused read is bit-identical to the eager read on every admitted geometry
-  and the empirical per-kernel difference never leaves this comment.
+  choice passes as a constexpr derived from the tensor's actual row count.
+  The fused read was bit-identical to eager at the measured W4 geometries;
+  prefill measurements are bounded by the sampled grid below.
 * Every launch runs with FTZ off (``enable_reflect_ftz=False``, same convention
   as ``mistral5_lechonk_index.py``), because FTZ would round a real tiny FP32
   residual term away; and the RMSNorm that consumes each read stays the exact
   torch module it is today -- the donor's read+RMSNorm fusion is deliberately
   not copied here, since it re-associates the normalization.
+
+On the installed SM120 torch 2.13 with FMA tail enabled, all five residual
+outputs were bit-identical to eager at 5888 rows across all 28 Heretic shortcut
+layers, and on a sampled shape grid through 16384 rows including uneven lengths.
+These are measured geometries, not a universal bitwise guarantee; unsupported
+operands keep the conditional eager fallback described by each wrapper.
 
 Adapted from upstream SGLang PR #59465 (Apache-2.0,
 ``sgl-project/sglang @ 3ea0f99cd82dbb57b98f2470368cc75175ec2aaf``,
@@ -120,6 +127,25 @@ def verified_w4_stream_width(streams: torch.Tensor) -> Optional[int]:
         or rows % _DRAFT_WIDTH
         or not _DRAFT_WIDTH <= rows <= _MAX_FUSED_ROWS
     ):
+        return None
+    return width // _NUM_STREAMS
+
+
+def _prefill_stream_width(streams: torch.Tensor) -> Optional[int]:
+    """Hidden width of an ordinary-prefill tensor the fused passes may serve.
+
+    Admits only a contiguous CUDA FP32 ``[M, 3 * 3072]`` with physical rows
+    64..16384 inclusive. Unlike W4 verify, ``M`` need not be a multiple of four.
+    """
+    if (
+        streams.ndim != 2
+        or streams.dtype is not torch.float32
+        or not streams.is_cuda
+        or not streams.is_contiguous()
+    ):
+        return None
+    rows, width = streams.shape
+    if width != _NUM_STREAMS * _VERIFIED_HIDDEN or not 64 <= rows <= 16384:
         return None
     return width // _NUM_STREAMS
 
@@ -282,19 +308,24 @@ def _launch_write(streams, update, write_weight, retention, read_weight, out_rea
 
 
 def wide_residual_double_read(
-    streams: torch.Tensor, factors_a: torch.Tensor, factors_b: torch.Tensor
+    streams: torch.Tensor,
+    factors_a: torch.Tensor,
+    factors_b: torch.Tensor,
+    *,
+    prefill: bool = False,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """The two wide reads of ``streams`` in one pass, as BF16 ``[rows, hidden]``.
 
     ``factors_a`` / ``factors_b`` are the precomputed FP32 read weights of two
     ``Mistral5WideResidualRead`` / ``Mistral5WideResidualConnection`` users --
     the shortcut read and the mixer-connection read of one block, in the block's
-    order. Bit-identical to the two eager reads (same operation order, same
-    BF16 round-to-nearest cast) at the admitted geometries. Returns ``None``,
-    before any launch, when the streams or either factor vector is outside what
-    was verified, so the caller runs the two eager reads instead.
+    order. The measured geometries are bit-identical to the two eager reads
+    (same operation order, same BF16 round-to-nearest cast). ``prefill`` selects
+    the ordinary-prefill row screen; its default keeps the W4 verify screen.
+    Returns ``None``, before any launch, when the streams or either factor
+    vector is outside that screen, so the caller runs the two eager reads.
     """
-    hidden = verified_w4_stream_width(streams)
+    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
     device = streams.device
     if (
         hidden is None
@@ -327,6 +358,8 @@ def write_wide_residual_read(
     update: torch.Tensor,
     write_connection,
     read_connection,
+    *,
+    prefill: bool = False,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """The residual write and its successor's read, in one pass.
 
@@ -336,11 +369,12 @@ def write_wide_residual_read(
     block runs as a write (two full-tensor temporaries) and then a read (a
     third full-tensor pass), here in one allocation plus the BF16 read row.
     Returns ``None`` -- before any launch, so the caller runs the eager pair --
-    when any operand is outside what was verified: geometry, the BF16
-    row-major update layout on the streams' device, the reading connection's
-    BF16 out_dtype, or any factor vector.
+    when any operand is outside the selected verify/prefill screen: geometry,
+    the BF16 row-major update layout on the streams' device, the reading
+    connection's BF16 out_dtype, or any factor vector. ``prefill`` defaults to
+    the original W4 verify screen.
     """
-    hidden = verified_w4_stream_width(streams)
+    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
     device = streams.device
     write_weight = write_connection.write_weight
     retention = write_connection.retention
@@ -361,15 +395,21 @@ def write_wide_residual_read(
     return out, out_read
 
 
-def write_wide_residual(streams: torch.Tensor, update: torch.Tensor, connection):
+def write_wide_residual(
+    streams: torch.Tensor,
+    update: torch.Tensor,
+    connection,
+    *,
+    prefill: bool = False,
+):
     """The terminal residual write alone, or ``connection.write``'s result.
 
-    Same FP32 streams the eager ``Mistral5WideResidualConnection.write``
-    produces, without the retained-stream temporary; any operand outside the
-    verified geometry, update layout or factor set takes the connection's own
-    write instead, so the original ops remain the unsupported path here too.
+    Uses the selected verify/prefill screen (W4 verify by default), without the
+    retained-stream temporary. Any operand outside that geometry, update layout
+    or factor set takes the connection's own write instead, so the original ops
+    remain the unsupported path here too.
     """
-    hidden = verified_w4_stream_width(streams)
+    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
     device = streams.device
     write_weight = connection.write_weight
     retention = connection.retention
