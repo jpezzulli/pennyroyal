@@ -35,6 +35,7 @@ addressing reaches exactly the bytes the flat gather does.
 import sys
 import types
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,6 +46,7 @@ from sglang.srt.layers.attention import mistral5_dsa_kernels as K
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import MISTRAL5_DSA_INDEX_PAGE as PAGE
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
@@ -892,6 +894,220 @@ class TestTargetVerifyRefusalUnchanged(unittest.TestCase):
         batch.forward_mode = _mode(extend=False, decode=False, verify=True)
         with self.assertRaisesRegex(NotImplementedError, "target-verify"):
             backend._init_dsa_metadata(batch)
+
+
+class TestBundledW4Verify(_MappingBase):
+    """The native bundled W4 route reads live verify rows at capture and replay."""
+
+    def setUp(self):
+        super().setUp()
+        # Supply only the launch facts unavailable on this CPU fixture. The
+        # planner itself must establish the successful W4 route below.
+        self.backend._b12x_bundled = True
+        self.backend._dense_verify_prep_is_dead = True
+        self.backend.is_fp8_kv = True
+        self.assertEqual(self.backend.page_size, PAGE)
+
+    def _verify_batch(self, req_rows=(2, 0, 3), seq_lens=(0, 60, 62), positions=None):
+        if positions is None:
+            positions = (0, 1, 2, 3, 60, 61, 62, 63, 62, 63, 64, 65)
+        batch = _decode_batch(self.table, seq_lens, req_rows)
+        batch.positions = torch.tensor(positions, dtype=torch.int64)
+        query_rows = torch.tensor(req_rows, dtype=torch.long).repeat_interleave(4)
+        batch.out_cache_loc = self.table[query_rows, batch.positions].to(torch.int64)
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        batch.spec_info = SimpleNamespace(
+            draft_token_num=4, topk=1, ragged_verify_layout=None
+        )
+        return batch
+
+    def _plan_verify(
+        self, batch, in_capture, draft_revision=None, target_revision=None
+    ):
+        spec = SimpleNamespace(speculative_draft_model_revision=draft_revision)
+        model = SimpleNamespace(revision=target_revision)
+        with (
+            patch.object(B, "get_spec", return_value=spec),
+            patch.object(B, "get_model", return_value=model),
+        ):
+            self.backend.init_forward_metadata_out_graph(batch, in_capture=in_capture)
+
+    def _expected_bounds(self, batch, width):
+        bounds = (batch.positions + 1).to(torch.int32)
+        bounds.masked_fill_(batch.req_pool_indices.repeat_interleave(4) == 0, 0)
+        physical_width = min(width, self.table.shape[1], self.packed.shape[0] * PAGE)
+        return bounds.clamp(max=physical_width)
+
+    def _check_selection(self, batch, slots, valid, bounds, width):
+        """Check the call and physical slots without backend mapping helpers."""
+        self.assertEqual(len(self.fake.seen), 1)
+        call = self.fake.seen[0]
+        num_requests = batch.req_pool_indices.shape[0]
+        expected_ids = torch.arange(num_requests, dtype=torch.int32).repeat_interleave(
+            4
+        )
+        self.assertEqual(call["mode"], "grouped")
+        self.assertEqual(call["shape"], (bounds.shape[0], 4, HEAD_DIM))
+        self.assertTrue(torch.equal(call["request_ids"], expected_ids))
+        self.assertTrue(torch.equal(call["lengths"], bounds))
+
+        page_width = min(width, self.table.shape[1], self.packed.shape[0] * PAGE)
+        expected_pages = torch.zeros(
+            (num_requests, page_width // PAGE), dtype=torch.int32
+        )
+        for request, pool in enumerate(batch.req_pool_indices.tolist()):
+            max_bound = int(bounds[request * 4 : (request + 1) * 4].max())
+            for page in range((max_bound + PAGE - 1) // PAGE):
+                expected_pages[request, page] = (
+                    int(self.table[pool, page * PAGE]) // PAGE
+                )
+        self.assertTrue(
+            torch.equal(call["page_table"], expected_pages),
+            f"page map != live table: {call['page_table']} != {expected_pages}",
+        )
+
+        # Every bound in this fixture is below top-k, so every causal slot must
+        # survive. Compare sets directly with the original request-table rows.
+        self.assertEqual(valid.tolist(), bounds.tolist())
+        for row, bound in enumerate(bounds.tolist()):
+            pool = int(batch.req_pool_indices[row // 4])
+            expected = set(self.table[pool, :bound].tolist())
+            actual = {int(slot) for slot in slots[row, :bound].tolist() if slot >= 0}
+            self.assertEqual(actual, expected, f"row {row} physical slot membership")
+            self.assertEqual(len(actual), bound)
+            self.assertTrue(bool((slots[row, :bound] >= 0).all()))
+            self.assertTrue(bool((slots[row, bound:] == -1).all()))
+            if bound == 1:
+                # Position zero is a real key, not a padding sentinel.
+                self.assertEqual(int(slots[row, 0]), int(self.table[pool, 0]))
+
+    def test_grouped_w4_live_mapping_and_replay(self):
+        for revision in (None, "native-rev"):
+            with self.subTest(revision=revision):
+                batch = self._verify_batch()
+                self._plan_verify(batch, True, revision, revision)
+                self.assertTrue(self.backend._verify_plan)
+                self.assertTrue(self.backend._verify_b12x_w4)
+                recorded_rows = self.backend.rows
+                recorded_lengths = recorded_rows.context_lens
+                recorded_length_ptr = recorded_lengths.data_ptr()
+                recorded_request_ptr = recorded_rows.requests.data_ptr()
+                recorded_width = self.backend.score_width_step
+                bounds = self._expected_bounds(batch, recorded_width)
+                self.assertEqual(recorded_rows.context_lens.tolist(), bounds.tolist())
+                q, w = _q(bounds.shape[0])
+
+                self.fake.seen.clear()
+                slots, valid = self.backend._select_slots(
+                    self.layer, batch, q, w, recorded_rows, recorded_width
+                )
+                # Use the full fixture table as the page-map oracle; the
+                # planner's recorded width must not narrow this assertion.
+                self._check_selection(batch, slots, valid, bounds, self.table.shape[1])
+
+                # Keep the growing chain at 126..129. Move padding from compact
+                # row 1 to row 2: the former padding row is live with the
+                # shortened remapped chain, and the former live row is padded.
+                batch.req_pool_indices.copy_(torch.tensor([3, 2, 0], dtype=torch.int64))
+                batch.seq_lens.copy_(torch.tensor([126, 20, 60], dtype=torch.int32))
+                batch.seq_lens_cpu.copy_(batch.seq_lens)
+                batch.positions.copy_(
+                    torch.tensor(
+                        [126, 127, 128, 129, 20, 21, 22, 23, 60, 61, 62, 63],
+                        dtype=torch.int64,
+                    )
+                )
+                query_rows = torch.tensor(
+                    [3, 2, 0], dtype=torch.long
+                ).repeat_interleave(4)
+                batch.out_cache_loc.copy_(
+                    self.table[query_rows, batch.positions].to(torch.int64)
+                )
+                self._plan_verify(batch, False, revision, revision)
+                replay_bounds = self._expected_bounds(
+                    batch, self.backend.score_width_step
+                )
+                # Recorded kernels retain these rows; replan must refresh their
+                # length storage in place, not replace it with a fresh tensor.
+                self.assertIs(self.backend.rows.context_lens, recorded_lengths)
+                self.assertIs(recorded_rows.context_lens, recorded_lengths)
+                self.assertEqual(
+                    self.backend.rows.context_lens.data_ptr(), recorded_length_ptr
+                )
+                self.assertEqual(
+                    recorded_rows.context_lens.data_ptr(), recorded_length_ptr
+                )
+                self.assertEqual(
+                    recorded_rows.requests.data_ptr(), recorded_request_ptr
+                )
+                self.assertEqual(
+                    self.backend.rows.requests.data_ptr(), recorded_request_ptr
+                )
+                self.assertEqual(
+                    recorded_rows.context_lens.tolist(), replay_bounds.tolist()
+                )
+                self.fake.seen.clear()
+                slots, valid = self.backend._select_slots(
+                    self.layer, batch, q, w, recorded_rows, recorded_width
+                )
+                self._check_selection(
+                    batch, slots, valid, replay_bounds, recorded_width
+                )
+                # Row 1 was padded at capture and is live now; row 2 was live
+                # at capture and is padding now with nonzero positions.
+                self.assertEqual(valid[4:8].tolist(), [21, 22, 23, 24])
+                self.assertEqual(valid[8:].tolist(), [0, 0, 0, 0])
+                self.assertTrue(bool((slots[8:] == -1).all()))
+                growing_pool = int(batch.req_pool_indices[0])
+                for row in range(4):
+                    self.assertIn(
+                        int(self.table[growing_pool, 126 + row]),
+                        set(slots[row, : int(replay_bounds[row])].tolist()),
+                    )
+
+    def test_refusals_do_not_fall_back_to_stock(self):
+        self._plan_verify(self._verify_batch(), True)
+        rows = self.backend.rows
+        width = self.backend.score_width_step
+        q, w = _q(12)
+        cases = [
+            ("pins", None),
+            ("tree", None),
+            ("ragged", None),
+            ("row-product", None),
+            ("width", None),
+            ("dense-prep", "_dense_verify_prep_is_dead"),
+            ("bf16-kv", "is_fp8_kv"),
+        ]
+        for label, attr in cases:
+            with (
+                self.subTest(label=label),
+                patch.object(self.backend, attr, False) if attr else nullcontext(),
+            ):
+                batch = self._verify_batch()
+                draft_revision = target_revision = None
+                if label == "pins":
+                    draft_revision, target_revision = "draft", "target"
+                elif label == "tree":
+                    batch.spec_info.topk = 2
+                elif label == "ragged":
+                    batch.spec_info.ragged_verify_layout = object()
+                elif label == "row-product":
+                    batch.positions = batch.positions[:-1]
+                    batch.out_cache_loc = batch.out_cache_loc[:-1]
+                elif label == "width":
+                    batch.spec_info.draft_token_num = 3
+                    batch.positions = batch.positions[:9]
+                    batch.out_cache_loc = batch.out_cache_loc[:-3]
+                self.fake.seen.clear()
+                with self.assertRaises(NotImplementedError):
+                    self._plan_verify(batch, False, draft_revision, target_revision)
+                self.assertFalse(self.backend._verify_b12x_w4)
+                with self.assertRaisesRegex(
+                    NotImplementedError, "no eligible bundled W4 b12x route"
+                ):
+                    self.backend._select_slots(self.layer, batch, q, w, rows, width)
+                self.assertEqual(self.fake.seen, [])
 
 
 if __name__ == "__main__":
