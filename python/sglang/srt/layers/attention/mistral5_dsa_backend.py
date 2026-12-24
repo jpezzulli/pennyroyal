@@ -407,6 +407,13 @@ def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
                 f"{runner.device}; an explicit {DSA_INDEXER_OVERRIDE} does not "
                 "fall back to the selection already in this tree."
             )
+        # Only the explicit bundled serving instance opts into shared eager
+        # prefill scratch; auto/external and direct construction stay legacy.
+        if hasattr(indexer, "_share_eager_prefill"):
+            indexer._share_eager_prefill = True
+            max_running = getattr(runner, "max_running_requests", None)
+            if max_running and hasattr(indexer, "_shared_prefill_plan_limit"):
+                indexer._shared_prefill_plan_limit = max(16, int(max_running))
         return indexer
     from sglang.srt.layers.attention import mistral5_b12x_index
 

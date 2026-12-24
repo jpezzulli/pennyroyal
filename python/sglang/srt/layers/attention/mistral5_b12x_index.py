@@ -50,11 +50,14 @@ Every route returns the full causal top-2048 with ``-1`` past
 ``min(length, 2048)``, so short rows keep all their causal tokens and no
 candidate is pruned; nothing caps the scoreable context but the page table.
 
-Workspace: one caller-owned arena per route and chunk-width bucket, grown only
-on a new high-water extent and reused across layers, so eight DSA layers do not
-each keep a per-length workspace. The chunk width is bounded by the page extent
-the arena can actually show, because the donor's capacity clamp does not apply
-to an explicit supertile and a 32768-token window costs 4 bytes per query row
+Workspace: default and direct indexers keep one caller-owned arena per route
+and chunk-width bucket, grown only on a new high-water extent and reused across
+layers. The explicit bundled LeChonk serving instance instead keeps a bounded
+cache of lightweight eager-prefill plans sharing one aligned byte allocation
+per device and stream; captured and nonprefill arenas remain private. The chunk
+width is bounded by the page extent the arena can actually show, because the
+donor's capacity clamp does not apply to an explicit supertile and a 32768-token
+window costs 4 bytes per query row
 per token of it. Binding -- carving views, no device work, no compilation --
 rebinds the live page table, lengths and request ids per call. During a capture
 an arena is never created or grown (the eager warmup on the same shapes has to
@@ -164,13 +167,19 @@ class _Donor:
 
 @dataclass
 class _Arena:
-    """One planned scratch arena and the extents it was sized for."""
+    """One planned scratch arena and the extents it was sized for.
+
+    Optional backing and stream fields are used only by shared eager-prefill
+    plans; legacy arenas leave them unset.
+    """
 
     plan: Any
     storage: torch.Tensor
     q_rows: int
     pages: int
     nbytes: int
+    backing: Optional[torch.Tensor] = None
+    stream: Any = None
 
 
 def _load_donor() -> Optional[_Donor]:
@@ -271,6 +280,12 @@ class B12XIndexer:
         self._device = device
         self._capability = tuple(capability)
         self._arenas: dict[tuple[str, int], _Arena] = {}
+        # Explicit bundled serving opts into this bounded, lightweight plan
+        # cache. Default/direct indexers and every capture keep _arenas.
+        self._shared_prefill_arenas: dict[tuple[Any, ...], _Arena] = {}
+        self._prefill_workspaces: dict[tuple[Any, Any], torch.Tensor] = {}
+        self._share_eager_prefill = False
+        self._shared_prefill_plan_limit = 16
         # Storages a CUDA graph recorded, by address. A capture writes the arena's
         # address into its commands and no reference to the tensor, so an arena
         # that a later, bigger one replaced still has to be held or the replay
@@ -282,21 +297,47 @@ class B12XIndexer:
             donor.routes["packed_contiguous"],
             donor.routes["paged_tiled"],
         )
-        #: ``route`` or ``route@chunk-width`` -> the extents and bytes actually
-        #: planned for it, filled the first time that route runs at that width.
+        #: ``route`` or ``route@chunk-width`` -> the selected plan's extents
+        #: and bytes actually required by that plan.
         self.routing: dict[str, dict[str, int]] = {}
+
+    @staticmethod
+    def _storage_key(storage: torch.Tensor) -> int:
+        return storage.untyped_storage().data_ptr()
+
+    @staticmethod
+    def _storage_bytes(storage: torch.Tensor) -> int:
+        return storage.untyped_storage().nbytes()
 
     @property
     def scratch_bytes(self) -> int:
-        """Scratch held now, counting captured arenas that growth retired."""
-        live = {
-            arena.storage.data_ptr(): arena.nbytes for arena in self._arenas.values()
-        }
-        return sum(live.values()) + sum(
-            nbytes
-            for pointer, (_, nbytes) in self._pinned.items()
-            if pointer not in live
-        )
+        """Scratch held now, counting each live allocation once."""
+        if not self._share_eager_prefill:
+            live = {
+                arena.storage.data_ptr(): arena.nbytes
+                for arena in self._arenas.values()
+            }
+            return sum(live.values()) + sum(
+                nbytes
+                for pointer, (_, nbytes) in self._pinned.items()
+                if pointer not in live
+            )
+        live: dict[int, int] = {}
+
+        def add(storage: torch.Tensor, nbytes: Optional[int] = None) -> None:
+            pointer = self._storage_key(storage)
+            capacity = self._storage_bytes(storage) if nbytes is None else nbytes
+            live[pointer] = max(live.get(pointer, 0), capacity)
+
+        for arena in self._arenas.values():
+            add(arena.storage, arena.nbytes)
+        for arena in self._shared_prefill_arenas.values():
+            add(arena.backing if arena.backing is not None else arena.storage)
+        for storage in self._prefill_workspaces.values():
+            add(storage)
+        for storage, nbytes in self._pinned.values():
+            add(storage, nbytes)
+        return sum(live.values())
 
     @property
     def pinned_bytes(self) -> int:
@@ -440,6 +481,14 @@ class B12XIndexer:
         A capture may only rebind, so one that would need a new or bigger arena
         raises: the eager warmup on that shape is what creates the arena.
         """
+        if self._share_eager_prefill and mode == "prefill" and not capturing:
+            return self._shared_prefill_arena_for(
+                route,
+                q_rows=q_rows,
+                pages=pages,
+                cache_row_stride=cache_row_stride,
+                operands_aligned=operands_aligned,
+            )
         donor = self._donor
         bucket = self._tile_bucket(route, pages)
         key = (route, bucket)
@@ -501,6 +550,150 @@ class B12XIndexer:
             nbytes / 2**20,
         )
         return arena
+
+    def _shared_prefill_arena_for(
+        self,
+        route: str,
+        *,
+        q_rows: int,
+        pages: int,
+        cache_row_stride: int,
+        operands_aligned: bool,
+    ) -> _Arena:
+        """Return a bounded geometry-specific plan on this stream's workspace."""
+        q_rows, pages = int(q_rows), int(pages)
+        bucket = self._tile_bucket(route, pages)
+        device = torch.device(self._device)
+        stream = self._stream_for(device)
+        base_key = (
+            route,
+            bucket,
+            int(cache_row_stride),
+            bool(operands_aligned),
+            device,
+            stream,
+        )
+        cache_key = base_key + (q_rows, pages)
+        arena = self._shared_prefill_arenas.get(cache_key)
+        if arena is None:
+            for key, candidate in self._shared_prefill_arenas.items():
+                if (
+                    key[:-2] == base_key
+                    and candidate.q_rows >= q_rows
+                    and candidate.pages >= pages
+                ):
+                    arena = candidate
+                    cache_key = key
+                    break
+        if arena is not None:
+            self._shared_prefill_arenas[cache_key] = self._shared_prefill_arenas.pop(
+                cache_key
+            )
+            name = route if bucket == 0 else f"{route}@{bucket}"
+            self.routing[name] = {
+                "q_rows": arena.q_rows,
+                "pages": arena.pages,
+                "scratch_bytes": arena.nbytes,
+            }
+            return arena
+
+        donor = self._donor
+        alignment = _OPERAND_ALIGNMENT if operands_aligned else None
+        plan = donor.plan_scratch(
+            donor.caps(
+                device=self._device,
+                num_q_heads=INDEX_NUM_HEADS,
+                max_q_rows=q_rows,
+                max_page_table_width=pages,
+                topk=INDEX_TOPK,
+                page_size=INDEX_PAGE,
+                mode="prefill",
+                shared_page_table=True,
+                route=route,
+                has_request_ids=False,
+                paged_tile_logits_k_rows=self._supertile_k(route, pages),
+                index_k_cache_row_stride=int(cache_row_stride),
+                index_k_cache_alignment=alignment,
+                q_fp8_alignment=alignment,
+            )
+        )
+        if str(plan.layout.route) != route:
+            raise RuntimeError(
+                f"b12x planned indexer route {plan.layout.route!r} instead of "
+                f"{route!r}"
+            )
+        spec = plan.scratch_specs()[0]
+        nbytes = int(spec.shape[0]) * spec.dtype.itemsize
+        if spec.dtype is torch.uint8:
+            backing = self._prefill_storage(device, nbytes, stream)
+            storage = backing[:nbytes]
+        else:
+            # Preserve non-byte donor plans as private, stream-specific storage.
+            backing = None
+            storage = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        arena = _Arena(
+            plan,
+            storage,
+            q_rows,
+            pages,
+            nbytes,
+            backing=backing,
+            stream=stream,
+        )
+        self._shared_prefill_arenas[cache_key] = arena
+        # C16 bounds lightweight plans, not their shared backing allocation.
+        while len(self._shared_prefill_arenas) > self._shared_prefill_plan_limit:
+            oldest = next(iter(self._shared_prefill_arenas))
+            old_arena = self._shared_prefill_arenas.pop(oldest)
+            old_name = oldest[0] if oldest[1] == 0 else f"{oldest[0]}@{oldest[1]}"
+            if self.routing.get(old_name) == {
+                "q_rows": old_arena.q_rows,
+                "pages": old_arena.pages,
+                "scratch_bytes": old_arena.nbytes,
+            }:
+                del self.routing[old_name]
+        name = route if bucket == 0 else f"{route}@{bucket}"
+        self.routing[name] = {
+            "q_rows": q_rows,
+            "pages": pages,
+            "scratch_bytes": nbytes,
+        }
+        logger.info(
+            "b12x indexer planned %s for %d rows x %d pages (%.1f MiB)",
+            name,
+            q_rows,
+            pages,
+            nbytes / 2**20,
+        )
+        return arena
+
+    @staticmethod
+    def _stream_for(device: torch.device) -> Any:
+        """The stable stream id owning a workspace; CPU stand-ins have none."""
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        # current_stream returns a new Python wrapper on every call.
+        return torch.cuda.current_stream(device).cuda_stream
+
+    def _prefill_storage(
+        self, device: torch.device, nbytes: int, stream: Any
+    ) -> torch.Tensor:
+        """Return this stream's byte workspace, growing it without plan churn."""
+        device = torch.device(device)
+        nbytes = max(int(nbytes), 1)
+        key = (device, stream)
+        old = self._prefill_workspaces.get(key)
+        if old is not None and self._storage_bytes(old) >= nbytes:
+            return old
+        storage = torch.empty((nbytes,), dtype=torch.uint8, device=device)
+        self._prefill_workspaces[key] = storage
+        if old is not None:
+            for arena in self._shared_prefill_arenas.values():
+                # Shared eager plans are never capture bindings, so all can move.
+                if arena.backing is old and arena.stream == stream:
+                    arena.backing = storage
+                    arena.storage = storage[: arena.nbytes]
+        return storage
 
     def _pin(self, arena: _Arena) -> None:
         """Hold the arena a capture is recording, once, for this indexer's life."""
