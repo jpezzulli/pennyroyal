@@ -1727,6 +1727,23 @@ class ModelConfig:
                     and native_module not in envs.SGLANG_DISABLED_MODEL_ARCHS.get()
                     and not envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get()
                 )
+                if native_mistral5:
+                    # Config-only use must not initialize model discovery. If
+                    # the registry is active, require its exact built-in class.
+                    import sys
+
+                    registry = sys.modules.get("sglang.srt.models.registry")
+                    model_registry = getattr(registry, "ModelRegistry", None)
+                    if model_registry is not None:
+                        registered_cls = model_registry.models.get(native_arch)
+                        built_in_module = sys.modules.get(
+                            f"sglang.srt.models.{native_module}"
+                        )
+                        built_in_cls = getattr(built_in_module, native_arch, None)
+                        native_mistral5 = (
+                            registered_cls is not None
+                            and registered_cls is built_in_cls
+                        )
                 if not (
                     (self.quantization in ["mxfp4", "mxfp8"] and is_sm100_supported())
                     or native_mistral5
