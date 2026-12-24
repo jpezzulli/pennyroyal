@@ -1,8 +1,44 @@
+from numbers import Integral
+
 import triton
 import triton.language as tl
 
 _FLASHMLA_CREATE_KV_BLOCK_SIZE = 4096
 FLASHMLA_CREATE_KV_BLOCK_SIZE_TRITON = tl.constexpr(_FLASHMLA_CREATE_KV_BLOCK_SIZE)
+
+# Token-block launch sizing adapted from sgl-project/sglang (d784795).
+_MIN_TOKENS_PER_BLOCK = 8192
+_TARGET_PROGRAMS = 512
+SPEC_KV_INDEX_BLOCKS_MIN_CONTEXT = 32768
+
+
+def kv_indices_num_token_blocks(table_width: int, base_programs: int) -> int:
+    if table_width <= 0 or base_programs <= 0:
+        return 1
+    cap = (table_width + _MIN_TOKENS_PER_BLOCK - 1) // _MIN_TOKENS_PER_BLOCK
+    want = _TARGET_PROGRAMS // base_programs
+    return max(1, min(cap, want))
+
+
+def spec_kv_index_token_blocks(
+    table_width: int,
+    kv_lens_sum,
+    batch_size: int,
+    base_programs=None,
+) -> int:
+    if (
+        table_width < SPEC_KV_INDEX_BLOCKS_MIN_CONTEXT
+        or batch_size <= 0
+        or (base_programs is not None and base_programs <= 0)
+    ):
+        return 1
+    if isinstance(kv_lens_sum, Integral):
+        width = min(kv_lens_sum, table_width)
+    else:
+        # A device/None sum is not read; table width is only a launch bound.
+        width = table_width
+    programs = batch_size if base_programs is None else base_programs
+    return kv_indices_num_token_blocks(width, programs)
 
 
 @triton.jit
@@ -14,12 +50,19 @@ def create_flashinfer_kv_indices_triton(
     kv_start_idx,
     kv_indices_ptr,
     req_to_token_ptr_stride: tl.constexpr,
+    TOKEN_BLOCK_PARALLEL: tl.constexpr = False,
 ):
     BLOCK_SIZE: tl.constexpr = 512
     pid = tl.program_id(axis=0)
+    if TOKEN_BLOCK_PARALLEL:
+        blk = tl.program_id(axis=1)
+        num_blk = tl.num_programs(axis=1)
+    else:
+        blk = 0
+        num_blk = 1
 
     # find the req pool idx, this is for batch to token
-    req_pool_index = tl.load(req_pool_indices_ptr + pid)
+    req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
     kv_indices_offset = tl.load(kv_indptr + pid)
 
     kv_start = 0
@@ -30,7 +73,10 @@ def create_flashinfer_kv_indices_triton(
     kv_end += tl.load(page_kernel_lens_ptr + pid).to(tl.int32)
 
     num_loop = tl.cdiv(kv_end - kv_start, BLOCK_SIZE)
-    for i in range(num_loop):
+    if TOKEN_BLOCK_PARALLEL:
+        if blk >= num_loop:
+            return
+    for i in range(blk, num_loop, num_blk):
         # index into req_to_token_ptr needs to be int64
         offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
         mask = offset < kv_end - kv_start
