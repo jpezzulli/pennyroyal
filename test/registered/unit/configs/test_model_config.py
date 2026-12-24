@@ -69,6 +69,33 @@ class TestDraftModelConfig(CustomTestCase):
         self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
         self.assertEqual(config.hf_text_config.num_nextn_predict_layers, 1)
 
+    def test_mistral5_bundled_mtp_uses_physical_layer_count(self):
+        for same_checkpoint, outer_arch, text_arch, layers in (
+            (True, "Mistral5ForCausalLMMTP", "Mistral5ForCausalLMMTP", 1),
+            (False, "Mistral5ForConditionalGeneration", "Mistral5ForCausalLM", 3),
+        ):
+            with self.subTest(same_checkpoint=same_checkpoint):
+                config = object.__new__(ModelConfig)
+                config.is_draft_model = True
+                config.speculative_algorithm = "EAGLE"
+                config.draft_same_checkpoint = same_checkpoint
+                config.hf_config = SimpleNamespace(
+                    architectures=["Mistral5ForConditionalGeneration"],
+                    num_nextn_predict_layers=3,
+                )
+                config.hf_text_config = SimpleNamespace(
+                    architectures=["Mistral5ForCausalLM"],
+                    num_nextn_predict_layers=3,
+                    mtp_n_layers=1,
+                )
+
+                config._config_draft_model()
+
+                self.assertEqual(config.hf_config.architectures, [outer_arch])
+                self.assertEqual(config.hf_text_config.architectures, [text_arch])
+                self.assertEqual(config.hf_config.num_nextn_predict_layers, layers)
+                self.assertEqual(config.hf_text_config.num_nextn_predict_layers, layers)
+
 
 if __name__ == "__main__":
     unittest.main()
