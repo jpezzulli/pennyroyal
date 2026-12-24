@@ -688,6 +688,12 @@ class Mistral5ShortcutMoELayer(nn.Module):
             or moe_connection.out_dtype is not torch.bfloat16
         ):
             return None
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            # _read_mix changes rounding at 40 physical rows (B9 -> B10);
+            # keep the ordinary invariant ops so rows do not depend on batch size.
+            return None
         # Local import, like the other lane resolutions in this file: registry
         # discovery imports every models.* module, and this one pulls in Triton.
         from sglang.srt.layers.attention import mistral5_wide_residual
