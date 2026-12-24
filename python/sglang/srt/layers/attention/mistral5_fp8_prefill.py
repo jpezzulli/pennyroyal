@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Direct E4M3 tile reader for Mistral 5 ("LeChonk") FP8 prefill on SM120.
+"""Direct E4M3 tile reader for Mistral 5 ("LeChonk") FP8 attention on SM120.
 
 What this replaces, and what it does not. ``mistral5_fp8_kv.sparse_mqa_attention_fp8``
 reads the block-scaled E4M3 cache correctly, but it reads it by *materializing* it:
@@ -29,14 +29,12 @@ values the workspace held, exactly — and runs the BF16 dot with FP32 accumulat
 the current path runs. Nothing is expanded; the only device-side temporaries are
 the cleaned int32 slot ids (one per selection entry) and the output.
 
-Scope is EXTEND on this model, on this device, for this cache. Decode keeps the
-existing reader (its workspace is one row per request, not per query, and the
-captured decode graph is already priced against it), BF16 is untouched, and this
-module's entry point *is* the fallback: any input the guard below rejects — CPU,
-fp16 query, a KV layout without one contiguous row per slot, any geometry the pool
-itself would not have written — runs ``mistral5_fp8_kv.sparse_mqa_attention_fp8``
-unchanged, so the prior reader stays a real reference on every path this one does
-not claim.
+Decode, prefill and target verification use the same selection contract.
+The guard checks device and tensor geometry before launch. Rejected inputs
+go to the original workspace reader. CUDA graph replay reuses the captured
+reader while slot IDs and live counts change on the device. At small decode
+batches the grid has just one program per request, so measure the benefit
+of avoiding the workspace separately from prefill.
 
 The tile is adapted from ``layers/attention/qsa/sparse_attn.py``'s
 ``_sparse_gqa_chunk_prefill`` (sgl-project/sglang#56491, Apache-2.0), which is what
@@ -352,7 +350,8 @@ def sparse_mqa_attention_fp8_extend(
     own buffers — and returns ``[rows, heads, head_dim]``. On CUDA with the released
     geometry the answer comes from :func:`_fp8_extend_tile` with no BF16 workspace
     materialized per query row; on anything else it comes from the existing reader,
-    unchanged — this entry is a mode dispatch, not a replacement of the reference.
+    unchanged. The ``_extend`` suffix reflects the original prefill use. The
+    same geometry guard applies to ordinary decode.
 
     ``kernel`` exists for tests that stand in for the Triton launch and record what
     the cleaned selection would have been; production leaves it None.
