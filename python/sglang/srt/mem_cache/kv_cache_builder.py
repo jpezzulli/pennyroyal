@@ -44,8 +44,10 @@ from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
     get_memory,
+    get_model,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 
 if TYPE_CHECKING:
@@ -168,6 +170,117 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     return backend
 
 
+def _validate_mistral5_hicache_selection(
+    *,
+    hicache_draft_plan: Optional[HiCacheDraftPlan],
+    spec_algorithm: SpeculativeAlgorithm,
+    server_args: ServerArgs,
+    ps: ParallelState,
+    disable_radix_cache: bool,
+    is_hybrid_swa: bool,
+    draft_pools: tuple[object, ...],
+    spec_aux_config,
+) -> None:
+    memory = get_memory()
+
+    if (
+        disable_radix_cache
+        or server_args.radix_cache_backend
+        or getattr(memory, "enable_lmcache", False)
+        or getattr(memory, "enable_flexkv", False)
+        or envs.SGLANG_EXPERIMENTAL_CPP_RADIX_TREE.get()
+        or is_hybrid_swa
+    ):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires the default unified radix tree "
+            "with radix caching enabled"
+        )
+
+    parallel = get_parallel()
+    config = parallel.config
+    sizes = (
+        ps.tp_size,
+        ps.dp_size,
+        ps.pp_size,
+        getattr(ps, "attn_dcp_size", 1),
+        config.tp_size,
+        config.dp_size,
+        config.pp_size,
+        getattr(config, "dcp_size", 1),
+    )
+    if (
+        any(size != 1 for size in sizes)
+        or getattr(parallel, "world_size", 1) != 1
+        or getattr(parallel, "dcp_enabled", False)
+    ):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires one rank with TP=DP=PP=1 and no DCP"
+        )
+
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    try:
+        spec = get_spec()
+        model = get_model()
+    except (AssertionError, AttributeError, ValueError) as exc:
+        raise NotImplementedError(
+            "Mistral5 HiCache requires published target and draft settings"
+        ) from exc
+    published_algorithm = getattr(spec, "speculative_algorithm", None)
+    if isinstance(published_algorithm, str):
+        published_algorithm = published_algorithm.upper()
+        if published_algorithm == "NEXTN":
+            published_algorithm = "EAGLE"
+    if spec_algorithm is not SpeculativeAlgorithm.EAGLE or published_algorithm not in (
+        SpeculativeAlgorithm.EAGLE,
+        "EAGLE",
+    ):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires normalized EAGLE speculation"
+        )
+    if (
+        getattr(spec, "speculative_adaptive", None) is not False
+        or getattr(spec, "speculative_num_steps", None) != 3
+        or getattr(spec, "speculative_eagle_topk", None) != 1
+        or getattr(spec, "speculative_num_draft_tokens", None) != 4
+    ):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires non-adaptive W4 speculation"
+        )
+    draft_path = getattr(spec, "speculative_draft_model_path", None)
+    if not draft_path or draft_path != getattr(model, "model_path", None):
+        raise NotImplementedError(
+            "Mistral5 HiCache requires the bundled target draft path"
+        )
+    try:
+        revisions_match = spec.speculative_draft_model_revision == model.revision
+    except AttributeError:
+        revisions_match = False
+    if not revisions_match:
+        raise NotImplementedError(
+            "Mistral5 HiCache requires matching draft and target revisions"
+        )
+    if getattr(spec_aux_config, "eagle_draft_physical_kv_layers", None) != 1:
+        raise NotImplementedError(
+            "Mistral5 HiCache requires one bundled physical draft KV layer"
+        )
+
+    if hicache_draft_plan is None or hicache_draft_plan.mode != HiCacheDraftMode.PACKED:
+        raise NotImplementedError("Mistral5 HiCache requires a packed W4 draft plan")
+    if (
+        len(hicache_draft_plan.device_pools) != 1
+        or len(draft_pools) != 1
+        or hicache_draft_plan.device_pools[0] is not draft_pools[0]
+    ):
+        raise ValueError("Mistral5 HiCache requires one matching flat draft pool")
+    draft = draft_pools[0]
+    if hasattr(draft, "full_kv_pool") or getattr(draft, "layer_num", None) != 1:
+        raise ValueError("Mistral5 HiCache requires one matching flat draft pool")
+    # Detailed layout and geometry checks remain in the assembler on every
+    # permitted path; do not duplicate that full validation here.
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -213,15 +326,37 @@ def build_kv_cache(
     if draft_runner is not None and draft_swa_window is not None:
         sliding_window_size = draft_swa_window
 
-    req_to_token_pool, token_to_kv_pool_allocator = tp_worker.get_memory_pool()
     mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
-
-    retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
-
-    disable_radix_cache = get_memory().disable_radix_cache or (
+    memory = get_memory()
+    disable_radix_cache = memory.disable_radix_cache or (
         model_config.is_multimodal and uses_transformers_backend
     )
-    if disable_radix_cache and not get_memory().disable_radix_cache:
+    hicache_enabled = enable_hierarchical_cache or getattr(
+        memory, "enable_hierarchical_cache", False
+    )
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or [None]
+    # Keep unrelated allocators out of the Mistral5 guard until its target
+    # configuration has been identified.
+    if hicache_enabled and architectures[0] in (
+        "Mistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+    ):
+        _validate_mistral5_hicache_selection(
+            hicache_draft_plan=hicache_draft_plan,
+            spec_algorithm=spec_algorithm,
+            server_args=server_args,
+            ps=ps,
+            disable_radix_cache=disable_radix_cache,
+            is_hybrid_swa=is_hybrid_swa,
+            draft_pools=mtp_draft_device_pools,
+            spec_aux_config=getattr(tp_worker.model_runner, "spec_aux_config", None),
+        )
+
+    req_to_token_pool, token_to_kv_pool_allocator = tp_worker.get_memory_pool()
+    retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
+
+    if disable_radix_cache and not memory.disable_radix_cache:
         logger.warning(
             "Radix cache is disabled for multimodal models with the "
             "Transformers backend to avoid multimodal prefix-cache mismatches."
