@@ -321,7 +321,14 @@
     "public_defaults_diagnostics_enabled": false,
     "prior_packaging_tests": 27,
     "qualified_package_and_label_tests": 52,
-    "launcher_skip_note": "The three earlier Docker Compose skips passed in the final 265-test run."
+    "launcher_skip_note": "The three earlier Docker Compose skips passed in the combined 399-test run.",
+    "combined_package_and_guides": {
+      "passed": 399,
+      "subtests": 381,
+      "skips": 0,
+      "compose_version": "5.8.1",
+      "tp2": "Launch settings only"
+    }
   },
   "reuse": [
     {
@@ -344,15 +351,143 @@
     "repository": "ghcr.io/jpezzulli/sglang-rtxpro6000",
     "profile": "next",
     "local": {
-      "status": "pending",
+      "status": "verified",
       "source": "3b36670555c868df08ce1a98d510366b7864423e",
-      "gpu_tested": false
+      "gpu_tested": true,
+      "size_bytes": 16979259460,
+      "image_id": "sha256:7d1f5d32c36fde6068c9b1f536f6c81a96fc8c2f2c6c1f895488c496d8adcffb",
+      "local_manifest_digest": "sha256:619742a9d91f0740c8116673e1ee7dce0966de81c58a7fb7e4ebc07d0bf88f5a",
+      "version_banner": "Penny Royal 3.5.0 | source 3b36670555",
+      "sglang_package": "0.5.19+g3b36670555c8",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6c5483ecdc26de20a52856f73c3bdbef915922d39fc3db22e6d7004220ab7c56",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "35d295de85657dda6bd62f30bdc5f9d89598532c3cb00fbec6be674224439ed2",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "f2e71b6d2489577210c3ce1adc5f505737ed0ef223435a939588cd8a7bd0c0e8",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "21f7628084a6bdddd8ca628ee2d8a5293af9d5094d040c0d26050cc70b815376"
+      },
+      "healthcheck_configured": true,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "smoke": {
+        "profile": "Flash-Next ModelOpt NVFP4",
+        "hardware": "1 × RTX PRO 6000 Blackwell 96 GB",
+        "tp": 1,
+        "strict_thinking": true,
+        "fr_spec_width": 4,
+        "packed_scales": true,
+        "fp8_kv": true,
+        "automatic_kv_tokens": 1513408,
+        "max_requests": 7,
+        "mamba_slots": 36,
+        "nixl_file_posix_direct_io": true,
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image_checks": 8,
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "warm_start": {
+          "expert_plan_tensors": 270336,
+          "packed_files_reused": 48,
+          "packed_bytes": 4161755321,
+          "streamed_responses_page": "Juniper"
+        },
+        "healthcheck": "The probe passed under the service's unlimited locked memory. The separate rootless Podman probe could not start under an 8 MiB limit."
+      },
+      "podman_healthcheck_imported": true
     },
     "hosted": {
-      "status": "pending",
-      "digest": null
+      "status": "verified by digest",
+      "source": "3b36670555c868df08ce1a98d510366b7864423e",
+      "build_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/51764830375",
+      "digest": "sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "size_bytes": 16979216883,
+      "image_id": "sha256:a744fa331e818a3eecc6c717a81e976762f89907c4e2923d89b989e744e02d5f",
+      "local_manifest_digest": "sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "version_banner": "Penny Royal 3.5.0 | source 3b36670555",
+      "sglang_package": "0.5.19+g3b36670555c8",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6c5483ecdc26de20a52856f73c3bdbef915922d39fc3db22e6d7004220ab7c56",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "c3e644ca290168e514cea79d8732e8567f58afac6ec8fc63fadd0a2923fb28af",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "c95dca3e648fb38b6d1b4d66b2bb21862cc03b2a4b3c183f714f0a6d0c151559",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "27951db1428d925dbf5b2cfd4c8f7bd5f82851ed50f2662642677f7d497fb8e1"
+      },
+      "healthcheck_configured": true,
+      "podman_healthcheck_imported": false,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "reference": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "linux_amd64_manifest": "sha256:65db0c160a08e422246758c2c029322d7142aeef3e8421857eae4948ac0d611d",
+      "compressed_layer_bytes": 8003021069,
+      "flashinfer_sm120": "The hosted build compiled a fresh module and refreshed the registry build cache.",
+      "healthcheck": "The raw OCI config includes the Docker probe. Podman 5.8.11 omitted it on import. We supplied the identical command, intervals, timeouts and retries for the Podman test.",
+      "gpu_tested": true,
+      "smoke": {
+        "profile": "Flash-Next ModelOpt NVFP4",
+        "hardware": "1 × RTX PRO 6000 Blackwell 96 GB",
+        "tp": 1,
+        "strict_thinking": true,
+        "fr_spec_width": 4,
+        "packed_scales": true,
+        "fp8_kv": true,
+        "automatic_kv_tokens": 1513408,
+        "max_requests": 7,
+        "mamba_slots": 36,
+        "nixl_file_posix_direct_io": true,
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image_checks": 8,
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "warm_start": {
+          "expert_plan_tensors": 270336,
+          "packed_files_reused": 48,
+          "packed_bytes": 4161755320,
+          "streamed_responses_page": "Juniper"
+        },
+        "healthcheck": "Matched the Docker command and timing from the raw registry config. The probe passed with unlimited locked memory in the service context. Automatic rootless Podman probes did not pass under the login limit."
+      }
     },
-    "promoted": false
+    "promoted": false,
+    "verified_on": "2026-12-25",
+    "engine": "Podman 5.8.11, rootless, linux/amd64"
   },
   "pull_requests": [
     {

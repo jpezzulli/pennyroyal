@@ -129,9 +129,9 @@ and do not enable the Rust cache.
 
 The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
 built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
-The local image decoded VP9 in WebM and H.264 Baseline in MP4. It has no
-HEVC decoder. Check the codec if an MP4 works on the host but fails in the
-container.
+Both the local and hosted images decoded VP9 in WebM and H.264 Baseline in
+MP4. Neither includes an HEVC decoder. Check the codec if an MP4 works on
+the host but fails in the container.
 
 ## Start and verify
 
@@ -144,7 +144,9 @@ IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0'
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-For a digest pin, use the image reference in the [release record](../../release-3.5.0.json).
+To pin the exact [build](../../release-3.5.0.json), use
+`ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f`
+in place of the versioned image name.
 
 **Upgrading from 3.3.x.** Download the [matching files](#get-the-launch-files)
 in a fresh directory or regenerate the folder with the 3.5.0 configurator.

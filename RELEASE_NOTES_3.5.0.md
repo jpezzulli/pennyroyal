@@ -54,6 +54,8 @@ We checked Flash-Next two-GPU launch settings on CPU. [Other limits](LIMITATIONS
 - **[Docker](docker/pennyroyal/README.md#start-and-verify).** Use
   `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` with matching host launch
   files. Regenerate into a new folder and retain your paths and settings.
+  On WSL2, keep the [pinned host memory setting](RUN.md#wsl2-host-memory-workaround)
+  if you already use it.
 
 Thanks to [lihong (@leehom0123)](https://github.com/leehom0123) for inline
 GIF and WebP, Paulo for the [two-GPU cache investigation](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506)

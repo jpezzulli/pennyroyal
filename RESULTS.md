@@ -171,6 +171,22 @@ Seven indexer checks used the bundled B12x implementation. The peak-memory
 fixture passed in isolation. The original combined suite still has the mode
 and peak-memory limitations. No two-GPU hardware run was part of 3.5.0.
 
+### Flash-Next container checks on December 25
+
+We tested the local build on one RTX PRO 6000, then pulled the
+[hosted image](https://github.com/jpezzulli/pennyroyal/actions/runs/51764830375)
+by digest and repeated the checks. With fixed W4, packed scales, seven requests
+and 36 Mamba slots, each allocated 1,513,408 FP8 KV tokens automatically.
+Both used a customer lookup to find the correct order, passed the spatial
+image checks and identified the color order in VP9 WebM and H.264 MP4 clips.
+Each restart reused the expert loading plan and all 48 packed scale files.
+A streamed Responses replay recovered the title from a standalone page.
+
+Podman 5.8.11 omitted the hosted image’s Docker health check on import.
+We supplied the command and timings from the registry configuration.
+The check passed under the service’s unlimited locked memory setting.
+The login session’s 8 MiB limit prevented a separate rootless probe.
+
 [Release record](release-3.5.0.json) · [Client guidance](CONFIGURATION.md#codex-and-claude-code)
 
 ## Penny Royal 3.3.1
