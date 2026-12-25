@@ -2926,14 +2926,26 @@ class Scheduler(
                     if tree_cache.hicache_storage_pass_prefix_keys
                     else None
                 )
-                tree_cache.prefetch_from_storage(
+                # On shared TP2 the request ID may be reused before an old
+                # transfer drains. Only the admitting request receives its ticket.
+                shared = (
+                    getattr(tree_cache, "_shared_host_pool_enabled", lambda: False)()
+                    is True
+                )
+                kwargs = {}
+                if shared:
+                    kwargs["request_namespace"] = (req.extra_key, req.cache_salt)
+                ticket = tree_cache.prefetch_from_storage(
                     req.rid,
                     last_host_node,
                     new_input_tokens,
                     tree_cache.get_last_hash_value(last_host_node),
                     prefix_keys,
                     matched_prefix_tokens=req.full_untruncated_fill_ids[:matched_len],
+                    **kwargs,
                 )
+                if shared:
+                    req.prefetch_reservation_id = ticket
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
         if not self._set_or_validate_priority(req):
@@ -3012,7 +3024,7 @@ class Scheduler(
             if abort_existing_req:
                 if self.enable_hicache_storage:
                     # Release prefetch events associated with the request
-                    self.tree_cache.release_aborted_request(candidate_req.rid)
+                    self._release_aborted_prefetch(candidate_req)
                 self.waiting_queue.pop(idx)
                 req_to_abort = candidate_req
                 message = "The request is aborted by a higher priority request."
@@ -3031,6 +3043,13 @@ class Scheduler(
         req_to_abort.time_stats.trace_ctx.abort(abort_info={"reason": message})
         return req_to_abort.rid == recv_req.rid
 
+    def _release_aborted_prefetch(self, req: Req) -> None:
+        ticket = getattr(req, "prefetch_reservation_id", None)
+        if ticket is None:
+            self.tree_cache.release_aborted_request(req.rid)
+        else:
+            self.tree_cache.release_aborted_request(req.rid, ticket)
+
     def _abort_on_waiting_timeout(self):
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) <= 0:
             return
@@ -3042,7 +3061,7 @@ class Scheduler(
             if 0 < entry_time < deadline:
                 if self.enable_hicache_storage:
                     # Release prefetch events associated with the request
-                    self.tree_cache.release_aborted_request(req.rid)
+                    self._release_aborted_prefetch(req)
                 self.ipc_channels.send_to_tokenizer.send_output(
                     _make_abort_req(
                         req,
@@ -3195,7 +3214,7 @@ class Scheduler(
             )
             req.pending_bootstrap = False
         if self.enable_hicache_storage:
-            self.tree_cache.release_aborted_request(req.rid)
+            self._release_aborted_prefetch(req)
         release_kv_cache(req, self.tree_cache, is_insert=False)
 
         self.chunked_req = None
@@ -3569,7 +3588,13 @@ class Scheduler(
                     break
 
             if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                ticket = getattr(req, "prefetch_reservation_id", None)
+                if ticket is None:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                else:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(
+                        req.rid, ticket
+                    )
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
                     continue
@@ -4504,6 +4529,10 @@ class Scheduler(
                 idle &= len(tc.ongoing_load_back) == 0
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
+                    # A cancelled shared FILE read keeps its rows pinned until
+                    # both workers finish, even after its request ID is free.
+                    if getattr(tc, "_shared_host_pool_enabled", lambda: False)() is True:
+                        idle &= tc.cache_controller.prefetch_tokens_occupied == 0
                     idle &= len(tc.ongoing_backup) == 0
                     if self.server_args.hicache_host_memory_mode == "buffer_only":
                         # Queued writes, staged prefetches, and in-flight
@@ -4879,7 +4908,7 @@ class Scheduler(
             req = self.waiting_queue.pop(i)
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
-                self.tree_cache.release_aborted_request(req.rid)
+                self._release_aborted_prefetch(req)
             self.ipc_channels.send_to_tokenizer.send_output(_make_abort_req(req), req)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:

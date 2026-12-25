@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from collections import defaultdict
@@ -58,6 +59,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SharedPrepareLoadBackResult(PrepareLoadBackResult):
+    alloc_failed: bool = False
 
 
 class MambaComponent(TreeComponent):
@@ -1207,6 +1213,8 @@ class MambaComponent(TreeComponent):
         ):
             return PrepareLoadBackResult()
         dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)
+        if dst is None and self.cache._shared_host_pool_enabled():
+            return _SharedPrepareLoadBackResult(alloc_failed=True)
         if dst is None:
             self.cache.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))
             dst = self.cache.req_to_token_pool.mamba_allocator.alloc(1)

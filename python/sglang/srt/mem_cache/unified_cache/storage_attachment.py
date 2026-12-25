@@ -378,6 +378,18 @@ class StorageAttachment:
 
         for req_id in list(cache.ongoing_prefetch):
             info = cache.ongoing_prefetch[req_id]
+            if (
+                getattr(cache, "_shared_host_pool_enabled", lambda: False)()
+                is True
+            ):
+                try:
+                    cache._settle_shared_prefetch_failure(info.operation)
+                except Exception:
+                    logger.exception("Failed to release shared prefetch %s", req_id)
+                    current = cache.ongoing_prefetch.get(req_id)
+                    if current is not None and current.operation is info.operation:
+                        cache.ongoing_prefetch.pop(req_id, None)
+                continue
             try:
                 if info.host_indices is None:
                     # Host pages were never allocated for this operation.
@@ -411,3 +423,4 @@ class StorageAttachment:
 
         cache.prefetch_loaded_tokens_by_reqid.clear()
         cache.prefetch_loaded_storage_start_by_reqid.clear()
+        getattr(cache, "_prefetch_metrics_reservation_by_reqid", {}).clear()

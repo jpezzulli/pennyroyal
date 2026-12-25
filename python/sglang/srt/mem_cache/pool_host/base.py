@@ -114,6 +114,7 @@ def synchronized(func):
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
+    _pinned_rows = 0
 
     def __init__(
         self,
@@ -145,6 +146,7 @@ class HostKVCache(abc.ABC):
         self.pin_memory = pin_memory
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.shared_deferred_release = False
         self.can_use_write_back_jit = False
 
         self.dtype = device_pool.store_dtype
@@ -370,9 +372,49 @@ class HostKVCache(abc.ABC):
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
         self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
+        self._pinned_rows = 0
 
     def available_size(self):
-        return len(self.free_slots) + self.num_release_slots
+        pending = (
+            0
+            if getattr(self, "shared_deferred_release", False)
+            else self.num_release_slots
+        )
+        return self.usable_size() + pending
+
+    def usable_size(self) -> int:
+        """Rank zero allocates. A follower only tracks occupancy of its mapping."""
+        return len(self.free_slots) - self._pinned_rows
+
+    @synchronized
+    def commit_releases(self, indices: torch.Tensor):
+        if (
+            not getattr(self, "shared_deferred_release", False)
+            or indices.numel() == 0
+        ):
+            return
+        indices_cpu = indices.detach().to(
+            device="cpu", dtype=torch.int64
+        ).contiguous()
+        committed = []
+        remaining = []
+        for release in self.release_slots:
+            mask = torch.isin(release, indices_cpu)
+            if not mask.any():
+                remaining.append(release)
+                continue
+            committed.append(release[mask])
+            if (~mask).any():
+                remaining.append(release[~mask])
+        self.release_slots = remaining
+        self.num_release_slots = sum(len(release) for release in remaining)
+        if committed:
+            addition = torch.cat(committed)
+            self.free_slots = (
+                addition
+                if self.free_slots.numel() == 0
+                else torch.cat([self.free_slots, addition])
+            )
 
     def _merge_release_slots(self):
         if self.num_release_slots == 0:
@@ -430,6 +472,45 @@ class HostKVCache(abc.ABC):
         self.slot_used[select_index] = True
 
         return select_index
+
+    @synchronized
+    def pin(self, indices: torch.Tensor) -> bool:
+        """Mark only the rows selected by the owner, without scanning the pool."""
+        indices_cpu = indices.detach().to(
+            device="cpu", dtype=torch.int64
+        ).contiguous()
+        if indices_cpu.numel() == 0:
+            return True
+        if torch.unique(indices_cpu).numel() != indices_cpu.numel():
+            return False
+        if (
+            (indices_cpu < 0).any()
+            or (indices_cpu >= self.logical_size).any()
+            or self.slot_used[indices_cpu].any()
+        ):
+            return False
+        self.slot_used[indices_cpu] = True
+        self._pinned_rows += indices_cpu.numel()
+        return True
+
+    @synchronized
+    def unpin(self, indices: torch.Tensor) -> int:
+        """Drop the follower pin. Only rank zero can put these rows back in use."""
+        indices_cpu = indices.detach().to(
+            device="cpu", dtype=torch.int64
+        ).contiguous()
+        if indices_cpu.numel() == 0:
+            return 0
+        if (
+            torch.unique(indices_cpu).numel() != indices_cpu.numel()
+            or (indices_cpu < 0).any()
+            or (indices_cpu >= self.logical_size).any()
+            or not self.slot_used[indices_cpu].all()
+        ):
+            return 0
+        self.slot_used[indices_cpu] = False
+        self._pinned_rows -= indices_cpu.numel()
+        return indices_cpu.numel()
 
     @synchronized
     def free(self, indices: torch.Tensor) -> int:

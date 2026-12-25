@@ -237,6 +237,40 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         }
     }
 
+    fn next_host_eviction_candidate(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+    ) -> Option<NodeIdx_> {
+        let arena = &tree_core.arena;
+        let strategy = &tree_core.eviction_strategy;
+        let mut heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>> = tree_core
+            .evictable_host_leaves
+            .iter()
+            .map(|id| Reverse((strategy.get_priority(arena.node(id)), id)))
+            .collect();
+        while let Some(Reverse((_, node_id))) = heap.pop() {
+            let node = arena.node(node_id);
+            if tree_core.evictable_host_leaves.contains(node_id)
+                && tree_core.is_evictable_host_leaf_(node)
+                && node.write_through_pending_id.is_none()
+            {
+                return Some(node_id);
+            }
+        }
+        None
+    }
+
+    fn evict_host_victim(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) {
+        tree_core.evict_host_leaf_(node_id, tracker, device_frees, host_frees);
+    }
+
     /// Evict host leaves to free KV host pool space.
     fn drive_host_eviction(
         &self,

@@ -785,6 +785,47 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
     }
 
+    fn next_host_eviction_candidate(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+    ) -> Option<NodeIdx_> {
+        Self::select_host_eviction_candidate(tree_core)
+    }
+
+    fn evict_host_victim(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) {
+        if tree_core.evictable_host_leaves.contains(node_id) {
+            tree_core.evict_host_leaf_(node_id, tracker, device_frees, host_frees);
+            return;
+        }
+        assert!(
+            tree_core.arena.has_host_value(node_id, MAMBA),
+            "Mamba host victim has no host value"
+        );
+        tree_core.evict_component_and_detach_lru_(
+            node_id,
+            MAMBA,
+            device_frees,
+            host_frees,
+            EvictLayer::Host,
+            Some(tracker),
+        );
+        tree_core.cascade_evict_(
+            node_id,
+            MAMBA,
+            tracker,
+            device_frees,
+            host_frees,
+            EvictLayer::Host,
+        );
+    }
+
     /// Evict mamba host resources: internal nodes tombstone privately, host
     /// leaves evict atomically.
     fn drive_host_eviction(
