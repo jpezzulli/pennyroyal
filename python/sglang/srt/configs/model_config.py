@@ -1804,16 +1804,17 @@ class ModelConfig:
             return {}
 
         if self.hf_generation_config is None:
-            # Nano Preview ships no generation_config.json. Its model card
-            # recommends min_p=0.005 alongside Chat's usual temperature/top_p
-            # of 1. Only Nano uses shortcut MoE in the Mistral 5 draft.
+            # Nano Preview ships no generation_config.json. Supply the full
+            # model-card recommendation because Responses defaults to 0.7
+            # temperature while Chat and Messages default to 1.0.
+            # Only Nano uses shortcut MoE in the Mistral 5 draft.
             if (
                 not self.is_draft_model
                 and _hf_arch(self.hf_config)
                 in ("Mistral5ForConditionalGeneration", "Mistral5ForCausalLM")
                 and _hf_attr(self.hf_text_config, "mtp_shortcut_moe") is True
             ):
-                return {"min_p": 0.005}
+                return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
             return {}
 
         config = self.hf_generation_config.to_dict()
