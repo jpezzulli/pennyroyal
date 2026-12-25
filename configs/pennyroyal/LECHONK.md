@@ -1,3 +1,5 @@
+<a id="lechonk-text-beta"></a>
+
 # LeChonk native Nano beta
 
 [serve-lechonk.sh](serve-lechonk.sh) starts the native
@@ -8,21 +10,22 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## What you need
 
-- A native Penny Royal 3.5.0 build with its compiled Rust server. The standard
+- A [native Penny Royal 3.5.0 build](../../BUILD.md#fresh-install) with its
+  compiled Rust server. The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
 - The default uses one SM120 GPU and CPU preprocessing. If you select `cuda:N`,
   that device must be visible. The recorded qualification used an RTX PRO 6000
   Blackwell.
 - The official checkpoint in its original layout. Keep `params.json`,
-  `tekken.json`, `consolidated.safetensors.index.json` and these four shards in
-  the index. Keep `consolidated-00001-of-00004.safetensors`,
+  `tekken.json` and `consolidated.safetensors.index.json` beside the weights.
+  The index must reference exactly four files, named
+  `consolidated-00001-of-00004.safetensors`,
   `consolidated-00002-of-00004.safetensors`,
   `consolidated-00003-of-00004.safetensors` and
   `consolidated-00004-of-00004.safetensors`. Omit a converted `tokenizer.json`.
   The launcher checks the layout and performs no download.
 
-<a id="launch-options"></a>
 ## Launch options
 
 Run this from the repository root. The script uses the default checkout `.venv`.
@@ -33,12 +36,14 @@ configs/pennyroyal/serve-lechonk.sh \
   --cache-base "$HOME/.cache/pennyroyal"
 ```
 
-To select an external environment, set `PYTHON` and `SGLANG_EXE` to its `python`
-and `sglang` paths. Run `configs/pennyroyal/serve-lechonk.sh --help` without a
-checkpoint. Use `--option VALUE` or `--option=VALUE`. Command-line values
-override environment settings. The launcher rejects unknown or repeated options,
-positional arguments, empty values and values starting with a dash. Prefix a
-relative path starting with a dash with `./`.
+For an external environment, set `SGLANG_EXE` to its `bin/sglang`. If you
+set `PYTHON` too, use the same environment. With only `PYTHON` set, the
+launcher looks for `sglang` beside it.
+
+Run `configs/pennyroyal/serve-lechonk.sh --help` without a checkpoint.
+Command-line values override environment settings. Give each value once
+as `--option VALUE` or `--option=VALUE`. Prefix a relative path starting
+with a dash with `./`.
 
 | Option | Environment or recipe input | Shipped default |
 | --- | --- | --- |
@@ -48,7 +53,7 @@ relative path starting with a dash with `./`.
 | `--tp-size` | `TP_SIZE` | `1` |
 | `--max-running-requests` | `MAX_RUNNING_REQUESTS` | `8` |
 | `--max-mamba-cache-size` | `MAX_MAMBA_CACHE_SIZE` | `40` |
-| `--context-length` | `CONTEXT_LENGTH` | checkpoint context |
+| `--context-length` | `CONTEXT_LENGTH` | checkpoint context (1,048,576 tokens on Preview) |
 | `--max-total-tokens` | `MAX_TOTAL_TOKENS` | automatic, 64-token pages |
 | `--mem-fraction-static` | None | `0.95` |
 | `--chunked-prefill-size` | `PREFILL_CHUNK_SIZE` | `5888` |
@@ -58,7 +63,7 @@ relative path starting with a dash with `./`.
 | `--speculative-token-map` | None | optional LeChonk map |
 | `--mm-preprocess-device` | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` |
 | `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | `48` decimal GB |
-| `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB |
+| `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB within the host budget |
 | `--nixl` | `NIXL` | `off` |
 | `--nixl-storage-base` | `NIXL_STORAGE_BASE` | required with `--nixl on` |
 | `--nixl-config` | `NIXL_CONFIG` | `nixl-posix-frspec.toml` |
@@ -67,26 +72,30 @@ relative path starting with a dash with `./`.
 | `--mm-preprocess-cache-dir` | `PENNY_MM_PREPROCESS_CACHE_DIR` | unset |
 | `--mm-preprocess-cache-size-mb` | `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` | unset |
 
-Counts are positive. `--max-total-tokens` and `--chunked-prefill-size` use
-64-token pages. Leave the token cap unset for automatic sizing. An explicit cap
-covers the requested context. `--mem-fraction-static` stays between zero and one.
-A shared image cache directory needs a positive MiB budget. HiCache is enabled
-and the runtime chooses graph sizes and admission limits.
+Leave `MAX_TOTAL_TOKENS` empty and omit `--max-total-tokens` for automatic
+KV sizing. A manual cap and the prefill chunk size must be positive multiples
+of 64. The cap must cover any explicit context length. Changing
+`--mem-fraction-static` alone leaves sizing automatic.
+
+HiCache is on. The two `--mm-preprocess-cache-*` settings control the
+[Python image cache](../../CONFIGURATION.md#shared-image-preprocessing-cache).
+Leave them unset for the Rust server. A shared directory requires a positive
+MiB budget.
 
 `--kv-cache-dtype fp8_e4m3` selects [FP8 KV](#optional-fp8-kv-cache),
 `--dsa-indexer b12x` selects the [bundled indexer](#opt-in-bundled-indexer), and
 `--moe-prefill-backend mxfp8` selects [MXFP8 prefill](#opt-in-native-mxfp8-expert-prefill).
 `WATCHDOG_TIMEOUT`, `SGLANG_MAMBA_CONV_DTYPE` and `TP_SIZE` remain environment
 settings. The recipe serves `pennyroyal` on `0.0.0.0:8001` without
-authentication. Use a trusted network and wait for warmup before Chat Completions.
+authentication. Use a trusted network and wait for warmup before the
+[first Chat Completions request](../../RUN.md#smoke-through-the-normal-api).
 
 ## Qualified profile
 
-The recorded 24 December 2026 qualification used the official checkpoint at TP1
-on one RTX PRO 6000 Blackwell SM120 GPU with NEXTN W4 at C8 and 40 Mamba state
-slots. Its two optional additions to the shipped defaults were the dedicated
-LeChonk 64K FR-Spec map and NIXL FILE. The qualification does not cover TP2 or
-promise general speed or quality.
+On December 24, 2026 we tested the official checkpoint on one 96 GB RTX PRO
+6000 Blackwell with NEXTN W4, eight concurrent requests and 40 Mamba slots.
+The [measured runs](../../RESULTS.md#penny-royal-350) also enabled two options
+that are off by default, the dedicated LeChonk 64K FR-Spec map and NIXL FILE.
 
 ## LeChonk 64K map
 
@@ -113,24 +122,25 @@ path before deleting old data. Resend the same serialized prefix and check
 recomputation.
 
 `--nixl-max-cache-gb` is a soft GiB cleanup target for the active namespace.
-Zero is unlimited. It is not a hard quota and does not delete model files. Review
-the bundled filesystem watermarks.
+Zero removes the size limit. Cleanup runs periodically and the
+[filesystem watermarks](nixl-posix-frspec.toml) still apply.
 
 <a id="beta-limits"></a>
 ## Client and beta limits
 
-The recorded text checks covered Chat Completions, streaming, reasoning and
-function calls. QA passed Claude Code text including adaptive thinking. Codex
-standalone text page history passed. Real replies still require valid pairing.
+We verified streaming, reasoning, function calls, Claude Code adaptive thinking
+and Codex page history. Nano defaults to `xhigh` reasoning.
+`reasoning_effort=none` returns HTTP 400. Match each tool result to its call
+once. Tekken v15 leaves result blocks unlabelled, so send calls sequentially
+when the results could be confused. [Client settings](../../CONFIGURATION.md#codex-and-claude-code)
 
 For Nano images, use Chat Completions user messages. Tool-result images are
 unsupported. Messages, `count_tokens` and Responses reject image input. A Claude
 Code JPEG `Read` follow-up and a Messages image `count_tokens` request returned
 HTTP 400.
 
-The recorded media checks passed both image orders and MP4 Chat with timestamped
-stills and no audio. v15 tool-result blocks are unlabelled, so preserve call and
-result order.
+Both image orders and an MP4 passed in Chat Completions. Nano sees
+[video](../../CONFIGURATION.md#video-input) as timestamped stills. Audio is ignored.
 
 <a id="optional-fp8-kv-cache"></a>
 ## KV cache precision
