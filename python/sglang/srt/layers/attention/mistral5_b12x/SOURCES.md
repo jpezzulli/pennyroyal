@@ -15,6 +15,17 @@ License: Apache-2.0, as the donor's and stock's own. Upstream copyright headers
 are preserved; `fp8_prefill_fused.py` and `fp8_grouped_decode.py` keep NVIDIA's,
 `_device.py`/`_scratch.py`/`_pipeline.py` keep b12x's.
 
+## Grouped decode update
+
+The grouped score kernel follows [Local Inference Lab #707](https://github.com/local-inference-lab/flashinfer/pull/707)
+by aliasocracy, merge `52b7cc3b9588322c89de1d44e16528f52f9b8300`.
+Its K-index and scale reads mark streaming data for early L2 eviction.
+The score compile key advances to version 4. Stock provides
+`create_l2_evict_first_policy`. The scale copy helper
+`cp_async4_shared_global_l2hint` in `_memory.py` comes from the same
+merge at `_lib/intrinsics/memory.py` (blob `34cdb12bb63247aa879d80bf3381ed8aab6d4201`).
+Other kernels remain at the revisions above.
+
 ## What is carried
 
 Every file below is the donor's, byte for byte except the import lines and the
@@ -40,7 +51,7 @@ the top of each is ours.
 | `_pipeline.py` | `_lib/pipeline.py` |
 | `_device.py` | `_lib/utils/device.py` |
 | `_tuning.py` | `attention/dsa_indexer/_tuning.py`, lines 31-34 only |
-| `_memory.py` | `_lib/intrinsics/memory.py`, two ops that stock lacks |
+| `_memory.py` | `_lib/intrinsics/memory.py`, three ops that stock lacks |
 | `_stock.py`, `__init__.py` | ours: the stock-ABI table and the factory |
 
 `dsa_indexer/__init__.py` and `_shared/__init__.py` are ours and import nothing;
@@ -64,10 +75,10 @@ binding validation — are the donor's.
   `launch`/`compile` are what the donor was written against here. Copying the
   donor's compiler would have meant copying its program cache, its compile pool,
   its `runtime_patches` CUTLASS monkeypatches and its tuning ledger with it.
-* **PTX intrinsics** — stock's `_lib/intrinsics` exports all but two of what the
+* **PTX intrinsics** — stock's `_lib/intrinsics` exports all but three of what the
   kernels use, and the ones it does export are byte-identical to the donor's
   (verified by comparing the function ASTs). `_memory.py` re-exports those and
-  carries `cp_async4_shared_global_pred_l2_256b` and
+  carries `cp_async4_shared_global_pred_l2_256b`, `cp_async4_shared_global_l2hint` and
   `st_global_relaxed_gpu_v4_u32` verbatim. 0.7.5.post1 keeps all of them in one
   flat module, where the donor had split them into
   `intrinsics.{arch,atomics,math,mma,packed,sync,memory}` with a docstring-only
