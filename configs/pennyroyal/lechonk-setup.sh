@@ -3,7 +3,7 @@ pennyroyal_lechonk_help() {
   cat <<'HELP'
 Usage: serve-lechonk.sh --model-path DIR --cache-base DIR [options]
 
-LeChonk beta uses one GPU, vision and bundled NEXTN. CLI overrides the
+LeChonk Nano uses one GPU, vision and bundled NEXTN. CLI overrides the
 environment. See serve-lechonk.sh for the complete editable command.
   --model-path DIR                  local Mistral checkpoint (TARGET_MODEL)
   --cache-base DIR                  compiler cache (CACHE_BASE)

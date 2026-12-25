@@ -475,13 +475,13 @@ class DependencyParityTests(unittest.TestCase):
         # Record the qualified editable version here. The image check derives
         # its expected package version from the image source revision.
         self.assertEqual(
-            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev1439+g935205831"
+            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev1447+g1d84dc237"
         )
         self.assertEqual(MANIFEST["qualified"]["environment"], ".venv")
         self.assertEqual(MANIFEST["qualified"]["interpreter"], ".venv/bin/python")
         self.assertEqual(
             MANIFEST["qualified"]["sglang_source"],
-            "9352058317bcfdea67d4cf68504ec6fce61179fe",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         additions = sum(
             1
@@ -634,11 +634,11 @@ class DependencyParityTests(unittest.TestCase):
         self.assertEqual(QUALIFIED["inspected"], "2026-12-25")
         self.assertEqual(
             QUALIFIED["package_list_sha256"],
-            "bb8c50752b9ea6f696ab61805725bc896f273513bb6980face73ab00fc864c6d",
+            "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
         )
         self.assertEqual(
             QUALIFIED["sglang_source"],
-            "9352058317bcfdea67d4cf68504ec6fce61179fe",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

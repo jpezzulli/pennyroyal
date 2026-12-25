@@ -6,9 +6,9 @@
   "inspected": "2026-12-25",
   "python": "3.12.13",
   "platform": "linux-x86_64",
-  "sglang_source": "9352058317bcfdea67d4cf68504ec6fce61179fe",
+  "sglang_source": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
   "distributions": 232,
-  "package_list_sha256": "bb8c50752b9ea6f696ab61805725bc896f273513bb6980face73ab00fc864c6d",
+  "package_list_sha256": "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
   "note": "Paths are relative to the native installation root. The UTC date and digest identify the full pip list from the qualified 3.5.0 checkout, including mistral-common 1.13.0."
  },
  "packages": {
@@ -198,7 +198,7 @@
   "setuptools-scm": {"version": "10.2.1", "class": "build"},
   "sgl-deep-ep": {"version": "0.1.2", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
   "sgl-deep-gemm": {"version": "0.1.5.post3", "note": "plain PyPI wheel; the SGLang cu130 index publishes the same version as 0.1.2+cu130/0.1.5.post3+cu130, which the qualified baseline does not carry"},
-  "sglang": {"version": "0.5.24.dev1439+g935205831", "class": "source-editable", "version_base": "0.5.19", "note": "Native editable metadata comes from the qualified checkout. The image uses version_base and its own source revision. The Penny Royal banner is versioned separately."},
+  "sglang": {"version": "0.5.24.dev1447+g1d84dc237", "class": "source-editable", "version_base": "0.5.19", "note": "Native editable metadata comes from the qualified checkout. The image uses version_base and its own source revision. The Penny Royal banner is versioned separately."},
   "sglang-kernel": {"version": "0.4.6.post1", "origin": "https://files.pythonhosted.org/packages/d9/d9/fd8d0b81f6e14bb1f5afcdbe99e7cd8a3862b7b70450660217ad70df59ee/sglang_kernel-0.4.6.post1-cp310-abi3-manylinux2014_x86_64.whl", "sha256": "5fee1007113c988bf6d448eca4706f7959631d449a429eb790a70bf89ab0ef04", "note": "exact PyPI wheel; the qualified version carries no local build tag, and the SGLang cu130 index's 0.4.6.post1+cu130 sibling is a different build"},
   "shellingham": {"version": "1.5.4"},
   "six": {"version": "1.17.0"},
