@@ -11,7 +11,11 @@ set -euo pipefail
 TARGET_MODEL="/models/NemoChonk-Nano-95B-A7B-Preview"
 # The entrypoint defaults CACHE_BASE to /cache. Use --cache-base /cache/nano
 # for a subdirectory instead of saving a different cache root here.
+# For TP2, also grant both devices with run.sh --gpu 0,1.
 TP_SIZE=1
+# Host cache in decimal GB per rank. If unset, the image selects 48 for TP1
+# or 32 for TP2 after parsing --tp-size. An explicit --hicache-size wins.
+# PENNY_HICACHE_SIZE_GB=20
 SGLANG_MM_PREPROCESS_DEVICE=cpu
 NIXL=off
 NIXL_STORAGE_BASE=/nixl
@@ -95,7 +99,7 @@ exec "$SGLANG_EXE" serve \
   --chunked-prefill-size "${PREFILL_CHUNK_SIZE:-5888}" \
   --prefill-decode-interval 16 \
   --enable-hierarchical-cache \
-  --hicache-size "${PENNY_HICACHE_SIZE_GB:-48}" \
+  --hicache-size "$PENNY_HICACHE_SIZE_GB" \
   --hicache-host-memory-mode cache \
   --hicache-write-policy write_through \
   --hicache-io-backend kernel \
