@@ -109,9 +109,8 @@ class HostPoolGroup:
         host_pool = self.get_entry(pool).host_pool
         indices = host_pool.alloc(need_size)
         if getattr(self, "shared_across_ranks", False) and reclaim is not None:
-            # A local legacy reclaim can run on only one rank before the
-            # operation's victim agreement. ponytail: coordinate the retry at
-            # the reservation caller when shared side-pool pressure is needed.
+            # The scheduler has already coordinated reclaim. A local retry
+            # here could evict a different checkpoint on just one rank.
             return indices
         if indices is None and reclaim is not None:
             shortfall = need_size - host_pool.available_size()

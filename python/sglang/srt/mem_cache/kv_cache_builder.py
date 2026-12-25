@@ -172,6 +172,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
 
 def _validate_mistral5_hicache_selection(
     *,
+    model_config: ModelConfig,
     hicache_draft_plan: Optional[HiCacheDraftPlan],
     spec_algorithm: SpeculativeAlgorithm,
     server_args: ServerArgs,
@@ -198,24 +199,45 @@ def _validate_mistral5_hicache_selection(
 
     parallel = get_parallel()
     config = parallel.config
-    sizes = (
-        ps.tp_size,
+    other_sizes = (
         ps.dp_size,
         ps.pp_size,
         getattr(ps, "attn_dcp_size", 1),
-        config.tp_size,
         config.dp_size,
         config.pp_size,
         getattr(config, "dcp_size", 1),
     )
     if (
-        any(size != 1 for size in sizes)
-        or getattr(parallel, "world_size", 1) != 1
+        any(size != 1 for size in other_sizes)
+        or ps.tp_size not in (1, 2)
+        or ps.tp_size != config.tp_size
+        or ps.tp_size != getattr(parallel, "world_size", 1)
         or getattr(parallel, "dcp_enabled", False)
     ):
         raise NotImplementedError(
-            "Mistral5 HiCache requires one rank with TP=DP=PP=1 and no DCP"
+            "Mistral5 HiCache requires TP1 or Nano TP2 with DP=PP=1 and no DCP"
         )
+    if ps.tp_size == 2:
+        from sglang.srt.utils.common import is_sm120
+
+        # The shared pages have one writer each. The scheduler, attention
+        # transfers and FILE must agree on which of the two ranks owns them.
+        if not (
+            getattr(model_config.hf_text_config, "mtp_shortcut_moe", None) is True
+            and is_sm120()
+            and config.nnodes == 1
+            and ps.attn_tp_size == parallel.attn_tp_size == parallel.tp_size == 2
+            and ps.tp_rank == ps.attn_tp_rank == parallel.world_rank
+            and ps.tp_rank == parallel.tp_rank == parallel.attn_tp_rank
+            and ps.attn_cp_size == ps.attn_dp_size == 1
+            and ps.moe_ep_size == ps.moe_dp_size == 1
+            and get_disagg().disaggregation_mode == "null"
+            and memory.hicache_write_policy == "write_through"
+        ):
+            raise NotImplementedError(
+                "Nano TP2 HiCache requires single-node SM120, aligned attention TP, "
+                "no CP, EP or disaggregation, and write_through"
+            )
 
     from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -343,6 +365,7 @@ def build_kv_cache(
         "Mistral5ForConditionalGeneration",
     ):
         _validate_mistral5_hicache_selection(
+            model_config=model_config,
             hicache_draft_plan=hicache_draft_plan,
             spec_algorithm=spec_algorithm,
             server_args=server_args,
