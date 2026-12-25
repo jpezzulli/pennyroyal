@@ -1239,15 +1239,8 @@ fn render_mistral5_request(
 ) -> Result<RenderedChat, Response> {
     let messages = normalized_chat_messages(&request, false)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    let (sources, kinds) =
+    let (mut sources, mut kinds) =
         validated_chat_media(state, &messages, roles, roles == ImageRoles::User)?;
-    if !sources.is_empty() && roles == ImageRoles::UserAndTool {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "Mistral5 image inputs require Chat Completions",
-            false,
-        ));
-    }
     let mut msgs = super::mistral5::parse_messages(&messages)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     for (msg, standalone) in msgs
@@ -1295,8 +1288,39 @@ fn render_mistral5_request(
         .transpose()
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?
         .unwrap_or(super::mistral5::Effort::High);
-    let ids = super::mistral5::render_prompt_ids(&msgs, raw_tools.as_ref(), effort, enc.as_ref())
-        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let (ids, media_order) = super::mistral5::render_prompt_ids_with_media_order(
+        &msgs,
+        raw_tools.as_ref(),
+        effort,
+        enc.as_ref(),
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if media_order.len() != sources.len() || media_order.len() != kinds.len() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "native media order does not match validated sources",
+            false,
+        ));
+    }
+    let mut source_slots = sources.into_iter().map(Some).collect::<Vec<_>>();
+    let mut kind_slots = kinds.into_iter().map(Some).collect::<Vec<_>>();
+    let mut ordered_sources = Vec::with_capacity(media_order.len());
+    let mut ordered_kinds = Vec::with_capacity(media_order.len());
+    for index in media_order {
+        let source = source_slots.get_mut(index).and_then(|slot| slot.take());
+        let kind = kind_slots.get_mut(index).and_then(|slot| slot.take());
+        let (Some(source), Some(kind)) = (source, kind) else {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "native media order is not a permutation of validated sources",
+                false,
+            ));
+        };
+        ordered_sources.push(source);
+        ordered_kinds.push(kind);
+    }
+    sources = ordered_sources;
+    kinds = ordered_kinds;
     let has_videos = kinds.iter().any(|kind| *kind == MediaKind::Video);
     let video_plan = has_videos.then(|| {
         Arc::new(VideoPlan {
@@ -7613,17 +7637,93 @@ Hello.<|im_end|>
     }
 
     #[test]
-    fn v15_translated_requests_keep_image_inputs_unsupported() {
+    fn v15_translated_requests_preserve_native_image_order() {
+        const JPEG: &str = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+        const JPEG_2: &str =
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN";
+        const RED: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAAQUlEQVR42u3O",
+            "AQ0AMAjAsHH/nkHHk1ZBZ/vDS1RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUtKoDD+QB",
+            "b364+IoAAAAASUVORK5CYII=",
+        );
+        const BLUE: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADkAAAAUCAIAAAC4SAI6AAAAKUlEQVR42u3O",
+            "AQ0AAAgDoGv/zprjGyRgkkuJTQ9XV1dXV1dXV1dXV9cHepUBJ4Y4sY0AAAAASUVORK5CYII=",
+        );
         let request = serde_json::from_value(json!({
             "model": "model",
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": PNG_1X1}}
-            ]}]
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": JPEG}},
+                    {"type": "image_url", "image_url": {"url": PNG_1X1}}
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_b", "content": [
+                    {"type": "text", "text": "beta"},
+                    {"type": "image_url", "image_url": {"url": JPEG_2}}
+                ]},
+                {"role": "tool", "tool_call_id": "page", "content": [
+                    {"type": "text", "text": "page"},
+                    {"type": "image_url", "image_url": {"url": BLUE}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_a", "content": [
+                    {"type": "text", "text": "alpha"},
+                    {"type": "image_url", "image_url": {"url": RED}}
+                ]}
+            ]
         }))
         .unwrap();
         let state = v15_image_state(senders(), true);
-        let response = super::prepare_chat_with_media(&state, request, None, None).unwrap_err();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (_, prompt, mm) =
+            super::prepare_chat_with_context(&state, request, None, None, &[false, true, false])
+                .expect("translated user, tool and standalone images must be accepted");
+        let super::ChatPrompt::NativeIds(ids) = prompt else {
+            panic!("the native v15 renderer must emit token IDs");
+        };
+
+        // Build the expected structure independently: the native renderer owns
+        // these control IDs, while the tokenizer owns only the text runs.
+        let tek = v15_tekken();
+        use crate::tokenizer_manager::tekken::special;
+        let mut expected = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        expected.extend(tek.encode_text(r#"{"reasoning_effort": "high"}"#));
+        expected.extend([
+            special::END_MODEL_SETTINGS,
+            special::BEGIN_INST,
+            special::IMG,
+            special::IMG,
+            special::END_INST,
+        ]);
+        for name in ["a", "b"] {
+            expected.push(special::TOOL_CALLS);
+            expected.extend(tek.encode_text(name));
+            expected.push(special::ARGS);
+            expected.extend(tek.encode_text("{}"));
+        }
+        expected.push(special::EOS);
+        for text in ["alpha", "page", "beta"] {
+            expected.push(special::BEGIN_TOOL_RESULTS);
+            expected.extend(tek.encode_text(text));
+            expected.push(special::IMG);
+            expected.push(special::END_TOOL_RESULTS);
+        }
+        assert_eq!(ids, expected);
+
+        let mm = mm.expect("images must use the native multimodal path");
+        assert!(mm.image_slots.is_none());
+        assert_eq!(
+            mm.image_data.unwrap(),
+            rmpv::Value::Array(vec![
+                JPEG.into(),
+                PNG_1X1.into(),
+                RED.into(),
+                BLUE.into(),
+                JPEG_2.into(),
+            ])
+        );
     }
 
     #[tokio::test]
