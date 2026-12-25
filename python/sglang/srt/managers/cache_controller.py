@@ -917,9 +917,34 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers)
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+
+        anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
+        shared_write = anchor_entry is not None and getattr(
+            getattr(anchor_entry.host_pool, "allocator", None),
+            "shared_across_ranks",
+            False,
         )
+        if shared_write:
+            anchor_host = anchor_entry.host_pool
+            anchor_tokens = len(host_indices)
+            num_tokens_by_pool = {anchor_entry.name.value: anchor_tokens}
+            num_bytes = anchor_tokens * anchor_host.size_per_token
+            for transfer in pool_transfers or []:
+                if transfer.host_indices is None:
+                    continue
+                entry = self.mem_pool_host.entry_map.get(transfer.name)
+                if entry is None:
+                    continue
+                count = len(transfer.host_indices)
+                if transfer.indices_from_pool is None:
+                    name = transfer.name.value
+                    num_tokens_by_pool[name] = num_tokens_by_pool.get(name, 0) + count
+                num_bytes += count * entry.host_pool.size_per_token
+        else:
+            num_tokens_by_pool = self._num_tokens_by_pool(op)
+            num_bytes = self._transfer_num_bytes(op)
 
         self.ack_write_queue.append(
             HiCacheAck(
@@ -928,8 +953,8 @@ class HiCacheController:
                 node_ids=op.node_ids,
                 num_tokens=len(op.device_indices),
                 timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
+                num_tokens_by_pool=num_tokens_by_pool,
+                num_bytes=num_bytes,
             )
         )
 

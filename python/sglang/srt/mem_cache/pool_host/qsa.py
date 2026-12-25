@@ -83,13 +83,15 @@ class QSACompressedPoolHost(HostKVCache):
         self.can_use_write_back_jit = False
 
         requested_bytes = self.page_num * self.page_layout_bytes
-        available_bytes = host_memory_budget_bytes()
-        if requested_bytes > available_bytes:
-            raise ValueError(
-                f"Not enough host memory for {allocation_label or 'QSA compressed HiCache'}. "
-                f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
-                f"{available_bytes / 1e9:.2f} GB free."
-            )
+        shared = getattr(self.allocator, "shared_across_ranks", False)
+        if not shared:
+            available_bytes = host_memory_budget_bytes()
+            if requested_bytes > available_bytes:
+                raise ValueError(
+                    f"Not enough host memory for {allocation_label or 'QSA compressed HiCache'}. "
+                    f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
+                    f"{available_bytes / 1e9:.2f} GB free."
+                )
         logger.info(
             "Allocating %.2f GB host memory for %s "
             "(tokens=%d, layers=%d, ratio=%d, layout=%s).",
@@ -101,10 +103,30 @@ class QSACompressedPoolHost(HostKVCache):
             self.layout,
         )
 
-        self.kv_buffer = self.init_kv_buffer()
-        self.fd = getattr(self.allocator, "fd", None)
-        self.lock = threading.RLock()
-        self.clear()
+        setup_error = None
+        if shared:
+            from sglang.srt.mem_cache.pool_host.shared import gather_setup_errors
+
+            try:
+                self._init_device_transfer_buffers()
+            except Exception as exc:
+                setup_error = exc
+            failures = gather_setup_errors(setup_error)
+            if failures:
+                self.destroy()
+                raise RuntimeError(f"Shared host pool device setup failed: {failures}")
+        else:
+            self._init_device_transfer_buffers()
+
+        try:
+            self.kv_buffer = self.init_kv_buffer()
+            self.fd = getattr(self.allocator, "fd", None)
+            self.lock = threading.RLock()
+            self.clear()
+        except BaseException:
+            if shared:
+                self.destroy()
+            raise
 
     @classmethod
     def bytes_per_full_token(cls, pools: Sequence) -> int:
@@ -125,7 +147,7 @@ class QSACompressedPoolHost(HostKVCache):
     def get_ksize_per_token(self):
         return self.size_per_token
 
-    def init_kv_buffer(self):
+    def _init_device_transfer_buffers(self):
         device_pools = (self.device_pool, *self.mtp_draft_device_pools)
         self.packed_device_buffers = [
             buffer
@@ -145,8 +167,14 @@ class QSACompressedPoolHost(HostKVCache):
             dtype=torch.uint64,
             device=self.device_pool.device,
         )
+        self._host_alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+        if self.layout not in ("layer_first", "page_first", "page_first_direct"):
+            raise ValueError(f"Unsupported QSA HiCache layout: {self.layout}")
 
-        alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
+    def init_kv_buffer(self):
+        alloc = getattr(self, "_host_alloc", None)
+        if alloc is None:
+            alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
         if self.layout == "layer_first":
             self.compressed_k_buffer = alloc(
                 (self.layer_num, self.page_num, self.page_stride_elements),
@@ -176,6 +204,10 @@ class QSACompressedPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported QSA HiCache layout: {self.layout}")
         return [self.compressed_k_buffer]
+
+    def _clear_shared_buffer_references(self) -> None:
+        self.compressed_k_buffer = None
+        self.host_refs = []
 
     def get_hybrid_pool_buffer(self):
         return [self.compressed_k_buffer]

@@ -82,15 +82,48 @@ class L2TransferEngine:
         self.io_backend = io_backend
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+        # Filtered indices are not owned by the host pool's free-list storage.
+        # The controller records unfiltered CUDA sources on this stream; keep
+        # each filtered shared result alive until its finish event completes.  Pruning is
+        # event-driven and does not synchronize per token.
+        self._pending_write_transfers = []
+
+    def _prune_write_transfers(self) -> None:
+        pending = []
+        for finish_event, transfers in self._pending_write_transfers:
+            query = getattr(finish_event, "query", None)
+            try:
+                complete = query is not None and bool(query())
+            except Exception:
+                complete = False
+            if not complete:
+                pending.append((finish_event, transfers))
+        self._pending_write_transfers = pending
 
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
+        if self._pending_write_transfers:
+            self._prune_write_transfers()
         start_event = self._start_event(None)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         with device_module.stream(self.device_to_host_stream):
             start_event.wait(self.device_to_host_stream)
             ack_start.record()
             with _bind_tvm_ffi_to_current_torch_stream(self.io_backend == "kernel"):
+                active_transfers = []
+                retained_transfers = []
                 for transfer in transfers:
+                    shared = getattr(
+                        getattr(transfer.host_pool, "allocator", None),
+                        "shared_across_ranks",
+                        False,
+                    )
+                    if shared and transfer.host_indices.numel() == 0:
+                        # An empty owner still gets the operation's events and
+                        # ACK, but no backend call or index lifetime is needed.
+                        continue
+                    active_transfers.append(transfer)
+                    if shared:
+                        retained_transfers.append(transfer)
                     transfer.host_pool.backup_from_device_all_layer(
                         transfer.device_pool,
                         transfer.host_indices,
@@ -98,7 +131,11 @@ class L2TransferEngine:
                         self.io_backend,
                     )
             ack_finish.record()
-            self._record_stream(transfers, self.device_to_host_stream)
+            self._record_stream(active_transfers, self.device_to_host_stream)
+            if retained_transfers:
+                self._pending_write_transfers.append(
+                    (ack_finish, tuple(retained_transfers))
+                )
         return TransferCompletion(ack_start, ack_finish, timing_enabled)
 
     def submit_host_to_device(

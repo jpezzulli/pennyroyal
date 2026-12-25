@@ -11,12 +11,21 @@ from sglang.srt.mem_cache.storage.mmap import alloc_mmap
 
 logger = logging.getLogger(__name__)
 
+SHARED_ALLOCATOR_TYPE = "shared"
+
 
 class HostTensorAllocator:
+    # Whether tensors are one mapping shared by the attention-TP ranks.
+    shared_across_ranks = False
+
     def __init__(self):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+
+    def rank_share_of(self, mapping_lengths: list[int]) -> list[int]:
+        """Bytes booked to this rank in the machine-wide host-memory check."""
+        return mapping_lengths
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert (
@@ -95,6 +104,10 @@ def get_allocator_from_storage(allocator_type):
             return HostTensorAllocator()
     elif allocator_type == "shm":
         return ShmHostTensorAllocator()
+    elif allocator_type == SHARED_ALLOCATOR_TYPE:
+        from sglang.srt.mem_cache.pool_host.shared import SharedHostTensorAllocator
+
+        return SharedHostTensorAllocator()
     else:
         return HostTensorAllocator()
 
@@ -184,7 +197,17 @@ def alloc_with_host_register(
         return torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
-        _cuda_host_register(buffer)
+        if getattr(allocator, "shared_across_ranks", False):
+            # Mapping and registration are separate collectives: a rank that
+            # failed to map must not leave its peer registered without an error.
+            try:
+                allocator.register(buffer)
+            except BaseException:
+                # Do not let an exception traceback keep a failed mapping alive.
+                buffer = None
+                raise
+        else:
+            _cuda_host_register(buffer)
     return buffer
 
 
