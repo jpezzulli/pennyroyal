@@ -847,6 +847,17 @@ class HiCacheController:
 
         attn_cp_rank, attn_cp_size = self.get_attn_cp_rank_and_size()
 
+        shared_across_ranks = False
+        if (
+            self._has_kv_scales_profile()
+            and self.tp_size == 2
+            and not is_rank_replicated
+        ):
+            anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
+            anchor_host_pool = getattr(anchor_entry, "host_pool", None)
+            allocator = getattr(anchor_host_pool, "allocator", None)
+            shared_across_ranks = bool(getattr(allocator, "shared_across_ranks", False))
+
         return HiCacheStorageConfig(
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
@@ -862,6 +873,7 @@ class HiCacheController:
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,
             extra_config=storage_backend_extra_config,
+            shared_across_ranks=shared_across_ranks,
         )
 
     def reset(self):
