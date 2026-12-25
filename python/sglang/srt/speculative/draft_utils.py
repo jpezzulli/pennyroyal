@@ -265,17 +265,36 @@ class DraftBackendFactory:
 
             from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
+            spec = get_spec()
             if (
                 runner.spec_algorithm == SpeculativeAlgorithm.EAGLE
                 and self.topk == 1
                 and self.speculative_num_steps == 3
                 and runner.page_size == 64
-                and (runner.ps.tp_size, runner.ps.pp_size, runner.ps.dp_size)
-                == (1, 1, 1)
+                and (
+                    (runner.ps.tp_size, runner.ps.pp_size, runner.ps.dp_size)
+                    == (1, 1, 1)
+                    or (
+                        runner.ps.tp_size == 2
+                        and runner.ps.tp_rank in (0, 1)
+                        and runner.ps.attn_tp_size == 2
+                        and runner.ps.attn_tp_rank == runner.ps.tp_rank
+                        and not spec.speculative_adaptive
+                        and (
+                            runner.ps.pp_size,
+                            runner.ps.dp_size,
+                            runner.ps.attn_dp_size,
+                            runner.ps.attn_cp_size,
+                            runner.ps.attn_dcp_size,
+                            runner.ps.moe_ep_size,
+                            runner.ps.moe_dp_size,
+                        )
+                        == (1, 1, 1, 1, 1, 1, 1)
+                    )
+                )
                 and runner.kv_cache_dtype_str == "fp8_e4m3"
                 and runner.kv_cache_dtype == torch.float8_e4m3fn
             ):
-                spec = get_spec()
                 target = get_model()
                 if (
                     bool(model_config.model_path)
