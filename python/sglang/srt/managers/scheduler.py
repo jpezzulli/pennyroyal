@@ -4531,7 +4531,10 @@ class Scheduler(
                     idle &= len(tc.ongoing_prefetch) == 0
                     # A cancelled shared FILE read keeps its rows pinned until
                     # both workers finish, even after its request ID is free.
-                    if getattr(tc, "_shared_host_pool_enabled", lambda: False)() is True:
+                    if (
+                        getattr(tc, "_shared_host_pool_enabled", lambda: False)()
+                        is True
+                    ):
                         idle &= tc.cache_controller.prefetch_tokens_occupied == 0
                     idle &= len(tc.ongoing_backup) == 0
                     if self.server_args.hicache_host_memory_mode == "buffer_only":

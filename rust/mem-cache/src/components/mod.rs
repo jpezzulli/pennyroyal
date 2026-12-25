@@ -461,10 +461,7 @@ pub trait TreeComponent<K: ChildKeyType> {
 
     /// Return one logical host victim without mutating the tree.
     /// Rank zero uses this; followers validate the returned node directly.
-    fn next_host_eviction_candidate(
-        &self,
-        _tree_core: &UnifiedTreeCore<K>,
-    ) -> Option<NodeIdx_> {
+    fn next_host_eviction_candidate(&self, _tree_core: &UnifiedTreeCore<K>) -> Option<NodeIdx_> {
         None
     }
 

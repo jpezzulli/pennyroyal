@@ -418,9 +418,7 @@ class HybridCacheController(BaseHiCacheController):
         node_id: int = -1,
         extra_pools: Optional[list[PoolTransfer]] = None,
     ) -> Optional[torch.Tensor]:
-        operation = self.reserve_write(
-            device_indices, priority, node_id, extra_pools
-        )
+        operation = self.reserve_write(device_indices, priority, node_id, extra_pools)
         if operation is None:
             return None
         return self.queue_write(operation)

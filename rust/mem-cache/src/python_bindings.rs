@@ -1519,11 +1519,7 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
 
     /// The node's in-flight write-through backup id, or None when nothing is
     /// pending (the python Controller's write-through dedupe read).
-    fn write_through_pending_id(
-        &self,
-        py: Python<'_>,
-        node_id: NodeId,
-    ) -> PyResult<Option<usize>> {
+    fn write_through_pending_id(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<usize>> {
         py.allow_threads(|| self.core().try_write_through_pending_id(node_id))
             .map_err(tree_core_runtime_error)
     }
@@ -1707,11 +1703,7 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
     }
 
     /// Stable logical prefix and namespace identity for a tree node.
-    fn logical_prefix_identity(
-        &self,
-        py: Python<'_>,
-        node_id: NodeId,
-    ) -> Option<(u64, u64)> {
+    fn logical_prefix_identity(&self, py: Python<'_>, node_id: NodeId) -> Option<(u64, u64)> {
         py.allow_threads(|| self.core().logical_prefix_identity(node_id))
     }
 

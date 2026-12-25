@@ -388,14 +388,9 @@ class HostKVCache(abc.ABC):
 
     @synchronized
     def commit_releases(self, indices: torch.Tensor):
-        if (
-            not getattr(self, "shared_deferred_release", False)
-            or indices.numel() == 0
-        ):
+        if not getattr(self, "shared_deferred_release", False) or indices.numel() == 0:
             return
-        indices_cpu = indices.detach().to(
-            device="cpu", dtype=torch.int64
-        ).contiguous()
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
         committed = []
         remaining = []
         for release in self.release_slots:
@@ -476,9 +471,7 @@ class HostKVCache(abc.ABC):
     @synchronized
     def pin(self, indices: torch.Tensor) -> bool:
         """Mark only the rows selected by the owner, without scanning the pool."""
-        indices_cpu = indices.detach().to(
-            device="cpu", dtype=torch.int64
-        ).contiguous()
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
         if indices_cpu.numel() == 0:
             return True
         if torch.unique(indices_cpu).numel() != indices_cpu.numel():
@@ -496,9 +489,7 @@ class HostKVCache(abc.ABC):
     @synchronized
     def unpin(self, indices: torch.Tensor) -> int:
         """Drop the follower pin. Only rank zero can put these rows back in use."""
-        indices_cpu = indices.detach().to(
-            device="cpu", dtype=torch.int64
-        ).contiguous()
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
         if indices_cpu.numel() == 0:
             return 0
         if (

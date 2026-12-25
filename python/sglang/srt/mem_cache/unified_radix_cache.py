@@ -415,12 +415,8 @@ class UnifiedRadixCache(BasePrefixCache):
         namespace_lo, namespace_hi = self._shared_hash_words(prefix[1])
         anchor = prefix if anchor is None else anchor
         anchor_lo, anchor_hi = self._shared_hash_words(anchor[0])
-        anchor_namespace_lo, anchor_namespace_hi = self._shared_hash_words(
-            anchor[1]
-        )
-        request_lo, request_hi = self._shared_work_digest(
-            str(request_id).encode()
-        )
+        anchor_namespace_lo, anchor_namespace_hi = self._shared_hash_words(anchor[1])
+        request_lo, request_hi = self._shared_work_digest(str(request_id).encode())
         tokens = list(token_sequence)
         token_lo, token_hi = self._shared_work_digest(
             repr((tokens, bool(token_sequence_bigram), request_namespace)).encode()
@@ -471,7 +467,9 @@ class UnifiedRadixCache(BasePrefixCache):
         length = int(header[1].item())
         if self._shared_rank_zero():
             wire = (
-                rank_zero_indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+                rank_zero_indices.detach()
+                .to(device="cpu", dtype=torch.int64)
+                .contiguous()
                 if rank_zero_indices is not None
                 else torch.empty(0, dtype=torch.int64)
             )
@@ -1357,19 +1355,13 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in components:
             if component == ComponentType.FULL:
                 rank_zero_full = torch.tensor(
-                    [
-                        local[component]
-                        if self._shared_rank_zero()
-                        else 0
-                    ],
+                    [local[component] if self._shared_rank_zero() else 0],
                     dtype=torch.int64,
                 )
                 self._shared_broadcast(rank_zero_full)
                 minimum[component] = int(rank_zero_full.item())
             else:
-                minimum[component] = self._shared_min_capacity_value(
-                    local[component]
-                )
+                minimum[component] = self._shared_min_capacity_value(local[component])
         return local, minimum
 
     def _evict_host_shared(
@@ -1473,11 +1465,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 local[component] += freed_now.get(component, 0)
                 if component == ComponentType.FULL:
                     rank_zero_full = torch.tensor(
-                        [
-                            local[component]
-                            if rank_zero
-                            else 0
-                        ],
+                        [local[component] if rank_zero else 0],
                         dtype=torch.int64,
                     )
                     self._shared_broadcast(rank_zero_full)
@@ -1514,9 +1502,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         while True:
             rank_zero_full = minimum.get(ComponentType.FULL, 0)
-            kv_shortfall = (
-                max(0, kv_need - rank_zero_full) if kv_need > 0 else 0
-            )
+            kv_shortfall = max(0, kv_need - rank_zero_full) if kv_need > 0 else 0
             gdp_shortfall = (
                 max(0, gdp_need - minimum.get(ComponentType.MAMBA, 0))
                 if gdp_need > 0
@@ -1974,9 +1960,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not replaced:
             return
 
-        ongoing = _OngoingWriteThrough(
-            lock_node_id, lock_params, updated_node_ids
-        )
+        ongoing = _OngoingWriteThrough(lock_node_id, lock_params, updated_node_ids)
         if reservation_records:
             ongoing = _OngoingReservationView(ongoing, reservation_records)
         self.ongoing_write_through[ack_id] = ongoing
@@ -2039,9 +2023,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.cache_controller is None:
             return False
         shared = self._shared_host_pool_enabled()
-        if shared and not self._shared_accept(
-            node_id not in self.ongoing_load_back
-        ):
+        if shared and not self._shared_accept(node_id not in self.ongoing_load_back):
             return False
         if not shared:
             host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
@@ -2151,12 +2133,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     if hasattr(req, "get_fill_ids")
                     else getattr(req, "full_untruncated_fill_ids", ())
                 )
-                incoming_key = RadixKey(
-                    fill_ids, is_bigram=self.tree_core.is_eagle
-                )
-                token_sequence = incoming_key.page_aligned(
-                    self.page_size
-                )[:kv_tokens].raw_token_ids()
+                incoming_key = RadixKey(fill_ids, is_bigram=self.tree_core.is_eagle)
+                token_sequence = incoming_key.page_aligned(self.page_size)[
+                    :kv_tokens
+                ].raw_token_ids()
             else:
                 token_sequence = ()
             if not self._shared_intent_agree(
@@ -2441,9 +2421,7 @@ class UnifiedRadixCache(BasePrefixCache):
             shared_operation.reservation_id = instance
             shared_operation.reservation_span = prefetch_length
             shared_operation.reservation_prefix = prefix
-            shared_operation.reservation_records = [
-                (instance, prefetch_length, prefix)
-            ]
+            shared_operation.reservation_records = [(instance, prefetch_length, prefix)]
             shared_operation.prefetch_key = prefetch_key
             shared_operation.anchor_node_id = last_host_node_id
             shared_operation._shared_dispatched = False
@@ -2572,9 +2550,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 anchor_lock_params = None
             else:
                 self.cache_controller.append_host_mem_release(
-                    extra_pools=[
-                        x for xfers in comp_xfers.values() for x in xfers
-                    ],
+                    extra_pools=[x for xfers in comp_xfers.values() for x in xfers],
                 )
             if anchor_lock_params is not None:
                 self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
@@ -2646,17 +2622,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def _shared_release_indices(self, indices, operation, pool=None) -> None:
         if indices is None:
             return
-        indices_cpu = indices.detach().to(
-            device="cpu", dtype=torch.int64
-        ).contiguous()
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
         freed_slots = getattr(operation, "_shared_action_freed_slots", None) or set()
         if pool is None:
             pool = self.host_pool_group.anchor_entry.name
-        pool_freed = {
-            index
-            for freed_pool, index in freed_slots
-            if freed_pool == pool
-        }
+        pool_freed = {index for freed_pool, index in freed_slots if freed_pool == pool}
         if pool_freed and indices_cpu.numel():
             freed_tensor = torch.tensor(
                 list(pool_freed), dtype=torch.int64, device="cpu"
@@ -2904,8 +2874,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 present
                 and info.operation.request_id == req_id
                 and reservation_id is not None
-                and getattr(info.operation, "reservation_id", None)
-                == reservation_id
+                and getattr(info.operation, "reservation_id", None) == reservation_id
             )
             state = torch.tensor(
                 [int(present), int(identity_matches)], dtype=torch.int64
@@ -3443,9 +3412,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     : alloc_len // self.page_size
                 ]
                 operation.host_indices = host_indices
-                self.ongoing_prefetch[req_id] = info._replace(
-                    host_indices=host_indices
-                )
+                self.ongoing_prefetch[req_id] = info._replace(host_indices=host_indices)
                 operation._shared_dispatched = True
                 cc.prefetch_buffer.put(operation)
                 return True
@@ -3535,9 +3502,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     continue
                 operation = ack.operation
                 live = self.ongoing_prefetch.get(operation.request_id)
-                ack_records = tuple(
-                    getattr(ack, "reservation_records", None) or ()
-                )
+                ack_records = tuple(getattr(ack, "reservation_records", None) or ())
                 live_records = (
                     tuple(getattr(live.operation, "reservation_records", ()))
                     if live is not None
