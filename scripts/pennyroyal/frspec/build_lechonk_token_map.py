@@ -17,6 +17,7 @@ SEED_SIZE = 32768
 TEKKEN_SHA256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
 SEED_SHA256 = "c0a0f2a2d2bd97b933271f6b4ecf9fc3df79479adb25664b697e89e85d20e6fc"
 IDS_SHA256 = "68494c7325322801f3f33ec8c59c0bc9acf0ab948cd693edbdda8673b26884a0"
+CODING_IDS_SHA256 = "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb"
 SEED_SOURCE = "Joshua8-AI/elena"
 SEED_REVISION = "3378e7ab5de51191c729301e6d34b721c54c7536"
 SEED_PATH = "config/frspec-hot-32k.pt"
@@ -101,6 +102,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--seed-map", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--variant", choices=("baseline", "coding"), default="baseline")
     args = parser.parse_args()
 
     manifest_path = args.output.with_suffix(".manifest.json")
@@ -155,6 +157,67 @@ def main():
     if ids_sha256 != IDS_SHA256:
         raise ValueError("selected IDs do not match the expected LeChonk map")
 
+    coding_recipe = None
+    fill_count = len(selected) - len(seed_ids) - new_digit_count
+    if args.variant == "coding":
+        coding_recipe = json.loads(
+            Path(__file__).with_name("lechonk-coding-64k-v1.json").read_bytes()
+        )
+        if type(coding_recipe) is not dict or set(coding_recipe) != {
+            "variant",
+            "baseline_ids_sha256",
+            "ids_sha256",
+            "selection",
+            "promoted_ids",
+            "displaced_ids",
+        }:
+            raise ValueError("invalid coding recipe object")
+        if (
+            coding_recipe["variant"] != "lechonk-coding-64k-v1"
+            or coding_recipe["baseline_ids_sha256"] != IDS_SHA256
+            or coding_recipe["ids_sha256"] != CODING_IDS_SHA256
+            or type(coding_recipe["selection"]) is not dict
+        ):
+            raise ValueError("coding recipe does not match the pinned map")
+        for key in ("promoted_ids", "displaced_ids"):
+            ids = coding_recipe[key]
+            if (
+                type(ids) is not list
+                or len(ids) != 1877
+                or any(
+                    type(token_id) is not int or not 0 <= token_id < VOCAB_SIZE
+                    for token_id in ids
+                )
+                or ids != sorted(set(ids))
+            ):
+                raise ValueError("coding exchanges must be sorted unique valid IDs")
+
+        promoted_ids = coding_recipe["promoted_ids"]
+        displaced_ids = coding_recipe["displaced_ids"]
+        baseline_ids = set(selected)
+        promoted = set(promoted_ids)
+        displaced = set(displaced_ids)
+        if not displaced <= baseline_ids or promoted & baseline_ids:
+            raise ValueError("coding exchanges must replace baseline IDs with new IDs")
+        selected = sorted((baseline_ids - displaced) | promoted)
+        if not (set(seed_ids) | digit_ids) <= set(selected):
+            raise ValueError("coding exchanges must retain seed and numeric IDs")
+        if (
+            len(selected) != MAP_SIZE
+            or len(set(selected)) != MAP_SIZE
+            or any(
+                type(token_id) is not int or not 0 <= token_id < VOCAB_SIZE
+                for token_id in selected
+            )
+        ):
+            raise ValueError("coding map has invalid IDs or size")
+        baseline_fill = baseline_ids - set(seed_ids) - digit_ids
+        fill_count = len(set(selected) & baseline_fill)
+        ids_bytes = json.dumps(selected, separators=(",", ":")).encode()
+        ids_sha256 = hashlib.sha256(ids_bytes).hexdigest()
+        if ids_sha256 != CODING_IDS_SHA256:
+            raise ValueError("coding IDs do not match the pinned LeChonk map")
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     owned = []
     try:
@@ -178,7 +241,7 @@ def main():
             "special_count": SPECIAL_COUNT,
             "digit_token_count": len(digit_ids),
             "digit_tokens_new": new_digit_count,
-            "fill_count": len(selected) - len(seed_ids) - new_digit_count,
+            "fill_count": fill_count,
             "recipe": (
                 "preserve seed; union exact 1-3 ASCII digit tokens; "
                 "fill lowest unused non-special Tekken ranks; sort ascending"
@@ -186,6 +249,20 @@ def main():
             "ids_sha256": ids_sha256,
             "map_sha256": hashlib.sha256(args.output.read_bytes()).hexdigest(),
         }
+        if coding_recipe is not None:
+            manifest.update(
+                {
+                    "variant": coding_recipe["variant"],
+                    "baseline_ids_sha256": IDS_SHA256,
+                    "exchanged_count": len(promoted_ids),
+                    "selection": coding_recipe["selection"],
+                    "recipe": (
+                        "preserve seed; union exact 1-3 ASCII digit tokens; "
+                        "fill lowest unused non-special Tekken ranks; "
+                        "apply pinned coding exchanges; sort ascending"
+                    ),
+                }
+            )
         manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
         with exclusive_open(manifest_path, owned) as stream:
             stream.write(manifest_bytes)
