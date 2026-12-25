@@ -1794,10 +1794,8 @@ class ModelConfig:
 
     def get_default_sampling_params(self) -> dict[str, Any]:
         """
-        Get default sampling parameters from the model's generation config.
-
-        This method returns non-default sampling parameters from the model's
-        generation_config.json when sampling_defaults is set to "model".
+        Resolve model sampling defaults, preferring the checkpoint's
+        generation_config.json when present.
 
         Returns:
             A dictionary containing the non-default sampling parameters.
@@ -1806,6 +1804,17 @@ class ModelConfig:
             return {}
 
         if self.hf_generation_config is None:
+            # Nano Preview ships no generation_config.json. Supply the full
+            # model-card recommendation because Responses defaults to 0.7
+            # temperature while Chat and Messages default to 1.0.
+            # Only Nano uses shortcut MoE in the Mistral 5 draft.
+            if (
+                not self.is_draft_model
+                and _hf_arch(self.hf_config)
+                in ("Mistral5ForConditionalGeneration", "Mistral5ForCausalLM")
+                and _hf_attr(self.hf_text_config, "mtp_shortcut_moe") is True
+            ):
+                return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
             return {}
 
         config = self.hf_generation_config.to_dict()
