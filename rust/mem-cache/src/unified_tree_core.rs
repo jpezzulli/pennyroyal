@@ -317,6 +317,9 @@ pub enum PoolName {
     Mamba,
     Swa,
     Indexer,
+    /// FP8 KV scales. Shared prefetch acknowledgments include this pool even
+    /// on models that report zero pages for it.
+    KvScales,
     /// Penny's QSA compressed-KV sidecar pool (python `qsa_compressed`).
     QsaCompressed,
     DeepseekV4C4,
