@@ -53,7 +53,7 @@ exec "$SGLANG_EXE" serve \
   --chunked-prefill-size "${PREFILL_CHUNK_SIZE:-5888}" \
   --prefill-decode-interval 16 \
   --enable-hierarchical-cache \
-  --hicache-size "${PENNY_HICACHE_SIZE_GB:-48}" \
+  --hicache-size "$PENNY_HICACHE_SIZE_GB" \
   --hicache-host-memory-mode cache \
   --hicache-write-policy write_through \
   --hicache-io-backend kernel \

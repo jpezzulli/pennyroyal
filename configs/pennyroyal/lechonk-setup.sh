@@ -3,11 +3,13 @@ pennyroyal_lechonk_help() {
   cat <<'HELP'
 Usage: serve-lechonk.sh --model-path DIR --cache-base DIR [options]
 
-LeChonk beta uses one GPU, vision and bundled NEXTN. CLI overrides the
-environment. See serve-lechonk.sh for the complete editable command.
+LeChonk beta uses vision and bundled NEXTN on one or two SM120 GPUs.
+Switches override saved settings and environment values. Grant both GPUs for TP2
+with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --model-path DIR                  local Mistral checkpoint (TARGET_MODEL)
   --cache-base DIR                  compiler cache (CACHE_BASE)
   --served-model-name NAME          client model name (default pennyroyal)
+  --tp-size N, --tp N               model ranks (TP_SIZE, default 1)
   --max-running-requests N           concurrent requests (default 8)
   --max-mamba-cache-size N           independent device state slots (default 40)
   --context-length N                defaults to checkpoint context
@@ -19,7 +21,8 @@ environment. See serve-lechonk.sh for the complete editable command.
   --moe-prefill-backend mxfp8|triton  default mxfp8
   --speculative-token-map PATH      optional LeChonk map
   --mm-preprocess-device cpu|cuda:N default cpu
-  --hicache-size GB                 host cache (default 48 decimal GB)
+  --hicache-size GB                 decimal GB per rank (PENNY_HICACHE_SIZE_GB)
+                                    TP1 defaults to 48, TP2 to 32 each (64 total)
   --hicache-mamba-extra-gb GB       share within that budget (default 2.34)
   --nixl on|off                     optional FILE disk tier (default off)
   --nixl-storage-base DIR           required with --nixl on
@@ -43,7 +46,16 @@ pennyroyal_prepare_lechonk() {
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
   source "$SCRIPT_DIR/flash-next-options.sh"
   pennyroyal_launch_options lechonk "$@"
-  [[ "$TP_SIZE" == 1 ]] || { echo "LeChonk requires TP_SIZE=1" >&2; return 1; }
+  # Resolve the per-rank budget after overrides. TP2 needs Rust TreeCore for
+  # coordinated restores. TP1 keeps the default Python tree.
+  case "$TP_SIZE" in
+    1) : "${PENNY_HICACHE_SIZE_GB:=48}" ;;
+    2)
+      : "${PENNY_HICACHE_SIZE_GB:=32}"
+      export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust
+      ;;
+    *) echo 'LeChonk requires TP_SIZE=1 or 2' >&2; return 1 ;;
+  esac
   # The native weight loader glob-matches the checkpoint directory.
   while [[ "${TARGET_MODEL:-}" == */ && "$TARGET_MODEL" != / ]]; do TARGET_MODEL="${TARGET_MODEL%/}"; done
   case "${TARGET_MODEL:-}" in

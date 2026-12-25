@@ -11,8 +11,8 @@ set -euo pipefail
 TARGET_MODEL="/models/NemoChonk-Nano-95B-A7B-Preview"
 # The entrypoint defaults CACHE_BASE to /cache. Use --cache-base /cache/nano
 # for a subdirectory instead of saving a different cache root here.
-# For TP2, also grant both devices with run.sh --gpu 0,1.
-TP_SIZE=1
+# For TP2, grant both devices and select two ranks: --gpu 0,1 ... -- --tp 2
+TP_SIZE="${TP_SIZE:-1}"
 # Host cache in decimal GB per rank. If unset, the image selects 48 for TP1
 # or 32 for TP2 after parsing --tp-size. An explicit --hicache-size wins.
 # PENNY_HICACHE_SIZE_GB=20
