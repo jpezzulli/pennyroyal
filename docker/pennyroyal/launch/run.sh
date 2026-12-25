@@ -17,7 +17,7 @@
 # template, pinned FR-Spec map and NIXL build all stay inside the image; the
 # startup script reaches them through REPO_ROOT (default /opt/pennyroyal).
 #
-# Usage: ./run.sh [option]... [-- FLASH_NEXT_OPTIONS...]
+# Usage: ./run.sh [option]... [-- RECIPE_OPTIONS...]
 # Host options override the host settings below.
 #   --startup PATH             startup script to run (default: config/start-flash-next-frspec.sh)
 #   --nixl-config PATH         NIXL config to use; omit to keep the one your
@@ -34,10 +34,10 @@
 #   --cache DIR                host durable cache root, mounted writable at /cache
 #   --nixl-root DIR            host NIXL root, mounted writable at /nixl
 #   --user UID:GID             identity owning the writable directories (default: 1000:1000)
-#   -- OPTIONS                 pass Flash-Next switches to a matching startup
-#                              file and image. Use paths inside the container.
+#   -- OPTIONS                 pass recipe switches to a matching startup file
+#                              and image. Use paths inside the container.
 #                              The released v3.3.1 image uses saved settings only.
-#   -- --help                  show the matching image's recipe options without
+#   -- --help                  show the selected recipe's options without
 #                              requesting GPUs or mounting data
 #   --help, -h                 this text
 #
@@ -106,20 +106,48 @@ while (( $# )); do
   esac
 done
 
-command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
-# Both startup paths use the same helper inside the selected image.
-if [[ "${recipe_args[0]:-}" == --help || "${recipe_args[0]:-}" == -h ]]; then
-  exec docker run --rm --user "$RUN_AS" "$IMAGE" next --help
-fi
 # Fail here, on the host, instead of letting the container fall back to the
 # image's default profile with a startup file the operator never chose.
 [[ -f "$STARTUP" && -r "$STARTUP" ]] || {
   echo "Startup script is missing or unreadable: $STARTUP" >&2
   exit 1
 }
-if (( ${#recipe_args[@]} )) && ! grep -q 'pennyroyal_flash_next_options "$@"' "$STARTUP"; then
-  echo "Flash-Next switches require a matching startup file. See --help." >&2
+startup_profile=unknown
+if grep -q 'pennyroyal_flash_next_options "$@"' "$STARTUP"; then
+  startup_profile=flash
+elif grep -q 'pennyroyal_prepare_lechonk "$@"' "$STARTUP"; then
+  startup_profile=lechonk
+fi
+# Nano owns its container bind address and port. Reject recipe overrides
+# without echoing their values; the host --port option remains the public control.
+if [[ "$startup_profile" == lechonk ]]; then
+  for recipe_argument in "${recipe_args[@]}"; do
+    case "$recipe_argument" in
+      --host|--host=*|--port|--port=*)
+        echo "Nano recipe switches cannot set --host or --port; use host-side --port before --." >&2
+        exit 2
+        ;;
+    esac
+  done
+fi
+if (( ${#recipe_args[@]} )) && [[ "$startup_profile" == unknown ]] &&
+    [[ "${recipe_args[0]:-}" != --help && "${recipe_args[0]:-}" != -h ]]; then
+  echo "Recipe switches require a matching startup file for Flash-Next or LeChonk. See --help." >&2
   exit 2
+fi
+command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
+# Recipe help must not request GPUs or mount model/cache data. Flash-Next and
+# readable legacy non-Nano startups retain built-in help; Nano executes its
+# mounted native recipe so the same helper prints LeChonk help before any
+# checkpoint or CUDA preflight. Only actual overrides need switch support.
+if [[ "${recipe_args[0]:-}" == --help || "${recipe_args[0]:-}" == -h ]]; then
+  if [[ "$startup_profile" == lechonk ]]; then
+    startup_dir="$(cd -- "$(dirname -- "$STARTUP")" && pwd)"
+    exec docker run --rm --user "$RUN_AS" \
+      --volume "$startup_dir:/config:ro" "$IMAGE" \
+      exec bash "/config/$(basename -- "$STARTUP")" "${recipe_args[@]}"
+  fi
+  exec docker run --rm --user "$RUN_AS" "$IMAGE" next --help
 fi
 [[ -d "$HOST_MODELS_ROOT" && -r "$HOST_MODELS_ROOT" ]] || {
   echo "Models root is missing or unreadable: $HOST_MODELS_ROOT" >&2
@@ -189,6 +217,11 @@ done
 startup_dir="$(cd -- "$(dirname -- "$STARTUP")" && pwd)"
 docker_args+=(--volume "$startup_dir:/config:ro" --volume "$HOST_MODELS_ROOT:/models:ro")
 docker_args+=(--volume "$HOST_CACHE_BASE:/cache")
+# The Nano script uses this to refuse NIXL=on without the host /nixl mount;
+# the image entrypoint otherwise supplies an unmounted /nixl default.
+if [[ "$startup_profile" == lechonk ]]; then
+  docker_args+=(-e "PENNYROYAL_LAUNCH_NIXL=$NIXL")
+fi
 
 if [[ "$NIXL" == on ]]; then
   [[ -d "$HOST_NIXL_STORAGE_BASE" && -w "$HOST_NIXL_STORAGE_BASE" ]] || {
