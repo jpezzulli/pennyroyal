@@ -44,8 +44,9 @@ rows, packed once per finalization.
 
 Selection is one key of the launch's existing ``--json-model-override-args``
 map (see :data:`OVERRIDE_KEY`), read once per model construction, and the
-launch-level gate (approved geometry, one rank, FP32 logits, the paired-MXFP8
-configuration, exact SM120) is ``Mistral5ForCausalLM._fp8_lm_head_refusal`` in
+launch-level gate (approved full/TP2-local geometry and topology, FP32 logits,
+the paired-MXFP8 configuration, exact SM120) is
+``Mistral5ForCausalLM._fp8_lm_head_refusal`` in
 the model file: an explicit request that cannot run raises at weight
 finalization instead of serving the control. Per-call misses are individual and
 quiet -- no buffer, a bias, a LoRA-wrapped head, more rows than
@@ -118,11 +119,12 @@ MAX_ROWS = 64
 # and no stream hazard for the routed side stream.
 _TILES = ((16, 32, 128, 4, 4), (32, 32, 128, 4, 4), (64, 128, 128, 8, 3))
 
-#: The one head geometry this opt-in packs: the untied Nano target output
-#: projection, ``[262144, 3072]``. A guard on what was priced, not a capacity of
-#: the kernel (which takes any ``[N, K]``), and enforced by the model file's
-#: :meth:`Mistral5ForCausalLM._fp8_lm_head_refusal` together with TP1, the
-#: FP32-logit flag and the paired-MXFP8 configuration.
+#: The original untied Nano target output projection, ``[262144, 3072]``.
+#: TP1 packs that full shape; matched TP2 packs each rank's ``[131072, 3072]``
+#: half. This is a guard on what was priced, not a capacity of the kernel (which
+#: takes any ``[N, K]``), enforced by the model file's
+#: :meth:`Mistral5ForCausalLM._fp8_lm_head_refusal` together with the TP1/TP2
+#: topology, the FP32-logit flag and the paired-MXFP8 configuration.
 APPROVED_HEAD_SHAPE = (262144, 3072)
 
 
