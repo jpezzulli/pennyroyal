@@ -194,6 +194,8 @@ pub enum Role {
     User,
     Assistant,
     Tool,
+    /// Validated Responses context. Only the adapter can set this role.
+    StandaloneContext,
 }
 
 /// A message prepared for rendering. `prefix` marks a generation-continuation
@@ -596,17 +598,20 @@ pub fn render_prompt_ids(
                     ids.push(special::EOS);
                 }
             }
-            Role::Tool => {
+            Role::Tool | Role::StandaloneContext => {
                 let _ = last_user;
-                // The whole contiguous result run is ordered by the calls it
-                // answers, not by arrival order.
+                // Only real results participate in pairing. Keep attached
+                // context in its original slots, even among parallel results.
                 let mut end = i + 1;
-                while end < messages.len() && messages[end].role == Role::Tool {
+                while end < messages.len()
+                    && matches!(messages[end].role, Role::Tool | Role::StandaloneContext)
+                {
                     end += 1;
                 }
                 let run = &messages[i..end];
                 let mut keyed: Vec<(u64, usize, &Msg)> = Vec::with_capacity(run.len());
-                let all_unkeyed = run.iter().all(|t| t.tool_call_id.is_none());
+                let results = || run.iter().filter(|t| t.role == Role::Tool);
+                let all_unkeyed = results().all(|t| t.tool_call_id.is_none());
                 if all_unkeyed {
                     // No ids anywhere (legacy clients): positional pairing,
                     // only when every result can claim a still-pending call.
@@ -615,7 +620,7 @@ pub fn render_prompt_ids(
                         .filter(|(_, _, used)| !*used)
                         .map(|(_, seq, _)| *seq)
                         .collect();
-                    for (pos, t) in run.iter().enumerate() {
+                    for (pos, t) in results().enumerate() {
                         // Pair with the earliest still-pending call; a result
                         // with nothing left to pair with keeps arrival order
                         // (a lone [TOOL_RESULTS] turn is its own group).
@@ -633,7 +638,7 @@ pub fn render_prompt_ids(
                         keyed.push((seq, pos, t));
                     }
                 } else {
-                    for (pos, t) in run.iter().enumerate() {
+                    for (pos, t) in results().enumerate() {
                         let Some(id) = t.tool_call_id.as_deref() else {
                             // A run mixing keyed and unkeyed results cannot be
                             // ordered without guessing (review #3: reject the
@@ -664,7 +669,13 @@ pub fn render_prompt_ids(
                     }
                 }
                 keyed.sort_by_key(|(seq, pos, _)| (*seq, *pos));
-                for (_, _, t) in keyed {
+                let mut ordered = keyed.into_iter();
+                for slot in run {
+                    let t = if slot.role == Role::StandaloneContext {
+                        slot
+                    } else {
+                        ordered.next().expect("one paired result per tool slot").2
+                    };
                     ids.push(special::BEGIN_TOOL_RESULTS);
                     ids.extend(raw(enc, t.content.as_deref().unwrap_or(""))?);
                     ids.push(special::END_TOOL_RESULTS);
