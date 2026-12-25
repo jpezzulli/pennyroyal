@@ -90,7 +90,7 @@ fn take_reasoning_switch(body: &mut Value, name: &str) -> Option<bool> {
 }
 
 /// Read a nullable sampling field before the typed request drops it.
-fn body_lax_float(body: &Value, name: &str) -> Result<Option<f64>, ()> {
+pub(in crate::api_server) fn body_lax_float(body: &Value, name: &str) -> Result<Option<f64>, ()> {
     match body.get(name).filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => value
@@ -558,8 +558,8 @@ async fn chat_completions(
         prompt.push_str(&prefix);
     }
 
-    // Resolve these two model defaults only for Chat. Messages shares the CHAT
-    // constant and must retain its original values.
+    // Resolve Chat's raw sampling extensions at intake. Only repetition_penalty
+    // remains Chat-only; chat_sampling resolves min_p for translated routes too.
     let model_defaults = &state.server_args.model_config.default_sampling_params;
     let defaults = SamplingDefaults {
         min_p: request_min_p.or(model_defaults.min_p).unwrap_or(0.0),
@@ -2246,13 +2246,18 @@ pub(in crate::api_server) fn chat_sampling(
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
     request_top_k: Option<i64>,
+    request_min_p: Option<f64>,
     server_args: &ServerArgs,
 ) -> Result<SamplingParams, String> {
-    let sampling = chat_sampling_params(
-        request,
-        &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
-        request_top_k,
-    )?;
+    let model_defaults = &server_args.model_config.default_sampling_params;
+    let defaults = defaults.with_model_defaults(model_defaults);
+    let defaults = SamplingDefaults {
+        min_p: request_min_p
+            .or(model_defaults.min_p)
+            .unwrap_or(defaults.min_p),
+        ..defaults
+    };
+    let sampling = chat_sampling_params(request, &defaults, request_top_k)?;
     finish_chat_sampling(
         sampling,
         parser,
@@ -2344,13 +2349,11 @@ pub(in crate::api_server) struct SamplingDefaults {
     /// a Chat request that omits `top_k` inherits it instead of sampling the
     /// full vocabulary.
     top_k: Option<i64>,
-    /// The two float extensions the typed request cannot carry, already
-    /// resolved through the `get_param` chain — the Chat route replaces these
-    /// on a copy of its endpoint defaults at intake (request > generation
-    /// config > terminal). Routes that pass the constants untouched keep the
-    /// terminals, and `with_model_defaults` deliberately leaves both fields
-    /// alone so only Chat consumes a generation config for them.
+    /// The `min_p` terminal. `chat_sampling` replaces it with the request >
+    /// generation config > terminal chain; Chat's direct intake does the same.
     min_p: f64,
+    /// Chat-only extension, resolved at Chat intake. Translated routes retain
+    /// the terminal, and `with_model_defaults` deliberately leaves it alone.
     repetition_penalty: f64,
     /// OpenAI terminal defaults for chat completions.
     fallback_temperature: f64,
@@ -2383,8 +2386,8 @@ impl SamplingDefaults {
         fallback_temperature: 0.7,
         fallback_top_p: 1.0,
     };
-    /// The resolved model defaults (empty in `--sampling-defaults openai`
-    /// mode), which slot between the user's values and the OpenAI terminals.
+    /// Model defaults for temperature, top_p and top_k (empty in
+    /// `--sampling-defaults openai` mode), between the user values and terminals.
     pub(super) fn with_model_defaults(mut self, model: &DefaultSamplingParams) -> SamplingDefaults {
         self.temperature = model.temperature;
         self.top_p = model.top_p;
@@ -2448,9 +2451,9 @@ pub(super) fn chat_sampling_params(
         top_k: request_top_k
             .or(defaults.top_k)
             .unwrap_or(crate::message::sampling::TOP_K_DISABLED),
-        // Already resolved at the caller's intake (see `SamplingDefaults`):
-        // Chat carries its chain's result, other endpoints the constants'
-        // terminals — the values `..Default::default()` used to hand out here.
+        // The caller resolves min_p through request > generation config >
+        // terminal. repetition_penalty remains Chat-only; translated routes
+        // retain its terminal.
         min_p: defaults.min_p,
         repetition_penalty: defaults.repetition_penalty,
         frequency_penalty: request.frequency_penalty.unwrap_or(0.0) as f64,
