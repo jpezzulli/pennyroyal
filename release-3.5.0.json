@@ -313,13 +313,15 @@
     "launcher_subtests": 351,
     "launcher_skips": 3,
     "setup_after_help_update": {
-      "passed": 262,
-      "skips": 3,
+      "passed": 265,
+      "skips": 0,
+      "compose_version": "5.8.1",
       "tests": "test_penny_setup, test_penny_config, test_penny_recipes"
     },
     "public_defaults_diagnostics_enabled": false,
     "prior_packaging_tests": 27,
-    "qualified_package_and_label_tests": 52
+    "qualified_package_and_label_tests": 52,
+    "launcher_skip_note": "The three earlier Docker Compose skips passed in the final 265-test run."
   },
   "reuse": [
     {

@@ -275,8 +275,9 @@ _EXPLANATIONS = {
     "several (0,1) reserves exactly those and no others",
     "SGLANG_MM_PREPROCESS_DEVICE": "where images and sampled video frames are "
     "prepared. The tested default is CPU",
-    pc.MM_CACHE_DIR_KEY: "optional shared Python image cache directory. Leave "
-    "blank for the Rust server. Use a container path for Docker",
+    pc.MM_CACHE_DIR_KEY: "optional shared Python image cache directory. For "
+    "the Rust server, enter 'none' at both Python cache prompts to clear "
+    "old settings. Use a container path for Docker",
     pc.MM_CACHE_SIZE_KEY: "Python image cache budget in MiB. A shared folder "
     "requires a positive value. Use a fresh directory if the budget changes",
     "PENNY_HICACHE_SIZE_GB": "how much system RAM the KV cache's RAM tier may "
@@ -418,8 +419,8 @@ def _ask_default_off(
     _explain(
         prompt,
         spec.name,
-        extra=f"variable {spec.name}; blank leaves it off, 'none' clears it even "
-        "when the shell carries a value, and Enter keeps one",
+        extra=f"variable {spec.name}. Enter keeps the current setting. "
+        "Type 'none' to clear it even when the shell supplies a value",
     )
     if default and spec.name in pc.GRAFANA_LIVE_KEYS:
         # A value this session can offer back is a value it would save again. For

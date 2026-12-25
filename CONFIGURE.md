@@ -59,10 +59,10 @@ The checkout's `.venv` is the default.
 The default is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. To pin a specific build, enter its full [image reference](docker/pennyroyal/README.md#start-and-verify) under **Advanced** (`PENNYROYAL_IMAGE`).
 
 Saving writes a new timestamped settings file alongside the selected file.
-Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`,
-the mounted startup script and the disk cache configuration. Use the printed
-command to launch that folder with Docker. Keep the settings file for
-`--check` and future edits.
+Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`
+and the mounted startup script. With NIXL on, the folder also contains
+the disk cache configuration. Use the printed command to launch that folder
+with Docker. Keep the settings file for `--check` and future edits.
 
 Host model paths and container model paths differ: if `/srv/models` is mounted
 at `/models`, `/srv/models/MyCheckpoint` is `/models/MyCheckpoint` inside the
@@ -107,6 +107,7 @@ and all [width policies](CONFIGURATION.md#speculation-width-policy).
   `none` for the destination to clear a saved pair.
 - The Rust chat server accepts [inline and remote images](CONFIGURATION.md#image-urls).
   The Python preprocessing options do not control the Rust image cache.
+  Enter `none` at both Python cache prompts to clear old overrides.
 
 See the [configuration reference](CONFIGURATION.md) for setting names,
 override rules and cache effects.
