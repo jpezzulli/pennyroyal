@@ -257,7 +257,6 @@ def _stable_select(
             if tx == Int32(0):
                 s_hist0[Int32(1024)] = Int32(0)
                 _smem_st(thr_addr, Int32(0), Int32(0))
-                _smem_st(rem_addr, Int32(0), rem)
             cute.arch.sync_threads()
 
             _stable_hist_scan(

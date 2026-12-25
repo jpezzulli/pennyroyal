@@ -1750,7 +1750,7 @@ def run_fp8_prefill_fused(
     # Imported stable selector changes require a version bump.
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.fp8_prefill_fused",
-        2 if stable_ties else 1,
+        3 if stable_ties else 1,
         cache_key,
         labels=labels,
     )
