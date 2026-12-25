@@ -1863,12 +1863,14 @@ class _Mistral5TargetLogitsProcessor(LogitsProcessor):
     target opt-in keeps the FP8 value OFF the shared Parameter and this one
     override is what routes its own logits through it: the derived buffer hangs
     off the ``lm_head`` module (``mistral5_lm_head.PREPARED_ATTR``) and the head
-    it was handed is how it is found. Pruning, the TP gather, the DP scatter,
-    the FP32 logits buffer, softcap, sampling and logprobs all stay the shared
-    class's; a head with no derived buffer, a LoRA-wrapped head (the shared
-    precedence, kept), a call with an embedding bias and any row count above
-    this kernel's ceiling fall straight through to the operator this path
-    replaced. The draft's processor is the shared class, so FR-Spec's
+    it was handed is how it is found. On TP2 the allocation is rank-local FP32;
+    the inherited ``_get_logits`` then performs the one existing TP gather.
+    Pruning, the DP scatter, the FP32 logits buffer, softcap, sampling and
+    logprobs all stay the shared class's; a head with no derived buffer, a
+    LoRA-wrapped head (the shared precedence, kept), a call with an embedding
+    bias and any row count above this kernel's ceiling fall straight through to
+    the operator this path replaced. The draft's processor is the shared class,
+    so FR-Spec's
     hot-vocabulary rows keep their BF16 interpretation.
     """
 
@@ -2067,8 +2069,9 @@ class Mistral5ForCausalLM(nn.Module):
         """Why this launch may not pack its target head, or ``None`` when it may.
 
         One ordered gate over the whole launch, evaluated on an explicit request
-        only: the approved untied Nano target geometry, one rank, the FP32-logit
-        flag this kernel exists for, a paired-MXFP8 Nano checkpoint that actually
+        only: the approved untied Nano target geometry (full TP1 or rank-local
+        TP2), the matched TP1/TP2 topology, the FP32-logit flag this kernel
+        exists for, a paired-MXFP8 Nano checkpoint that actually
         selects a paired linear, and exact SM120. The last requirement is not
         decoration. What keeps this derived buffer from outliving a hot weight
         update is ``_packed_scale_rejection``
@@ -2103,10 +2106,14 @@ class Mistral5ForCausalLM(nn.Module):
                 f"{weight.dtype} {tuple(weight.shape)} on {weight.device} with "
                 f"layout {weight.layout}.{remove}"
             )
-        if tuple(weight.shape) != fp8.APPROVED_HEAD_SHAPE:
+        parallel = get_parallel()
+        tp2 = parallel.tp_size == 2 and parallel.attn_tp_size == 2
+        full_vocab, hidden = fp8.APPROVED_HEAD_SHAPE
+        expected_shape = (full_vocab // 2, hidden) if tp2 else fp8.APPROVED_HEAD_SHAPE
+        if tuple(weight.shape) != expected_shape:
             return (
                 f"{request} is priced for the untied Nano target head "
-                f"{fp8.APPROVED_HEAD_SHAPE}, not {tuple(weight.shape)}.{remove}"
+                f"{expected_shape}, not {tuple(weight.shape)}.{remove}"
             )
         if (
             any(
@@ -2120,8 +2127,60 @@ class Mistral5ForCausalLM(nn.Module):
                 "embedding/head (tok_embeddings == output.weight) would keep "
                 "scoring rows the checkpoint no longer has."
             )
-        parallel = get_parallel()
-        if (
+        if tp2:
+            if not (
+                parallel.world_size == 2
+                and parallel.attn_dp_size == 1
+                and parallel.moe_dp_size == 1
+                and parallel.pp_size == 1
+                and parallel.moe_ep_size == 1
+                and parallel.attn_cp_size == 1
+                and parallel.attn_dcp_size == 1
+                and parallel.config.nnodes == 1
+                and parallel.config.dp_size == 1
+                and parallel.config.ep_size == 1
+                and parallel.tp_rank in (0, 1)
+                and parallel.attn_tp_rank == parallel.tp_rank
+            ):
+                return (
+                    f"{request} needs one node with tp/attn_tp=2 and dp/pp/ep=1, "
+                    "no context splitting, and matching TP ranks; got "
+                    f"world/tp/attn_tp={parallel.world_size}/{parallel.tp_size}/"
+                    f"{parallel.attn_tp_size}, dp/pp/ep="
+                    f"{parallel.attn_dp_size}/{parallel.pp_size}/"
+                    f"{parallel.moe_ep_size}, ranks={parallel.tp_rank}/"
+                    f"{parallel.attn_tp_rank}.{remove}"
+                )
+            head = self.lm_head
+            local_vocab = full_vocab // 2
+            start = parallel.tp_rank * local_vocab
+            end = start + local_vocab
+            shard = getattr(head, "shard_indices", None)
+            if (
+                getattr(head, "tp_size", None) != 2
+                or getattr(head, "use_attn_tp_group", True) is not False
+                or getattr(head, "org_vocab_size", None) != full_vocab
+                or getattr(head, "num_embeddings", None) != full_vocab
+                or getattr(head, "num_embeddings_padded", None) != full_vocab
+                or getattr(head, "num_embeddings_per_partition", None) != local_vocab
+                or getattr(head, "embedding_dim", None) != hidden
+                or getattr(self.text_config, "vocab_size", None) != full_vocab
+                or getattr(self.text_config, "hidden_size", None) != hidden
+                or (
+                    getattr(shard, "padded_org_vocab_start_index", None),
+                    getattr(shard, "padded_org_vocab_end_index", None),
+                    getattr(shard, "org_vocab_start_index", None),
+                    getattr(shard, "org_vocab_end_index", None),
+                )
+                != (start, end, start, end)
+            ):
+                return (
+                    f"{request} needs the rank {parallel.tp_rank} local half "
+                    f"[{local_vocab}, {hidden}] of the untied {full_vocab} x "
+                    f"{hidden} Nano head, with matching ParallelLMHead shard "
+                    f"metadata; got {tuple(weight.shape)} and shard {shard}.{remove}"
+                )
+        elif (
             parallel.tp_size != 1
             or parallel.attn_tp_size != 1
             or parallel.attn_dp_size != 1
