@@ -2922,13 +2922,13 @@ def run_fp8_grouped_decode(
     # Imported stable selector changes require these version bumps.
     score_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_score",
-        5 if stable_ties else 4,
+        6 if stable_ties else 4,
         score_key,
         labels=score_labels,
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_merge",
-        4 if stable_ties else 3,
+        5 if stable_ties else 3,
         merge_key,
         labels=merge_labels,
     )
