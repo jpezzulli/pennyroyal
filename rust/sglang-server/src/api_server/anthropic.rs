@@ -69,8 +69,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use super::app::AppState;
 use super::guard::AbortGuard;
 use super::openai::{
-    ChatPrompt, SamplingDefaults, chat_event_stream, chat_parser, chat_sampling, chat_tools,
-    dynamo_tool_choice, prepare_chat_with_media, submit_generation, unary_chat, unix_seconds_u32,
+    ChatPrompt, SamplingDefaults, body_lax_float, chat_event_stream, chat_parser, chat_sampling,
+    chat_tools, dynamo_tool_choice, prepare_chat_with_media, submit_generation, unary_chat,
+    unix_seconds_u32,
 };
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
@@ -1190,6 +1191,8 @@ struct Turn {
 
 /// Render and submit the turn, exactly as the chat route does for `n = 1`.
 async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, Failure> {
+    let min_p = body_lax_float(&decoded.raw, "min_p")
+        .map_err(|()| Failure::invalid("min_p must be a number"))?;
     if state.chat_formatter.is_none() {
         return Err(Failure::invalid("this model has no usable chat template"));
     }
@@ -1220,6 +1223,7 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
         tools.as_deref().unwrap_or_default(),
         chat.parallel_tool_calls,
         top_k,
+        min_p,
         &state.server_args,
     )
     .map_err(Failure::invalid)?;

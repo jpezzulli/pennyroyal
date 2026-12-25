@@ -504,10 +504,6 @@ impl Default for ModelConfig {
 /// One `SamplingParams` field per key `get_default_sampling_params()` may emit
 /// (`repetition_penalty`, `temperature`, `top_k`, `top_p`, `min_p`); `None`
 /// where the generation config does not set it.
-///
-/// `top_k` / `min_p` / `repetition_penalty` are carried for parity with the
-/// Python dict but not yet consumed: the Dynamo chat request type only carries
-/// `temperature` and `top_p`, so the conversion resolves just those two.
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]

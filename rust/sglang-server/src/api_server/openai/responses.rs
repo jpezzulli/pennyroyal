@@ -77,7 +77,7 @@ use self::tools::{
     decode_custom_tool_input_prefix, encode_custom_tool_input, replayed_identities,
 };
 use super::chat::{
-    SamplingDefaults, chat_event_stream, chat_parser, chat_sampling, chat_tools,
+    SamplingDefaults, body_lax_float, chat_event_stream, chat_parser, chat_sampling, chat_tools,
     prepare_chat_with_context,
 };
 use super::reasoning::split_reasoning_unary;
@@ -97,7 +97,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 /// Accept Codex's `client_metadata` without forwarding it to chat or copying
 /// it into the response. The regular `metadata` field is echoed as usual.
-const SUPPORTED: [&str; 26] = [
+const SUPPORTED: [&str; 27] = [
     "background",
     "client_metadata",
     "include",
@@ -105,6 +105,7 @@ const SUPPORTED: [&str; 26] = [
     "instructions",
     "max_output_tokens",
     "metadata",
+    "min_p",
     "model",
     "parallel_tool_calls",
     "previous_response_id",
@@ -158,6 +159,8 @@ impl Failure {
 #[derive(Clone)]
 struct Plan {
     chat: CreateChatCompletionRequest,
+    /// The raw sampling value, which the typed chat request drops.
+    min_p: Option<f64>,
     // The typed chat format requires an ID even for a standalone observation.
     // Preserve its origin by tool turn, since item IDs can equal real call IDs.
     standalone_outputs: Vec<bool>,
@@ -251,6 +254,7 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
         tools_slice,
         chat.parallel_tool_calls,
         None,
+        plan.min_p,
         &state.server_args,
     ) {
         Ok(sampling) => sampling,
@@ -406,6 +410,8 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
             ));
         }
     }
+    let min_p = body_lax_float(request, "min_p")
+        .map_err(|()| Failure::bad("min_p must be a number", Some("min_p")))?;
     let model = match request.get("model") {
         None | Some(Value::Null) => state.server_args.served_model_name.clone(),
         Some(Value::String(model)) if model.is_empty() => {
@@ -761,6 +767,7 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     });
     Ok(Plan {
         chat,
+        min_p,
         standalone_outputs,
         initial_tools,
         response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
