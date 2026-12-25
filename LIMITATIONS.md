@@ -36,21 +36,19 @@ preprocessing. Python cache settings do not control the Rust image cache.
 
 ## Memory and startup
 
-- **The 524,288-token limit applies to one request.** All active requests
-  share the GPU pool. More concurrent requests and extra recurrent state
-  slots can reduce the space available for long prompts. Check the capacity
-  reported at startup.
-- **Budget for the model as well as the cache.** The tested FP8 embedding
-  table alone occupies 47.68 GiB of host RAM. The default 32 GB HiCache
-  budget is additional. The host Mamba pool is carved from that same
-  budget, not added on top: the December 18 run moved 6.77 GB onto it
-  inside the 48 GB tier. Leave room for loading and the rest of the system.
+- **Context limits apply per request.** Flash-Next allows 524,288 tokens.
+  The official Nano checkpoint allows 1,048,576. Concurrent requests share
+  the GPU pool. Reserving extra recurrent state slots reduces the space
+  available for KV. Check the capacity reported at startup.
+- **Allow room for the model and the cache.** The tested Flash-Next FP8
+  embedding table alone occupies 47.68 GiB of host RAM. Its default HiCache
+  budget adds 32 GB per rank. Nano defaults to 48 GB on one GPU. Both
+  recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
-- **The NEXTN recipes need the Rust serving parts.** These launches serve
-  through the compiled Rust HTTP frontend and run the cache tree in Rust.
-  The image and a complete build carry both, and a launch missing either
-  stops at startup. A buffer-only host cache mode is not supported on the
-  Rust tree, and the offline engine interface refuses the Rust frontend.
+- **Both recipes require the Rust HTTP server.** Flash-Next also requires
+  the Rust cache tree, which rejects a buffer-only host cache. Nano uses
+  UnifiedTreeCore. The offline engine interface cannot start the Rust
+  frontend.
 - **Packed expert scales require one GPU.** Two-GPU FR-Spec uses the model’s
   default scales. The packed backend cannot use CPU weight offload, CUDA IPC
   weight caching or live weight updates.
@@ -72,17 +70,19 @@ eviction, incomplete state or changed [namespace](MEMORY-AND-PERSISTENCE.md#repr
 can require recomputation. Keep an independent copy of any conversation you
 need to retain.
 
-Both releases recorded a cold retrieval and a separate restore. For 3.3,
-the December 18 run at `50338b41558` cold-retrieved all three keys in
+Flash-Next enables NIXL FILE by default. On Nano, supply `--nixl on` and
+`--nixl-storage-base DIR` for disk reuse. In the [3.5.0 restart checks](RESULTS.md#disk-restore-and-branching),
+Flash-Next restored 63,872 tokens and Nano restored 63,808. Both answered
+the edited question and then recovered the original answer.
+
+For 3.3, the December 18 run at `50338b41558` retrieved all three keys in
 **489,921 tokens**, and a separate fresh-process check at `7e32f9f4b5f`
 restored **31,936 of a 31,940-token prompt** through NIXL FILE with all keys.
 The December 11 3.2.2 checks at `0e1ce6eadcf` recorded the same pair, as
 [earlier results](RESULTS.md#penny-royal-322) show. The focused December 18
-run and the December 19 container check each disabled NIXL explicitly;
-`NIXL=off` is an opt-out, not the default. The earlier Docker restart
-checks exercised the model’s startup files with NIXL off.
+run and the December 19 container check each disabled NIXL explicitly.
 
-The experimental NVFP4 KV cache is off and unqualified. It takes an explicit
+The experimental Flash-Next NVFP4 KV cache is off and unqualified. It takes an explicit
 `--kv-cache-dtype nvfp4` with `SGLANG_QSA_NVFP4_KV=1`, runs only on SM120
 with the FlashInfer attention paths and a native draft that inherits the KV
 format, keeps the host tier in RAM only without the disk tier, and has no
@@ -109,6 +109,10 @@ measures the named checkpoint, settings and prompts. It does not establish
 how much quality changes relative to the original higher-precision model or
 unmodified upstream SGLang. Lossless reconstruction of expert scale bytes
 answers a narrower question about how Penny stores the loaded model.
+
+In 3.5.0 both models passed 25 of 30 automatic tool checks. Each made
+29 exact selections with arguments. [The results](RESULTS.md#penny-royal-350)
+explain the wording misses and Nano's retry at the generation limit.
 
 In the [3.3 reasoning suite](RESULTS.md#qualification-by-revision), one
 sequential answer contained a pseudocode error that capped the score at

@@ -128,9 +128,10 @@ image cache is off by default. The `PENNY_MM_PREPROCESS_CACHE_DIR` and
 and do not enable the Rust cache.
 
 The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
-built against Fedora's FFmpeg libraries. Codec availability depends on the
-decoder inside the container. The same MP4 filename extension can represent
-different codecs. CPU preprocessing is the default.
+built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
+The local image decoded VP9 in WebM and H.264 Baseline in MP4. It has no
+HEVC decoder. Check the codec if an MP4 works on the host but fails in the
+container.
 
 ## Start and verify
 

@@ -16,6 +16,7 @@
     "accepted": "2026-12-24",
     "image_build_revision": "7f66c1130c32611b37792f20ce0bd89887ad91d6",
     "image_build_tree": "1b206a6034d015f65a7609209b9b5d1a4f61f0ba",
+    "packaging_merge": "f0564b7929ebedd74f6e4a7820325b6cfaf6bcdc",
     "release_tag": null,
     "dependency_baseline": {
       "pins": "docker/pennyroyal/native-baseline.json",
@@ -262,6 +263,7 @@
   "release_checks": {
     "version_banner": "Penny Royal 3.5.0",
     "package_tests": 31,
+    "independent_packaging_tests": 27,
     "launcher_tests": 304,
     "launcher_subtests": 351,
     "launcher_skips": 3,
@@ -327,6 +329,13 @@
           "libswscale": 9
         },
         "libraries_loaded": true,
+        "cpu_decode_to_scheduler": {
+          "route": "/v1/chat/completions",
+          "clips": ["VP9 WebM", "H.264 Baseline MP4"],
+          "sampled_frame_pairs_per_clip": 2,
+          "order": "red then blue",
+          "model_generation": false
+        },
         "video_request_verified": false
       },
       "gpu_tested": false
@@ -1037,6 +1046,13 @@
       "change": "Preserve standalone Codex page context in Nano Responses history",
       "disposition": "merged",
       "area": "Client history, tools and media"
+    },
+    {
+      "number": 430,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/430",
+      "change": "Align the 3.5.0 image with native pins and build Rust video support",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
     }
   ],
   "publication_pr": null
