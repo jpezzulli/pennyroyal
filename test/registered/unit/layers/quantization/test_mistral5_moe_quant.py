@@ -1991,6 +1991,22 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             (dtype,) * 4,
         )
 
+    def _layer(self, tp_size=1, *, inter=None, partition=None):
+        """Metadata-only Nano layer with selectable topology and bank width."""
+        inter = 4096 // tp_size if inter is None else inter
+        partition = inter if partition is None else partition
+        shapes, _ = self._banks(inter=inter)
+        layer = types.SimpleNamespace(
+            moe_tp_size=tp_size,
+            intermediate_size_per_partition=partition,
+        )
+        for name, shape in zip(
+            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
+            shapes,
+        ):
+            setattr(layer, name, _CudaBank(shape))
+        return layer
+
     def test_exact_nanobanks_on_sm120_pass(self):
         shapes, dtypes = self._banks()
         self.assertTrue(
@@ -2000,6 +2016,16 @@ class TestMistral5NanoGemvGate(CustomTestCase):
     def test_banks_reject_every_other_environment(self):
         shapes, dtypes = self._banks()
         ok = mistral5_quant.nano_gemv_banks_ok
+        tp2_shapes, tp2_dtypes = self._banks(inter=2048)
+        self.assertTrue(ok(self._SM120, tp2_shapes, tp2_dtypes, True, True, inter=2048))
+        self.assertFalse(
+            ok(self._SM120, tp2_shapes, tp2_dtypes, True, True, inter=4096),
+            "TP2 banks cannot reuse the TP1 specialization",
+        )
+        self.assertFalse(
+            ok(self._SM120, shapes, dtypes, True, True, inter=2048),
+            "TP1 banks cannot reuse the TP2 specialization",
+        )
         # SM120 only: not GB10 (12,1), not SM100/SM89/SM80.
         for cap in [(12, 1), (10, 0), (12, 8), (9, 0)]:
             self.assertFalse(ok(cap, shapes, dtypes, True, True), cap)
@@ -2083,13 +2109,9 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         Other modes, an absent mode, and unwound scopes keep the grouped path."""
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-        layer = types.SimpleNamespace(
-            _mistral5_nano_gemv=True,
-            w13_weight=_CudaBank((512, 4096, 384)),
-            w13_weight_scale=_CudaBank((512, 4096, 24)),
-            w2_weight=_CudaBank((512, 768, 2048)),
-            w2_weight_scale=_CudaBank((512, 768, 128)),
-        )
+        layer = self._layer()
+        layer._mistral5_nano_gemv = True
+        layer._mistral5_nano_gemv_inter = 4096
         fake = types.ModuleType(_GEMV_MODULE)
         fake.prepare = lambda: None
 
@@ -2105,7 +2127,10 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             scaling,
             group_w2=False,
             group_w1=False,
+            *,
+            inter,
         ):
+            self.assertEqual(inter, 4096)
             if group_w1 and not group_w2:
                 raise AssertionError("group_w1 requires an explicit group_w2")
             if group_w1:
@@ -2147,15 +2172,29 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         wrapper_args = (x, bank, bank, bank, bank, ids, wts, 16.0, 1.0)
         with mock.patch.object(gemv, "_jit_mistral5_nano_gemv_module") as jit:
             native = jit.return_value
-            for flags, expected in (
-                ({}, "run"),
-                ({"group_w2": True}, "run_grouped_w2"),
-                ({"group_w2": True, "group_w1": True}, "run_grouped_w1w2"),
-                ({"group_w1": True}, "run_grouped_w1w2"),
-            ):
-                native.reset_mock()
-                gemv.nano_mxfp4_moe_gemv(*wrapper_args, **flags)
-                self.assertEqual([call[0] for call in native.mock_calls], [expected])
+            for inter in (4096, 2048):
+                for flags, expected in (
+                    ({}, "run"),
+                    ({"group_w2": True}, "run_grouped_w2"),
+                    ({"group_w2": True, "group_w1": True}, "run_grouped_w1w2"),
+                    ({"group_w1": True}, "run_grouped_w1w2"),
+                ):
+                    native.reset_mock()
+                    jit.reset_mock()
+                    if inter == 4096:
+                        # Keep the original default-argument direct calls.
+                        gemv.nano_mxfp4_moe_gemv(*wrapper_args, **flags)
+                    else:
+                        gemv.nano_mxfp4_moe_gemv(*wrapper_args, inter=inter, **flags)
+                    jit.assert_called_once_with(inter)
+                    self.assertEqual(
+                        [call[0] for call in native.mock_calls], [expected]
+                    )
+                    self.assertEqual(
+                        tuple(native.mock_calls[0][1][7].shape),
+                        (x.shape[0] * ids.shape[1], inter),
+                        f"{expected} scratch must be rows * top_k by local width",
+                    )
 
         with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}):
             self.assertIsNone(decide(3), "wide row with no live mode at all")
@@ -2300,10 +2339,11 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         mod.load_jit = lambda *a, **kw: calls.append((a, kw)) or "stub"
         try:
             mod._jit_mistral5_nano_gemv_module()
+            mod._jit_mistral5_nano_gemv_module(2048)
         finally:
             mod.load_jit = real
             importlib.reload(mod)  # do not leave the stub memoized
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         args, kwargs = calls[0]
         self.assertEqual(
             args,
@@ -2315,6 +2355,19 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         self.assertEqual(export, "run")
         self.assertEqual(
             target, "sglang::NanoMxfp4DecodeKernel<512, 768, 4096, 10>::run"
+        )
+        args2048, kwargs2048 = calls[1]
+        self.assertEqual(
+            args2048,
+            ("mistral5_nano_mxfp4_gemv", "512", "768", "2048", "10"),
+            "TP2 module marker / template arguments",
+        )
+        self.assertEqual(kwargs2048["cuda_files"], [gemv.CUDA_HEADER])
+        export2048, target2048 = kwargs2048["cuda_wrappers"][0]
+        self.assertEqual(export2048, "run")
+        self.assertEqual(
+            target2048,
+            "sglang::NanoMxfp4DecodeKernel<512, 768, 2048, 10>::run",
         )
         src = _gemv_header_source()
         self.assertIn("struct NanoMxfp4DecodeKernel", src)
@@ -2410,8 +2463,9 @@ class TestMistral5NanoGemvGate(CustomTestCase):
         wts9 = torch.ones(1, 9, dtype=torch.float32)
 
         # Wide rows without a scoped mode and rows past the ceiling stay on
-        # the grouped path here -- this layer is CPU-resident, so the flag is
-        # forced on by hand and no decode/verify scope is entered.
+        # the grouped path here -- this layer is CPU-resident, so the flag and
+        # a valid selected width are forced on by hand and no decode/verify
+        # scope is entered.
         def wide(m):
             return dict(
                 x=x.repeat(m, 1),
@@ -2427,6 +2481,7 @@ class TestMistral5NanoGemvGate(CustomTestCase):
             # no flag yet -> the grouped kernels
             self.assertIsNone(_nano_gemv_decode(layer, x, ids, wts, 16.0, 1.0))
             layer._mistral5_nano_gemv = True
+            layer._mistral5_nano_gemv_inter = 4096
             # flagged on, but every one of these must fall back rather than reach
             # the extension (a real call would raise through the stand-in)
             for bad, why in (
@@ -2461,76 +2516,133 @@ class TestMistral5NanoGemvGate(CustomTestCase):
 
     def test_accepted_call_reaches_the_extension_once_per_target(self):
         """The other side of the gate, CPU-runnable: an accepted call does reach
-        the extension with the banks, ids, weights and both scalars, and the
-        build is attempted -- and warned about -- once per compute capability
-        whether it succeeds or fails: 28 Nano expert layers must not become 28
-        nvcc probes at startup when the compiler is missing."""
-        layer = types.SimpleNamespace(
-            w13_weight=_CudaBank((512, 4096, 384)),
-            w13_weight_scale=_CudaBank((512, 4096, 24)),
-            w2_weight=_CudaBank((512, 768, 2048)),
-            w2_weight_scale=_CudaBank((512, 768, 128)),
-        )
-        attempts = []
-        reached = []
-
-        def failing_prepare():
-            attempts.append("prepare")
-            raise RuntimeError("no compiler on this host")
-
-        def fake_gemv(x, w13, s13, w2, s2, ids, wts, clamp, scaling):
-            reached.append((tuple(w13.shape), tuple(ids.shape), clamp, scaling))
-            return "STUB"
-
-        fake = types.ModuleType(_GEMV_MODULE)
-        fake.prepare = failing_prepare
-        fake.nano_mxfp4_moe_gemv = fake_gemv
+        the extension with the banks, ids, weights, local width and both scalars,
+        and the build is attempted -- and warned about -- once per compute
+        capability and local width whether it succeeds or fails: 28 Nano expert
+        layers must not become 28 nvcc probes at startup when the compiler is
+        missing. TP1 (4096) and TP2 (2048) have isolated build decisions."""
         method = Mistral5Mxfp4MoEMethod(Mistral5QuantConfig(), prefix="x")
         x = torch.zeros(2, 768, dtype=torch.bfloat16)
         ids = torch.zeros(2, 10, dtype=torch.int32)
         wts = torch.ones(2, 10, dtype=torch.float32)
-        with mock.patch.dict(sys.modules, {_GEMV_MODULE: fake}), mock.patch.dict(
+        with mock.patch.dict(
             mistral5_quant._NANO_GEMV_BUILDS, {}, clear=True
         ), mock.patch.object(
             mistral5_quant, "_cuda_available", lambda: True
         ), mock.patch.object(
             torch.cuda, "get_device_capability", lambda device=None: (12, 0)
-        ), self.assertLogs(
-            level="WARNING"
-        ) as logged:
-            # 28 expert layers, one unavailable compiler, one warning -- a list
-            # comprehension, not all(): the call is *expected* to return False,
-            # and all() would short-circuit on the first one and prove nothing
-            decisions = [_nano_gemv_supported(layer) for _ in range(28)]
-            self.assertEqual(decisions, [False] * 28, "all 28 layers fall back")
-            self.assertEqual(len(attempts), 1, "one build attempt for 28 layers")
-            self.assertEqual(
-                sum(
-                    "Mistral 5 Nano MXFP4 decode fast path" in m for m in logged.output
-                ),
-                1,
-                "warned once, not per layer",
-            )
-            # the failed build leaves the layer on the grouped fallback ...
-            method.process_weights_after_loading(layer)
-            self.assertFalse(layer._mistral5_nano_gemv)
-            self.assertIsNone(_nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16))
-            # ... and a different target is decided on its own merits
-            self.assertFalse(mistral5_quant._nano_gemv_build((12, 1)))
-            self.assertEqual(len(attempts), 2)
-            # a build that succeeds is remembered the same way
-            fake.prepare = lambda: attempts.append("built")
-            mistral5_quant._NANO_GEMV_BUILDS.clear()
-            method.process_weights_after_loading(layer)
-            self.assertTrue(layer._mistral5_nano_gemv)
-            method.process_weights_after_loading(layer)
-            self.assertEqual(attempts[2:], ["built"], "one build per target")
-            self.assertEqual(_nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16), "STUB")
-        self.assertEqual(
-            reached,
-            [((512, 4096, 384), (2, 10), 16.0, 3.16)],
-            "the accepted call went to the fast path, grouped untouched",
-        )
+        ):
+            for tp_size, inter in ((1, 4096), (2, 2048)):
+                with self.subTest(tp_size=tp_size, inter=inter):
+                    layer = self._layer(tp_size)
+                    attempts = []
+                    reached = []
+
+                    def failing_prepare(width):
+                        attempts.append(("prepare", width))
+                        raise RuntimeError("no compiler on this host")
+
+                    def fake_gemv(
+                        x, w13, s13, w2, s2, ids, wts, clamp, scaling, *, inter
+                    ):
+                        reached.append(
+                            (tuple(w13.shape), tuple(ids.shape), inter, clamp, scaling)
+                        )
+                        return "STUB"
+
+                    fake = types.ModuleType(_GEMV_MODULE)
+                    fake.prepare = failing_prepare
+                    fake.nano_mxfp4_moe_gemv = fake_gemv
+                    other_inter = 2048 if inter == 4096 else 4096
+                    mismatches = (
+                        (
+                            self._layer(tp_size, inter=other_inter, partition=inter),
+                            "swapped banks",
+                        ),
+                        (
+                            self._layer(tp_size, partition=other_inter),
+                            "swapped local partition",
+                        ),
+                        (
+                            self._layer(
+                                tp_size, inter=other_inter, partition=other_inter
+                            ),
+                            "wrong topology with coherent banks/partition",
+                        ),
+                    )
+                    with mock.patch.dict(
+                        sys.modules, {_GEMV_MODULE: fake}
+                    ), self.assertLogs(level="WARNING") as logged:
+                        for bad, why in mismatches:
+                            self.assertFalse(_nano_gemv_supported(bad), why)
+                            self.assertIsNone(bad._mistral5_nano_gemv_inter, why)
+                        self.assertEqual(
+                            attempts, [], "mismatches refused before any build"
+                        )
+                        if tp_size == 2:
+                            self.assertTrue(
+                                mistral5_quant._NANO_GEMV_BUILDS[((12, 0), 4096)],
+                                "TP1 build remains cached while TP2 is probed",
+                            )
+                        # 28 expert layers, one unavailable compiler, one warning
+                        # for this target/width -- a list comprehension, not all():
+                        # the call is expected to return False, and all() would
+                        # short-circuit on the first one and prove nothing.
+                        decisions = [_nano_gemv_supported(layer) for _ in range(28)]
+                        self.assertEqual(
+                            decisions, [False] * 28, "all 28 layers fall back"
+                        )
+                        self.assertEqual(
+                            attempts, [("prepare", inter)], "one build for 28 layers"
+                        )
+                        self.assertEqual(
+                            sum(
+                                "Mistral 5 Nano MXFP4 decode fast path" in m
+                                for m in logged.output
+                            ),
+                            1,
+                            "warned once, not per layer",
+                        )
+                        # The failed build leaves the layer on the grouped fallback ...
+                        method.process_weights_after_loading(layer)
+                        self.assertFalse(layer._mistral5_nano_gemv)
+                        self.assertIsNone(layer._mistral5_nano_gemv_inter)
+                        self.assertIsNone(
+                            _nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16)
+                        )
+                        # ... and a different target is decided on its own merits
+                        self.assertFalse(
+                            mistral5_quant._nano_gemv_build((12, 1), inter)
+                        )
+                        self.assertEqual(
+                            attempts,
+                            [("prepare", inter), ("prepare", inter)],
+                            "one build for the other target",
+                        )
+
+                        # A build that succeeds is remembered the same way.
+                        def succeeding_prepare(width):
+                            attempts.append(("built", width))
+
+                        fake.prepare = succeeding_prepare
+                        mistral5_quant._NANO_GEMV_BUILDS.clear()
+                        method.process_weights_after_loading(layer)
+                        self.assertTrue(layer._mistral5_nano_gemv)
+                        self.assertEqual(layer._mistral5_nano_gemv_inter, inter)
+                        method.process_weights_after_loading(layer)
+                        self.assertEqual(
+                            attempts[2:],
+                            [("built", inter)],
+                            "one build per target/width",
+                        )
+                        self.assertEqual(
+                            _nano_gemv_decode(layer, x, ids, wts, 16.0, 3.16), "STUB"
+                        )
+                    self.assertEqual(
+                        reached,
+                        [((512, inter, 384), (2, 10), inter, 16.0, 3.16)],
+                        "the accepted call went to the fast path at its local width",
+                    )
 
     def test_apply_still_routes_to_the_reference_on_cpu(self):
         """The edited ``apply`` must keep the existing CPU behaviour (grouped
@@ -2642,6 +2754,8 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                 routed_scaling_factor=cls.SCALE,
             )
         )
+        cls.layer.moe_tp_size = 1
+        cls.layer.intermediate_size_per_partition = cls.I
         for name, bank in (
             ("w13_weight", cls.w13),
             ("w13_weight_scale", cls.s13),
@@ -2657,6 +2771,9 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
         assert bool(
             cls.layer._mistral5_nano_gemv
         ), "an SM120 layer at Nano's exact geometry must select the fast path"
+        assert (
+            cls.layer._mistral5_nano_gemv_inter == cls.I
+        ), "TP1 preparation must retain the 4096-wide specialization"
 
     def _reference(self, x, ids, wts):
         return mxfp4_moe_reference(
@@ -2741,10 +2858,12 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             scaling,
             group_w2=False,
             group_w1=False,
+            *,
+            inter,
         ):
             if group_w1 and not group_w2:
                 raise AssertionError("group_w1 requires an explicit group_w2")
-            fast_seen.append((tuple(x.shape), group_w2, group_w1))
+            fast_seen.append((tuple(x.shape), group_w2, group_w1, inter))
             return real_fast(
                 x,
                 w13,
@@ -2757,6 +2876,7 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                 scaling,
                 group_w2=group_w2,
                 group_w1=group_w1,
+                inter=inter,
             )
 
         def check_fast(m, mode, seed, group_w2=False, group_w1=False):
@@ -2767,7 +2887,7 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
             fast = self._apply_decode(x, ids, wts, mode=mode)
             self.assertEqual(
                 fast_seen,
-                [((m, self.L), group_w2, group_w1)],
+                [((m, self.L), group_w2, group_w1, self.I)],
                 f"M={m} must use packed experts with the requested flags",
             )
             self.assertEqual(grouped_seen, [], f"M={m} must not use grouped kernels")
@@ -2843,6 +2963,7 @@ class TestMistral5NanoGemvDevice(CustomTestCase):
                 self.SCALE,
                 group_w2=group_w2,
                 group_w1=False,
+                inter=self.I,
             )
             self._assert_close(
                 got, self._reference(x, ids, wts), f"direct group_w2={group_w2}"
