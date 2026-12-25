@@ -36,7 +36,7 @@
 #   --user UID:GID             identity owning the writable directories (default: 1000:1000)
 #   -- OPTIONS                 pass Flash-Next switches to a matching startup
 #                              file and image. Use paths inside the container.
-#                              The released v3.5.0 image uses saved settings only.
+#                              These switches override the saved settings.
 #   -- --help                  show the matching image's recipe options without
 #                              requesting GPUs or mounting data
 #   --help, -h                 this text
