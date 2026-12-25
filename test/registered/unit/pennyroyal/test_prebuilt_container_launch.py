@@ -2633,10 +2633,53 @@ def test_flash_next_host_passes_one_quoted_recipe_command(tmp_path):
     assert "matching startup" in result.stderr
 
 
+def test_launcher_selects_nano_startup_and_forwards_recipe_overrides(tmp_path):
+    models, cache, nixl = host_dirs(tmp_path)
+    startup = CONFIGS / "start-lechonk.sh"
+
+    for host_options, expected in (
+        (("--nixl-root", str(nixl)), "on"),
+        (("--no-nixl",), "off"),
+    ):
+        # Keep the Nano-only override and match the recipe disk tier to the host.
+        recipe = ("--dsa-indexer", "auto", "--nixl", expected)
+        result, argv = run_launcher(
+            tmp_path,
+            "--startup",
+            str(startup),
+            "--models",
+            str(models),
+            "--cache",
+            str(cache),
+            *host_options,
+            "--",
+            *recipe,
+        )
+
+        assert result.returncode == 0, (expected, result.stderr)
+        assert argv is not None
+        assert argv[-len(recipe) - 3 :] == [
+            "exec",
+            "bash",
+            "/config/start-lechonk.sh",
+            *recipe,
+        ]
+        assert f"{CONFIGS}:/config:ro" in values_after(argv, "--volume")
+        assert nixl_volumes(argv) == ([f"{nixl}:/nixl"] if expected == "on" else [])
+        markers = [
+            item
+            for item in values_after(argv, "-e")
+            if item.startswith("PENNYROYAL_LAUNCH_NIXL=")
+        ]
+        assert markers == [f"PENNYROYAL_LAUNCH_NIXL={expected}"]
+        assert "/config/start-flash-next-frspec.sh" not in argv
+
+
 def test_examples_are_editable_startup_files_with_container_paths(tmp_path):
     assert (LAUNCH / "run.sh").is_file()
     assert sorted(path.name for path in CONFIGS.glob("start-*.sh")) == [
-        "start-flash-next-frspec.sh"
+        "start-flash-next-frspec.sh",
+        "start-lechonk.sh",
     ]
     for name in ("start-flash-next-frspec.sh",):
         text = (CONFIGS / name).read_text()
