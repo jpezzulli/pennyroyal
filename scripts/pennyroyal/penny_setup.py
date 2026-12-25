@@ -299,21 +299,14 @@ _EXPLANATIONS = {
     "leave it off on native Linux",
     "SGLANG_FORWARD_UNKNOWN_TOOLS": "pass tool names this build does not know "
     "through to the model",
-    pc.MTP_POLICY_KEY: "how wide the native-MTP draft blocks are at each "
-    "concurrency: tiered (block 8 at one request, 4 "
-    "at two or more), adaptive (the v3.0.2 policy, "
-    "which may move between the two at one request) "
-    "or fixed-w4 (block 4 everywhere), each with the "
-    "launch width that carries it. Enter saves "
-    "nothing and leaves the choice to the recipe, "
-    "which today means fixed-w4 on the single-GPU "
-    "FR-Spec launch and tiered at two or more ranks; an "
-    "image predating that keeps its tiered. A saved "
-    "value outranks the shell like any other setting",
-    "MAX_RUNNING_REQUESTS": "how many requests are admitted at once; leaving "
-    "it blank uses the recipe default",
-    "MAX_MAMBA_CACHE_SIZE": "how many recurrent-state slots are kept; blank "
-    "uses the recipe default",
+    pc.MTP_POLICY_KEY: "fixed-w4 uses four tokens throughout. Tiered uses eight "
+    "for one request and four for more. Adaptive can switch widths at one "
+    "request. Enter keeps a saved choice. With no override the recipe uses "
+    "fixed-w4 on one GPU and tiered on two",
+    "MAX_RUNNING_REQUESTS": "how many requests are admitted at once. Enter "
+    "keeps an existing override",
+    "MAX_MAMBA_CACHE_SIZE": "how many recurrent-state slots are kept. Enter "
+    "keeps an existing override",
     "MAX_TOTAL_TOKENS": "an optional cap on the shared KV pool; blank lets the "
     "engine size it from the memory it profiles",
     "PENNY_BUILD_JOBS": "how many compile jobs the first start may run; blank "
@@ -645,7 +638,9 @@ def run_session(
 
     prompt.say("")
     prompt.say(
-        "Pennyroyal setup (BETA) writes one plain text file and starts " "nothing."
+        "Pennyroyal setup (BETA) writes a settings file and a Docker launch folder."
+        if mode == "container"
+        else "Pennyroyal setup (BETA) writes a settings file."
     )
     prompt.say("It will not download, install, start, or delete anything.")
     prompt.say(

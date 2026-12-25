@@ -270,7 +270,7 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         f"qualified default: {PROFILE_HICACHE_SIZE_GB} GB)",
         "positive-int",
         prompt="RAM (HiCache) cache size in GB per rank (1 GB = 1e9 bytes, not GiB). "
-        "Leave blank for the recipe default.",
+        "A saved blank = the recipe's default.",
     ),
     KeySpec(
         "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
@@ -2023,7 +2023,7 @@ def _mtp_policy_line(chosen: str, origin: str = "", tp_ranks: int = 0) -> str:
         # hint points. The origin keeps the two no-choice shapes apart: a saved
         # blank suppresses the shell, absence lets it through.
         hint = (
-            "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered"
+            "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered"
             if mtp_policy_default(tp_ranks) == MTP_POLICY_DEFAULT_TP1
             else "tiered"
         )
