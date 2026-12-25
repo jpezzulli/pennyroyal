@@ -6,12 +6,13 @@ import concurrent.futures
 import logging
 import math
 import os
+import queue
 import re
 import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.storage.nixl.nixl_routing import BUCKET_HEX_CHARS
@@ -22,6 +23,9 @@ logger = logging.getLogger(__name__)
 GIBIBYTE = 1024**3
 _DEFAULT_INTERVAL_SEC = 30.0
 _DEFAULT_RECHECK_GROUPS = 50
+_REFRESH_QUEUE_SIZE = 64
+_REFRESH_STOP = object()
+_STOP_TIMEOUT_SEC = 90.0
 _ALLOC_BLOCK_BYTES = 512
 _QUOTA_TARGET_FRACTION = 0.9
 _DEFAULT_HIGH_WATERMARK = 80.0
@@ -267,10 +271,12 @@ class HiCacheL3Cleaner:
         recheck_groups: int = _DEFAULT_RECHECK_GROUPS,
         unlink_workers: Optional[int] = None,
         max_cache_bytes: float = 0,
+        file_manager: Any = None,
     ) -> None:
         if isinstance(storage_dirs, str):
             storage_dirs = [storage_dirs] if storage_dirs else []
         self.storage_dirs = [path for path in storage_dirs if path]
+        self.file_manager = file_manager
         self.tp_rank = tp_rank
         self.high_watermark = high_watermark
         self.low_watermark = low_watermark
@@ -296,7 +302,11 @@ class HiCacheL3Cleaner:
             )
 
         self._stop = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._drain_deadline: Optional[float] = None
         self._thread: Optional[threading.Thread] = None
+        # Jobs carry only key metadata; this thread owns path routing.
+        self._refresh_queue: queue.Queue = queue.Queue(maxsize=_REFRESH_QUEUE_SIZE)
 
     def start(self) -> None:
         """Start the cleaner thread on TP rank 0."""
@@ -326,12 +336,35 @@ class HiCacheL3Cleaner:
             budget,
         )
 
+    def enqueue_refresh(
+        self, keys: tuple[str, ...], config_suffix: str, is_zero_copy: bool
+    ) -> None:
+        """Queue one immutable restore without blocking or building paths."""
+        if self._stop.is_set():
+            return
+        try:
+            self._refresh_queue.put_nowait((keys, config_suffix, is_zero_copy))
+        except queue.Full:
+            logger.debug("NIXL L3 refresh queue full; dropping refresh job")
+
     def stop(self) -> None:
         """Stop the cleaner thread if it was started."""
-        self._stop.set()
+        with self._stop_lock:
+            # Repeated stops reuse the original deadline.
+            if self._drain_deadline is None:
+                self._drain_deadline = time.monotonic() + _STOP_TIMEOUT_SEC
+            self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
+            # A full queue already has work to wake the consumer; otherwise
+            # the sentinel wakes an idle wait. Never evict refresh work here.
+            try:
+                self._refresh_queue.put_nowait(_REFRESH_STOP)
+            except queue.Full:
+                pass
+            remaining = max(0.0, self._drain_deadline - time.monotonic())
+            self._thread.join(timeout=remaining)
+            if not self._thread.is_alive():
+                self._thread = None
 
     def _disk_usage_pct(self, path: str) -> float:
         try:
@@ -344,14 +377,61 @@ class HiCacheL3Cleaner:
         available = stat.f_bavail * stat.f_frsize
         return 100.0 * (total - available) / total
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    def _refresh_expired(self) -> bool:
+        return (
+            self._drain_deadline is not None
+            and time.monotonic() >= self._drain_deadline
+        )
+
+    def _refresh_mtime(self, job) -> None:
+        keys, config_suffix, is_zero_copy = job
+        for key in keys:
+            if self._refresh_expired():
+                return
+            representative = key + config_suffix
+            if is_zero_copy:
+                representative += "_k"
             try:
-                self._tick()
-            except Exception:
-                logger.warning("NIXL L3 cleaner tick failed", exc_info=True)
-            if self._stop.wait(self.interval_sec):
+                path = self.file_manager.get_file_path(representative)
+                if self._refresh_expired():
+                    return
+                os.utime(path)
+            except OSError:
+                # Missing files and metadata errors must not stop later files.
+                logger.debug(
+                    "NIXL L3 could not refresh file for key %s", key, exc_info=True
+                )
+
+    def _loop(self) -> None:
+        # Refresh work never moves next_tick; pressure checks stay periodic.
+        next_tick = time.monotonic()
+        # On stop, drain queued refreshes without starting another scan.
+        while not self._stop.is_set() or not self._refresh_queue.empty():
+            if self._refresh_expired():
+                # Abandon queued work without starting more timestamp writes.
+                while True:
+                    try:
+                        self._refresh_queue.get_nowait()
+                    except queue.Empty:
+                        break
                 break
+            if not self._stop.is_set() and time.monotonic() >= next_tick:
+                try:
+                    self._tick()
+                except Exception:
+                    logger.warning("NIXL L3 cleaner tick failed", exc_info=True)
+                next_tick = time.monotonic() + self.interval_sec
+                continue
+
+            timeout = (
+                0 if self._stop.is_set() else max(0.0, next_tick - time.monotonic())
+            )
+            try:
+                job = self._refresh_queue.get(timeout=timeout)
+            except queue.Empty:
+                continue
+            if job is not _REFRESH_STOP:
+                self._refresh_mtime(job)
 
     def _tick(self) -> bool:
         initial_pcts = {path: self._disk_usage_pct(path) for path in self.storage_dirs}

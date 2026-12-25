@@ -199,6 +199,7 @@ class HiCacheNixl(HiCacheStorage):
                 high_watermark=cleaner_config["high_watermark"],
                 low_watermark=cleaner_config["low_watermark"],
                 max_cache_bytes=cleaner_config["max_cache_gb"] * GIBIBYTE,
+                file_manager=self.file_manager,
             )
             if (
                 cleanup_dirs
@@ -212,6 +213,19 @@ class HiCacheNixl(HiCacheStorage):
 
     def _get_suffixed_key(self, key: str) -> str:
         return key + self.config_suffix
+
+    def refresh_l3_mtime(self, keys: List[str]) -> None:
+        """Enqueue best-effort mtime refreshes for existing KV files."""
+        if (
+            self._l3_cleaner is None
+            or self.storage_config.tp_rank != 0
+            or self.backend_selector.mem_type != "FILE"
+            or self.file_manager is None
+        ):
+            return
+        self._l3_cleaner.enqueue_refresh(
+            tuple(keys), self.config_suffix, self.is_zero_copy
+        )
 
     def _get_component_key(
         self, key: str, component_name: Optional[PoolName] = None

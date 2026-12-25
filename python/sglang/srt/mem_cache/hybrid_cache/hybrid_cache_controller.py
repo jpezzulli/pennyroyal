@@ -976,3 +976,30 @@ class HybridCacheController(BaseHiCacheController):
             )
             for i, pool in enumerate(PoolName):
                 ack.pool_hits[pool.value] = packed[i].item()
+
+            nonkv_transfers = [
+                transfer
+                for transfer in ack.operation.pool_transfers or []
+                if transfer.indices_from_pool != PoolName.KV
+            ]
+            all_sidecars_complete = all(
+                ack.pool_hits.get(transfer.name.value, 0) == len(transfer.keys or [])
+                for transfer in nonkv_transfers
+            )
+            trailing_mamba_complete = any(
+                transfer.name == PoolName.MAMBA
+                and transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+                and len(transfer.keys or []) == 1
+                and ack.pool_hits.get(PoolName.MAMBA.value, 0) == 1
+                for transfer in nonkv_transfers
+            )
+            if all_sidecars_complete and trailing_mamba_complete:
+                # _page_transfer_sidecar reads only after local KV and
+                # KV-derived pools complete. A peer that did not complete them
+                # publishes zero sidecar hits, so the MIN above vetoes this
+                # refresh; checking every sidecar also rejects short SWA/etc.
+                # This is the actual restore completion signal, independent of
+                # scheduler completed_tokens or later tree deduplication.
+                refresh = getattr(self.storage_backend, "refresh_l3_mtime", None)
+                if refresh is not None:
+                    refresh(ack.operation.hash_value)
