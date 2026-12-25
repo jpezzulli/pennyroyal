@@ -1,168 +1,160 @@
-# LeChonk text beta
+# LeChonk native Nano beta
 
-[serve-lechonk.sh](serve-lechonk.sh) selects NemoChonk Nano 95B A7B for
-one server process on one SM120 GPU. Flash-Next remains the default.
-Choose one recipe at startup. Use the Flash-Next recipe again to switch back.
+[serve-lechonk.sh](serve-lechonk.sh) starts the native
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` model at TP1 on one SM120 GPU. This
+beta includes text and vision, bundled NEXTN, B12x sparse attention, MXFP8
+expert prefill and FP8 E4M3 KV. Flash-Next remains the default Penny Royal
+profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## What you need
 
-- A native Penny Royal build from this revision, including its compiled Rust
-  server. The standard Linux x86-64 Python 3.12 installation pins
-  `mistral-common==1.13.0` for the v15 tokenizer settings.
-- A local, native four-shard checkpoint with `params.json`, `tekken.json` and
-  `consolidated.safetensors.index.json`. Keep the original shard names and
-  omit any converted `tokenizer.json`. The launcher checks the files before
-  startup and performs no download.
-- The single-GPU smoke test used `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`
-  on an RTX PRO 6000 Blackwell 96 GB. The official
-  `mistralai/NemoChonk-Nano-95B-A7B-Preview` has the same tensor layout.
-  GPU testing of the official weights remains open.
+- A native Penny Royal 3.5.0 build with its compiled Rust server. The standard
+  Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
+  Tekken v15.
+- The default uses one SM120 GPU and CPU preprocessing. If you select `cuda:N`,
+  that device must be visible. The recorded qualification used an RTX PRO 6000
+  Blackwell.
+- The official checkpoint in its original layout. Keep `params.json`,
+  `tekken.json`, `consolidated.safetensors.index.json` and these four shards in
+  the index. Keep `consolidated-00001-of-00004.safetensors`,
+  `consolidated-00002-of-00004.safetensors`,
+  `consolidated-00003-of-00004.safetensors` and
+  `consolidated-00004-of-00004.safetensors`. Omit a converted `tokenizer.json`.
+  The launcher checks the layout and performs no download.
 
+<a id="launch-options"></a>
 ## Launch options
 
-Activate the Penny Royal environment and run either command from the checkout.
-The first uses existing environment settings. The second supplies the
-checkpoint and compiler cache paths directly. Adjust the paths for your host.
+Run this from the repository root. The script uses the default checkout `.venv`.
 
 ```bash
-SGLANG_EXE="$VIRTUAL_ENV/bin/sglang" PYTHON="$VIRTUAL_ENV/bin/python" \
-  TARGET_MODEL="$TARGET_MODEL" CACHE_BASE="$CACHE_BASE" \
-  configs/pennyroyal/serve-lechonk.sh
-
-SGLANG_EXE="$VIRTUAL_ENV/bin/sglang" PYTHON="$VIRTUAL_ENV/bin/python" \
-  configs/pennyroyal/serve-lechonk.sh \
-    --model-path /models/NemoChonk-Nano-95B-A7B-Preview --cache-base /cache
+configs/pennyroyal/serve-lechonk.sh \
+  --model-path /models/NemoChonk-Nano-95B-A7B-Preview \
+  --cache-base "$HOME/.cache/pennyroyal"
 ```
 
-Run `configs/pennyroyal/serve-lechonk.sh --help` to see the options without
-loading a checkpoint. Use `--option VALUE` or `--option=VALUE`. Command-line
-values override the corresponding environment settings. The launcher rejects
-unknown or repeated options, positional arguments, empty values and values
-starting with a dash. Prefix a relative path starting with a dash with `./`.
+To select an external environment, set `PYTHON` and `SGLANG_EXE` to its `python`
+and `sglang` paths. Run `configs/pennyroyal/serve-lechonk.sh --help` without a
+checkpoint. Use `--option VALUE` or `--option=VALUE`. Command-line values
+override environment settings. The launcher rejects unknown or repeated options,
+positional arguments, empty values and values starting with a dash. Prefix a
+relative path starting with a dash with `./`.
 
-| Option | Environment setting | Default |
+| Option | Environment or recipe input | Shipped default |
 | --- | --- | --- |
 | `--model-path` | `TARGET_MODEL` | required |
-| `--cache-base` | `CACHE_BASE` (this recipe only) | required |
+| `--cache-base` | `CACHE_BASE` | required |
 | `--served-model-name` | `SERVED_MODEL_NAME` | `pennyroyal` |
-| `--context-length` | `CONTEXT_LENGTH` | 8,192 |
-| `--max-running-requests` | `MAX_RUNNING_REQUESTS` | 2 |
-| `--max-total-tokens` | `MAX_TOTAL_TOKENS` | sized from the memory left after the weights |
-| `--chunked-prefill-size` | `PREFILL_CHUNK_SIZE` | 2,048 |
-| `--mem-fraction-static` | None | sized by the runtime |
-| `--kv-cache-dtype` | None | `auto` (BF16) |
-| `--dsa-indexer` | None | `auto` |
-| `--moe-prefill-backend` | None | `triton` |
+| `--tp-size` | `TP_SIZE` | `1` |
+| `--max-running-requests` | `MAX_RUNNING_REQUESTS` | `8` |
+| `--max-mamba-cache-size` | `MAX_MAMBA_CACHE_SIZE` | `40` |
+| `--context-length` | `CONTEXT_LENGTH` | checkpoint context |
+| `--max-total-tokens` | `MAX_TOTAL_TOKENS` | automatic, 64-token pages |
+| `--mem-fraction-static` | None | `0.95` |
+| `--chunked-prefill-size` | `PREFILL_CHUNK_SIZE` | `5888` |
+| `--kv-cache-dtype` | None | `fp8_e4m3` |
+| `--dsa-indexer` | recipe setting | `b12x` |
+| `--moe-prefill-backend` | recipe setting | `mxfp8` |
+| `--speculative-token-map` | None | optional LeChonk map |
+| `--mm-preprocess-device` | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` |
+| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | `48` decimal GB |
+| `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB |
+| `--nixl` | `NIXL` | `off` |
+| `--nixl-storage-base` | `NIXL_STORAGE_BASE` | required with `--nixl on` |
+| `--nixl-config` | `NIXL_CONFIG` | `nixl-posix-frspec.toml` |
+| `--nixl-max-cache-gb` | `SGLANG_HICACHE_NIXL_MAX_CACHE_GB` | `0`, unlimited |
+| `--suppress-metrics-access-log` | None | not supplied |
+| `--mm-preprocess-cache-dir` | `PENNY_MM_PREPROCESS_CACHE_DIR` | unset |
+| `--mm-preprocess-cache-size-mb` | `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` | unset |
 
-Use positive integers for counts. Both `--max-total-tokens` and
-`--chunked-prefill-size` must be multiples of 64. To size the KV pool
-automatically, omit `--max-total-tokens` and leave `MAX_TOTAL_TOKENS`
-unset or empty. A memory fraction such as `--mem-fraction-static 0.9`
-sets the memory budget and leaves any explicit token cap in place.
+Counts are positive. `--max-total-tokens` and `--chunked-prefill-size` use
+64-token pages. Leave the token cap unset for automatic sizing. An explicit cap
+covers the requested context. `--mem-fraction-static` stays between zero and one.
+A shared image cache directory needs a positive MiB budget. HiCache is enabled
+and the runtime chooses graph sizes and admission limits.
 
-Use `--kv-cache-dtype fp8_e4m3` for [FP8 KV caching](#optional-fp8-kv-cache).
-Use `--moe-prefill-backend mxfp8` for
-[native MXFP8 expert prefill](#opt-in-native-mxfp8-expert-prefill).
-`WATCHDOG_TIMEOUT`, `SGLANG_MAMBA_CONV_DTYPE` and `TP_SIZE` remain
-environment settings.
+`--kv-cache-dtype fp8_e4m3` selects [FP8 KV](#optional-fp8-kv-cache),
+`--dsa-indexer b12x` selects the [bundled indexer](#opt-in-bundled-indexer), and
+`--moe-prefill-backend mxfp8` selects [MXFP8 prefill](#opt-in-native-mxfp8-expert-prefill).
+`WATCHDOG_TIMEOUT`, `SGLANG_MAMBA_CONV_DTYPE` and `TP_SIZE` remain environment
+settings. The recipe serves `pennyroyal` on `0.0.0.0:8001` without
+authentication. Use a trusted network and wait for warmup before Chat Completions.
 
-The recipe binds to `0.0.0.0:8001` and serves `pennyroyal` by default.
-It exposes the Rust API and Prometheus metrics without authentication.
-Use a trusted network. Wait for warmup to finish, then check Chat Completions.
+## Qualified profile
 
-```bash
-curl -sS http://127.0.0.1:8001/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"pennyroyal","messages":[{"role":"user","content":"What is the capital of France?"}],"reasoning_effort":"low","max_tokens":128}'
-```
+The recorded 24 December 2026 qualification used the official checkpoint at TP1
+on one RTX PRO 6000 Blackwell SM120 GPU with NEXTN W4 at C8 and 40 Mamba state
+slots. Its two optional additions to the shipped defaults were the dedicated
+LeChonk 64K FR-Spec map and NIXL FILE. The qualification does not cover TP2 or
+promise general speed or quality.
 
-## Beta limits
+## LeChonk 64K map
 
-- Text only. The tested path covers ordinary and streaming Chat Completions,
-  reasoning text and function calls. Image input and multi-GPU execution are
-  outside this beta.
-- Defaults are 8,192 tokens per request, two simultaneous requests and
-  2,048-token prefill chunks. Longer prompts exercise sparse attention across
-  chunks. The KV cache defaults to BF16 keys and values, and
-  `--kv-cache-dtype fp8_e4m3` selects FP8. Leave `MAX_TOTAL_TOKENS`
-  unset or empty to size the pool from available memory. The launcher prints
-  `total tokens auto`. To limit the pool, set a multiple of 64 that can hold
-  at least one full request.
-- The recipe uses eager execution. CUDA graphs, scheduler overlap, prefix
-  reuse, HiCache and speculative decoding are off. First use of a shape can
-  pause for Triton compilation.
-- Within a shortcut layer, Nano can run routed experts on a second CUDA
-  stream while the mixer and shared expert run on the main stream. This
-  can overlap ordinary decode for one through seven rows on a single SM120
-  GPU with one replica. The shared expert still waits for the mixer output.
-  The recipe still defaults to two simultaneous requests.
-- On SM120, eligible one- and two-row calls use the Strata kernel for packed
-  MXFP4 routed experts. Three through seven rows can also use Strata during
-  ordinary decode. Other calls use grouped Triton. Strata applies each
-  block scale after the dot product. At scale codes 253 and 254, the two
-  paths can differ on overflow. All routed expert scale codes in the scanned
-  Heretic 95B text model fell between 61 and 125. The kernel does not check
-  this range at startup. Other checkpoints need separate verification.
-- Optional reasoning can appear in `reasoning_content` while usage reports
-  zero reasoning tokens. Do not rely on that breakdown for accounting.
-- The Python scheduler and target worker can warn about a missing `tokenizer_config.json`
-  and a slow tokenizer. The checkpoint ships a native Tekken vocabulary.
-  Rust renders chat into token IDs and decodes generated IDs. The Python
-  scheduler still checks stop IDs and can decode a suffix for stop strings.
-  The global `--skip-tokenizer-init` flag also disables Rust text handling.
+Build the separate [LeChonk 64K FR-Spec map](../../scripts/pennyroyal/frspec/README.md)
+with its original tokenizer and a fresh output path. The builder checks the seed
+and Tekken bytes. Pass `lechonk-64k.pt` with `--speculative-token-map`. Do not use
+the Flash-Next map. NEXTN verifies against the full target vocabulary.
 
-## Optional FP8 KV cache
+## Data and cache restarts
 
-The recipe defaults to BF16 keys and values. Select `--kv-cache-dtype fp8_e4m3`,
-on this launcher or on a direct single-GPU SM120 launch with `sglang serve`, to
-store attention keys and values in FP8. The backend computes four scales per
-token in each full attention layer and includes their storage in the cache
-budget. The separate index keys already use FP8. This setting leaves checkpoint
-weights unchanged.
+Keep the checkpoint layout and keep `CACHE_BASE` writable. Compiler, runtime and
+startup caches remain active with NIXL off. Keep conversation history in your
+client because HiCache and NIXL FILE cannot reconstruct it.
 
-## Opt-in bundled indexer
+NIXL FILE is disposable and needs NIXL on plus a writable storage base. Use
+`--nixl on` and `--nixl-storage-base` or the environment settings. The default is
+off.
 
-Use `--dsa-indexer b12x` to select the bundled sparse indexer. The default
-`auto` uses a compatible external b12x indexer if available and otherwise
-keeps the built-in scoring path. Only the explicit choice adds
-`pennyroyal_dsa_indexer` to `--json-model-override-args`. Flash-Next has no
-such option. The bundled indexer uses the standard Penny Royal installation.
+Restart after changing launch settings. For a restore, keep the checkpoint, map,
+media, request and slot settings, source revision, checkout path, tracked
+worktree state and storage namespace unchanged. Check the printed `NIXL FILE`
+path before deleting old data. Resend the same serialized prefix and check
+`cached_storage_len` for disk reuse. Changes can select a new namespace and cause
+recomputation.
 
-The bundled path requires one SM120 GPU and Nano’s four 128-wide index heads,
-FP8 keys, FP32 scales and causal top-2,048 selection. Index pages hold 64
-tokens. This recipe uses 64-token KV pages. The backend also accepts larger
-KV pages in multiples of 64. Set `--context-length` above 2,048 for b12x.
-At shorter configured lengths every causal key fits, so the default BF16
-path stays dense and an explicit b12x request is rejected.
+`--nixl-max-cache-gb` is a soft GiB cleanup target for the active namespace.
+Zero is unlimited. It is not a hard quota and does not delete model files. Review
+the bundled filesystem watermarks.
 
-This recipe disables prefill graph capture. Direct launches that capture
-prefill use the built-in scorer during capture. Decode can still use b12x.
-CPU checks covered option handling and the bundled factory with simulated
-SM120 capability. GPU selection parity, graph replay, throughput and the
-official `mistralai/NemoChonk-Nano-95B-A7B-Preview` checkpoint remain unverified.
+<a id="beta-limits"></a>
+## Client and beta limits
 
-## Opt-in native MXFP8 expert prefill
+The recorded text checks covered Chat Completions, streaming, reasoning and
+function calls. QA passed Claude Code text including adaptive thinking. Codex
+standalone text page history passed. Real replies still require valid pairing.
 
-Use `--moe-prefill-backend mxfp8` to compute the grouped routed-expert prefill
-with native MXFP8 activations. The default `triton` keeps the path this beta was
-measured on, and an explicit `triton` is the same launch line as no option at
-all. Only the `mxfp8` choice adds `pennyroyal_moe_prefill` to
-`--json-model-override-args`, as one more key of the map that already carries
-`pennyroyal_dsa_indexer`, so the two opt-ins combine in whichever order they
-are named and neither drops the other. Flash-Next has no such option, and no
-name exported by the environment selects it.
+For Nano images, use Chat Completions user messages. Tool-result images are
+unsupported. Messages, `count_tokens` and Responses reject image input. A Claude
+Code JPEG `Read` follow-up and a Messages image `count_tokens` request returned
+HTTP 400.
 
-The native path quantizes the expert input activations to MXFP8 as they arrive,
-with block scales computed at that moment; nothing is calibrated in advance and
-no second weight file is read. The control path around those dot products stays
-BF16. This option changes the compute of grouped ordinary prefill only: the
-packed MXFP4 checkpoint weights, `--moe-runner-backend triton`, the router and
-its ten expert routes, the small-batch Strata fast path, decode and mixed
-batches, MTP and the KV cache format are as they are today.
+The recorded media checks passed both image orders and MP4 Chat with timestamped
+stills and no audio. v15 tool-result blocks are unlabelled, so preserve call and
+result order.
 
-The choice is written for one SM120 GPU running Nano at TP1 in the standard
-Penny Royal installation. CPU checks covered the option and the launch line.
-GPU behavior and speed remain unverified.
+<a id="optional-fp8-kv-cache"></a>
+## KV cache precision
+
+The default is FP8 E4M3 for target and draft KV. `--kv-cache-dtype auto` changes
+only the target override. FP8 scales count against the cache budget and checkpoint
+weights stay unchanged.
+
+<a id="opt-in-bundled-indexer"></a>
+## Bundled sparse indexer
+
+The default is `--dsa-indexer b12x`. Use `auto` to omit the bundled override and
+allow an external indexer or built-in scoring. The override adds
+`pennyroyal_dsa_indexer`. The path requires one SM120 GPU, Nano’s four 128-wide
+heads, FP8 keys, FP32 scales and causal top-2,048 selection. This recipe uses
+64-token pages and `--context-length` above 2,048.
+
+<a id="opt-in-native-mxfp8-expert-prefill"></a>
+## Expert prefill precision
+
+The default is `--moe-prefill-backend mxfp8`. Use `triton` for the Triton
+grouped-prefill path. The override adds `pennyroyal_moe_prefill` and combines with
+`b12x`. It changes grouped ordinary prefill only. Packed MXFP4 weights, the default
+Triton runner, decode, mixed batches, MTP and KV format stay unchanged.
 
 ## Credits
 
@@ -172,6 +164,11 @@ The packed expert implementation builds on [05yuki’s SM120 work](https://githu
 and [mgoin’s vLLM work on RTX Blackwell](https://github.com/vllm-project/vllm/pull/75682).
 The sparse indexer follows the FP8 scale calculation in
 [Shisa AI’s fork of Mistral’s reference implementation](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/blob/51b5919315c2c97f2b803d0a87afc4f3e9687169/vllm/models/mistral/mistral_large5/nvidia/indexer.py).
+The bundled grouped score kernel follows
+[Local Inference Lab #707](https://github.com/local-inference-lab/flashinfer/pull/707)
+by aliasocracy, merge `52b7cc3b9588322c89de1d44e16528f52f9b8300`. See the
+[B12x source notes](../../python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
+for donor revisions and license details.
 
 The following projects informed the SM120 performance work. Each link
 points to the implementation we studied.
