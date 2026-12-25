@@ -1158,11 +1158,11 @@ def _m5_grouped_moe_forward(
 # header carries the MIT notice and every modification made for this tree.
 # ---------------------------------------------------------------------------
 
-# Nano's exact routed geometry: experts, latent, intermediate, top-k. The bank
-# shapes below follow from it, and an exact match is what confines this path to
-# TP1 Nano: a TP-sharded intermediate, a gated w13 pair (2*I rows) or a
-# different expert count all miss it.
+# Nano's routed geometry: experts, latent, TP1 intermediate, top-k. TP2 keeps
+# the same experts/latent/top-k but resides with a 2048-wide local intermediate;
+# the native paths accept exactly those two local widths and exact bank shapes.
 _NANO_GEMV_GEOMETRY = (512, 768, 4096, 10)
+_NANO_GEMV_LOCAL_INTERMEDIATES = (_NANO_GEMV_GEOMETRY[2], 2048)
 _NANO_GEMV_CAPABILITY = (12, 0)
 # One row ceiling for the whole path, restated (never derived) at every
 # dispatch layer: here, NANO_MAX_M in the JIT wrapper, kMaxDecodeRows in the
@@ -1255,12 +1255,24 @@ def nano_gemv_decode_step(forward_mode, *, mtp: bool = False):
         _NANO_GEMV_DECODE.reset(token)
 
 
+def _nano_gemv_topology_intermediate(layer: torch.nn.Module) -> Optional[int]:
+    """Return the shipped local width for the layer's actual TP layout."""
+    tp_size = getattr(layer, "moe_tp_size", None)
+    if tp_size not in (1, 2):
+        return None
+    inter = _NANO_GEMV_GEOMETRY[2] // tp_size
+    if getattr(layer, "intermediate_size_per_partition", None) != inter:
+        return None
+    return inter
+
+
 def nano_gemv_banks_ok(
     capability: Tuple[int, int],
     shapes: Tuple[Tuple[int, ...], ...],
     dtypes: Tuple[torch.dtype, ...],
     contiguous: bool,
     aligned: bool,
+    inter: int = _NANO_GEMV_GEOMETRY[2],
 ) -> bool:
     """Pure resident-bank/device half of the fast-path decision (the facts come
     from :func:`_nano_gemv_bank_facts`). No device call, no import, so the CPU
@@ -1268,9 +1280,13 @@ def nano_gemv_banks_ok(
 
     ``shapes``/``dtypes`` are ``(w13, w13_scale, w2, w2_scale)``: the exact-shape
     equality also pins the separately stored U8 payload + UE8M0 block-32 scale
-    layout and the non-gated one-matrix-per-expert form.
+    layout and the non-gated one-matrix-per-expert form. ``inter`` defaults to
+    the original TP1 width, 4096; TP2 callers must supply the topology-proven
+    local width, 2048. Topology is checked separately during weight preparation.
     """
-    e, latent, inter, _ = _NANO_GEMV_GEOMETRY
+    if inter not in _NANO_GEMV_LOCAL_INTERMEDIATES:
+        return False
+    e, latent, _, _ = _NANO_GEMV_GEOMETRY
     return (
         capability == _NANO_GEMV_CAPABILITY
         and contiguous
@@ -1339,39 +1355,47 @@ def _nano_gemv_bank_facts(layer: torch.nn.Module) -> tuple:
     )
 
 
-# One build decision per compute capability, failures included: the JIT layer's
-# own cache remembers successes only, so without this an unavailable compiler
-# would re-run -- and re-fail -- the same build once per expert layer (28 of
-# them on Nano) and turn every startup into 28 nvcc probes.
-_NANO_GEMV_BUILDS: dict[Tuple[int, int], bool] = {}
+# One build decision per compute capability and local width, failures included:
+# the JIT layer's own cache remembers successes only, so without this an
+# unavailable compiler would re-run -- and re-fail -- the same build once per
+# expert layer and turn every startup into repeated nvcc probes.
+_NANO_GEMV_BUILDS: dict[Tuple[Tuple[int, int], int], bool] = {}
 
 
-def _nano_gemv_build(capability: Tuple[int, int]) -> bool:
-    """Build the extension once for this worker/target and remember the outcome.
+def _nano_gemv_build(
+    capability: Tuple[int, int], inter: int = _NANO_GEMV_GEOMETRY[2]
+) -> bool:
+    """Build once for this worker/target/local width and remember the outcome.
 
     A build failure is warned about once and degrades to the grouped kernels;
     it is never retried per layer, and nothing is caught around the kernels
     themselves -- only around the build, so a real execution error still
     propagates.
     """
-    decided = _NANO_GEMV_BUILDS.get(capability)
+    if inter not in _NANO_GEMV_LOCAL_INTERMEDIATES:
+        return False
+    key = (capability, inter)
+    decided = _NANO_GEMV_BUILDS.get(key)
     if decided is not None:
         return decided
     try:
         from sglang.kernels.ops.gemm.mistral5_nano_mxfp4_gemv import prepare
 
-        prepare()
+        # Name the local width for both geometries so neither the JIT nor this
+        # failure cache can reuse a TP1 module for TP2 (or vice versa).
+        prepare(inter)
     except Exception as err:  # no toolkit/tvm-ffi on a CUDA host: keep Triton
         logger.warning(
-            "Mistral 5 Nano MXFP4 decode fast path disabled for SM%d%d (the "
-            "grouped Triton kernels remain): %s",
+            "Mistral 5 Nano MXFP4 decode fast path disabled for SM%d%d local "
+            "intermediate %d (the grouped Triton kernels remain): %s",
             capability[0],
             capability[1],
+            inter,
             err,
         )
-        _NANO_GEMV_BUILDS[capability] = False
+        _NANO_GEMV_BUILDS[key] = False
         return False
-    _NANO_GEMV_BUILDS[capability] = True
+    _NANO_GEMV_BUILDS[key] = True
     return True
 
 
@@ -1383,16 +1407,23 @@ def _nano_gemv_supported(layer: torch.nn.Module) -> bool:
 
     Building the extension here rather than on the first decode is deliberate:
     the first capture of a decode graph must not be the thing that asks for a
-    compile, and ``_nano_gemv_build`` makes that one attempt for the whole
-    worker rather than one per expert layer.
+    compile, and ``_nano_gemv_build`` makes that one attempt per worker,
+    target and local width rather than one per expert layer.
     """
+    layer._mistral5_nano_gemv_inter = None
     if not _cuda_available() or not layer.w13_weight.is_cuda:
         return False
     capability = torch.cuda.get_device_capability(layer.w13_weight.device)
     shapes, dtypes, contiguous, aligned = _nano_gemv_bank_facts(layer)
-    if not nano_gemv_banks_ok(capability, shapes, dtypes, contiguous, aligned):
+    inter = _nano_gemv_topology_intermediate(layer)
+    if inter is None or not nano_gemv_banks_ok(
+        capability, shapes, dtypes, contiguous, aligned, inter=inter
+    ):
         return False
-    return _nano_gemv_build(capability)
+    if not _nano_gemv_build(capability, inter):
+        return False
+    layer._mistral5_nano_gemv_inter = inter
+    return True
 
 
 def _nano_gemv_decode(
@@ -1408,6 +1439,9 @@ def _nano_gemv_decode(
     prepared without the flag). The three wide-row proofs are read separately;
     no mode is inferred from another."""
     if not getattr(layer, "_mistral5_nano_gemv", False):
+        return None
+    inter = getattr(layer, "_mistral5_nano_gemv_inter", None)
+    if inter not in _NANO_GEMV_LOCAL_INTERMEDIATES:
         return None
     verify = _NANO_GEMV_VERIFY.get()
     if not nano_gemv_call_ok(
@@ -1438,10 +1472,10 @@ def _nano_gemv_decode(
     # the measured W4 verify shapes. Graph capture includes any padding.
     rows = x.shape[0]
     if verify and (rows >= 24 or rows in (4, 8, 12, 16, 20)):
-        out = nano_mxfp4_moe_gemv(*args, group_w2=True, group_w1=True)
+        out = nano_mxfp4_moe_gemv(*args, inter=inter, group_w2=True, group_w1=True)
         route = "Nano GEMV grouped W1/W2"
     else:
-        out = nano_mxfp4_moe_gemv(*args)
+        out = nano_mxfp4_moe_gemv(*args, inter=inter)
         route = "Nano GEMV plain"
     if out is not None and x.is_cuda:
         _log_m5_dispatch(route, x.shape[0])
@@ -1573,9 +1607,9 @@ def _mxfp8_prefill_supported(layer: torch.nn.Module) -> Callable[..., torch.Tens
 
     The resident-bank half is the decode path's own :func:`nano_gemv_banks_ok`:
     SM120 plus Nano's exact non-gated bank shapes (512 experts, 768 latent,
-    4096 intermediate) is what confines the route to TP1 Nano -- a TP-sharded
-    intermediate, a gated w13 pair, another expert count or another card all
-    miss it -- so no second shape table is introduced here.
+    local intermediate 4096 at TP1 or 2048 at TP2) confines the route to the
+    matching Nano topology. A gated w13 pair, another expert count, a wrong
+    local width or another card all miss it, so no second shape table is needed.
 
     A request this layer cannot serve raises instead of quietly taking the
     control: an experiment that never ran must not report numbers as if it
@@ -1586,6 +1620,7 @@ def _mxfp8_prefill_supported(layer: torch.nn.Module) -> Callable[..., torch.Tens
         f"{_M5_MOE_PREFILL_FIELD}={_M5_MOE_PREFILL_MXFP8} "
         f"(grouped control: {_M5_MOE_PREFILL_TRITON})"
     )
+    layer._mistral5_mxfp8_prefill_inter = None
     if not _cuda_available() or not layer.w13_weight.is_cuda:
         raise ValueError(
             f"{refused} runs on CUDA only; this layer is CPU-resident, where "
@@ -1593,15 +1628,21 @@ def _mxfp8_prefill_supported(layer: torch.nn.Module) -> Callable[..., torch.Tens
         )
     capability = torch.cuda.get_device_capability(layer.w13_weight.device)
     shapes, dtypes, contiguous, aligned = _nano_gemv_bank_facts(layer)
-    if not nano_gemv_banks_ok(capability, shapes, dtypes, contiguous, aligned):
+    inter = _nano_gemv_topology_intermediate(layer)
+    if inter is None or not nano_gemv_banks_ok(
+        capability, shapes, dtypes, contiguous, aligned, inter=inter
+    ):
         raise ValueError(
-            f"{refused} needs TP1 SM120 with Nano's exact packed banks "
-            f"(non-gated uint8 + UE8M0 block-32 at experts/latent/intermediate "
-            f"= {_NANO_GEMV_GEOMETRY[:3]}, contiguous and {_NANO_GEMV_ALIGN}B "
-            f"aligned); this layer is SM{capability[0]}{capability[1]} with w13 "
-            f"{tuple(shapes[0])}. Grouped Triton covers every other shape."
+            f"{refused} needs SM120 with Nano's exact packed banks (non-gated "
+            f"uint8 + UE8M0 block-32 at experts/latent=512/768 and local "
+            f"intermediate in {_NANO_GEMV_LOCAL_INTERMEDIATES}, contiguous and "
+            f"{_NANO_GEMV_ALIGN}B aligned); this layer is "
+            f"SM{capability[0]}{capability[1]} with w13 {tuple(shapes[0])}. "
+            "Grouped Triton covers every other shape."
         )
-    return _mxfp8_expert_prefill()
+    kernel = _mxfp8_expert_prefill()
+    layer._mistral5_mxfp8_prefill_inter = inter
+    return kernel
 
 
 class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
@@ -1625,7 +1666,7 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
     ``square(relu(x))`` epilogue, no tanh clamp) are not implemented for
     this model; ``triton_kernels`` expands the bank to BF16 at load.
 
-    On top of that, an SM120 TP1 Nano gets a packed fast path on the resident
+    On top of that, an SM120 TP1/TP2 Nano gets a packed fast path on the resident
     banks with the adapted Strata kernels in
     ``kernels/ops/gemm/mistral5_nano_mxfp4_gemv.py``. Weight preparation checks
     the device and expert banks once. At runtime, one or two physical rows
@@ -1635,11 +1676,11 @@ class Mistral5Mxfp4MoEMethod(FusedMoEMethodBase):
 
     A third, opt-in route serves the SM120 Nano expert-prefill experiment:
     ``pennyroyal_moe_prefill: "mxfp8"`` inside ``json_model_override_args``
-    hands a proven ordinary EXTEND at that geometry to the MXFP8-activation
-    kernel of ``mistral5_mxfp8_prefill`` (a separate patch). The request is read
-    once, at method construction, from the launch record; unset, the grouped
-    kernels above are the control on every shape and that module is never
-    imported.
+    hands a proven ordinary EXTEND at either supported local geometry to the
+    MXFP8-activation kernel of ``mistral5_mxfp8_prefill`` (a separate patch).
+    The request is read once, at method construction, from the launch record;
+    unset, the grouped kernels above are the control on every shape and that
+    module is never imported.
     """
 
     def __init__(self, quant_config: Mistral5QuantConfig, prefix: str = ""):
