@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Lazily JIT-loaded SM120 decode fast path for Mistral 5 Nano's packed-MXFP4
-routed experts ("LeChonk"): M in 1..NANO_MAX_M, top-10, TP1, BF16 activations.
+routed experts ("LeChonk"): M in 1..NANO_MAX_M, top-10, TP1/TP2, BF16 activations.
 M counts physical token rows -- padded rows included -- and is independent of
 the number of serving slots: 16 concurrent requests verify 64 rows at width 4
 and 128 at width 8. For rows 3..NANO_MAX_M, mistral5_quant.nano_gemv_decode_step
@@ -52,13 +52,14 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# Nano's exact routed-expert geometry; this path exists for nothing else. The
-# gate in ``mistral5_quant`` restates them (importing this module there would
-# put JIT plumbing on the quantization-registry import path) and the CPU test
-# pins the two together.
+# Nano's routed geometry. TP1 retains the global 4096 intermediate; TP2 uses
+# the actual 2048-wide local expert banks. The gate in ``mistral5_quant``
+# restates these values (importing this module there would put JIT plumbing on
+# the quantization-registry import path).
 NANO_EXPERTS = 512
 NANO_LATENT = 768
-NANO_INTER = 4096
+NANO_INTER = 4096  # default/TP1; preparation selects the local width
+NANO_LOCAL_INTERMEDIATES = (NANO_INTER, 2048)
 NANO_TOP_K = 10
 # The row ceiling, restated from ``mistral5_quant._NANO_GEMV_MAX_M`` (that
 # module cannot import this one: the JIT wrapper stays off the quantization
@@ -84,8 +85,10 @@ CUDA_HEADER = "gemm/mistral5_nano_mxfp4_gemv.cuh"
 
 
 @cache_once
-def _jit_mistral5_nano_gemv_module() -> Module:
-    args = make_cpp_args(NANO_EXPERTS, NANO_LATENT, NANO_INTER, NANO_TOP_K)
+def _jit_mistral5_nano_gemv_module(inter: int = NANO_INTER) -> Module:
+    if inter not in NANO_LOCAL_INTERMEDIATES:
+        raise ValueError(f"Unsupported Nano local intermediate width: {inter}")
+    args = make_cpp_args(NANO_EXPERTS, NANO_LATENT, inter, NANO_TOP_K)
     return load_jit(
         "mistral5_nano_mxfp4_gemv",
         *args,
@@ -105,13 +108,14 @@ def _jit_mistral5_nano_gemv_module() -> Module:
     )
 
 
-def prepare() -> None:
-    """Compile-or-reuse the extension, before any capture. A failure (no
-    toolkit, no tvm-ffi) propagates: ``mistral5_quant._nano_gemv_build`` warns
-    once per target, remembers it and keeps the grouped kernels, so an
-    unavailable compiler costs one attempt per worker rather than one per expert
-    layer. Nothing is caught around the kernels themselves."""
-    _jit_mistral5_nano_gemv_module()
+def prepare(inter: int = NANO_INTER) -> None:
+    """Compile-or-reuse the extension for one local width, before any capture.
+    A failure (no toolkit, no tvm-ffi) propagates:
+    ``mistral5_quant._nano_gemv_build`` warns once per target/width, remembers
+    it and keeps the grouped kernels, so an unavailable compiler costs one
+    attempt per worker/geometry rather than one per expert layer. Nothing is
+    caught around the kernels themselves."""
+    _jit_mistral5_nano_gemv_module(inter)
 
 
 def nano_mxfp4_moe_gemv(
@@ -126,6 +130,7 @@ def nano_mxfp4_moe_gemv(
     routed_scaling_factor: float = 1.0,
     group_w2: bool = False,
     group_w1: bool = False,
+    inter: int = NANO_INTER,
 ) -> torch.Tensor:
     """Packed-MXFP4 experts for M in 1..NANO_MAX_M physical rows: ``[M, 768]`` BF16
     in, ``[M, 768]`` BF16 out, with the routed scaling factor applied exactly once.
@@ -162,12 +167,14 @@ def nano_mxfp4_moe_gemv(
     grouped W2 (``run_grouped_w1w2``), so ``group_w2=True`` alone stays the
     incumbent W2-only comparison, directly callable for the A/B.
     """
+    if inter not in NANO_LOCAL_INTERMEDIATES:
+        raise ValueError(f"Unsupported Nano local intermediate width: {inter}")
     m, top_k = topk_ids.shape
     pairs = m * top_k
-    inter = torch.empty((pairs, NANO_INTER), dtype=torch.bfloat16, device=x.device)
+    inter_scratch = torch.empty((pairs, inter), dtype=torch.bfloat16, device=x.device)
     part = torch.empty((pairs, NANO_LATENT), dtype=torch.float32, device=x.device)
     out = torch.empty((m, NANO_LATENT), dtype=torch.bfloat16, device=x.device)
-    module = _jit_mistral5_nano_gemv_module()
+    module = _jit_mistral5_nano_gemv_module(inter)
     if not (group_w1 or group_w2):
         module.run(
             x,
@@ -177,7 +184,7 @@ def nano_mxfp4_moe_gemv(
             w2_scale,
             topk_ids,
             topk_weights,
-            inter,
+            inter_scratch,
             part,
             out,
             float(clamp_value),
@@ -196,7 +203,7 @@ def nano_mxfp4_moe_gemv(
         w2_scale,
         topk_ids,
         topk_weights,
-        inter,
+        inter_scratch,
         part,
         grp,
         out,

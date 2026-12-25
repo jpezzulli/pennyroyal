@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Native MXFP8 routed expert prefill for Mistral 5 Nano on SM120.
+"""Native MXFP8 routed expert prefill for Mistral 5 Nano on SM120 (TP1/TP2).
 
 The two projections use block-scaled E4M3 activations and the checkpoint's
 packed E2M1 weights, with UE8M0 scales per 32 elements. The input packer is
@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 import torch
 
 from sglang.srt.layers.quantization.mistral5_quant import (
+    _NANO_GEMV_LOCAL_INTERMEDIATES,
     MXFP8_BLOCK_K,
     _m5_align_block_size,
 )
@@ -49,13 +50,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Nano's exact routed geometry: experts, latent, intermediate, top-k. The kernel
-# is compiled against these numbers, so an exact match is what confines this path
-# to TP1 Nano: a TP-sharded intermediate, a gated w13 pair (2*I rows) or another
-# expert count all miss it and keep the grouped Triton control.
+# Nano's routed geometry. TP1 retains the global 4096 intermediate; TP2 uses
+# the actual 2048-wide local banks. Exact shapes keep gated banks and other
+# expert/latent geometries on the grouped Triton control.
 PREFILL_EXPERTS = 512
 PREFILL_LATENT = 768
-PREFILL_INTER = 4096
+PREFILL_INTER = 4096  # default/TP1; preparation selects the local width
+PREFILL_LOCAL_INTERMEDIATES = _NANO_GEMV_LOCAL_INTERMEDIATES
 PREFILL_TOP_K = 10
 PREFILL_CAPABILITY = (12, 0)
 
@@ -107,6 +108,7 @@ def mxfp8_expert_prefill_ok(
     top_k: int,
     activation_dtype: torch.dtype,
     clamp_value: float,
+    inter: int = PREFILL_INTER,
 ) -> bool:
     """Whether a layer/call may take the native W4A8 MX expert prefill path.
 
@@ -117,13 +119,12 @@ def mxfp8_expert_prefill_ok(
     vector loads need. ``m`` only has to be launchable -- one CTA per
     (32 sorted pairs, 256 columns) tile, over an aligner capacity that fits the
     grid bound -- because the number of populated tiles is a device-side fact.
+    ``inter`` defaults to TP1's 4096; TP2 callers supply the width proven at
+    weight preparation.
     """
-    e, latent, inter, k = (
-        PREFILL_EXPERTS,
-        PREFILL_LATENT,
-        PREFILL_INTER,
-        PREFILL_TOP_K,
-    )
+    if inter not in PREFILL_LOCAL_INTERMEDIATES:
+        return False
+    e, latent, k = PREFILL_EXPERTS, PREFILL_LATENT, PREFILL_TOP_K
     if capability != PREFILL_CAPABILITY or top_k != k or m < 1:
         return False
     if activation_dtype is not torch.bfloat16 or not contiguous or not aligned:
@@ -180,36 +181,43 @@ def aligner_capacity(m: int) -> int:
 mxfp8_prefill_capacity_bound = aligner_capacity
 
 
-def prefill_scratch_bytes(m: int) -> Tuple[int, int, int, int]:
+def prefill_scratch_bytes(
+    m: int, inter: int = PREFILL_INTER
+) -> Tuple[int, int, int, int]:
     """``(sorted_ids, intermediate, partial, output)`` scratch bytes for a call.
 
     Pure integer math, so the 8192-token memory bound is checkable on CPU without
     allocating it. The intermediate is MXFP8 -- one byte per element plus one
     UE8M0 byte per 32 -- which is what keeps this path's prefill scratch smaller
     than the BF16 intermediate the grouped control materializes; ``part`` is the
-    FP32 per-slot partial buffer the combine reduces in order.
+    FP32 per-slot partial buffer the combine reduces in order. ``inter`` is the
+    actual local reduction width (4096 at TP1, 2048 at TP2).
     """
+    if inter not in PREFILL_LOCAL_INTERMEDIATES:
+        raise ValueError(f"Unsupported Nano prefill local width: {inter}")
     pairs = m * PREFILL_TOP_K
     return (
         aligner_capacity(m) * 4,
-        pairs * (PREFILL_INTER + PREFILL_INTER // MXFP8_BLOCK_K),
+        pairs * (inter + inter // MXFP8_BLOCK_K),
         pairs * PREFILL_LATENT * 4,
         m * PREFILL_LATENT * 2,
     )
 
 
 # ---------------------------------------------------------------------------
-# JIT module: built once per process, and a failed build is remembered
+# JIT modules: one success/failure entry per local width, never a TP1 singleton
 # ---------------------------------------------------------------------------
 
-_MODULE: Optional[Module] = None
-_BUILD_FAILED = False
+_MODULES: dict[int, Module] = {}
+_BUILD_FAILED: set[int] = set()
 
 
-def _load_jit_module() -> Module:
+def _load_jit_module(inter: int = PREFILL_INTER) -> Module:
     from sglang.kernels.jit.utils import load_jit, make_cpp_args
 
-    args = make_cpp_args(PREFILL_EXPERTS, PREFILL_LATENT, PREFILL_INTER, PREFILL_TOP_K)
+    if inter not in PREFILL_LOCAL_INTERMEDIATES:
+        raise ValueError(f"Unsupported Nano prefill local width: {inter}")
+    args = make_cpp_args(PREFILL_EXPERTS, PREFILL_LATENT, inter, PREFILL_TOP_K)
     return load_jit(
         "mistral5_nano_mxfp8_prefill",
         *args,
@@ -219,34 +227,41 @@ def _load_jit_module() -> Module:
     )
 
 
-def _jit_module() -> Optional[Module]:
-    """Compile-or-reuse the extension once, and remember the outcome.
+def _jit_module(inter: int = PREFILL_INTER) -> Optional[Module]:
+    """Compile-or-reuse one local-width extension and remember its outcome.
 
     A build failure (no toolkit, no tvm-ffi, an nvcc too old for the block-scaled
-    instruction) is warned about once per process and disables this path, so an
-    unavailable compiler costs one attempt rather than one per expert layer.
+    instruction) is warned about once per width and disables only that geometry,
+    so an unavailable compiler costs one attempt per width rather than one per
+    expert layer.
     Nothing is caught around the kernels themselves: a real execution error still
     propagates.
     """
-    global _MODULE, _BUILD_FAILED
-    if _MODULE is not None or _BUILD_FAILED:
-        return _MODULE
+    if inter not in PREFILL_LOCAL_INTERMEDIATES:
+        raise ValueError(f"Unsupported Nano prefill local width: {inter}")
+    if inter in _BUILD_FAILED:
+        return None
+    if inter in _MODULES:
+        return _MODULES[inter]
     try:
-        _MODULE = _load_jit_module()
+        _MODULES[inter] = _load_jit_module(inter)
     except Exception as err:  # no toolkit / no tvm-ffi on this host
-        _BUILD_FAILED = True
+        _BUILD_FAILED.add(inter)
         logger.warning(
-            "Mistral 5 Nano MXFP8 expert prefill disabled (the grouped Triton kernels remain): %s",
+            "Mistral 5 Nano MXFP8 expert prefill disabled for local intermediate "
+            "%d (the grouped Triton kernels remain): %s",
+            inter,
             err,
         )
-    return _MODULE
+    return _MODULES.get(inter)
 
 
-def prepare() -> None:
-    """Build the extension eagerly (before any CUDA graph capture), or raise."""
-    if _jit_module() is None:
+def prepare(inter: int = PREFILL_INTER) -> None:
+    """Build one local-width extension eagerly, or raise."""
+    if _jit_module(inter) is None:
         raise RuntimeError(
-            "Mistral 5 Nano MXFP8 expert prefill kernel could not be built; see the warning"
+            f"Mistral 5 Nano MXFP8 expert prefill kernel for local intermediate "
+            f"{inter} could not be built; see the warning"
         )
 
 
@@ -336,7 +351,8 @@ def mxfp8_expert_prefill(
         )
     capability = torch.cuda.get_device_capability(x.device)
     shapes, dtypes, contiguous, aligned = _bank_facts(layer)
-    if not mxfp8_expert_prefill_ok(
+    inter = getattr(layer, "_mistral5_mxfp8_prefill_inter", None)
+    if inter is None or not mxfp8_expert_prefill_ok(
         capability,
         shapes,
         dtypes,
@@ -346,6 +362,7 @@ def mxfp8_expert_prefill(
         topk_ids.shape[1],
         x.dtype,
         float(clamp_value),
+        inter=inter,
     ):
         raise ValueError(
             "Mistral 5 MXFP8 expert prefill does not support this layer/call: "
@@ -375,14 +392,14 @@ def mxfp8_expert_prefill(
         )
 
     pairs = m * PREFILL_TOP_K
-    inter_q = torch.empty((pairs, PREFILL_INTER), dtype=torch.uint8, device=x.device)
+    inter_q = torch.empty((pairs, inter), dtype=torch.uint8, device=x.device)
     inter_sf = torch.empty(
-        (pairs, PREFILL_INTER // MXFP8_BLOCK_K), dtype=torch.uint8, device=x.device
+        (pairs, inter // MXFP8_BLOCK_K), dtype=torch.uint8, device=x.device
     )
     part = torch.empty((pairs, PREFILL_LATENT), dtype=torch.float32, device=x.device)
     out = torch.empty((m, PREFILL_LATENT), dtype=torch.bfloat16, device=x.device)
 
-    module = _jit_module()
+    module = _jit_module(inter)
     if module is None:
         raise RuntimeError(
             "Mistral 5 MXFP8 expert prefill was requested but its SM120 kernel is "
