@@ -2,32 +2,37 @@
 
 ## Evidence scope
 
-Penny Royal 3.3.1 supports **Qwen3.8 Flash-Next ModelOpt NVFP4** on RTX PRO
-6000 Blackwell with native NEXTN and FR-Spec. Use the
-checkpoint files in their original distributed shard layout; user-repacked
-checkpoints are outside the supported configuration. The [release
-record](release-3.3.1.json) names the image identity.
+Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 with native
+NEXTN and FR-Spec on RTX PRO 6000 Blackwell. Use the distributed checkpoint
+shards in their original layout. LeChonk Nano is an opt-in native beta.
 
-| Configuration | What we checked |
+| Configuration | Coverage |
 |---|---|
-| One GPU, FR-Spec (`next`) | [December 18 native checks](RESULTS.md#qualification-by-revision) covered retrieval, cache reuse, Chat, Responses, Messages and vision. The [3.3.1 container check](release-3.3.1.json) covered Codex, dependent tools, vision and redirected image URLs. |
-| Two GPUs (TP2) | We checked the launch settings on CPU. [Community GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) cover the earlier test image, 3.2.1 and 3.2.2. |
+| Flash-Next `next` | One GPU, fixed W4, packed scales, FP8 KV and automatic sizing. |
+| Flash-Next TP2 | CPU launch checks only in 3.5.0. See [earlier community GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus). |
+| Official Nano Preview | Single SM120 GPU, native W4, B12x, MXFP8 prefill, FP8 KV and an optional 64K draft map. Launch it [directly](configs/pennyroyal/LECHONK.md). |
 
-The 3.3.0 native run used xhigh reasoning and 48 GB of HiCache. The 3.3.0
-container used medium reasoning and 32 GB. Both explicitly disabled NIXL.
+[3.5.0 results](RESULTS.md#penny-royal-350) separate the live runs, focused tests
+and dated reuse. A single million-token request does not establish capacity
+for eight such requests at once.
 
-The [3.3.1 native checks](RESULTS.md#penny-royal-331) covered Codex,
-Claude Code, Open WebUI and Pi on one GPU. Responses is stateless.
-Keep conversation history in your client. Penny accepts the encrypted
-reasoning include without returning encrypted content. Hosted OpenAI web
-search remains unsupported. [Client settings](CONFIGURATION.md#codex-and-claude-code)
+Responses is stateless. Keep history in your client. Codex page selections,
+tool results and resume passed on both models. Hosted OpenAI search remains
+unsupported. Nano v15 tool results carry no ID labels in the rendered prompt.
+When results could be confused, call tools sequentially. Match each result
+to a real call exactly once. [Client settings](CONFIGURATION.md#codex-and-claude-code)
 
 ## Images in chat
 
-Send images [inline or by HTTP or HTTPS URL](CONFIGURATION.md#image-urls).
-The model sees only the first frame of an animated GIF or WebP image.
-The Rust Chat Completions endpoint rejects video, audio and file parts.
-Python preprocessing settings do not control the Rust image cache.
+Send images [inline or by URL](CONFIGURATION.md#image-urls). Animated GIF and
+WebP contribute their first frame. On Nano use Chat Completions for images.
+An image returned by Claude Code Read, a Messages image token count or a
+Responses image input returns HTTP 400 on Nano.
+
+Video requires [FFmpeg headers at build time](BUILD.md#optional-video-support)
+and a decoder for the clip at runtime. Chat Completions samples frames and
+ignores audio. Nano receives timestamped stills. The tests used CPU
+preprocessing. Python cache settings do not control the Rust image cache.
 
 ## Memory and startup
 
@@ -87,9 +92,11 @@ configurator selector. No measurement in this guide covers it.
 tracks a TP2 report of short or missing disk writes when the host Mamba
 pool filled on 3.1.7 and 3.2.0. On the same host, a
 [3.2.1 follow-up](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7590338593)
-restored 24,064 tokens after a full-pool write. That successful run leaves
-the cause of the earlier failures open. To check your own workload, compare
-`cached_storage_len` with the prefix you expected to reuse after restart.
+restored 24,064 tokens after a full-pool write. The problem recurred on
+[3.3.0 with 16 host slots and 48 GPU slots](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7878831356).
+On 3.3.1 the reporter restored 24,064 tokens after increasing host capacity
+to 87 slots per rank. See [host Mamba sizing and restart checks](MEMORY-AND-PERSISTENCE.md#host-mamba-slots)
+for the workaround. These runs do not establish a minimum slot count.
 
 Filesystem watermarks include other data on the drive. The optional NIXL
 byte budget applies to the active namespace and can be exceeded between
@@ -143,7 +150,7 @@ a change to a particular optimization.
 ## Reproducibility
 
 The [native build](BUILD.md) and [prebuilt image](docker/pennyroyal/README.md)
-need a compatible driver and separately downloaded model files. The [release record](release-3.3.1.json) lists the image digest and the package checks against the December 19 native environment.
+need a compatible driver and separately downloaded model files. The [release record](release-3.5.0.json) distinguishes the native baseline from image verification.
 
 For a repeatable setup, record your checkpoint revision, launch settings,
 GPU configuration and the source commit or image digest.

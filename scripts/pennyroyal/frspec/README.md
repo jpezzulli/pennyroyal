@@ -5,9 +5,9 @@ beta. It needs PyTorch, the local model's `params.json` and `tekken.json`,
 and the [32K seed from Joshua8-AI/elena](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt).
 The builder checks the exact seed and Tekken v15 file bytes before
 building the map. Even a reformatted `tekken.json` will fail this check.
-Use the original tokenizer file from the verified
-`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` checkpoint. Flash-Next uses a
-different tokenizer and has its own map.
+The official `mistralai/NemoChonk-Nano-95B-A7B-Preview` checkpoint used for
+3.5.0 and the earlier `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` fixture
+have the same checked tokenizer digest. Flash-Next uses a different map.
 
 From the repository root, set `MODEL` to the local LeChonk checkpoint.
 If the seed is already available, skip the download.
@@ -22,7 +22,7 @@ python scripts/pennyroyal/frspec/build_lechonk_token_map.py \
 ```
 
 Use a fresh output path. The builder writes `lechonk-64k.pt` and
-`lechonk-64k.manifest.json`. For a direct `sglang serve` launch with
+`lechonk-64k.manifest.json`. For the [Nano launcher](../../../configs/pennyroyal/LECHONK.md) or a direct `sglang serve` launch with
 `--speculative-algorithm NEXTN`, add
 `--speculative-token-map /path/to/lechonk-64k.pt`.
 Only the draft vocabulary is restricted. The target verifies proposals

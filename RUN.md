@@ -1,8 +1,9 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-Penny Royal 3.3 runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
+The default Penny Royal 3.5.0 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
-There is one profile, `next`, for one or two RTX PRO 6000 Blackwell cards.
+Use `next` on one or two RTX PRO 6000 Blackwell cards. For the separate
+single-GPU [LeChonk Nano beta](configs/pennyroyal/LECHONK.md), use its direct native launcher.
 
 [Build the native runtime](BUILD.md) first. For Docker, use the
 [container guide](docker/pennyroyal/README.md). The [configuration reference](CONFIGURATION.md)
@@ -10,7 +11,7 @@ covers launch settings and what changes after a restart.
 
 ## Configure and run
 
-From your 3.3 checkout, run the [beta configurator](CONFIGURE.md) to save
+From your 3.5.0 checkout, run the [beta configurator](CONFIGURE.md) to save
 the model path, GPU selection and cache directories.
 
 ```bash
@@ -55,8 +56,10 @@ For native use without disk-backed conversation caching, use `--nixl off` and
 omit `--nixl-storage-base`. Keep `CACHE_BASE` writable.
 [Docker uses two settings](docker/pennyroyal/README.md#optional-disk-caching).
 
-The native FR-Spec launcher uses `$REPO_ROOT/.venv/bin/python`. If your
-environment lives elsewhere, export `PYTHON=/path/to/venv/bin/python`.
+The native recipes run `sglang serve`. By default the CLI lives at
+`$REPO_ROOT/.venv/bin/sglang`. For an external environment, set
+`SGLANG_EXE=/path/to/venv/bin/sglang`. With only `PYTHON` set, the recipe
+uses the `sglang` beside that interpreter. Keep both in the same environment.
 For the [Rust server, Rust cache tree and W4 sampler](BUILD.md#native-extensions-for-the-release),
 use the four compiled modules from the same checkout.
 
@@ -74,7 +77,7 @@ configured O_DIRECT/io_uring path.
 
 ## Launch Flash-Next with FR-Spec
 
-On `dev`, put the settings in one command or copy the
+On 3.5.0 or `dev`, put the settings in one command or copy the
 [editable launcher](configs/pennyroyal/flash-next.sh.example).
 The [model directory](BUILD.md#reference-and-measured-checkpoints)
 includes the prediction head.
@@ -136,7 +139,7 @@ Each request has a 524,288-token context limit. Requests share one GPU KV
 pool, sized automatically at startup. On December 18, the [single-GPU
 3.3 run](RESULTS.md#penny-royal-33) held **1,513,408 tokens** on a 96 GB
 RTX PRO 6000 with packed expert scales and FP8 KV. Two-GPU coverage for
-3.3 is limited to launch checks on CPU.
+3.5.0 is limited to launch checks on CPU.
 
 ### Unknown tool names
 
@@ -191,7 +194,7 @@ Hosted OpenAI web search remains unsupported.
 
 ## Host memory and first start
 
-Allow **32 GB** of host memory for HiCache at the default setting, plus
+Allow **32 GB per rank** for HiCache by default (64 GB total on TP2), plus
 about **47.68 GiB** for the RAM-backed PLE table on the measured checkpoint.
 Leave headroom for loading, the OS, drivers and the filesystem cache.
 [Moving PLE to NVMe](NVME-PLE.md) trades the table’s permanent RAM allocation
@@ -229,7 +232,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 ## Startup checks
 
 - Check the banner and its short source revision. Expect **Penny Royal DEV**
-  for the [native preview](BUILD.md#development-checkouts) or **Penny Royal 3.3.1**
+  for the [native preview](BUILD.md#development-checkouts) or **Penny Royal 3.5.0**
   for the stable release.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
@@ -245,9 +248,10 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 
 ### Choose HiCache RAM size
 
-`--hicache-size` (`PENNY_HICACHE_SIZE_GB`) sets the host pool in whole decimal GB. The default
-is 32. A smaller pool holds less conversation history. GPU KV sizing,
-the PLE embedding table and the disk budget are separate.
+`--hicache-size` (`PENNY_HICACHE_SIZE_GB`) sets the host pool in whole decimal GB per rank.
+The default is 32. A smaller pool holds less conversation history. GPU KV sizing,
+the PLE embedding table and the disk budget are separate. To give recurrent
+state a larger share of this budget, see [adjust the host Mamba pool](CONFIGURATION.md#adjust-the-host-mamba-pool).
 
 ### Limit NIXL disk use
 
@@ -332,9 +336,7 @@ defaults. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 For Chat Completions, send an `image_url` part in a user message. Use a
 base64 data URL or an HTTP or HTTPS URL the server can reach. The Rust
-worker processes images on the CPU by default. The native development
-preview also supports [video input](CONFIGURATION.md#video-input) and
-[GPU preprocessing](CONFIGURATION.md#image-preprocessing-device).
+worker processes images on the CPU by default. With FFmpeg headers at build time, Chat Completions also accepts [video](CONFIGURATION.md#video-input). See [media device selection](CONFIGURATION.md#image-preprocessing-device) for GPU options.
 
 [Image formats, download limits and allowed hosts](CONFIGURATION.md#image-urls)
 · [Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code)

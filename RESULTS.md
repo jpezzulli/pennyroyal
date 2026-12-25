@@ -1,11 +1,150 @@
-# Qwen3.8 SGLang benchmarks on one RTX PRO 6000
+<a id="qwen38-sglang-benchmarks-on-one-rtx-pro-6000"></a>
 
-The measurements below are dated: each section names the source, model and settings of its own run, and the newest one covers the maintained Qwen3.8 Flash-Next NVFP4 model with its native NEXTN head on one NVIDIA RTX PRO 6000 Blackwell 96 GB GPU (SM120). Earlier campaigns retain their original profiles, settings and methods.
+# Penny Royal benchmarks on one RTX PRO 6000
+
+Each section records its own hardware, settings and revision. We report
+[how we measure performance](#how-we-measure-current-penny-performance)
+separately from historical methods.
 
 **Looking for other users' experience?** [Community results](COMMUNITY-RESULTS.md)
 keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
+
+## Penny Royal 3.5.0
+
+On December 24, 2026 we tested two native launches on a 96 GB RTX PRO 6000
+Blackwell. Both used the Rust HTTP server, CPU media processing, TP1, FP8
+E4M3 KV, automatic KV sizing, fixed W4 NEXTN, 64K draft maps, 48 GB of host
+cache and NIXL FILE. Each ran separately.
+
+- **Flash-Next** used OrcaRouter ModelOpt NVFP4 with packed scales, RAM PLE,
+  seven request slots and 36 device Mamba slots. Context limit 524,288.
+- **LeChonk beta** used official NemoChonk Nano 95B A7B Preview with MXFP4
+  experts, B12x, MXFP8 expert prefill, eight requests, 40 Mamba slots
+  and a 1,048,576-token context. For these measurements we supplied the
+  [optional token map](scripts/pennyroyal/frspec/README.md) and turned on
+  disk caching. Nano used UnifiedTreeCore. The Rust cache tree ran on Flash-Next.
+
+### Generation on 3.5.0
+
+Each row covers one run with xhigh reasoning, temperature 1, top-p 0.95
+and a 32,768-token generation limit. All 18 Flash-Next requests and 19 Nano
+requests ended naturally. Rates are aggregate native SGLang tokens per second
+during complete intervals with all listed requests generating. The mean
+weights each interval by its duration. The peak is the highest sampled
+interval. TTFT measures client time to the first token, including reasoning.
+
+| Model | Active requests | Mean tok/s | Sampled peak tok/s | Intervals | Median TTFT (s) |
+|---|---:|---:|---:|---:|---:|
+| Flash-Next | 1 | 208.46 | 323.44 | 197 | 0.243 |
+| Flash-Next | 4 | 548.77 | 681.96 | 147 | 0.768 |
+| Flash-Next | 6 | 678.97 | 1077.52 | 160 | 0.876 |
+| Flash-Next | 7 | 758.43 | 934.07 | 130 | 0.439 |
+| Nano | 1 | 181.27 | 264.08 | 191 | 0.196 |
+| Nano | 4 | 502.47 | 626.71 | 148 | 0.370 |
+| Nano | 6 | 647.76 | 786.81 | 151 | 1.001 |
+| Nano | 8 | 735.39 | 877.46 | 147 | 0.556 |
+
+The models use different tokenizers and can generate different amounts
+of reasoning. Measure a representative task before choosing between them.
+
+### Cold prompts with warm kernels
+
+| Model | Input tokens | Time to first token over LAN |
+|---|---:|---:|
+| Flash-Next | 63,906 | 5.457 s |
+| Flash-Next | 489,921 | 40.426 s |
+| Nano | 63,870 | 4.184 s |
+| Nano | 489,874 | 34.845 s |
+
+Both short prompts returned the requested readiness marker. Both larger
+prompts recovered all three keys.
+
+### One million tokens on Nano
+
+One fresh prompt had **1,000,000 input tokens** in the Rust usage record
+and zero cache hits. Nano found all three keys. Native prefill took
+**84.08846 seconds**, or **11,892.24 input tokens/s**. Server TTFT
+was 84.702 seconds and the LAN client saw its first token at 85.298
+seconds. The prefill timer advanced once. Adding chunk times would count
+overlapping work twice.
+
+A separate zero-temperature retrieval used the native Tekken tokenizer.
+The server reported 994,979 input tokens. It returned the exact key and
+answered the arithmetic follow-up. This adapted prompt differs from the
+vLLM fixture in token count and key position.
+
+### Disk restore and branching
+
+After a restart we asked the same question, changed a key in the middle
+of the conversation and then returned to the original branch. Both models
+answered each version correctly. The disk path restored the matching
+recurrent checkpoint with the cached prefix.
+
+| Model | Input tokens | Restored after restart | Restart TTFT | Edited branch disk tokens | Original branch additional disk tokens |
+|---|---:|---:|---:|---:|---:|
+| Flash-Next | 63,911 | 63,872 | 5.416 s | 28,672 | 31,936 |
+| Nano | 63,863 | 63,808 | 2.879 s | 29,440 | 31,936 |
+
+For a separate 31,872-token disk hit, we timed a reader alone and repeated
+the read alongside a writer. Both answers were correct and each restore
+refreshed all 498 representative timestamps. Each entry below is a single
+observation. These times include request processing and cannot isolate
+the overhead of refreshing timestamps.
+
+| Model | Reader alone | Reader with writer | Concurrent writer |
+|---|---:|---:|---:|
+| Flash-Next | 0.529 s | 2.399 s | 2.396 s |
+| Nano | 2.227 s | 2.726 s | 2.724 s |
+
+### Client, reasoning and tool checks
+
+Codex 0.180.0 and Claude Code 2.1.353 both streamed text, used a tool
+result and resumed a session on each model. Codex replayed a standalone
+page and an interleaved history. Nano rejected unknown, duplicate and
+incorrect call IDs. The v15 prompt renders parallel results without ID
+labels. Pi 1.8.0 used a Read result in separate CLI checks. Open WebUI
+0.14.0 streamed a reply and recalled it on a follow-up.
+
+Both models handled ordered images and an MP4 through Chat Completions.
+Flash-Next processed frame pairs. Nano received timestamped stills.
+Claude Code on Flash-Next identified an image returned by Read. The same
+prompt counted 2,300 tokens, including 2,240 cached tokens on replay.
+Nano accepts images only on Chat Completions.
+
+| Model | Sequential reasoning / 100 | Three-user reasoning / 100 | Automatic tools |
+|---|---:|---:|---:|
+| Flash-Next | 95.14 | 97.55 | 25/30 |
+| Nano | 98.62 | 98.95 | 25/30 |
+
+All nine measured turns ended naturally in each reasoning run. The blinded
+grader found no loops. Flash-Next missed a duplicate-transfer race.
+Each model produced 30 parseable tool responses and 29 exact selections
+with arguments. Four automatic misses involved date wording. In the fifth,
+the C13 mock returned budget information twice. Flash-Next identified
+the missing schedule. Nano retried and reached the 1,024-token cap with
+truncated tool markup. The automatic scores stand.
+
+The natural-decode scorer looked for `token_ids`. The native response
+contained 3,072 IDs in `response_token_ids` on both models. The scorer
+reported zero. We kept the discrepancy open.
+
+### Qualification revisions and limits
+
+- [`bb950072a3fc`](https://github.com/jpezzulli/pennyroyal/commit/bb950072a3fc8adfd886240bfcb771d6965a7a85) supplied Flash-Next reasoning, client, media, tools, RAM and performance evidence. Its disk restore failed and was replaced by the successful rerun below.
+- [`aa1461069eab`](https://github.com/jpezzulli/pennyroyal/commit/aa1461069eab5dd1cdbc8cd055964cfe0eed62b1) supplied both disk reruns after #428 and the Nano suite, including the million-token prompt. Pi and Open WebUI used these dated builds for each model.
+- [`9352058317bc`](https://github.com/jpezzulli/pennyroyal/commit/9352058317bcfdea67d4cf68504ec6fce61179fe) is the accepted native source. After #429 we rebuilt the Rust server and rechecked Codex, Claude Code, real and standalone tool history, media and image boundaries on both models. The change was confined to request rendering. Unaffected measurements above retain their original revisions.
+
+In the focused SM120 checks, an M4 reference left EXTEND mode before the
+comparison. Eleven elements differed, with a maximum absolute difference of
+1.0. Both outputs met the numerical oracle. Matching the modes gave bitwise
+agreement. Three packed expert checks passed with the adjusted control.
+Seven indexer checks used the bundled B12x implementation. The peak-memory
+fixture passed in isolation. The original combined suite still has the mode
+and peak-memory limitations. No two-GPU hardware run was part of 3.5.0.
+
+[Release record](release-3.5.0.json) · [Client guidance](CONFIGURATION.md#codex-and-claude-code)
 
 ## Penny Royal 3.3.1
 
