@@ -356,6 +356,7 @@ class B12XIndexer:
         pages: int,
         cache_row_stride: int = _INDEX_PAGE_BYTES,
         operands_aligned: bool = True,
+        stable_ties: bool = False,
     ) -> tuple[str, str]:
         """Return ``(donor route, why)`` for one call, from host facts only.
 
@@ -372,6 +373,8 @@ class B12XIndexer:
         """
         if mode not in _MODES:
             raise ValueError(f"unknown indexer mode {mode!r}")
+        if stable_ties and mode not in ("grouped", "prefill"):
+            raise ValueError("stable_ties=True requires grouped decode or prefill")
         routes = self._donor.routes
         width = int(pages) * INDEX_PAGE
         if mode == "grouped":
@@ -387,7 +390,17 @@ class B12XIndexer:
                 k_cache_alignment=_OPERAND_ALIGNMENT if operands_aligned else 4,
                 q_fp8_alignment=_OPERAND_ALIGNMENT if operands_aligned else 4,
             ):
+                if stable_ties:
+                    raise RuntimeError(
+                        "stable_ties=True cannot use packed-contiguous prefill; "
+                        "the donor rejected the fused FP8 ABI"
+                    )
                 return routes["packed_contiguous"], "donor rejects the fused ABI"
+            if stable_ties:
+                return (
+                    routes["prefill_fused"],
+                    "stable ties require the fused FP8 prefill route",
+                )
             if q_rows < _PREFILL_FUSED_MIN_ROWS:
                 return (
                     routes["packed_contiguous"],
@@ -792,6 +805,7 @@ class B12XIndexer:
         mode: str,
         request_ids: Optional[torch.Tensor] = None,
         prefer_physical_slots: bool = False,
+        stable_ties: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, bool]:
         """Logical token positions of each query row's causal index top-k.
 
@@ -824,6 +838,11 @@ class B12XIndexer:
         indices tensor alone.
         """
         donor = self._donor
+        if stable_ties and getattr(donor, "two_level_fold", None) is None:
+            raise ValueError(
+                "stable_ties=True requires the bundled donor; external donors "
+                "keep their existing call contract"
+            )
         table, rows = self._validate(
             q_fp8=q_fp8,
             weights=weights,
@@ -849,6 +868,7 @@ class B12XIndexer:
             pages=int(table.shape[1]),
             cache_row_stride=stride,
             operands_aligned=aligned,
+            stable_ties=stable_ties,
         )
         if mode == "grouped":
             # Ask the donor rather than plan blind: a donor that cannot group
@@ -899,6 +919,7 @@ class B12XIndexer:
             bind_kwargs["output_physical_slots"] = True
         binding = arena.plan.bind(**bind_kwargs)
         out = torch.empty((rows, INDEX_TOPK), dtype=torch.int32, device=self._device)
+        stable = {"stable_ties": True} if stable_ties else {}
         result = donor.index_topk_fp8(
             q_fp8=q_fp8,
             weights=weights,
@@ -907,6 +928,7 @@ class B12XIndexer:
             topk=INDEX_TOPK,
             expected_num_q_heads=INDEX_NUM_HEADS,
             out_indices=out,
+            **stable,
         )
         if prefer_physical_slots:
             return result, physical

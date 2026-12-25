@@ -817,6 +817,7 @@ def index_topk_fp8(
     allow_transient_fold_buffers: bool = True,
     launchers: dict[str, object] | None = None,
     launcher_sink: dict[object, object] | None = None,
+    stable_ties: bool = False,
 ) -> torch.Tensor:
     """Indexer top-k selection over the paged FP8 index cache.
 
@@ -834,6 +835,8 @@ def index_topk_fp8(
     overwritten on every route, including ``-1`` padding beyond the live width.
     """
 
+    if stable_ties and (launchers is not None or launcher_sink is not None):
+        raise ValueError("stable_ties=True does not accept prepared launchers")
     metadata, scratch, binding_active_width = _resolve_binding_metadata(
         binding=binding,
         metadata=metadata,
@@ -898,6 +901,12 @@ def index_topk_fp8(
     page_table_width = int(metadata.real_page_table.shape[1])
 
     route = str(getattr(binding, "route", getattr(scratch, "route", "paged_tiled")))
+    if stable_ties and route not in ("paged_grouped", "prefill_fused"):
+        raise RuntimeError(
+            f"stable_ties=True cannot use paged route {route!r}; "
+            "only paged_grouped and prefill_fused are supported"
+        )
+    stable = {"stable_ties": True} if stable_ties else {}
     output_physical_slots = bool(getattr(binding, "output_physical_slots", False))
     # Fused score+top-k route: single launch, no logits blob. Route selection is
     # owned by the scratch plan; launch only carries it out.
@@ -964,6 +973,7 @@ def index_topk_fp8(
             carry_slots=1 if one_row_groups else int(scratch.grouped_carry_slots),
             launcher_sink=launcher_sink,
             launchers=grouped_launchers,
+            **stable,
         )
         return idx
 
@@ -1026,6 +1036,7 @@ def index_topk_fp8(
             num_ctas=int(scratch.prefill_fused_num_ctas),
             output_physical_slots=output_physical_slots,
             launcher=None if launchers is None else launchers["prefill_fused"],
+            **stable,
         )
         return idx
 

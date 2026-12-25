@@ -54,6 +54,7 @@ from .contiguous_kernel import (
     _smem_addr_from_b128_offset,
     _to_kernel_tensor,
 )
+from .stable_selection import _stable_select
 from .tiled_topk import (
     _convert_to_uint32,
     _smem_ld,
@@ -523,6 +524,69 @@ def _radix_select_carry_slots_smem(
 
 
 @cute.jit
+def _select_carry_slots_smem(
+    carry_pairs: cute.Tensor,
+    carry_base: Int64,
+    n_total: Int32,
+    topk_static: cutlass.Constexpr[int],
+    tx: Int32,
+    warp: Int32,
+    lane: Int32,
+    s_pairs: cute.Tensor,
+    s_hist0: cute.Tensor,
+    s_warp_scratch: cute.Tensor,
+    s_out: cute.Tensor,
+    s_cand_idx0: cute.Tensor,
+    s_cand_idx1: cute.Tensor,
+    h0_addr: Int32,
+    s_ctrl_addr: Int32,
+    threads: cutlass.Constexpr[int],
+    stable_ties: cutlass.Constexpr[bool],
+):
+    if cutlass.const_expr(stable_ties):
+        _stable_select(
+            carry_pairs,
+            carry_base,
+            Int64(0),
+            s_hist0,
+            Int32(1),
+            n_total,
+            topk_static,
+            tx,
+            warp,
+            lane,
+            s_pairs,
+            s_hist0,
+            s_warp_scratch,
+            s_out,
+            s_pairs,
+            h0_addr,
+            s_ctrl_addr,
+            threads,
+            False,
+        )
+    else:
+        _radix_select_carry_slots_smem(
+            carry_pairs,
+            carry_base,
+            n_total,
+            topk_static,
+            tx,
+            warp,
+            lane,
+            s_pairs,
+            s_hist0,
+            s_warp_scratch,
+            s_out,
+            s_cand_idx0,
+            s_cand_idx1,
+            h0_addr,
+            s_ctrl_addr,
+            threads,
+        )
+
+
+@cute.jit
 def _admit_quad_4(
     q_local: Int32,
     s0: Float32,
@@ -678,6 +742,7 @@ class MultiQueryFusedFP8Kernel:
         output_physical_slots: bool,
         write_scores: bool,
         weights_bf16: bool,
+        stable_ties: bool = False,
     ):
         self.num_heads = int(num_heads)
         self.topk = int(topk)
@@ -686,6 +751,7 @@ class MultiQueryFusedFP8Kernel:
         self.output_physical_slots = bool(output_physical_slots)
         self.write_scores = bool(write_scores)
         self.weights_bf16 = bool(weights_bf16)
+        self.stable_ties = bool(stable_ties)
         self.threads = _FP8_PREFILL_FUSED_THREADS
         if self.q_tile != _FP8_PREFILL_FUSED_Q_TILE:
             raise ValueError(
@@ -983,6 +1049,8 @@ class MultiQueryFusedFP8Kernel:
             if num_steps > Int32(0):
                 q_sl_lo = Int32(s_seqlen[q_lo_local])
                 q_sl_hi = Int32(s_seqlen[q_hi_local])
+                # Stable trims retain the highest logical positions.  Later
+                # pages are older, so strict cutoff admission is sufficient.
                 q_cut_lo = Float32(float("-inf"))
                 q_cut_hi = Float32(float("-inf"))
 
@@ -1209,7 +1277,7 @@ class MultiQueryFusedFP8Kernel:
                             cnt = Int32(s_count[q_l])
                             if cnt > Int32(topk_static):
                                 q_cbase = cta_carry_base + Int64(q_l * carry_cap)
-                                _radix_select_carry_slots_smem(
+                                _select_carry_slots_smem(
                                     carry_pairs,
                                     q_cbase,
                                     cnt,
@@ -1226,6 +1294,7 @@ class MultiQueryFusedFP8Kernel:
                                     s_k_base0,
                                     s_ctrl_addr,
                                     threads,
+                                    stable_ties=self.stable_ties,
                                 )
                                 min_val = Float32(float("inf"))
                                 out_pos = tx
@@ -1302,7 +1371,7 @@ class MultiQueryFusedFP8Kernel:
                     q_cbase = cta_carry_base + Int64(q_l * carry_cap)
                     out_base = Int64(qg) * Int64(topk_static)
                     if cnt > Int32(topk_static):
-                        _radix_select_carry_slots_smem(
+                        _select_carry_slots_smem(
                             carry_pairs,
                             q_cbase,
                             cnt,
@@ -1319,6 +1388,7 @@ class MultiQueryFusedFP8Kernel:
                             s_k_base0,
                             s_ctrl_addr,
                             threads,
+                            stable_ties=self.stable_ties,
                         )
                         out_pos = tx
                         while out_pos < Int32(topk_static):
@@ -1371,6 +1441,10 @@ class MultiQueryFusedFP8Kernel:
             tile_idx += grid_dim
 
 
+class _StableMultiQueryFusedFP8Kernel(MultiQueryFusedFP8Kernel):
+    """Distinct compile identity for logical-position tie resolution."""
+
+
 @lru_cache(maxsize=64)
 def _build_fp8_prefill_fused_kernel(
     *,
@@ -1381,8 +1455,12 @@ def _build_fp8_prefill_fused_kernel(
     output_physical_slots: bool,
     write_scores: bool,
     weights_bf16: bool,
+    stable_ties: bool = False,
 ) -> MultiQueryFusedFP8Kernel:
-    return MultiQueryFusedFP8Kernel(
+    kernel_cls = (
+        _StableMultiQueryFusedFP8Kernel if stable_ties else MultiQueryFusedFP8Kernel
+    )
+    return kernel_cls(
         num_heads=num_heads,
         topk=topk,
         q_tile=q_tile,
@@ -1390,6 +1468,7 @@ def _build_fp8_prefill_fused_kernel(
         output_physical_slots=output_physical_slots,
         write_scores=write_scores,
         weights_bf16=weights_bf16,
+        stable_ties=stable_ties,
     )
 
 
@@ -1416,8 +1495,12 @@ def run_fp8_prefill_fused(
     num_ctas: int | None = None,
     output_physical_slots: bool = False,
     launcher=None,
+    stable_ties: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Launch the fused multi-query planar-FP8 prefill indexer kernel."""
+    stable_ties = bool(stable_ties)
+    if stable_ties and launcher is not None:
+        raise ValueError("stable_ties requires an unprepared prefill launcher")
     if q_fp8.ndim != 3:
         raise ValueError(f"q_fp8 must be rank-3, got {tuple(q_fp8.shape)}")
     q_rows, num_heads, head_dim = (int(x) for x in q_fp8.shape)
@@ -1615,15 +1698,27 @@ def run_fp8_prefill_fused(
         run_compiled(compiled_launcher, cute_args)
         return out_indices, out_scores
 
-    kernel = _build_fp8_prefill_fused_kernel(
-        num_heads=num_heads,
-        topk=topk_val,
-        q_tile=qt,
-        carry_cap=ccap,
-        output_physical_slots=bool(output_physical_slots),
-        write_scores=write_scores,
-        weights_bf16=weights_bf16,
-    )
+    if stable_ties:
+        kernel = _build_fp8_prefill_fused_kernel(
+            num_heads=num_heads,
+            topk=topk_val,
+            q_tile=qt,
+            carry_cap=ccap,
+            output_physical_slots=bool(output_physical_slots),
+            write_scores=write_scores,
+            weights_bf16=weights_bf16,
+            stable_ties=True,
+        )
+    else:
+        kernel = _build_fp8_prefill_fused_kernel(
+            num_heads=num_heads,
+            topk=topk_val,
+            q_tile=qt,
+            carry_cap=ccap,
+            output_physical_slots=bool(output_physical_slots),
+            write_scores=write_scores,
+            weights_bf16=weights_bf16,
+        )
 
     key_tensors = (
         ("q_flat", q_flat),
@@ -1646,12 +1741,18 @@ def run_fp8_prefill_fused(
         write_scores,
         weights_bf16,
     )
+    if stable_ties:
+        policy = policy + (True,)
     cache_key = tuple(
         tensor_compile_fact(name, t, dynamic_dims=(0,)) for name, t in key_tensors
     ) + (policy,)
     labels = tuple(name for name, _ in key_tensors) + ("policy",)
+    # Imported stable selector changes require a version bump.
     compile_spec = KernelCompileSpec.from_key(
-        "attention.indexer.fp8_prefill_fused", 1, cache_key, labels=labels
+        "attention.indexer.fp8_prefill_fused",
+        3 if stable_ties else 1,
+        cache_key,
+        labels=labels,
     )
     b12x_launch(
         kernel,
