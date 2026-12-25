@@ -3,7 +3,7 @@
 //!
 //! The request is translated into the chat-completions request this same
 //! server would answer (`plan`), then runs through the *same* pipeline the
-//! chat route uses: [`prepare_chat_with_media`] for the template render, the
+//! chat route uses: [`prepare_chat_with_context`] for the template render, the
 //! shared [`chat_sampling`] resolution (tool-choice constraint included), one
 //! [`submit_generation`] per turn, and the chat route's own pieces after that —
 //! [`chat_event_stream`] (tool-call jail included) for a stream, and for a
@@ -78,7 +78,7 @@ use self::tools::{
 };
 use super::chat::{
     SamplingDefaults, chat_event_stream, chat_parser, chat_sampling, chat_tools,
-    prepare_chat_with_media,
+    prepare_chat_with_context,
 };
 use super::reasoning::split_reasoning_unary;
 use super::tools::{dynamo_tool_choice, parse_chat_tool_calls};
@@ -158,6 +158,9 @@ impl Failure {
 #[derive(Clone)]
 struct Plan {
     chat: CreateChatCompletionRequest,
+    // The typed chat format requires an ID even for a standalone observation.
+    // Preserve its origin by tool turn, since item IDs can equal real call IDs.
+    standalone_outputs: Vec<bool>,
     // Inline declarations render at their original turns. Only the initial
     // inventory belongs in the template header, even when it was empty.
     initial_tools: Option<Value>,
@@ -226,11 +229,16 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
         Ok(parser) => parser,
         Err(message) => return Failure::bad(message, Some("tools")).respond(),
     };
-    let (chat, prompt, mut mm) =
-        match prepare_chat_with_media(&state, chat, None, plan.initial_tools.take()) {
-            Ok(prepared) => prepared,
-            Err(response) => return response,
-        };
+    let (chat, prompt, mut mm) = match prepare_chat_with_context(
+        &state,
+        chat,
+        None,
+        plan.initial_tools.take(),
+        &plan.standalone_outputs,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
     let tools = chat_tools(&chat);
     let tools_slice = tools.as_deref().unwrap_or_default();
     let (reasoning_parser, require_reasoning) =
@@ -536,6 +544,21 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     // system messages advertising tools the native prompt must omit.
     let include_inline_tools = !(state.mistral5 && request["tool_choice"] == "none");
     let messages = chat_messages(request, &identities, include_inline_tools)?;
+    // chat_messages has validated the outputs. Only assistant and system
+    // turns can merge or move, so tool positions survive normalization.
+    let mut standalone_outputs = Vec::new();
+    if state.mistral5
+        && let Some(items) = request["input"].as_array()
+    {
+        for item in items {
+            if matches!(
+                item["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            ) {
+                standalone_outputs.push(item.as_object().and_then(standalone_context_id).is_some());
+            }
+        }
+    }
     let max_output_tokens = match request.get("max_output_tokens") {
         None | Some(Value::Null) => None,
         Some(Value::Number(limit)) => match limit.as_u64() {
@@ -738,6 +761,7 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     });
     Ok(Plan {
         chat,
+        standalone_outputs,
         initial_tools,
         response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
         created: unix_seconds_u32(),
