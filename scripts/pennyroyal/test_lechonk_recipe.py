@@ -549,7 +549,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
     def test_a_command_line_this_recipe_cannot_honor_is_refused_before_the_cli(self):
         for label, args, phrase in (
             ("a typo", ("--contxt-length", "4096"), "Unknown option"),
-            ("more than one rank", ("--tp-size=2",), "TP_SIZE=1"),
+            ("more than two ranks", ("--tp-size=3",), "TP_SIZE=1 or 2"),
             ("positional", ("serve",), "Unexpected positional"),
             ("missing value", ("--context-length",), "invalid value"),
             ("Flash-Next option", ("--mtp-policy", "tiered"), "Flash-Next option"),
@@ -813,15 +813,37 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 with self.subTest(refusal=label):
                     self._refused(temp, label, presets, missing, model=model)
 
-    def test_only_a_single_model_rank_is_accepted(self):
-        for tp_size in ("2", "eight"):
+    def test_model_ranks_select_the_cache_tree_and_per_rank_budget(self):
+        for tp_size in ("3", "eight"):
             with self.subTest(tp_size=tp_size):
                 with tempfile.TemporaryDirectory() as raw:
                     self._refused(Path(raw), f"TP_SIZE={tp_size}", {"TP_SIZE": tp_size})
-        with tempfile.TemporaryDirectory() as raw:
-            run, _, argv, _ = self._launch(Path(raw), {"TP_SIZE": "1"})
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertEqual(self._flag(argv, "--tp-size"), "1")
+
+        for presets, args, ranks, budget, tree in (
+            ({"TP_SIZE": "1"}, (), "1", "48", "__absent__"),
+            ({"TP_SIZE": "2"}, (), "2", "32", "rust"),
+            ({"TP_SIZE": "1"}, ("--tp-size=2",), "2", "32", "rust"),
+            ({"TP_SIZE": "2"}, ("--tp", "1"), "1", "48", "__absent__"),
+            ({"PENNY_HICACHE_SIZE_GB": "24"}, ("--tp", "2"), "2", "24", "rust"),
+            (
+                {"TP_SIZE": "2", "PENNY_HICACHE_SIZE_GB": "24"},
+                ("--hicache-size", "40"),
+                "2",
+                "40",
+                "rust",
+            ),
+        ):
+            with self.subTest(presets=presets, args=args):
+                with tempfile.TemporaryDirectory() as raw:
+                    run, served, argv, _ = self._launch(Path(raw), presets, args=args)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self._flag(argv, "--tp-size"), ranks)
+                self.assertEqual(served["TP_SIZE"], ranks)
+                self.assertEqual(self._flag(argv, "--hicache-size"), budget)
+                self.assertEqual(served["SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"], tree)
+                self.assertEqual(
+                    served["CUDA_VISIBLE_DEVICES"], "0,1" if ranks == "2" else "0"
+                )
 
 
 if __name__ == "__main__":
