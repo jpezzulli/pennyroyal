@@ -273,20 +273,14 @@ _EXPLANATIONS = {
     "order they should be used)",
     "NVIDIA_GPU": "which physical graphics card the container may use; naming "
     "several (0,1) reserves exactly those and no others",
-    "SGLANG_MM_PREPROCESS_DEVICE": "where image and audio input is prepared; "
-    "the CPU is the qualified default",
-    pc.MM_CACHE_DIR_KEY: "the one folder the image preprocessing cache may "
-    "share between the workers that prepare pictures; blank (the "
-    "default) keeps today's launch, where each worker caches on its "
-    "own and nothing is shared, and inside a container the path is "
-    "the container's own (/cache/<name> or /dev/shm/<name>)",
-    pc.MM_CACHE_SIZE_KEY: "how many MiB (1 MiB = 1024*1024 bytes) that "
-    "preprocessing cache may hold on to; blank keeps the runtime's "
-    "own default, 0 means no cache at all, and a shared folder needs "
-    "a positive number here — changing the number means a fresh "
-    "folder, because the folder keeps the number it was made with",
+    "SGLANG_MM_PREPROCESS_DEVICE": "where images and sampled video frames are "
+    "prepared. The tested default is CPU",
+    pc.MM_CACHE_DIR_KEY: "optional shared Python image cache directory. Leave "
+    "blank for the Rust server. Use a container path for Docker",
+    pc.MM_CACHE_SIZE_KEY: "Python image cache budget in MiB. A shared folder "
+    "requires a positive value. Use a fresh directory if the budget changes",
     "PENNY_HICACHE_SIZE_GB": "how much system RAM the KV cache's RAM tier may "
-    "use, in decimal GB (1 GB = 1e9 bytes, not GiB). "
+    "use per rank, in decimal GB. The 32 GB default uses 64 GB on TP2. "
     "This is separate from the PLE embedding table, "
     "which has its own RAM or NVMe placement, and "
     "separate from the compiled cache folder above",
