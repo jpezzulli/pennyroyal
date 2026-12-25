@@ -58,6 +58,7 @@ REQUIRED: Dict[str, Tuple[str, ...]] = {
         "cp_async4_shared_global",
         "cp_async4_shared_global_pred",
         "cp_async_u32_shared_global",
+        "create_l2_evict_first_policy",
         "f32_to_raw_bits",
         "fmax_f32",
         "fmin_f32",
