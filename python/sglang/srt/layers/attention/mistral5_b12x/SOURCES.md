@@ -1,8 +1,8 @@
 # Sources for the bundled b12x FP8 sparse indexer
 
-The LeChonk recipe can select this implementation on one SM120 GPU.
-It uses the FlashInfer installation that Penny already requires.
-The bundled code lives under the model's own namespace.
+LeChonk bundles the indexer under its own namespace and uses the FlashInfer
+installation that Penny already requires. Nano's two-rank SM120 path adds
+local tie resolution to the grouped and fused prefill kernels.
 
 ## Revisions
 
@@ -61,9 +61,29 @@ the donor's `dsa_indexer/__init__.py` installs its lazy public API
 Relative imports were rewritten (`b12x.attention.dsa_indexer.x` -> `.x`,
 `b12x.attention._shared.fused_indexer_scratch` -> `.._shared...`,
 `b12x._lib.{scratch,intrinsics.memory,utils.device}` -> the carried modules,
-`b12x._lib.pipeline` -> `.._pipeline`) and nothing else was touched. The
-numerical bodies — score kernels, radix select, carry/merge, scratch layout,
-binding validation — are the donor's.
+`b12x._lib.pipeline` -> `.._pipeline`). The changes below describe the
+local adaptations.
+
+## Nano TP2 selection
+
+Both ranks score the same four index heads. When scores tie at the cutoff,
+the order in which GPU threads claim slots can give each rank different
+tokens. For equal FP32 scores, Nano TP2 keeps the higher logical token
+position first. The kernels visit newer pages first, so an older token tied
+with the current cutoff cannot displace a winner.
+
+The local `dsa_indexer/stable_selection.py` adapts the donor's radix selection.
+It treats signed zeros as equal and uses two 10-bit position digits only
+when a score tie spans the cutoff. This covers positions 0 through 1,048,575.
+Grouped decode, W4 verification and eager fused prefill use this rule at
+intermediate trims and final selection, including the grouped split merge.
+Each rank translates the winning positions to its own cache slots. With
+identical scores the selected set agrees, although output order may vary.
+
+`dsa_indexer/paged.py` restricts this mode to those two kernel families.
+TP1 retains its existing selection. The TP2 score, merge and prefill
+compile keys are separate. When changing the shared selection helper,
+bump all three TP2 versions together as described under Kernel cache keys.
 
 ## What is not carried, and what replaced it
 
@@ -183,6 +203,11 @@ route. `B12X_FUSED_FP8_PREFILL` only moves `route="auto"`, which the adapter
 never asks for.
 
 ## Validation scope
+
+For Nano TP2, CPU checks cover routing and position-to-slot mapping with
+supplied rankings. Device validation must compare scores and selected
+logical positions across ranks, including ties, different physical page
+orders, split merges and W4 replay.
 
 CPU checks covered the imports, scratch planning and binding for all five
 routes. The checks used FlashInfer 0.7.5.post1 and CUTLASS DSL 4.8.0. A static

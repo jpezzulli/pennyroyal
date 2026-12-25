@@ -247,16 +247,86 @@ def _dsa_indexer_choice(runner: ModelRunner) -> str:
     return choice
 
 
-def _b12x_refusal(runner: ModelRunner, text_config) -> Optional[str]:
+def _native_b12x_tp2(runner: ModelRunner, text_config) -> bool:
+    """Whether explicit bundled selection is the fixed native TP2 launch."""
+    try:
+        parallel = get_parallel()
+        if parallel.attn_tp_size != 2 or getattr(parallel, "world_size", 1) != 2:
+            return False
+        config = parallel.config
+        split_sizes = (
+            parallel.pp_size,
+            parallel.moe_ep_size,
+            parallel.attn_cp_size,
+            parallel.attn_dcp_size,
+            parallel.attn_dp_size,
+            parallel.moe_dp_size,
+            config.dp_size,
+            config.dwdp_size,
+            config.pp_size,
+            config.ep_size,
+            config.moe_dp_size,
+            config.attn_cp_size,
+            config.dcp_size,
+        )
+        topology = (
+            parallel.world_size == 2
+            and parallel.tp_size == 2
+            and parallel.attn_tp_size == 2
+            and parallel.world_rank == parallel.tp_rank
+            and parallel.tp_rank in (0, 1)
+            and parallel.attn_tp_rank == parallel.tp_rank
+            and all(size == 1 for size in split_sizes)
+            and config.enable_dp_attention is False
+        )
+    except (AssertionError, AttributeError, TypeError, ValueError):
+        return False
+    if not topology:
+        return False
+    if (
+        getattr(text_config, "moe_router_bias_space", None) != "score"
+        or int(getattr(text_config, "num_attention_heads", 0)) != 16
+        or int(getattr(text_config, "num_key_value_heads", 0)) != 1
+        or int(getattr(text_config, "head_dim", 0)) != 256
+        or int(getattr(text_config, "index_n_heads", 0)) != 4
+        or int(getattr(text_config, "index_head_dim", 0)) != 128
+        or int(getattr(text_config, "index_topk", 0)) != 2048
+        or int(runner.page_size) != MISTRAL5_DSA_INDEX_PAGE
+        or not _resolve_kv_cache_layout(runner)
+    ):
+        return False
+
+    spec = get_spec()
+    if spec.speculative_num_steps != 3 or spec.speculative_adaptive:
+        return False
+    # A missing draft override inherits the target's resolved FP8 choice;
+    # any explicit draft override must name the same E4M3 format.
+    if spec.speculative_draft_kv_cache_dtype not in (None, "fp8_e4m3"):
+        return False
+    return (
+        _bundled_native_mtp_draft(runner)
+        and _draft_revision_pin_matches()
+        and _native_w4_target_verify_launch(runner)
+    )
+
+
+def _b12x_refusal(
+    runner: ModelRunner, text_config, *, native_tp2: bool = False
+) -> Optional[str]:
     """Why these shapes cannot run a b12x index, or ``None`` when they can.
 
-    One gate for both routes: a single-GPU (TP1) consumer-Blackwell Nano whose
-    index is 4 heads x 128 wide with top-2048, served on the real 64-token
-    packed index page. The reasons are the text of the refusal an explicit
-    choice gets, so they name what was found rather than the rule.
+    TP1 keeps its original gate. ``native_tp2`` is the separately audited
+    explicit-bundled native TP2 proof; auto/external donors never receive it.
     """
     parallel = get_parallel()
-    if parallel.attn_tp_size != 1 or getattr(parallel, "world_size", 1) != 1:
+    attn_tp_size = parallel.attn_tp_size
+    world_size = getattr(parallel, "world_size", 1)
+    if not (
+        (native_tp2 and attn_tp_size == 2 and world_size == 2)
+        or (not native_tp2 and attn_tp_size == 1 and world_size == 1)
+    ):
+        if native_tp2 or attn_tp_size == 2 or world_size == 2:
+            return "not the approved explicit bundled native TP2 Nano launch"
         return "a launch with more than one GPU rank"
     heads = int(getattr(text_config, "index_n_heads", 0))
     head_dim = int(getattr(text_config, "index_head_dim", 0))
@@ -411,7 +481,9 @@ def _reject_irregular_verify(forward_batch: ForwardBatch) -> None:
         )
 
 
-def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
+def _new_b12x_indexer(
+    runner: ModelRunner, text_config, *, native_tp2: Optional[bool] = None
+) -> Optional[object]:
     """The b12x index selection for this build, or ``None`` to keep the baseline.
 
     Two routes, one shape gate (``_b12x_refusal``):
@@ -432,7 +504,11 @@ def _new_b12x_indexer(runner: ModelRunner, text_config) -> Optional[object]:
     runtime error from an import or a call.
     """
     explicit = _dsa_indexer_choice(runner) == DSA_INDEXER_B12X
-    refusal = _b12x_refusal(runner, text_config)
+    if native_tp2 is None:
+        native_tp2 = explicit and _native_b12x_tp2(runner, text_config)
+    else:
+        native_tp2 = explicit and native_tp2
+    refusal = _b12x_refusal(runner, text_config, native_tp2=native_tp2)
     if refusal is not None:
         if not explicit:
             return None
@@ -1004,7 +1080,13 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # on the stock selection. Injected directly by the CPU mapping tests, so
         # the dispatch reads this attribute and nothing else decides it.
         self._b12x_bundled = _dsa_indexer_choice(model_runner) == DSA_INDEXER_B12X
-        self._b12x = _new_b12x_indexer(model_runner, text_config)
+        # Audit once at construction; selection reads only this fixed proof.
+        self._b12x_stable_ties = self._b12x_bundled and _native_b12x_tp2(
+            model_runner, text_config
+        )
+        self._b12x = _new_b12x_indexer(
+            model_runner, text_config, native_tp2=self._b12x_stable_ties
+        )
         # Dense FlashInfer graph storage is unused only when the actual W4
         # verify plan can take the bundled b12x route. Keep this launch proof
         # separate from _verify_b12x_w4, which metadata planning sets later.
@@ -1337,7 +1419,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 and draft_token_num == 4
                 and self.is_fp8_kv
                 and self.page_size == MISTRAL5_DSA_INDEX_PAGE
-                and self._dense_verify_prep_is_dead
+                and (self._dense_verify_prep_is_dead or self._b12x_stable_ties)
                 and _draft_revision_pin_matches()
                 and self.index_n_heads == 4
                 and self.index_head_dim == 128
@@ -1347,8 +1429,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 raise NotImplementedError(
                     "Mistral 5 DSA target-verify selection does not run through the "
                     f"{DSA_INDEXER_B12X} index on this launch: only the explicitly "
-                    "bundled FP8-KV, 64-page native uniform W4 SM120 TP1 launch is "
-                    "supported. Another draft, a tree, ragged or missing metadata, "
+                    "bundled FP8-KV, 64-page native uniform W4 SM120 TP1 or approved "
+                    "native TP2 launch is supported. Another draft, a tree, ragged "
+                    "or missing metadata, "
                     "another width, or malformed rows are refused; remove the "
                     f"{DSA_INDEXER_OVERRIDE} choice to use the selection this tree "
                     "already runs."
@@ -1882,7 +1965,10 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         eager or captured -- and eager (non-captured) EXTEND go b12x; a captured
         EXTEND keeps the existing gathered path (the donor's prefill kernel is
         not built for a piecewise-graph segment and the gathered window already
-        prices it exactly). Target verification is handled before this helper:
+        prices it exactly). On the approved TP2 stable-tie launch this
+        deliberately does not opt captured EXTEND into fused prefill; that graph
+        path remains unsupported. Target verification is handled before this
+        helper:
         only an eligible bundled W4 plan uses grouped selection; unsupported
         b12x verifies are refused by the planner.
         """
@@ -2003,6 +2089,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         width = min(width, self._paged_score_width())
         page_table = self._b12x_page_table(table_rows, width, page_lengths).contiguous()
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
+        stable = (
+            {"stable_ties": True} if getattr(self, "_b12x_stable_ties", False) else {}
+        )
         positions = indexer.select(
             q_fp8=index_q_fp8.contiguous(),
             weights=index_weights.contiguous(),
@@ -2011,6 +2100,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             lengths=lengths,
             mode="grouped",
             request_ids=request_ids,
+            **stable,
         )
         # Out-of-range ids are padding for the donor and produce -1 positions;
         # clamp only the lookup so those rows cannot index past the pool slice.
@@ -2059,6 +2149,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
         q_fp8 = index_q_fp8.contiguous()
         weights = index_weights.contiguous()
+        stable = (
+            {"stable_ties": True} if getattr(self, "_b12x_stable_ties", False) else {}
+        )
         if not forward_batch.forward_mode.is_extend():
             if (
                 not rows.batch_order
@@ -2078,13 +2171,24 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # same host-derived width is used at warmup and at capture.
             width = min(width, self._paged_score_width())
             page_table = self._b12x_page_table(table_rows, width, lengths)
+            decode = {"mode": "decode"}
+            if stable:
+                # Batch order makes these compact, unique request-row ids; the
+                # page table has one row per id, so no physical slot order is read.
+                decode = {
+                    "mode": "grouped",
+                    "request_ids": rows.requests[:num_rows]
+                    .to(torch.int32)
+                    .contiguous(),
+                    "stable_ties": True,
+                }
             positions = self._b12x.select(
                 q_fp8=q_fp8,
                 weights=weights,
                 packed=packed,
                 page_table=page_table,
                 lengths=lengths,
-                mode="decode",
+                **decode,
             )
             return (
                 slots_from_positions(page_table, positions),
@@ -2147,6 +2251,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     lengths=lengths,
                     mode="prefill",
                     prefer_physical_slots=True,
+                    **stable,
                 )
             else:
                 positions = self._b12x.select(
@@ -2156,6 +2261,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     page_table=page_table,
                     lengths=lengths,
                     mode="prefill",
+                    **stable,
                 )
                 physical = False
             if physical:
