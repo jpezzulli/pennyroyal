@@ -205,9 +205,9 @@ pub enum Role {
 pub struct Msg {
     pub role: Role,
     pub content: Option<String>,
-    /// Ordered user text and image/video slots, or assistant reasoning and text.
-    /// Each assistant message contributes reasoning before its text, and
-    /// merging adjacent assistants preserves that interleaving.
+    /// Ordered text and image/video slots for user/tool turns, or assistant
+    /// reasoning and text. Each assistant message contributes reasoning before
+    /// its text, and merging adjacent assistants preserves that interleaving.
     pub segments: Vec<Seg>,
     pub tool_calls: Vec<Call>,
     pub tool_call_id: Option<String>,
@@ -221,7 +221,7 @@ pub enum Seg {
     /// An EMPTY reasoning still renders the empty block (`[34, 35]`).
     Reasoning(String),
     Text(String),
-    /// A validated user image whose source travels separately in MmData.
+    /// A validated image whose source travels separately in MmData.
     Image,
     /// A validated user clip; it emits the same structural IMG id as a still,
     /// with the parallel media kinds distinguishing it downstream.
@@ -287,7 +287,7 @@ impl Msg {
 }
 
 /// Parse normalized OpenAI messages into [`Msg`]s. The chat route validates
-/// media sources before parsing; only user image/video parts create slots.
+/// media sources before parsing; user/tool images and user videos create slots.
 pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
     let rows = messages
         .as_array()
@@ -303,10 +303,21 @@ pub fn parse_messages(messages: &Value) -> Result<Vec<Msg>, String> {
             None => return Err("message without a role".into()),
         };
         let value = row.get("content");
-        let (content, mut segments) = if role == Role::User {
-            (None, user_segments(value)?)
-        } else {
-            (content_text(value)?, Vec::new())
+        let (content, mut segments) = match role {
+            Role::User => (None, user_segments(value)?),
+            Role::Tool => {
+                let segments = user_segments(value)?;
+                let content = if segments
+                    .iter()
+                    .any(|segment| matches!(segment, Seg::Image | Seg::Video))
+                {
+                    None
+                } else {
+                    content_text(value)?
+                };
+                (content, segments)
+            }
+            _ => (content_text(value)?, Vec::new()),
         };
         let mut tool_calls = Vec::new();
         if let Some(calls) = row.get("tool_calls").and_then(Value::as_array) {
@@ -499,9 +510,34 @@ pub fn render_prompt_ids(
     effort: Effort,
     enc: &dyn TextTokenizer,
 ) -> Result<Vec<i32>, String> {
+    render_prompt_ids_with_media_order(messages, tools, effort, enc).map(|(ids, _)| ids)
+}
+
+/// Render native IDs and the validated media-source indices in emission order.
+/// Tool results are reordered by their calls, so their images must be reordered
+/// with them rather than left in client arrival order.
+pub fn render_prompt_ids_with_media_order(
+    messages: &[Msg],
+    tools: Option<&Value>,
+    effort: Effort,
+    enc: &dyn TextTokenizer,
+) -> Result<(Vec<i32>, Vec<usize>), String> {
     // Mistral-common validates a tool result carries an id and a call carries a
     // name; the prompt is defined only for well-formed histories.
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    let mut media_indices = Vec::with_capacity(messages.len());
+    let mut media_count = 0usize;
+    for message in messages {
+        let mut indices = Vec::new();
+        for segment in &message.segments {
+            if matches!(segment, Seg::Image | Seg::Video) {
+                indices.push(media_count);
+                media_count += 1;
+            }
+        }
+        media_indices.push(indices);
+    }
+    let mut media_order = Vec::with_capacity(media_count);
     let mut ids: Vec<i32> = vec![special::BOS];
     let mut tools_json = tools
         .cloned()
@@ -543,6 +579,7 @@ pub fn render_prompt_ids(
                     }
                 }
                 ids.push(special::BEGIN_INST);
+                media_order.extend(media_indices[i].iter().copied());
                 let mut segments = m.segments.as_slice();
                 // mistral-common's force_img_first moves a single trailing
                 // image ahead of a text-only prefix after normalization.
@@ -609,9 +646,9 @@ pub fn render_prompt_ids(
                     end += 1;
                 }
                 let run = &messages[i..end];
-                let mut keyed: Vec<(u64, usize, &Msg)> = Vec::with_capacity(run.len());
-                let results = || run.iter().filter(|t| t.role == Role::Tool);
-                let all_unkeyed = results().all(|t| t.tool_call_id.is_none());
+                let mut keyed: Vec<(u64, usize, usize, &Msg)> = Vec::with_capacity(run.len());
+                let results = || run.iter().enumerate().filter(|(_, t)| t.role == Role::Tool);
+                let all_unkeyed = results().all(|(_, t)| t.tool_call_id.is_none());
                 if all_unkeyed {
                     // No ids anywhere (legacy clients): positional pairing,
                     // only when every result can claim a still-pending call.
@@ -620,7 +657,7 @@ pub fn render_prompt_ids(
                         .filter(|(_, _, used)| !*used)
                         .map(|(_, seq, _)| *seq)
                         .collect();
-                    for (pos, t) in results().enumerate() {
+                    for (pos, (offset, t)) in results().enumerate() {
                         // Pair with the earliest still-pending call; a result
                         // with nothing left to pair with keeps arrival order
                         // (a lone [TOOL_RESULTS] turn is its own group).
@@ -635,10 +672,10 @@ pub fn render_prompt_ids(
                         {
                             *used = true;
                         }
-                        keyed.push((seq, pos, t));
+                        keyed.push((seq, pos, i + offset, t));
                     }
                 } else {
-                    for (pos, t) in results().enumerate() {
+                    for (pos, (offset, t)) in results().enumerate() {
                         let Some(id) = t.tool_call_id.as_deref() else {
                             // A run mixing keyed and unkeyed results cannot be
                             // ordered without guessing (review #3: reject the
@@ -652,7 +689,7 @@ pub fn render_prompt_ids(
                         match hit {
                             Some(entry) if !entry.2 => {
                                 entry.2 = true;
-                                keyed.push((entry.1, pos, t));
+                                keyed.push((entry.1, pos, i + offset, t));
                             }
                             // The native validator rejects a `tool` message no
                             // assistant call answers (InvalidMessageStructure:
@@ -668,16 +705,25 @@ pub fn render_prompt_ids(
                         }
                     }
                 }
-                keyed.sort_by_key(|(seq, pos, _)| (*seq, *pos));
+                keyed.sort_by_key(|(seq, pos, _, _)| (*seq, *pos));
                 let mut ordered = keyed.into_iter();
-                for slot in run {
-                    let t = if slot.role == Role::StandaloneContext {
-                        slot
+                for (offset, slot) in run.iter().enumerate() {
+                    let (t, message_index) = if slot.role == Role::StandaloneContext {
+                        (slot, i + offset)
                     } else {
-                        ordered.next().expect("one paired result per tool slot").2
+                        let (_, _, message_index, t) =
+                            ordered.next().expect("one paired result per tool slot");
+                        (t, message_index)
                     };
+                    media_order.extend(media_indices[message_index].iter().copied());
                     ids.push(special::BEGIN_TOOL_RESULTS);
-                    ids.extend(raw(enc, t.content.as_deref().unwrap_or(""))?);
+                    if t.segments.is_empty() {
+                        ids.extend(raw(enc, t.content.as_deref().unwrap_or(""))?);
+                    } else {
+                        for segment in &t.segments {
+                            segment.append_ids(&mut ids, enc, false)?;
+                        }
+                    }
                     ids.push(special::END_TOOL_RESULTS);
                 }
                 i = end;
@@ -686,7 +732,7 @@ pub fn render_prompt_ids(
         }
         i += 1;
     }
-    Ok(ids)
+    Ok((ids, media_order))
 }
 
 /// Encode raw text to tekken BPE ids via the loaded tokenizer. A tool/model
