@@ -196,8 +196,8 @@ def check_native_inputs(args) -> None:
     if args.speculative_algorithm != "NEXTN":
         raise SystemExit("The native recipes require bundled NEXTN")
     if args.model_config_parser == "mistral":
-        if args.tp_size != 1 or args.page_size != 64:
-            raise SystemExit("LeChonk requires TP1 with 64-token pages")
+        if args.tp_size not in (1, 2) or args.page_size != 64:
+            raise SystemExit("LeChonk requires TP1 or TP2 with 64-token pages")
         if args.kv_cache_dtype not in ("auto", "fp8_e4m3"):
             raise SystemExit("LeChonk --kv-cache-dtype must be auto or fp8_e4m3")
         if not 0 < args.mem_fraction_static < 1:
