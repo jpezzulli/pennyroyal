@@ -1,10 +1,10 @@
 <a id="lechonk-text-beta"></a>
 
-# LeChonk native Nano beta
+# LeChonk Nano on one GPU
 
 [serve-lechonk.sh](serve-lechonk.sh) starts the native
-`mistralai/NemoChonk-Nano-95B-A7B-Preview` model at TP1 on one SM120 GPU. This
-beta includes text and vision, bundled NEXTN, B12x sparse attention, MXFP8
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` model at TP1 on one SM120 GPU. The
+native recipe includes text and vision, bundled NEXTN, B12x sparse attention, MXFP8
 expert prefill and FP8 E4M3 KV. Flash-Next remains the default Penny Royal
 profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
@@ -85,8 +85,9 @@ MiB budget.
 `--kv-cache-dtype fp8_e4m3` selects [FP8 KV](#optional-fp8-kv-cache),
 `--dsa-indexer b12x` selects the [bundled indexer](#opt-in-bundled-indexer), and
 `--moe-prefill-backend mxfp8` selects [MXFP8 prefill](#opt-in-native-mxfp8-expert-prefill).
-`WATCHDOG_TIMEOUT`, `SGLANG_MAMBA_CONV_DTYPE` and `TP_SIZE` remain environment
-settings. The recipe serves `pennyroyal` on `0.0.0.0:8001` without
+Keep `--tp-size` or `TP_SIZE` at 1. The recipe also reads
+`WATCHDOG_TIMEOUT` and `SGLANG_MAMBA_CONV_DTYPE` from the environment.
+It serves `pennyroyal` on `0.0.0.0:8001` without
 authentication. Use a trusted network and wait for warmup before the
 [first Chat Completions request](../../RUN.md#smoke-through-the-normal-api).
 
@@ -126,7 +127,8 @@ Zero removes the size limit. Cleanup runs periodically and the
 [filesystem watermarks](nixl-posix-frspec.toml) still apply.
 
 <a id="beta-limits"></a>
-## Client and beta limits
+
+## Clients and limits
 
 We verified streaming, reasoning, function calls, Claude Code adaptive thinking
 and Codex page history. Nano defaults to `xhigh` reasoning.
@@ -134,10 +136,10 @@ and Codex page history. Nano defaults to `xhigh` reasoning.
 once. Tekken v15 leaves result blocks unlabelled, so send calls sequentially
 when the results could be confused. [Client settings](../../CONFIGURATION.md#codex-and-claude-code)
 
-For Nano images, use Chat Completions user messages. Tool-result images are
-unsupported. Messages, `count_tokens` and Responses reject image input. A Claude
-Code JPEG `Read` follow-up and a Messages image `count_tokens` request returned
-HTTP 400.
+Send images in Chat Completions, Responses or Messages. Claude Code can read
+a JPEG and refer to it in a follow-up. Codex can replay a page image between
+tool results. For Messages, compare `count_tokens` with the sum of fresh and
+cached input. [Verified examples](../../RESULTS.md#image-token-accounting)
 
 Both image orders and an MP4 passed in Chat Completions. Nano sees
 [video](../../CONFIGURATION.md#video-input) as timestamped stills. Audio is ignored.

@@ -1,11 +1,13 @@
 # Penny Royal backends on RTX PRO 6000
 
 Penny Royal 3.5.0 serves both models through the Rust HTTP frontend.
-Flash-Next uses the Rust cache tree. The opt-in [LeChonk Nano beta](configs/pennyroyal/LECHONK.md)
+Flash-Next uses the Rust cache tree. The opt-in [LeChonk Nano](configs/pennyroyal/LECHONK.md)
 uses UnifiedTreeCore with its own Mamba state, sparse index and FP8 scales.
 The recipes select different GPU kernels and use separate cache namespaces.
 
-## LeChonk Nano beta
+<a id="lechonk-nano-beta"></a>
+
+## LeChonk Nano
 
 The single-GPU launcher selects MXFP4 experts, MXFP8 expert prefill, FP8
 target and draft KV, and the bundled B12x sparse indexer. The checkpoint

@@ -1,7 +1,7 @@
 # LeChonk 64K FR-Spec map
 
 This offline tool reproduces the draft vocabulary used for the LeChonk Nano
-beta. It needs PyTorch, the local model's `params.json` and `tekken.json`,
+measurements. It needs PyTorch, the local model's `params.json` and `tekken.json`,
 and the [32K seed from Joshua8-AI/elena](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt).
 The builder checks the exact seed and Tekken v15 file bytes before
 building the map. Even a reformatted `tekken.json` will fail this check.

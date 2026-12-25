@@ -4,7 +4,7 @@
 
 Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 with native
 NEXTN and FR-Spec on RTX PRO 6000 Blackwell. Use the distributed checkpoint
-shards in their original layout. LeChonk Nano is an opt-in native beta.
+shards in their original layout. LeChonk Nano runs natively on one GPU.
 
 | Configuration | Coverage |
 |---|---|
@@ -25,9 +25,9 @@ to a real call exactly once. [Client settings](CONFIGURATION.md#codex-and-claude
 ## Images in chat
 
 Send images [inline or by URL](CONFIGURATION.md#image-urls). Animated GIF and
-WebP contribute their first frame. On Nano use Chat Completions for images.
-An image returned by Claude Code Read, a Messages image token count or a
-Responses image input returns HTTP 400 on Nano.
+WebP contribute their first frame. Both models handle images in Chat
+Completions, Responses and Messages, including Claude Code Read. Check
+[image counts](RESULTS.md#image-token-accounting) against fresh and cached input together.
 
 Video requires [FFmpeg headers at build time](BUILD.md#optional-video-support)
 and a decoder for the clip at runtime. Chat Completions samples frames and

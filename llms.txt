@@ -1,6 +1,6 @@
 # Penny Royal 3.5.0
 
-> Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano is an opt-in native beta on one GPU.
+> Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano runs natively on one GPU.
 
 ## Run Penny Royal
 
@@ -9,9 +9,9 @@
 - [Flash-Next](RUN.md). Use the original distributed checkpoint shards and native NEXTN with FR-Spec. TP1 uses fixed W4, strict thinking, packed scales, FP8 KV, seven requests and 36 Mamba slots. TP2 uses default scales, tiered width, four requests and 24 slots. Leave the total token cap unset for automatic sizing.
 - [Container](docker/pennyroyal/README.md). Flash-Next uses `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. Use matching launch files. [Guided setup](CONFIGURE.md) writes native or Docker settings for Flash-Next.
 - [LeChonk](configs/pennyroyal/LECHONK.md). Run the official NemoChonk Nano 95B A7B Preview with the direct native launcher. Its own NEXTN head, FP8 KV, B12x indexer and MXFP8 expert prefill support eight configured requests and 40 device Mamba slots. An optional 64K draft map and NIXL FILE were enabled for the measured runs.
-- [Client settings](CONFIGURATION.md#codex-and-claude-code). Use Codex Responses and Claude Code Messages for text. For images on Nano use Chat Completions. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
+- [Client settings](CONFIGURATION.md#codex-and-claude-code). Both models support images in Chat Completions, Codex Responses and Claude Code Messages, including image token counts. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
 - [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB with disk caching off. A complete NIXL FILE read can refresh the age of a page group.
-- [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 181.27 tok/s on Nano. Nano processed a million uncached tokens in 84.09 seconds of prefill, with a first token at 85.30 seconds over the LAN. See sample counts, workloads and beta limits before comparing.
+- [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 181.27 tok/s on Nano. Nano processed a million uncached tokens in 84.09 seconds of prefill, with a first token at 85.30 seconds over the LAN. See sample counts, workloads and measurement limits before comparing.
 
 ## 3.3.1 client compatibility
 

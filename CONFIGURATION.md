@@ -3,7 +3,7 @@
 Penny Royal 3.5.0 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
-For the separate native beta, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options).
+For the single-GPU native Nano profile, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options).
 
 [Native startup](RUN.md) · [Docker](docker/pennyroyal/README.md) · [Guided setup](CONFIGURE.md) · [Measured results](RESULTS.md#penny-royal-350)
 
@@ -211,7 +211,7 @@ allocations are separate from this budget.
 
 Flash-Next uses nvJPEG for supported JPEGs on CUDA. Other images decode
 on the CPU. The selected GPU resizes, normalizes and packs the pixels.
-LeChonk beta uses the same environment setting and
+LeChonk Nano uses the same environment setting and
 keeps its CPU image decoder. Its selected GPU resizes and normalizes the
 pixels. The native Nano recipe enables vision.
 
@@ -232,7 +232,7 @@ installation. A saved directory requires a positive budget in MiB.
 
 Flash-Next accepts inline PNG, JPEG, GIF and WebP in Chat Completions,
 Responses, Messages and Messages token counting. Animated images contribute
-their first frame. LeChonk Nano accepts images in Chat Completions only.
+their first frame. Nano also accepts images on all four routes.
 Use an inline data URL or an HTTP or HTTPS URL reachable from the server.
 
 By default the server allows downloads from any host and limits each
@@ -365,15 +365,16 @@ Responses uses `input_image` with a data URL or an [image URL](#image-urls).
 Messages uses an `image` block with a `base64` or `url` source. File
 references are unsupported.
 
-**LeChonk Nano beta.** Codex can resume a text conversation containing
-page selections and tool results. Keep the original call IDs and send each
+**LeChonk Nano.** Codex can resume a conversation containing page images,
+selections and tool results. Each image stays with the result that supplied
+it when parallel replies arrive in reverse order. Keep the original call IDs and send each
 result once. The v15 prompt format leaves parallel result blocks unlabelled.
 Use sequential calls when the distinction between outputs matters.
 
-Claude Code text and thinking work with Nano. Sending an image through
-Responses or Messages, including a JPEG returned by Read or an image in
-`/v1/messages/count_tokens`, returns HTTP 400. For images, use Nano through
-Chat Completions or use Flash-Next with these clients.
+Claude Code can use a JPEG returned by Read on both models. For Messages,
+compare `/v1/messages/count_tokens` with `input_tokens` plus cache reads
+and any cache creation tokens when cache reporting is enabled. Responses
+already includes cached tokens in its input total. [Measured examples](RESULTS.md#image-token-accounting)
 
 Messages can constrain a text response to a JSON schema or
 apply a tool constraint. Send those requests separately. With
@@ -478,8 +479,8 @@ from a launch generated with `NIXL=off`.
   to `run.sh`. If you stream PLE from NVMe, also pass `--nvme-ple`.
 - Keep `CACHE_BASE` writable even with NIXL off. The startup caches and
   compiled kernels still use it.
-- Clear saved policy, request and slot overrides to adopt the defaults
-  for a new GPU count.
+- To adopt the defaults for a new GPU count, [clear the saved policy,
+  request and slot overrides](CONFIGURE.md#update-the-setup-files).
 
 ## Restarts and cache effects
 

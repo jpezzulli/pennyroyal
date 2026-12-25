@@ -11,23 +11,23 @@
   "source": {
     "previous_release_tag": "pennyroyal-v3.3.1",
     "previous_release_commit": "11b63e3780e8907b66ed3ab7decad3188f83251f",
-    "native_qualified": "9352058317bcfdea67d4cf68504ec6fce61179fe",
-    "native_tree": "e29b9b83b92ef8242abeb3788b9298d546ac21ae",
-    "accepted": "2026-12-24",
-    "image_build_revision": "7f66c1130c32611b37792f20ce0bd89887ad91d6",
-    "image_build_tree": "1b206a6034d015f65a7609209b9b5d1a4f61f0ba",
-    "packaging_merge": "f0564b7929ebedd74f6e4a7820325b6cfaf6bcdc",
+    "native_qualified": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
+    "native_tree": "ddef405a7987dbd4a67d6a1cacc670ba3ecd375b",
+    "accepted": "2026-12-25",
+    "image_build_revision": "3b36670555c868df08ce1a98d510366b7864423e",
+    "image_build_tree": "8397b9bd3e828d5b0ec8e53f67debf3d25275a94",
+    "packaging_merge": "b3be0fb4ec91e3f7a560daf6d73770a08f0fe849",
     "release_tag": null,
     "dependency_baseline": {
       "pins": "docker/pennyroyal/native-baseline.json",
-      "pins_revision": "7f66c1130c32611b37792f20ce0bd89887ad91d6",
-      "pins_sha256": "9356080e4c6a1d2e20ae1d8cc5d662ca4e5e24dfdcdd0a1f0c9b59c3838b1ab0",
+      "pins_revision": "3b36670555c868df08ce1a98d510366b7864423e",
+      "pins_sha256": "25b66f397a52dad0ca69e5d921a73850c50d02edbfa2b2d21c293143e7825099",
       "python": "3.12.13",
       "platform": "linux-x86_64",
       "inspected": "2026-12-25",
       "native_distributions": 232,
-      "native_inventory_sha256": "bb8c50752b9ea6f696ab61805725bc896f273513bb6980face73ab00fc864c6d",
-      "qualification_editable_version": "0.5.24.dev1439+g935205831",
+      "native_inventory_sha256": "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
+      "qualification_editable_version": "0.5.24.dev1447+g1d84dc237",
       "native_only_development_tools": 14,
       "image_only": [
         "types-PyYAML==6.0.12.20260906"
@@ -53,22 +53,22 @@
       }
     },
     "native_compiled_modules_sha256": {
-      "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "900b1d445bfc05bb7b65f53a719e8825281fdb2742412ac8b852d8071a507df6",
+      "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "d24c69ea4689ef1e2731b709379c1e3fbcaf6c060dad1c23affc00d2e208506d",
       "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "23094d09216f9350abdf442e21890d18939dcbb2f354553a2d28a7d179b0669a",
       "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
       "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
     }
   },
   "changes": [
-    "Opt-in native LeChonk Nano beta",
+    "Official NemoChonk Nano 95B A7B Preview on the native single-GPU LeChonk launcher",
     "Editable native launch commands and matching Flash-Next container switches",
     "Inline GIF and WebP, sampled video in Chat Completions on video-enabled builds",
-    "Standalone Codex page context and distinct Nano tool calls",
+    "Codex standalone page images, Claude Code JPEG tool results, ordered replies and image token accounting on Nano",
     "NIXL FILE age refresh after a complete restore and Rust KV scale accounting"
   ],
   "native_qualification": {
-    "date": "2026-12-24",
-    "source": "9352058317bcfdea67d4cf68504ec6fce61179fe",
+    "date": "2026-12-25",
+    "source": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
     "hardware": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120",
     "tp_size": 1,
     "server": "Rust HTTP",
@@ -91,7 +91,7 @@
       },
       {
         "name": "Nano",
-        "scope": "native beta",
+        "scope": "supported native, TP1",
         "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         "experts": "MXFP4",
         "indexer": "B12x",
@@ -126,7 +126,9 @@
           "stream",
           "shell result",
           "resume",
-          "standalone page and interleaved history"
+          "standalone page and interleaved history",
+          "local image and standalone page image",
+          "Nano reversed tool replies with interleaved same-ID page, both image orders"
         ]
       },
       "claude_code": {
@@ -134,11 +136,9 @@
         "passed": [
           "text Read",
           "thinking",
-          "resume"
-        ],
-        "flash_next_image_tokens": 2300,
-        "flash_next_cached_image_prompt_tokens": 2240,
-        "nano_images": "Chat Completions only"
+          "resume",
+          "JPEG Read and deleted ticket recall on both models"
+        ]
       },
       "pi": {
         "version": "1.8.0",
@@ -147,6 +147,49 @@
       "open_webui": {
         "version": "0.14.0",
         "proof": "Streamed reply and dependent follow-up on each model"
+      },
+      "messages_counts": {
+        "date": "2026-12-25",
+        "cache_creation_tokens": 0,
+        "nano_cache_reporting": "--enable-cache-report for measurement",
+        "verified_device_hits": true,
+        "cases": [
+          {
+            "model": "Flash-Next",
+            "jpeg": "user",
+            "cold_input_tokens": 3364,
+            "replay_fresh": 36,
+            "replay_cached": 3328
+          },
+          {
+            "model": "Flash-Next",
+            "jpeg": "Read",
+            "cold_input_tokens": 3795,
+            "replay_fresh": 3731,
+            "replay_cached": 64
+          },
+          {
+            "model": "Flash-Next",
+            "jpeg": "Read, second history",
+            "cold_input_tokens": 3795,
+            "replay_fresh": 19,
+            "replay_cached": 3776
+          },
+          {
+            "model": "Nano",
+            "jpeg": "user",
+            "cold_input_tokens": 2609,
+            "replay_fresh": 49,
+            "replay_cached": 2560
+          },
+          {
+            "model": "Nano",
+            "jpeg": "Read",
+            "cold_input_tokens": 2694,
+            "replay_fresh": 6,
+            "replay_cached": 2688
+          }
+        ]
       }
     },
     "decode_method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate.",
@@ -253,26 +296,30 @@
     },
     "limits": [
       "No TP2 device run.",
-      "Nano v15 parallel results have no ID labels in the rendered prompt. Images require Chat Completions. Video uses timestamped stills.",
+      "Nano v15 parallel result blocks have no ID labels in the rendered prompt. Video uses timestamped stills. Audio is ignored.",
       "Each model passed 25 of 30 automatic tool checks. Both had 30 parseable outputs and 29 exact selections with arguments. Nano C13 reached the generation cap on retry.",
       "Natural-decode scorer read token_ids and counted zero. response_token_ids contained 3072 entries on each model.",
       "M4 reference mode mismatch and combined-process peak memory fixture remain. Same-mode and isolated controls passed. B12x layer checks used the bundled implementation.",
-      "The 994979-token Nano retrieval used a Tekken adaptation. The 1000000-token cold input was a separate run."
-    ]
+      "The 994979-token Nano retrieval used a Tekken adaptation. The 1000000-token cold input was a separate run.",
+      "Nano five-marker text replay exhausted 4096 output tokens. A repeat with 16384 available returned all five in order and used 4038 tokens."
+    ],
+    "measurements_date": "2026-12-24",
+    "measurements_timezone": "America/New_York"
   },
   "release_checks": {
     "version_banner": "Penny Royal 3.5.0",
     "package_tests": 31,
-    "independent_packaging_tests": 27,
     "launcher_tests": 304,
     "launcher_subtests": 351,
     "launcher_skips": 3,
     "setup_after_help_update": {
-      "passed": 261,
-      "subtests": 269,
-      "skips": 3
+      "passed": 262,
+      "skips": 3,
+      "tests": "test_penny_setup, test_penny_config, test_penny_recipes"
     },
-    "public_defaults_diagnostics_enabled": false
+    "public_defaults_diagnostics_enabled": false,
+    "prior_packaging_tests": 27,
+    "qualified_package_and_label_tests": 52
   },
   "reuse": [
     {
@@ -288,56 +335,15 @@
     {
       "date": "2026-12-24",
       "revision": "9352058317bcfdea67d4cf68504ec6fce61179fe",
-      "scope": "Rebuilt HTTP server, native Codex and Claude Code, standalone page and paired tool replay, media and client boundaries on both."
+      "scope": "Previous native fix for standalone text page history. December 25 image checks supersede earlier Nano image limitations."
     }
   ],
   "container": {
     "repository": "ghcr.io/jpezzulli/sglang-rtxpro6000",
     "profile": "next",
     "local": {
-      "status": "CPU checks passed, GPU smoke pending",
-      "date_utc": "2026-12-25",
-      "source": "7f66c1130c32611b37792f20ce0bd89887ad91d6",
-      "platform": "linux/amd64",
-      "format": "docker",
-      "size_bytes": 16979241540,
-      "image_id": "sha256:c8efd6eb970f0522ef8e316ed1a5933cbd9cc3144e6d37019b82cf34e78b2606",
-      "local_manifest_digest": "sha256:b1cf01c8cc99a5789564e2e89dc1a65974c815669ff3ec593575a33fd40e8a19",
-      "healthcheck_configured": true,
-      "checkout_clean": true,
-      "version_banner": "Penny Royal 3.5.0 | source 7f66c1130c",
-      "sglang_package": "0.5.19+g7f66c1130c32",
-      "package_count": 219,
-      "shared_external_distributions": 217,
-      "unexplained_package_differences": [],
-      "mounted_launcher_help": true,
-      "built_in_launcher_help": true,
-      "nixl_posix_available": true,
-      "compiled_module_sha256": {
-        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6aa0329d00edee9d12a9a34353070e9ffd60cca9a6d78182634c34b52f45fd75",
-        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
-        "python/sglang/srt/speculative/csrc/compact_air.so": "35d295de85657dda6bd62f30bdc5f9d89598532c3cb00fbec6be674224439ed2",
-        "python/sglang/srt/speculative/csrc/compact_chain.so": "f2e71b6d2489577210c3ce1adc5f505737ed0ef223435a939588cd8a7bd0c0e8",
-        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "21f7628084a6bdddd8ca628ee2d8a5293af9d5094d040c0d26050cc70b815376"
-      },
-      "ffmpeg": {
-        "fedora44": "8.1.4-1.fc44",
-        "runtime_majors": {
-          "libavcodec": 62,
-          "libavformat": 62,
-          "libavutil": 60,
-          "libswscale": 9
-        },
-        "libraries_loaded": true,
-        "cpu_decode_to_scheduler": {
-          "route": "/v1/chat/completions",
-          "clips": ["VP9 WebM", "H.264 Baseline MP4"],
-          "sampled_frame_pairs_per_clip": 2,
-          "order": "red then blue",
-          "model_generation": false
-        },
-        "video_request_verified": false
-      },
+      "status": "pending",
+      "source": "3b36670555c868df08ce1a98d510366b7864423e",
       "gpu_tested": false
     },
     "hosted": {
@@ -1051,6 +1057,20 @@
       "number": 430,
       "url": "https://github.com/jpezzulli/pennyroyal/pull/430",
       "change": "Align the 3.5.0 image with native pins and build Rust video support",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 431,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/431",
+      "change": "Support Nano images in Messages, token counts and Responses",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 432,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/432",
+      "change": "Align 3.5.0 package provenance and Nano startup labels with native qualification",
       "disposition": "merged",
       "area": "Setup, dependencies and diagnostics"
     }

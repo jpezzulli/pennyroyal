@@ -21,7 +21,7 @@ prepare Docker/NVIDIA support and model/cache directories as described in the
 The 3.5.0 configurator sets up `next`. It runs Flash-Next ModelOpt NVFP4
 with the model’s native NEXTN head and FR-Spec on one or two RTX PRO 6000
 Blackwell GPUs. Setup shows the profile and goes straight to its settings.
-Use the [direct native launcher](configs/pennyroyal/LECHONK.md) for the opt-in Nano beta.
+Use the [direct native launcher](configs/pennyroyal/LECHONK.md) for Nano.
 
 ## Native setup
 
@@ -58,9 +58,11 @@ The checkout's `.venv` is the default.
 
 The default is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. To pin a specific build, enter its full [image reference](docker/pennyroyal/README.md#start-and-verify) under **Advanced** (`PENNYROYAL_IMAGE`).
 
-Saving creates a **new timestamped folder** containing the host `run.sh`,
-startup/configuration files, and the saved settings. Use the printed command
-to launch that folder. It uses ordinary Docker, not a generated Compose setup.
+Saving writes a new timestamped settings file alongside the selected file.
+Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`,
+the mounted startup script and the disk cache configuration. Use the printed
+command to launch that folder with Docker. Keep the settings file for
+`--check` and future edits.
 
 Host model paths and container model paths differ: if `/srv/models` is mounted
 at `/models`, `/srv/models/MyCheckpoint` is `/models/MyCheckpoint` inside the
@@ -115,11 +117,20 @@ override rules and cache effects.
 
 Use the [3.5.0 checkout](BUILD.md#update-an-existing-install) and the
 [matching container files](docker/pennyroyal/README.md#get-the-launch-files).
-Existing `next` and `container:next` settings are accepted. Clear saved
-`PENNY_MTP_POLICY`, `MAX_RUNNING_REQUESTS` and `MAX_MAMBA_CACHE_SIZE` values
-to adopt the defaults above. An explicit image pin survives a save, so
-update or remove `PENNYROYAL_IMAGE` before regenerating a Docker folder.
-Save into a fresh folder and launch its `./run.sh`. Keep your prior folder for rollback.
+Existing `next` and `container:next` settings are accepted. Enter keeps
+each displayed answer, including an old override. To adopt the new GPU
+count's defaults, use a copy of the saved file and set these entries to
+empty values before running setup with `--config`.
+
+```dotenv
+PENNY_MTP_POLICY=
+MAX_RUNNING_REQUESTS=
+MAX_MAMBA_CACHE_SIZE=
+```
+
+For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
+even if your shell exports an older pin. Include `--container`, save into
+a fresh folder and launch its `./run.sh`. Keep the old folder for rollback.
 Changing a saved answer such as `NIXL` alone leaves the old mounted script in place.
 Regenerate before using `--check` so the host mounts agree with the script.
 

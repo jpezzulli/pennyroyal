@@ -210,7 +210,7 @@ retains its saved choices and existing environment handling. The built-in
 
 ## Optional disk caching
 
-NIXL is **on by default**. To turn it off:
+NIXL is **on by default**. With `run.sh`, make both changes to turn it off.
 
 1. Set `NIXL=off` in your startup file.
 2. Add `--no-nixl` to `run.sh` so it skips the disk-cache mount.
@@ -218,6 +218,10 @@ NIXL is **on by default**. To turn it off:
 ```bash
 ./run.sh --image "$IMAGE" --startup config/start-flash-next-frspec.sh --no-nixl
 ```
+
+For Compose, add `NIXL: "off"` under the service's `environment` in
+`compose.yaml`. The supplied file does not read this key from `.env`.
+You can then remove the bind mount whose target is `/nixl`.
 
 GPU radix caching and RAM HiCache stay active. Existing disk-cache data is
 not deleted. NVMe PLE is separate: if using it with NIXL off, also pass

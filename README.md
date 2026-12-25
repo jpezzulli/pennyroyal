@@ -13,8 +13,8 @@ Run long conversations, coding agents and multimodal tools on one 96 GB GPU.
 **Qwen3.8 Flash-Next** is the default. Its 524,288-token context, native NEXTN
 head and FR-Spec work with the original ModelOpt NVFP4 checkpoint shards.
 
-**[LeChonk Nano](configs/pennyroyal/LECHONK.md)** is a native, single-GPU beta
-for NemoChonk Nano 95B A7B Preview. In one uncached million-token prompt it
+**[LeChonk Nano](configs/pennyroyal/LECHONK.md)** runs the official NemoChonk Nano 95B A7B Preview
+checkpoint natively on one GPU. In one uncached million-token prompt it
 recovered all three keys. The first token reached the client in **85.30 seconds**.
 [Measurement and limits](RESULTS.md#one-million-tokens-on-nano)
 
@@ -26,7 +26,7 @@ Keep your saved model paths and settings. [Release notes](RELEASE_NOTES_3.5.0.md
 
 ## Development preview
 
-[Latest source on `dev`](https://github.com/jpezzulli/pennyroyal/tree/dev) · [Native installation](https://github.com/jpezzulli/pennyroyal/blob/dev/BUILD.md#development-checkouts) · [Changes since 3.3.1](https://github.com/jpezzulli/pennyroyal/compare/pennyroyal-v3.3.1...dev)
+[Latest source on `dev`](https://github.com/jpezzulli/pennyroyal/tree/dev) · [Native installation](https://github.com/jpezzulli/pennyroyal/blob/dev/BUILD.md#development-checkouts) · [Changes since 3.5.0](https://github.com/jpezzulli/pennyroyal/compare/pennyroyal-v3.5.0...dev)
 
 The preview is **native only**. It has no container image and hasn’t completed full release qualification. At startup, look for `Penny Royal DEV` and the short commit ID. When reporting a bug, include the full output of `git rev-parse HEAD` from your checkout.
 
@@ -34,7 +34,7 @@ The preview is **native only**. It has no container image and hasn’t completed
 
 - **Editable launch commands.** Each native recipe exposes its `sglang serve` settings together. Keep KV sizing automatic or set a cap. The request limit and Mamba state slots are independent.
 - **Conversation recovery.** When NIXL FILE restores a complete prefix, the cleaner refreshes its age in the background. This helps frequently reused prompts survive disk pressure. [How it works](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
-- **Media and tools.** Send inline GIF and WebP images, or sample a video through [Chat Completions](CONFIGURATION.md#video-input) on a video-enabled build. Codex page context stays in order alongside tool results. [Client settings and Nano limits](CONFIGURATION.md#codex-and-claude-code)
+- **Media and tools.** Send inline GIF and WebP images, or sample a video through [Chat Completions](CONFIGURATION.md#video-input) on a video-enabled build. Codex page context stays in order alongside tool results. [Client settings](CONFIGURATION.md#codex-and-claude-code)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
@@ -45,7 +45,7 @@ One RTX PRO 6000 Blackwell, native serving on December 24, 2026. Each cell
 shows **mean / sampled peak** generation tokens per second. Concurrent rates
 combine all requests while every slot in the measured batch was generating.
 
-| Active requests | Flash-Next | LeChonk Nano beta |
+| Active requests | Flash-Next | LeChonk Nano |
 |---|---:|---:|
 | 1 | 208.46 / 323.44 | 181.27 / 264.08 |
 | 4 | 548.77 / 681.96 | 502.47 / 626.71 |
@@ -68,8 +68,8 @@ For real application workloads, our [December 3 runs on 3.2.0](RESULTS.md#decode
 We ran Codex, Claude Code, Pi and Open WebUI with both models. After a
 restart, each model recovered over 63,000 tokens from disk, answered a
 question about an edited passage and still recalled the original.
-Both scored 25/30 on the automatic tool checks. Nano accepts images through
-Chat Completions only. [Test results](RESULTS.md#penny-royal-350) · [Limits](LIMITATIONS.md) · [Earlier two-GPU reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
+Both scored 25/30 on the automatic tool checks. Both identified images
+returned by Claude Code Read and replayed image history in Codex. [Test results](RESULTS.md#penny-royal-350) · [Limits](LIMITATIONS.md) · [Earlier two-GPU reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -84,7 +84,7 @@ Chat Completions only. [Test results](RESULTS.md#penny-royal-350) · [Limits](LI
 |---|---|
 | Prebuilt container | [Download the Flash-Next launch files](docker/pennyroyal/README.md). Your configuration, weights, and caches live on the host. |
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
-| Native Nano beta | [Use the LeChonk recipe](configs/pennyroyal/LECHONK.md) with the official four-shard checkpoint. |
+| Native Nano | [Use the LeChonk recipe](configs/pennyroyal/LECHONK.md) with the official four-shard checkpoint. |
 | Guided setup | [Use the beta configurator](CONFIGURE.md) for native or container Flash-Next. |
 
 Penny Royal 3.5.0 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The Flash-Next profile is `next`. FR-Spec narrows the draft head to 65,536 tokens. The model still verifies proposals against its full vocabulary. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
@@ -135,7 +135,7 @@ For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
 **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
 For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/pennyroyal/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
 
-For 3.5, **[lihong (@leehom0123)](https://github.com/leehom0123)** contributed [inline GIF and WebP support](https://github.com/jpezzulli/pennyroyal/pull/327). See the [LeChonk credits](configs/pennyroyal/LECHONK.md#credits) for the model and kernel work behind the beta.
+For 3.5, **[lihong (@leehom0123)](https://github.com/leehom0123)** contributed [inline GIF and WebP support](https://github.com/jpezzulli/pennyroyal/pull/327). See the [LeChonk credits](configs/pennyroyal/LECHONK.md#credits) for the model and kernel work behind Nano.
 
 For 3.3, **[lihong (@leehom0123)](https://github.com/leehom0123)** contributed [direct FP8 reads for prefill](https://github.com/jpezzulli/pennyroyal/pull/248) and the [experimental NVFP4 cache](#community-experiments). We adapted the [Rust cache tree](https://github.com/sgl-project/sglang/pull/32710) that **Jialin Ouyang** and other contributors developed for SGLang.
 

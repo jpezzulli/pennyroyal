@@ -1,7 +1,7 @@
 # Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
 Build Penny Royal for Flash-Next ModelOpt NVFP4 or the native
-[LeChonk Nano beta](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
+[LeChonk Nano](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 [update an existing install](#update-an-existing-install).
 
 Install Penny Royal 3.5.0 from the `pennyroyal-v3.5.0` ref used below.
@@ -51,7 +51,7 @@ shell. Skip the release checkout below. To try a particular revision,
 run `git switch --detach <commit>` before building.
 
 Use the [Flash-Next launch guide](RUN.md#configure-and-run) for the default
-recipe. For the [opt-in LeChonk Nano beta](configs/pennyroyal/LECHONK.md),
+recipe. For the [opt-in LeChonk Nano](configs/pennyroyal/LECHONK.md),
 use its direct launcher and check its model requirements and limits.
 The preview prints `Penny Royal DEV` and the short source revision at startup.
 Include the full output of `git rev-parse HEAD` in bug reports and mention
@@ -167,8 +167,9 @@ The last two commands build the Rust tree core and the W4 sampler pair; see
 they are and how to verify all four modules. A fresh install has run them once
 by now, so do not build them again.
 
-For the [opt-in LeChonk Nano beta](configs/pennyroyal/LECHONK.md),
-continue with its checkpoint and launch instructions.
+For the [opt-in LeChonk Nano](configs/pennyroyal/LECHONK.md),
+follow its checkpoint and launch instructions. If you enable the disk tier,
+complete [NIXL POSIX](#nixl-posix) first.
 
 For Flash-Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
 already installed, [download your checkpoints](#reference-and-measured-checkpoints),
@@ -328,10 +329,11 @@ do not manually point it at an older namespace.
 
 ## NIXL POSIX
 
-This install is optional. It provides the disk tier of the conversation cache
-(`NIXL=on`, the default). With `NIXL=off` the GPU radix cache and the host-RAM
-HiCache tier run without it, and you can skip this section and its package check
-below. RUN.md covers the switch on every launch route.
+NIXL provides the disk tier of the conversation cache. Flash-Next enables it
+by default. [Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts)
+defaults to off. With `NIXL=off` the GPU and RAM tiers remain active and you
+can skip the native NIXL install and package check. The [container](docker/pennyroyal/README.md#optional-disk-caching)
+already includes the POSIX plugin.
 
 The native NIXL build used upstream commit
 `aecbc3846d92c34c7507a58d776e1fda50ff4fba`, release mode, the supported RTX

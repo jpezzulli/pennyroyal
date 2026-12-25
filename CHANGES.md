@@ -1,10 +1,10 @@
 # Penny Royal release history
 
-## 3.5.0 — Native LeChonk beta, video and disk cache reuse
+## 3.5.0 — Native LeChonk Nano, video and disk cache reuse
 
 Flash-Next remains the default. Both native recipes expose editable serve
 commands. The Rust frontend handles inline GIF and WebP, video on builds with
-FFmpeg support, and Codex page history alongside tool results. Disk cleanup
+FFmpeg support, and images in Codex page history and Claude Code tool results. Disk cleanup
 now accounts for complete prefix restores.
 
 [Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)

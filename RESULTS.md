@@ -20,7 +20,7 @@ cache and NIXL FILE. Each ran separately.
 
 - **Flash-Next** used OrcaRouter ModelOpt NVFP4 with packed scales, RAM PLE,
   seven request slots and 36 device Mamba slots. Context limit 524,288.
-- **LeChonk beta** used official NemoChonk Nano 95B A7B Preview with MXFP4
+- **LeChonk Nano** used official NemoChonk Nano 95B A7B Preview with MXFP4
   experts, B12x, MXFP8 expert prefill, eight requests, 40 Mamba slots
   and a 1,048,576-token context. For these measurements we supplied the
   [optional token map](scripts/pennyroyal/frspec/README.md) and turned on
@@ -100,18 +100,44 @@ the overhead of refreshing timestamps.
 
 ### Client, reasoning and tool checks
 
-Codex 0.180.0 and Claude Code 2.1.353 both streamed text, used a tool
-result and resumed a session on each model. Codex replayed a standalone
-page and an interleaved history. Nano rejected unknown, duplicate and
-incorrect call IDs. The v15 prompt renders parallel results without ID
-labels. Pi 1.8.0 used a Read result in separate CLI checks. Open WebUI
-0.14.0 streamed a reply and recalled it on a follow-up.
+On December 25, Codex 0.180.0 and Claude Code 2.1.353 streamed replies,
+used tool results and resumed conversations on both models. Each client
+recalled a value after its source file was deleted. Claude Code identified
+a green rectangle from a JPEG returned by Read. Codex recognized a local red
+circle and a blue square in a page added to its history.
 
-Both models handled ordered images and an MP4 through Chat Completions.
+On Nano, two tool results arrived in reverse order with a standalone
+page between them. Images followed the matching calls and the page
+kept its position, in both color orders. Missing, duplicate and incorrect
+call IDs on real replies returned HTTP 400. The v15 prompt still renders
+parallel results without ID labels. A five-marker text replay exhausted a
+4,096-token output budget. With 16,384 available, a repeat returned all
+five in order and used 4,038 tokens, including 4,005 reasoning tokens.
+
+Both models handled images in both orders and an MP4 in Chat Completions.
 Flash-Next processed frame pairs. Nano received timestamped stills.
-Claude Code on Flash-Next identified an image returned by Read. The same
-prompt counted 2,300 tokens, including 2,240 cached tokens on replay.
-Nano accepts images only on Chat Completions.
+The December 24 Pi 1.8.0 checks used a Read result on each model.
+Open WebUI 0.14.0 streamed a reply and recalled it on a follow-up.
+
+### Image token accounting
+
+For each Messages request, the cold input count matched
+`/v1/messages/count_tokens`. We repeated the request and confirmed the
+device hits in the scheduler. No tokens were charged to cache creation.
+Nano used `--enable-cache-report` for these measurements.
+
+| Model and JPEG source | Cold total | Fresh on replay | Cached on replay |
+|---|---:|---:|---:|
+| Flash-Next user | 3,364 | 36 | 3,328 |
+| Flash-Next Read result | 3,795 | 3,731 | 64 |
+| Nano user | 2,609 | 49 | 2,560 |
+| Nano Read result | 2,694 | 6 | 2,688 |
+
+A second Flash-Next Read history also counted 3,795 tokens. Repeated
+hits grew from 64 to 384 to 3,776, leaving 19 fresh input tokens on the
+last replay. The amount reused can vary even when the input count agrees.
+
+### Reasoning and tools on December 24
 
 | Model | Sequential reasoning / 100 | Three-user reasoning / 100 | Automatic tools |
 |---|---:|---:|---:|
@@ -134,7 +160,8 @@ reported zero. We kept the discrepancy open.
 
 - [`bb950072a3fc`](https://github.com/jpezzulli/pennyroyal/commit/bb950072a3fc8adfd886240bfcb771d6965a7a85) supplied Flash-Next reasoning, client, media, tools, RAM and performance evidence. Its disk restore failed and was replaced by the successful rerun below.
 - [`aa1461069eab`](https://github.com/jpezzulli/pennyroyal/commit/aa1461069eab5dd1cdbc8cd055964cfe0eed62b1) supplied both disk reruns after #428 and the Nano suite, including the million-token prompt. Pi and Open WebUI used these dated builds for each model.
-- [`9352058317bc`](https://github.com/jpezzulli/pennyroyal/commit/9352058317bcfdea67d4cf68504ec6fce61179fe) is the accepted native source. After #429 we rebuilt the Rust server and rechecked Codex, Claude Code, real and standalone tool history, media and image boundaries on both models. The change was confined to request rendering. Unaffected measurements above retain their original revisions.
+- [`9352058317bc`](https://github.com/jpezzulli/pennyroyal/commit/9352058317bcfdea67d4cf68504ec6fce61179fe) restored Nano's standalone Codex text history after #429. Nano still refused image history through Messages and Responses at this revision.
+- [`1d84dc23786c`](https://github.com/jpezzulli/pennyroyal/commit/1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a) is the accepted native build. On December 25 we rebuilt the Rust server with #431 and rechecked Codex, Claude Code, image order, token counts and media on both models. The December 24 measurements retain their original source revisions.
 
 In the focused SM120 checks, an M4 reference left EXTEND mode before the
 comparison. Eleven elements differed, with a maximum absolute difference of
