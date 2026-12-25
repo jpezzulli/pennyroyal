@@ -127,6 +127,11 @@ image cache is off by default. The `PENNY_MM_PREPROCESS_CACHE_DIR` and
 `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` settings apply to Python preprocessing
 and do not enable the Rust cache.
 
+The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
+built against Fedora's FFmpeg libraries. Codec availability depends on the
+decoder inside the container. The same MP4 filename extension can represent
+different codecs. CPU preprocessing is the default.
+
 ## Start and verify
 
 Start the 3.5.0 image from your launch folder. The default Flash-Next FR-Spec

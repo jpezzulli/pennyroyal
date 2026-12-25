@@ -264,7 +264,13 @@
     "package_tests": 31,
     "launcher_tests": 304,
     "launcher_subtests": 351,
-    "launcher_skips": 3
+    "launcher_skips": 3,
+    "setup_after_help_update": {
+      "passed": 261,
+      "subtests": 269,
+      "skips": 3
+    },
+    "public_defaults_diagnostics_enabled": false
   },
   "reuse": [
     {
@@ -287,7 +293,43 @@
     "repository": "ghcr.io/jpezzulli/sglang-rtxpro6000",
     "profile": "next",
     "local": {
-      "status": "building"
+      "status": "CPU checks passed, GPU smoke pending",
+      "date_utc": "2026-12-25",
+      "source": "7f66c1130c32611b37792f20ce0bd89887ad91d6",
+      "platform": "linux/amd64",
+      "format": "docker",
+      "size_bytes": 16979241540,
+      "image_id": "sha256:c8efd6eb970f0522ef8e316ed1a5933cbd9cc3144e6d37019b82cf34e78b2606",
+      "local_manifest_digest": "sha256:b1cf01c8cc99a5789564e2e89dc1a65974c815669ff3ec593575a33fd40e8a19",
+      "healthcheck_configured": true,
+      "checkout_clean": true,
+      "version_banner": "Penny Royal 3.5.0 | source 7f66c1130c",
+      "sglang_package": "0.5.19+g7f66c1130c32",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "nixl_posix_available": true,
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6aa0329d00edee9d12a9a34353070e9ffd60cca9a6d78182634c34b52f45fd75",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "35d295de85657dda6bd62f30bdc5f9d89598532c3cb00fbec6be674224439ed2",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "f2e71b6d2489577210c3ce1adc5f505737ed0ef223435a939588cd8a7bd0c0e8",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "21f7628084a6bdddd8ca628ee2d8a5293af9d5094d040c0d26050cc70b815376"
+      },
+      "ffmpeg": {
+        "fedora44": "8.1.4-1.fc44",
+        "runtime_majors": {
+          "libavcodec": 62,
+          "libavformat": 62,
+          "libavutil": 60,
+          "libswscale": 9
+        },
+        "libraries_loaded": true,
+        "video_request_verified": false
+      },
+      "gpu_tested": false
     },
     "hosted": {
       "status": "pending",

@@ -6,6 +6,7 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
+| 3.5.0 image source | [`7f66c1130c32`](https://github.com/jpezzulli/pennyroyal/commit/7f66c1130c32611b37792f20ce0bd89887ad91d6) · [dependency manifest](docker/pennyroyal/native-baseline.json) · [build and verification record](release-3.5.0.json) |
 | 3.5.0 native qualification | [`9352058317bc`](https://github.com/jpezzulli/pennyroyal/commit/9352058317bcfdea67d4cf68504ec6fce61179fe) · [testing by revision](RESULTS.md#penny-royal-350) · [release record](release-3.5.0.json) |
 | 3.5.0 sources | [Inline GIF and WebP by lihong](https://github.com/jpezzulli/pennyroyal/pull/327) · [LeChonk credits](configs/pennyroyal/LECHONK.md#credits) · [bundled B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md) |
 | 3.3.1 release | [Penny Royal 3.3.1](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.1) · [Client compatibility and upgrade](RELEASE_NOTES_3.3.1.md) · [Release record](release-3.3.1.json) |
