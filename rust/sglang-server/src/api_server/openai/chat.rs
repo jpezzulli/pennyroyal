@@ -493,6 +493,7 @@ async fn chat_completions(
         if v15_no_tools { None } else { raw_tools },
         ImageRoles::User,
         continue_final_message,
+        &[],
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
@@ -1050,9 +1051,19 @@ impl ChatPrompt {
 /// history, including image parts within individual tool responses.
 pub(in crate::api_server) fn prepare_chat_with_media(
     state: &AppState,
+    request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
+) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
+    prepare_chat_with_context(state, request, request_template_kwargs, raw_tools, &[])
+}
+
+pub(super) fn prepare_chat_with_context(
+    state: &AppState,
     mut request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     mut raw_tools: Option<Value>,
+    standalone_outputs: &[bool],
 ) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
     if state.mistral5 {
         let choice = dynamo_tool_choice(&request.tool_choice);
@@ -1075,6 +1086,7 @@ pub(in crate::api_server) fn prepare_chat_with_media(
         raw_tools,
         ImageRoles::UserAndTool,
         false,
+        standalone_outputs,
     )?;
     let mm = image_data.map(|data| chat_mm(data, image_slots, video_plan));
     Ok((request, prompt, mm))
@@ -1107,6 +1119,7 @@ fn render_chat_request(
     raw_tools: Option<Value>,
     roles: ImageRoles,
     continue_final_message: bool,
+    standalone_outputs: &[bool],
 ) -> Result<RenderedChat, Response> {
     let Some(formatter) = state.chat_formatter.clone() else {
         return Err(openai_error(
@@ -1127,6 +1140,7 @@ fn render_chat_request(
             raw_tools,
             roles,
             continue_final_message,
+            standalone_outputs,
         );
     }
     let template_kwargs = resolve_chat_template_kwargs(
@@ -1221,6 +1235,7 @@ fn render_mistral5_request(
     raw_tools: Option<Value>,
     roles: ImageRoles,
     continue_final_message: bool,
+    standalone_outputs: &[bool],
 ) -> Result<RenderedChat, Response> {
     let messages = normalized_chat_messages(&request, false)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
@@ -1235,6 +1250,15 @@ fn render_mistral5_request(
     }
     let mut msgs = super::mistral5::parse_messages(&messages)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    for (msg, standalone) in msgs
+        .iter_mut()
+        .filter(|msg| msg.role == super::mistral5::Role::Tool)
+        .zip(standalone_outputs)
+    {
+        if *standalone {
+            msg.role = super::mistral5::Role::StandaloneContext;
+        }
+    }
     if continue_final_message
         && let Some(last) = msgs.last_mut()
         && last.role == super::mistral5::Role::Assistant
