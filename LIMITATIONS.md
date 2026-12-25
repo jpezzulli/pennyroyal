@@ -2,19 +2,36 @@
 
 ## Evidence scope
 
-Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 with native
-NEXTN and FR-Spec on RTX PRO 6000 Blackwell. Use the distributed checkpoint
-shards in their original layout. LeChonk Nano runs natively on one GPU.
+Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
+Nano MXFP4 with native NEXTN on RTX PRO 6000 Blackwell. Use the distributed checkpoint
+shards in their original layout. Both models share the same native installation
+or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-coverage)
 
 | Configuration | Coverage |
 |---|---|
-| Flash-Next `next` | One GPU, fixed W4, packed scales, FP8 KV and automatic sizing. |
+| Flash-Next TP1 | Fixed W4, packed scales, FP8 KV and automatic sizing. |
 | Flash-Next TP2 | CPU launch checks only in 3.5.0. See [earlier community GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus). |
-| Official Nano Preview | Single SM120 GPU, native W4, B12x, MXFP8 prefill, FP8 KV and an optional 64K draft map. Launch it [directly](configs/pennyroyal/LECHONK.md). |
+| Nano TP1 | Fixed W4, B12x, MXFP8 prefill, FP8 KV and an optional 64K draft map. |
+| Nano TP2 | [Native](configs/pennyroyal/LECHONK.md#two-gpus) and [container](docker/pennyroyal/README.md#nano-on-two-gpus) launch settings verified on CPU. |
 
 [3.5.0 results](RESULTS.md#penny-royal-350) separate the live runs, focused tests
-and dated reuse. A single million-token request does not establish capacity
-for eight such requests at once.
+and dated reuse. The eight slots share the GPU token pool. The million-token result used a single request.
+
+### Nano on two GPUs
+
+We checked the launch commands, rank agreement and shared cache on CPU.
+The hardware checks for community runs cover kernel compilation, two-GPU
+communication, graph replay, numerical agreement and throughput. Ordinary
+decode graph capture is a separate case from fixed W4 verification.
+
+Leave room above the configured host cache budget. Recurrent state stays
+private to each rank. Shifting too much of the budget to recurrent state
+can leave too little room for aligned KV pages. A startup failure on one
+rank after pool setup can leave the other waiting. Check both workers’ logs.
+A cold lookup can also read metadata for the index and scales before a miss
+is confirmed.
+
+### Client history
 
 Responses is stateless. Keep history in your client. Codex page selections,
 tool results and resume passed on both models. Hosted OpenAI search remains
@@ -42,8 +59,8 @@ preprocessing. Python cache settings do not control the Rust image cache.
   available for KV. Check the capacity reported at startup.
 - **Allow room for the model and the cache.** The tested Flash-Next FP8
   embedding table alone occupies 47.68 GiB of host RAM. Its default HiCache
-  budget adds 32 GB per rank. Nano defaults to 48 GB on one GPU. Both
-  recipes reserve host Mamba state within the HiCache budget.
+  budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB per
+  rank at TP2. Both recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
 - **Both recipes require the Rust HTTP server.** Flash-Next also requires
   the Rust cache tree, which rejects a buffer-only host cache. Nano uses

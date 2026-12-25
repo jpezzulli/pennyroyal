@@ -1,23 +1,25 @@
 <a id="lechonk-text-beta"></a>
 
-# LeChonk Nano on one GPU
+# LeChonk Nano on RTX PRO 6000 Blackwell
 
-[serve-lechonk.sh](serve-lechonk.sh) starts the native
-`mistralai/NemoChonk-Nano-95B-A7B-Preview` model at TP1 on one SM120 GPU. The
-native recipe includes text and vision, bundled NEXTN, B12x sparse attention, MXFP8
+Choose [Mistral’s original](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) or another Mistral 5 Nano checkpoint with the same native MXFP4 layout.
+Use [serve-lechonk.sh](serve-lechonk.sh) for native installs or select
+[the Nano startup file](../../docker/pennyroyal/README.md#lechonk-nano)
+with the same container image as Flash-Next. Both launch paths include text and vision, bundled NEXTN, B12x sparse attention, MXFP8
 expert prefill and FP8 E4M3 KV. Flash-Next remains the default Penny Royal
 profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## What you need
 
-- A [native Penny Royal 3.5.0 build](../../BUILD.md#fresh-install) with its
+- The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
+  or a [native Penny Royal 3.5.0 build](../../BUILD.md#fresh-install) with its
   compiled Rust server. The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
 - The default uses one SM120 GPU and CPU preprocessing. If you select `cuda:N`,
   that device must be visible. The recorded qualification used an RTX PRO 6000
   Blackwell.
-- The official checkpoint in its original layout. Keep `params.json`,
+- A Nano checkpoint in its original four-shard layout. Keep `params.json`,
   `tekken.json` and `consolidated.safetensors.index.json` beside the weights.
   The index must reference exactly four files, named
   `consolidated-00001-of-00004.safetensors`,
@@ -28,7 +30,7 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## Launch options
 
-Run this from the repository root. The script uses the default checkout `.venv`.
+For a native install, run this from the repository root. The script uses the default checkout `.venv`.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh \
@@ -60,9 +62,9 @@ with a dash with `./`.
 | `--kv-cache-dtype` | None | `fp8_e4m3` |
 | `--dsa-indexer` | recipe setting | `b12x` |
 | `--moe-prefill-backend` | recipe setting | `mxfp8` |
-| `--speculative-token-map` | None | optional LeChonk map |
+| `--speculative-token-map` | None | No map. To use the [recommended coding map](#lechonk-64k-map), supply its path. |
 | `--mm-preprocess-device` | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` |
-| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | `48` decimal GB |
+| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | 48 GB on TP1, 32 GB per rank on TP2 |
 | `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB within the host budget |
 | `--nixl` | `NIXL` | `off` |
 | `--nixl-storage-base` | `NIXL_STORAGE_BASE` | required with `--nixl on` |
@@ -85,25 +87,60 @@ MiB budget.
 `--kv-cache-dtype fp8_e4m3` selects [FP8 KV](#optional-fp8-kv-cache),
 `--dsa-indexer b12x` selects the [bundled indexer](#opt-in-bundled-indexer), and
 `--moe-prefill-backend mxfp8` selects [MXFP8 prefill](#opt-in-native-mxfp8-expert-prefill).
-Keep `--tp-size` or `TP_SIZE` at 1. The recipe also reads
+The recipe also reads
 `WATCHDOG_TIMEOUT` and `SGLANG_MAMBA_CONV_DTYPE` from the environment.
 It serves `pennyroyal` on `0.0.0.0:8001` without
 authentication. Use a trusted network and wait for warmup before the
 [first Chat Completions request](../../RUN.md#smoke-through-the-normal-api).
 
+## Two GPUs
+
+TP2 divides one model across two GPUs. Grant both devices to the process,
+then select two ranks. The native command below uses the same four checkpoint
+files as the one-GPU launch.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 configs/pennyroyal/serve-lechonk.sh \
+  --model-path /models/NemoChonk-Nano-95B-A7B-Preview \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --tp-size 2
+```
+
+For Docker, use the [two-GPU Nano example](../../docker/pennyroyal/README.md#nano-on-two-gpus).
+`--tp-size` selects how many ranks share the work. It cannot expose a hidden GPU.
+
+`--hicache-size` is a per-rank budget in decimal GB. If you leave it unset,
+the launcher uses `PENNY_HICACHE_SIZE_GB` when supplied, then the default for
+the selected rank count. With two ranks, 32 GB each uses 64 GB before overhead.
+An explicit 48 GB uses 96 GB. A GPU token cap is a separate setting.
+
+The two ranks share host KV pages, index data and scales. Each keeps its own
+recurrent state. TP2 selects Rust TreeCore to coordinate restores. TP1 keeps
+the Python tree. [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
+
 ## Qualified profile
 
-On December 24, 2026 we tested the official checkpoint on one 96 GB RTX PRO
+On December 25, 2026 we tested the official checkpoint on one 96 GB RTX PRO
 6000 Blackwell with NEXTN W4, eight concurrent requests and 40 Mamba slots.
 The [measured runs](../../RESULTS.md#penny-royal-350) also enabled two options
-that are off by default, the dedicated LeChonk 64K FR-Spec map and NIXL FILE.
+that are off by default, the **64K coding map** and NIXL FILE. The December 24
+results used the original map and different sampling settings.
 
 ## LeChonk 64K map
 
-Build the separate [LeChonk 64K FR-Spec map](../../scripts/pennyroyal/frspec/README.md)
-with its original tokenizer and a fresh output path. The builder checks the seed
-and Tekken bytes. Pass `lechonk-64k.pt` with `--speculative-token-map`. Do not use
-the Flash-Next map. NEXTN verifies against the full target vocabulary.
+We recommend the **coding map** for Nano in 3.5. It gives common code tokens
+such as `_kernel` and `torch` a place in the draft vocabulary. The target still
+checks proposals against all 262,144 tokens.
+
+[Build the map](../../scripts/pennyroyal/frspec/README.md#coding-map) with
+`--variant coding` and the checkpoint's original tokenizer. To use it, add
+`--speculative-token-map /path/to/lechonk-coding-64k.pt` to the native launch
+command or [pass the container path](../../docker/pennyroyal/README.md#lechonk-nano).
+
+Omitting `--variant` builds the original map. Omitting `--speculative-token-map`
+launches Nano without a map. To reproduce the December 24 runs, select the
+original `lechonk-64k.pt` explicitly. Changing maps requires a restart and
+changes the NIXL FILE cache identity. Flash-Next uses its own map.
 
 ## Data and cache restarts
 
@@ -132,14 +169,19 @@ Zero removes the size limit. Cleanup runs periodically and the
 
 We verified streaming, reasoning, function calls, Claude Code adaptive thinking
 and Codex page history. Nano defaults to `xhigh` reasoning.
+With no checkpoint generation configuration, Nano’s model defaults are
+`temperature=1`, `top_p=1` and `min_p=0.005` on Chat Completions, Responses and
+Messages. An explicit request value wins, including `min_p=0`.
 `reasoning_effort=none` returns HTTP 400. Match each tool result to its call
 once. Tekken v15 leaves result blocks unlabelled, so send calls sequentially
 when the results could be confused. [Client settings](../../CONFIGURATION.md#codex-and-claude-code)
 
 Send images in Chat Completions, Responses or Messages. Claude Code can read
 a JPEG and refer to it in a follow-up. Codex can replay a page image between
-tool results. For Messages, compare `count_tokens` with the sum of fresh and
-cached input. [Verified examples](../../RESULTS.md#image-token-accounting)
+tool results. By default, Messages reports the whole prompt in `input_tokens`.
+For separate fresh and cached counts, add `--enable-cache-report` to the
+editable `sglang serve` command inside the startup script. Then compare the sum
+of the two counts with `count_tokens`. [Verified examples](../../RESULTS.md#image-token-accounting)
 
 Both image orders and an MP4 passed in Chat Completions. Nano sees
 [video](../../CONFIGURATION.md#video-input) as timestamped stills. Audio is ignored.
@@ -147,16 +189,17 @@ Both image orders and an MP4 passed in Chat Completions. Nano sees
 <a id="optional-fp8-kv-cache"></a>
 ## KV cache precision
 
-The default is FP8 E4M3 for target and draft KV. `--kv-cache-dtype auto` changes
-only the target override. FP8 scales count against the cache budget and checkpoint
-weights stay unchanged.
+Keep FP8 E4M3 for both target and draft KV. Nano’s HiCache path requires it.
+The `auto` control can select BF16 for the target, which that path refuses.
+The FP8 scales count against the cache budget. Checkpoint weights stay unchanged.
 
 <a id="opt-in-bundled-indexer"></a>
 ## Bundled sparse indexer
 
-The default is `--dsa-indexer b12x`. Use `auto` to omit the bundled override and
-allow an external indexer or built-in scoring. The override adds
-`pennyroyal_dsa_indexer`. The path requires one SM120 GPU, Nano’s four 128-wide
+Keep `--dsa-indexer b12x` on TP2 so both ranks agree when scores tie.
+On TP1, `auto` omits the bundled override and allows an external indexer or
+built-in scoring. The override adds
+`pennyroyal_dsa_indexer`. The indexer uses SM120, Nano’s four 128-wide
 heads, FP8 keys, FP32 scales and causal top-2,048 selection. This recipe uses
 64-token pages and `--context-length` above 2,048.
 

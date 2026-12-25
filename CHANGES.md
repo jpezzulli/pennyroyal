@@ -1,11 +1,15 @@
 # Penny Royal release history
 
-## 3.5.0 — Native LeChonk Nano, video and disk cache reuse
+## 3.5.0 — LeChonk Nano, video and disk cache reuse
 
-Flash-Next remains the default. Both native recipes expose editable serve
-commands. The Rust frontend handles inline GIF and WebP, video on builds with
+Flash-Next remains the default. Both models share one installation or
+[prebuilt image](docker/pennyroyal/README.md). The operator selects an
+editable startup command and supplies the weights. The Rust frontend handles inline GIF and WebP, video on builds with
 FFmpeg support, and images in Codex page history and Claude Code tool results. Disk cleanup
-now accounts for complete prefix restores.
+now accounts for complete prefix restores. Both launchers select the Nano
+host budget after rank overrides. Two ranks use Rust TreeCore and share KV,
+index and scale pages. [Native qualification](QUALIFICATION_3.5.0.md) covers
+one GPU with separate two-rank CPU checks.
 
 [Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)
 

@@ -185,6 +185,12 @@ the byte limit and leaves filesystem thresholds active. Neither mechanism
 cleans up inactive namespaces. Before retiring one, check which directory
 each running server uses. [Disk budget settings](RUN.md#limit-nixl-disk-use)
 
+With the default zero budget, the cleaner skips the full scan while filesystem
+usage stays below 85% with the supplied settings. A positive budget makes it
+scan the active namespace and sort page groups by age on every cleanup check,
+even under budget. That work can compete with serving as the file count grows.
+See the [Flash-Next prefill measurements](RESULTS.md#flash-next-prefill-slowdown).
+
 ## Restart evidence
 
 [3.5.0 restore tests](RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.

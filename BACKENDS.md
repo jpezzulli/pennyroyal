@@ -9,12 +9,15 @@ The recipes select different GPU kernels and use separate cache namespaces.
 
 ## LeChonk Nano
 
-The single-GPU launcher selects MXFP4 experts, MXFP8 expert prefill, FP8
+The one- and two-GPU launchers select MXFP4 experts, MXFP8 expert prefill, FP8
 target and draft KV, and the bundled B12x sparse indexer. The checkpoint
 supplies its own NEXTN draft. With four physical verification rows, the
 indexer gives each query an independent group. Larger batches retain the
-shared layout. Tied zero scores at the selection boundary can change which
-IDs are selected. The [B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
+shared layout. On TP1, tied zero scores at the boundary can change which
+IDs are selected. On TP2, grouped decode, W4 verification and fused prefill
+break ties by keeping higher logical positions first. Each rank maps those
+positions to its own cache slots. The host cache uses Python TreeCore at
+TP1 and Rust TreeCore at TP2. The [B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
 describe the bundled code and upstream credits.
 
 ## Qwen3.8 Flash-Next

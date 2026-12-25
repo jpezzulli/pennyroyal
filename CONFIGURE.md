@@ -21,7 +21,8 @@ prepare Docker/NVIDIA support and model/cache directories as described in the
 The 3.5.0 configurator sets up `next`. It runs Flash-Next ModelOpt NVFP4
 with the model’s native NEXTN head and FR-Spec on one or two RTX PRO 6000
 Blackwell GPUs. Setup shows the profile and goes straight to its settings.
-Use the [direct native launcher](configs/pennyroyal/LECHONK.md) for Nano.
+For Nano, use the [native launcher](configs/pennyroyal/LECHONK.md) or
+[select the Nano startup file](docker/pennyroyal/README.md#lechonk-nano) with `run.sh`.
 
 ## Native setup
 

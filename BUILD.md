@@ -1,6 +1,6 @@
 # Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
-Build Penny Royal for Flash-Next ModelOpt NVFP4 or the native
+Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 [LeChonk Nano](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 [update an existing install](#update-an-existing-install).
 
@@ -16,7 +16,8 @@ and the pair of W4 sampling libraries. Both installation paths below include
 [checks for all four](#native-extensions-for-the-release).
 
 The [prebuilt container](docker/pennyroyal/README.md) includes the compiled
-modules and the NIXL POSIX plugin. Models and writable caches stay on the host.
+modules and the NIXL POSIX plugin for both models. Checkpoints, launch
+settings and writable caches stay on the host.
 The rest of this guide covers native installation.
 
 ## Prerequisites

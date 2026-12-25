@@ -2,8 +2,9 @@
 
 The default Penny Royal 3.5.0 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
-Use `next` on one or two RTX PRO 6000 Blackwell cards. For the separate
-single-GPU [LeChonk Nano](configs/pennyroyal/LECHONK.md), use its direct native launcher.
+Use `next` on one or two RTX PRO 6000 Blackwell cards. For
+[LeChonk Nano](configs/pennyroyal/LECHONK.md), use its native
+launcher or its [host startup file](docker/pennyroyal/README.md#lechonk-nano) with the same image.
 
 [Build the native runtime](BUILD.md) first. For Docker, use the
 [container guide](docker/pennyroyal/README.md). The [configuration reference](CONFIGURATION.md)

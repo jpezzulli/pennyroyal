@@ -3,7 +3,8 @@
 Penny Royal 3.5.0 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
-For the single-GPU native Nano profile, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options).
+For Nano, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options)
+and the [container example](docker/pennyroyal/README.md#lechonk-nano).
 
 [Native startup](RUN.md) · [Docker](docker/pennyroyal/README.md) · [Guided setup](CONFIGURE.md) · [Measured results](RESULTS.md#penny-royal-350)
 
@@ -11,12 +12,13 @@ For the single-GPU native Nano profile, see [LeChonk settings](configs/pennyroya
 
 | Route | What to edit |
 |---|---|
-| Native | Set `KEY=value` in the file passed to `./run-penny --config`, or export the setting before starting the [recipe](configs/pennyroyal/serve-flash-next-frspec.sh) directly. |
-| Docker | Set image, GPU IDs, port, mounts and user in [run.sh](docker/pennyroyal/launch/run.sh). Edit the model and inference settings in [start-flash-next-frspec.sh](docker/pennyroyal/launch/config/start-flash-next-frspec.sh). |
-| Compose | Edit `.env` next to [compose.yaml](docker/pennyroyal/compose.yaml). Shell exports take precedence over that file. |
-| Configurator | Run `./configure-penny` or `./configure-penny --container`. Each save creates a timestamped file or folder and prints its launch command. |
+| Native Flash-Next | Set `KEY=value` in the file passed to `./run-penny --config`, or export the setting before starting the [recipe](configs/pennyroyal/serve-flash-next-frspec.sh) directly. |
+| Native Nano | Edit [serve-lechonk.sh](configs/pennyroyal/serve-lechonk.sh) or supply [Nano switches](configs/pennyroyal/LECHONK.md#launch-options). |
+| Docker | Set image, GPU IDs, port, mounts and user in [run.sh](docker/pennyroyal/launch/run.sh). Use `--startup` to select the host file with your [Flash-Next](docker/pennyroyal/launch/config/start-flash-next-frspec.sh) or [Nano](docker/pennyroyal/launch/config/start-lechonk.sh) settings. |
+| Compose (Flash-Next) | Edit `.env` next to [compose.yaml](docker/pennyroyal/compose.yaml). Shell exports take precedence over that file. |
+| Configurator (Flash-Next) | Run `./configure-penny` or `./configure-penny --container`. Each save creates a timestamped file or folder and prints its launch command. |
 
-For native launches, `--config PATH` wins over `PENNYROYAL_CONFIG`. Otherwise
+For `run-penny`, `--config PATH` wins over `PENNYROYAL_CONFIG`. Otherwise
 `./run-penny` looks for `~/.config/pennyroyal/pennyroyal.env`. Saved values
 take precedence over inherited values. Use `--check` to validate a file or
 `--show-config` to inspect the launch command.
@@ -26,6 +28,20 @@ the saved settings, [regenerate the folder](CONFIGURE.md#update-the-setup-files)
 or edit the startup files directly. Restart the server to apply changes.
 
 ## Profile defaults
+
+The host cache budget is per rank. An explicit `--hicache-size` overrides
+the saved size. Native recipes and mounted Nano use `PENNY_HICACHE_SIZE_GB`.
+The mounted Flash-Next script uses `HICACHE_SIZE_GB`.
+With no size supplied, the selected model and final
+`--tp-size` determine the budget. Leave room for model loading and the OS.
+
+| Model | TP1 | TP2 | Disk tier |
+|---|---:|---:|---|
+| Flash-Next | 32 GB | 32 GB per rank, 64 GB total | On by default |
+| [LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options) | 48 GB | 32 GB per rank, 64 GB total | Off by default |
+
+For example, `--hicache-size 20` at TP2 sets a 40 GB total host cache budget.
+Nano uses fixed W4 at both rank counts. The following settings apply to **Flash-Next**.
 
 | Setting | One GPU (TP1) | Two GPUs (TP2) |
 |---|---|---|

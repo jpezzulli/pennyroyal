@@ -1,17 +1,19 @@
 # Penny Royal 3.5.0
 
-> Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano runs natively on one GPU.
+> Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano uses a fixed NEXTN window with three proposed tokens and four verified positions. Both models run natively or in the same container image.
+
+3.5.0 is available from source. The 3.5.0 container tag is pending. Keep existing image and launcher versions paired.
 
 ## Run Penny Royal
 
 - [Release notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json) · [Limits](LIMITATIONS.md)
 - [Native installation](BUILD.md#fresh-install) and [upgrade](BUILD.md#update-an-existing-install). On 3.3.x update mistral-common to 1.13.0 and rebuild both the Rust HTTP server and Rust cache tree. For video install FFmpeg development headers first.
 - [Flash-Next](RUN.md). Use the original distributed checkpoint shards and native NEXTN with FR-Spec. TP1 uses fixed W4, strict thinking, packed scales, FP8 KV, seven requests and 36 Mamba slots. TP2 uses default scales, tiered width, four requests and 24 slots. Leave the total token cap unset for automatic sizing.
-- [Container](docker/pennyroyal/README.md). Flash-Next uses `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. Use matching launch files. [Guided setup](CONFIGURE.md) writes native or Docker settings for Flash-Next.
-- [LeChonk](configs/pennyroyal/LECHONK.md). Run the official NemoChonk Nano 95B A7B Preview with the direct native launcher. Its own NEXTN head, FP8 KV, B12x indexer and MXFP8 expert prefill support eight configured requests and 40 device Mamba slots. An optional 64K draft map and NIXL FILE were enabled for the measured runs.
+- [Container](docker/pennyroyal/README.md). Use `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano). [Guided setup](CONFIGURE.md) writes native or Docker settings for Flash-Next.
+- [LeChonk](configs/pennyroyal/LECHONK.md). Run Mistral’s official Nano 95B A7B or Heretic with its native launcher or mounted startup file. Its own NEXTN head, FP8 KV, B12x indexer and MXFP8 expert prefill support eight configured requests and 40 device Mamba slots. Nano loads no draft map by default. For the recommended [coding map](scripts/pennyroyal/frspec/README.md#coding-map), build with `--variant coding` and launch with `--speculative-token-map PATH`. The December 25 Nano run used the coding map, NIXL FILE and sampling 1/1/0.005. December 24 used the original map.
 - [Client settings](CONFIGURATION.md#codex-and-claude-code). Both models support images in Chat Completions, Codex Responses and Claude Code Messages, including image token counts. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
-- [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB with disk caching off. A complete NIXL FILE read can refresh the age of a page group.
-- [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 181.27 tok/s on Nano. Nano processed a million uncached tokens in 84.09 seconds of prefill, with a first token at 85.30 seconds over the LAN. See sample counts, workloads and measurement limits before comparing.
+- [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB per rank at TP2 with disk caching off. An explicit size always applies per rank. A complete NIXL FILE read can refresh the age of a page group.
+- [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 184.31 tok/s on Nano. Nano processed a million uncached tokens in 82.976 seconds of prefill, with a first token at 84.058 seconds over the LAN. [Full qualification](QUALIFICATION_3.5.0.md) · [Structured results](qualification-3.5.0.json). Two-GPU evidence is CPU and source only for 3.5.0.
 
 ## 3.3.1 client compatibility
 

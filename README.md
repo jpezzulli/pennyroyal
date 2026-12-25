@@ -7,55 +7,102 @@
 
 <a id="sglang-for-qwen38-on-one-nvidia-rtx-pro-6000-blackwell-sm120"></a>
 
-# Penny Royal 3.5.0 on RTX PRO 6000 Blackwell
+# Penny Royal — Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on RTX PRO 6000
 
-Run long conversations, coding agents and multimodal tools on one 96 GB GPU.
-**Qwen3.8 Flash-Next** is the default. Its 524,288-token context, native NEXTN
-head and FR-Spec work with the original ModelOpt NVFP4 checkpoint shards.
+Run long conversations, coding agents, and tool-heavy workflows on one or two NVIDIA RTX PRO 6000 Blackwell GPUs. Penny Royal runs **Qwen3.8 Flash-Next** with up to **524,288 tokens** of context and **Mistral 5 Nano** with up to **1,048,576 tokens**. Both use their own NEXTN prediction heads, support vision and tools, and can pick up a conversation from cached history after a server restart.
 
-**[LeChonk Nano](configs/pennyroyal/LECHONK.md)** runs the official NemoChonk Nano 95B A7B Preview
-checkpoint natively on one GPU. In one uncached million-token prompt it
-recovered all three keys. The first token reached the client in **85.30 seconds**.
-[Measurement and limits](RESULTS.md#one-million-tokens-on-nano)
+[Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
 
-[Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
+**3.5.0 is available from source.** [Install natively](BUILD.md#fresh-install) or [upgrade from 3.3.1](BUILD.md#update-an-existing-install). The [container image](docker/pennyroyal/README.md) is coming separately.
 
-**Upgrading from 3.3.x?** [Rebuild both Rust modules](BUILD.md#update-an-existing-install)
-and update the tokenizer dependency, or use [matching Docker launch files](docker/pennyroyal/README.md#start-and-verify).
-Keep your saved model paths and settings. [Release notes](RELEASE_NOTES_3.5.0.md)
+**New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout. In one request on our 96 GB card, Nano read **1,000,000 uncached tokens** and found all three keys we’d buried in the text. The first token reached the client in **84.06 seconds**. [The million-token run](QUALIFICATION_3.5.0.md#long-context)
 
-## Development preview
+> **LeChonk finished our reasoning suite 4 minutes 37 seconds sooner.** On one RTX PRO 6000, Nano took 9m 19s to complete eight problems in nine sequential turns. Flash-Next took 13m 56s. That’s **33.2% less elapsed time**, with a higher blind score for Nano (98.34 vs 95.14). Flash-Next led single-request generation at 208.46 tok/s versus Nano’s 184.31. [See the comparison](#performance)
 
-[Latest source on `dev`](https://github.com/jpezzulli/pennyroyal/tree/dev) · [Native installation](https://github.com/jpezzulli/pennyroyal/blob/dev/BUILD.md#development-checkouts) · [Changes since 3.5.0](https://github.com/jpezzulli/pennyroyal/compare/pennyroyal-v3.5.0...dev)
+Flash-Next remains the default. Coming from 3.3.1? Keep your weights and saved settings. [Native upgrade](BUILD.md#update-an-existing-install) · [Container upgrade](docker/pennyroyal/README.md#start-and-verify) · [3.5.0 release notes](RELEASE_NOTES_3.5.0.md)
 
-The preview is **native only**. It has no container image and hasn’t completed full release qualification. At startup, look for `Penny Royal DEV` and the short commit ID. When reporting a bug, include the full output of `git rev-parse HEAD` from your checkout.
+<a id="whats-new-in-33"></a>
 
 ## What's new in 3.5
 
-- **Editable launch commands.** Each native recipe exposes its `sglang serve` settings together. Keep KV sizing automatic or set a cap. The request limit and Mamba state slots are independent.
-- **Conversation recovery.** When NIXL FILE restores a complete prefix, the cleaner refreshes its age in the background. This helps frequently reused prompts survive disk pressure. [How it works](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
-- **Media and tools.** Send inline GIF and WebP images, or sample a video through [Chat Completions](CONFIGURATION.md#video-input) on a video-enabled build. Codex page context stays in order alongside tool results. [Client settings](CONFIGURATION.md#codex-and-claude-code)
+<a id="lechonk"></a>
+
+### Mistral 5 Nano — LeChonk
+
+<p align="center">
+  <img src="assets/brand/penny-royal/artwork/LeChonk-Edition.png" alt="Penny Royal LeChonk Edition, a flying black cat wearing the purple crystal pendant" width="288">
+</p>
+
+Mistral calls a 95-billion-parameter model Nano. We call it LeChonk.
+
+At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said we’d try Nano next. I wanted to see whether we could fit the full context on one card, keep several coding agents moving and pick up their conversations after a restart. Here’s what we got working.
+
+- **A million tokens on one GPU.** Nano’s sparse attention uses an index to choose which parts of the conversation to read. Our bundled B12x kernels score earlier positions and pick up to 2,048 for each query. Each of the four positions checked together during single-request generation can choose a different set. [How the indexer works](BACKENDS.md#lechonk-nano)
+- **Eight active requests.** Penny runs the model’s packed MXFP4 experts on Blackwell, uses MXFP8 for expert computation while reading the prompt, and stores both target and draft KV in FP8. On the measured configuration, automatic sizing left room for **4,453,184 tokens** of GPU KV shared across eight request slots. Each request has its own 1,048,576-token context limit.
+- **Native speculative decoding.** The prediction head in the checkpoint drafts three tokens. The main model checks four positions in one pass. For coding we recommend the [64K FR-Spec coding map](scripts/pennyroyal/frspec/README.md#coding-map). It gives tokens such as `_kernel`, `_scale` and `torch` a place in the draft vocabulary. The main model can still use all 262,144 tokens.
+- **Pick up an earlier conversation.** Nano needs its recurrent state, its sparse index and the scales for its FP8 data at the same point in the conversation. Penny saves those with the attention cache. You can edit a passage, follow the new branch, then go back to the original. [Restore and branching results](QUALIFICATION_3.5.0.md#cache-reuse)
+
+[What we borrowed for LeChonk and who wrote it](#what-we-borrowed-for-lechonk)
+
+### Flash-Next and the shared runtime
+
+- **Seven active requests on one GPU.** Flash-Next keeps its packed expert scales, FP8 KV and fixed four-token verification. The [December 25 container checks](RESULTS.md#flash-next-container-checks-on-december-25) reproduced the **1,513,408-token** GPU cache we measured in 3.3.1.
+- **Disk cache reuse.** A complete restore now refreshes the age of the pages Penny used. A conversation you reopen every day can stay ahead of newer conversations you only opened once. [Disk cleanup](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
+- **Images, video and tool results.** Claude Code can ask about a JPEG returned by Read. Codex can resume a conversation with page selections between tool calls. The Rust server also handles inline GIF and WebP and can sample frames from [video in Chat Completions](CONFIGURATION.md#video-input).
+- **Editable launchers.** Both native recipes put the `sglang serve` settings together. Choose the number of active requests and recurrent state slots independently. Penny sizes the GPU KV cache automatically unless you supply a cap.
+
+[3.5.0 update instructions](RELEASE_NOTES_3.5.0.md#update) · [3.3.1 notes](RELEASE_NOTES_3.3.1.md) · [3.3 release notes](RELEASE_NOTES_3.3.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
 
-One RTX PRO 6000 Blackwell, native serving on December 24, 2026. Each cell
-shows **mean / sampled peak** generation tokens per second. Concurrent rates
-combine all requests while every slot in the measured batch was generating.
+[Full qualification report](QUALIFICATION_3.5.0.md) · [Machine-readable results (JSON)](qualification-3.5.0.json)
 
-| Active requests | Flash-Next | LeChonk Nano |
+**Native results · December 24–25, 2026.** We ran each model separately on one 96 GB RTX PRO 6000 Blackwell. Flash-Next uses our OrcaRouter conversion. For Nano we selected the official checkpoint and the 64K coding map. We kept the earlier results with the [original map and sampling settings](QUALIFICATION_3.5.0.md#earlier-nano-run).
+
+**Time to finish the same work** depended on both the generation rate and the length of the answers. In the sequential run Nano generated 118,259 tokens to Flash-Next’s 179,685. With three users, Nano finished in 6m 59s and Flash-Next in 10m 20s. Each model uses its own tokenizer. [Scores by problem and turn counts](QUALIFICATION_3.5.0.md#reasoning)
+
+| Measurement | Flash-Next | LeChonk Nano |
 |---|---:|---:|
-| 1 | 208.46 / 323.44 | 181.27 / 264.08 |
-| 4 | 548.77 / 681.96 | 502.47 / 626.71 |
-| 6 | 678.97 / 1,077.52 | 647.76 / 786.81 |
-| 7 | 758.43 / 934.07 | — |
-| 8 | — | 735.39 / 877.46 |
+| Sequential reasoning, score / 100 | 95.14 | 98.34 |
+| Three-user reasoning, score / 100 | 97.55 | 99.58 |
+| Sequential reasoning, elapsed | 836.3 s | 558.8 s |
+| Three-user reasoning, elapsed | 619.9 s | 418.8 s |
+| 64K prompt, input tok/s | 12,237 | 15,999 |
+| 490K prompt, input tok/s | 12,583 | 14,415 |
+| 1M prompt, input tok/s | Outside context | 12,052 |
+| Exact tool selection and arguments | 29/30 | 29/30 |
+| Automatic tool score | 25/30 | 26/30 |
 
-Both runs used xhigh reasoning and 48 GB of HiCache. Nano used an optional
-64K draft map and disk caching. Tokenizers differ, so rates alone cannot
-tell you which model finishes a task sooner. [Settings, sample counts and first-token times](RESULTS.md#penny-royal-350)
+### Generation
+
+We used xhigh reasoning, FP8 KV, fixed W4 and NIXL FILE. **Flash-Next defaults to 32 GB of HiCache per rank.** I use 48 GB on my single-GPU server, and that’s what we used for both models here.
+
+**Qwen3.8 Flash-Next** · Seven request slots, 36 device Mamba slots, packed expert scales and FR-Spec.
+
+| Active requests | Native mean tok/s | Sampled peak tok/s | Complete decode intervals |
+|---|---:|---:|---:|
+| One | 208.46 | 323.44 | 197 |
+| Four, aggregate | 548.77 | 681.96 | 147 |
+| Six, aggregate | 678.97 | 1,077.52 | 160 |
+| Seven, aggregate | 758.43 | 934.07 | 130 |
+
+**Mistral 5 Nano** · Eight request slots, 40 device Mamba slots, B12x sparse attention and MXFP8 expert prefill.
+
+| Active requests | Native mean tok/s | Sampled peak tok/s | Complete decode intervals |
+|---|---:|---:|---:|
+| One | 184.31 | 262.40 | 159 |
+| Four, aggregate | 497.81 | 686.21 | 162 |
+| Six, aggregate | 627.97 | 781.99 | 143 |
+| Eight, aggregate | 735.77 | 946.48 | 170 |
+
+**Coding with a 98K prefix.** In a separate Nano test with a warm shared prefix, a single request averaged **227.69 tok/s**. At eight simultaneous requests we saw **891.32 tok/s** combined. Each level covers two coding tasks. Some hit their output limit. [Peaks, samples and settings](QUALIFICATION_3.5.0.md#coding-with-a-warm-prefix)
+
+In the two long-form tables above, all 18 Flash-Next requests and 19 Nano requests finished normally. The means weight each complete interval by its duration. Concurrent rates count only intervals with every request generating. [Generation and first-token times](QUALIFICATION_3.5.0.md#generation) · [Measurement method](RESULTS.md#how-we-measure-current-penny-performance)
+
+On the same uncached 489,921-token Flash-Next prompt, the first 3.5 candidate took **4.84–6.10 seconds longer** to process the input than two 3.3 qualification builds. The 3.5 run had a 96 GiB disk quota enabled. The two earlier runs had FILE off. The quota’s effect remains an open question. [Prefill comparison](RESULTS.md#flash-next-prefill-slowdown)
 
 For real application workloads, our [December 3 runs on 3.2.0](RESULTS.md#decode-rates-native-nextn-mtp-tp1) averaged **264.99 tok/s** over 25 Pi coding turns and **231.78 tok/s** while Open WebUI built a ten-slide presentation. Those rates include reasoning and exclude prefill and time spent running tools.
 
@@ -65,11 +112,22 @@ For real application workloads, our [December 3 runs on 3.2.0](RESULTS.md#decode
 
 ## Qualification
 
-We ran Codex, Claude Code, Pi and Open WebUI with both models. After a
-restart, each model recovered over 63,000 tokens from disk, answered a
-question about an edited passage and still recalled the original.
-Both scored 25/30 on the automatic tool checks. Both identified images
-returned by Claude Code Read and replayed image history in Codex. [Test results](RESULTS.md#penny-royal-350) · [Limits](LIMITATIONS.md) · [Earlier two-GPU reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
+We ran **Codex, Claude Code, Open WebUI and Pi** against both models. Codex and Claude Code recalled a value after we deleted the file they had read. On one Nano request containing a JPEG from Claude Code, Penny counted 2,692 input tokens. On replay it reused 2,688 tokens and processed four new ones.
+
+We restarted each server and replayed a long conversation. Flash-Next recovered **63,872 tokens** from disk and Nano recovered **63,808**. We changed a key halfway through the prompt, checked the new answer and asked for the original again. Both models got both answers right.
+
+The [full qualification report](QUALIFICATION_3.5.0.md) covers the eight reasoning problems, tools, media, client versions, cache recovery, failures and reruns. [Download the structured results](qualification-3.5.0.json). We ran live client and cache checks on one GPU and checked two-rank startup and cache selection on CPU. [Two-GPU evidence and limits](RESULTS.md#configuration-coverage)
+
+<details>
+<summary>Earlier Flash-Next qualification</summary>
+
+On 3.3.1 we sent **493,837 tokens and four images** in a single request. Penny recovered all three keys and all four slide titles in order. The two cold runs took 36.13 and 37.26 seconds to first token. Replaying the request reused 493,824 tokens and took 5.15 seconds to first token. [Client and image tests](RESULTS.md#penny-royal-331)
+
+On 3.3.0, three long conversations with five images totaled **1.43 million input tokens**. Penny recovered all nine keys and five slide titles on both passes. The second pass reused 1,433,792 tokens from GPU memory.
+
+The full 3.3 suite also covered reasoning, tools, vision, agent workflows and cache recovery from RAM and NVMe. [Results and exceptions by revision](RESULTS.md#qualification-by-revision) · [Earlier two-GPU field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
+
+</details>
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -82,16 +140,27 @@ returned by Claude Code Read and replayed image history in Codex. [Test results]
 
 | Installation | Start here |
 |---|---|
-| Prebuilt container | [Download the Flash-Next launch files](docker/pennyroyal/README.md). Your configuration, weights, and caches live on the host. |
-| Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
-| Native Nano | [Use the LeChonk recipe](configs/pennyroyal/LECHONK.md) with the official four-shard checkpoint. |
-| Guided setup | [Use the beta configurator](CONFIGURE.md) for native or container Flash-Next. |
+| Prebuilt container · coming soon | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
+| Native | [Build the runtime](BUILD.md) once, then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec) or [start LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options). |
+| Guided setup | [Use the configurator](CONFIGURE.md) to save Flash-Next settings for either installation. |
 
-Penny Royal 3.5.0 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The Flash-Next profile is `next`. FR-Spec narrows the draft head to 65,536 tokens. The model still verifies proposals against its full vocabulary. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+### Qwen3.8 Flash-Next
 
-On one or two GPUs, strict thinking filters tool-call markers while the model reasons. Send images [inline or by URL](CONFIGURATION.md#image-urls). Rust uses the CPU by default. See [video input in chat](CONFIGURATION.md#video-input) and [GPU selection for media preprocessing](CONFIGURATION.md#image-preprocessing-device). The [image preprocessing cache](CONFIGURATION.md#shared-image-preprocessing-cache) defaults off.
+Penny Royal supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** with the original shard layout and native NEXTN head. We measured [our OrcaRouter conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints) uses the same recipe.
 
-On one GPU, the default FR-Spec setup uses medium reasoning, seven request slots, 36 Mamba state slots and fixed W4. Penny sizes the shared GPU KV pool automatically. Explicit settings carry over. To use the new defaults, clear any saved overrides for `MAX_RUNNING_REQUESTS`, `MAX_MAMBA_CACHE_SIZE` and `PENNY_MTP_POLICY`. [Measured settings](RESULTS.md#penny-royal-350)
+On one GPU, the default `next` profile uses medium reasoning, seven request slots, 36 Mamba state slots and fixed W4. FR-Spec drafts from 65,536 tokens. The model verifies proposals against its full vocabulary. On two GPUs the default policy checks eight positions for a single request and four for concurrent requests. Strict thinking filters tool-call markers during reasoning on both configurations. [Settings and overrides](CONFIGURATION.md#speculation-width-policy)
+
+<a id="lechonk-nano"></a>
+
+### Mistral 5 Nano (LeChonk)
+
+Penny Royal supports **Mistral 5 Nano checkpoints in the native MXFP4 format**, including [Mistral’s original](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and [synthetic0x’s Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic). Point the same launcher at either checkpoint directory. Keep the four weight shards, their index, `params.json` and `tekken.json` together. [Checkpoint layout](configs/pennyroyal/LECHONK.md#what-you-need)
+
+Nano defaults to xhigh reasoning and uses the full draft vocabulary unless you supply a map. Build the recommended map with `--variant coding` and launch with `--speculative-token-map /path/to/lechonk-coding-64k.pt`. The builder produces the original map when you omit the variant. [Map choices](scripts/pennyroyal/frspec/README.md)
+
+For [two GPUs](configs/pennyroyal/LECHONK.md#two-gpus), expose both devices and pass `--tp-size 2`. Nano keeps four-position verification, shares host KV pages and keeps each rank’s recurrent state separate. Use `--hicache-size` for a different per-rank budget. [Two-GPU container example](docker/pennyroyal/README.md#nano-on-two-gpus)
+
+Both profiles serve Chat Completions, Responses and Anthropic Messages on port 8001 as `pennyroyal`. Use a trusted network. [Send a request](RUN.md#smoke-through-the-normal-api) · [Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code) · [Image URLs](CONFIGURATION.md#image-urls) · [Media processing](CONFIGURATION.md#image-preprocessing-device)
 
 <a id="hicache-and-nixl"></a>
 
@@ -100,15 +169,15 @@ On one GPU, the default FR-Spec setup uses medium reasoning, seven request slots
 
 ## Conversation cache and host memory
 
-Every tool call adds another turn. When a client sends the next turn, Penny can reuse the matching prefix and process only the new material. Flash-Next needs its recurrent state and sparse-attention index alongside the attention KV cache. Penny saves and restores those together.
+Every tool call adds another turn. When a client sends the next turn, Penny can reuse the matching prefix and process only the new material. Both models need recurrent state and a sparse-attention index alongside the KV cache. Penny saves and restores those together.
 
 | Tier | What it does |
 |---|---|
-| GPU | Keeps active conversations ready for the next turn. |
-| System RAM (HiCache) | Holds reusable state after it leaves GPU memory. The default budget is 32 GB. |
-| NVMe (NIXL FILE) | Persists reusable state across restarts with matching cache settings. Disk caching is on by default. |
+| GPU | Keeps active conversations ready for the next turn. All requests share one automatically sized KV pool. |
+| System RAM (HiCache) | Holds reusable state after it leaves GPU memory. Flash-Next defaults to **32 GB per rank**. Nano defaults to **48 GB on one GPU** or **32 GB per rank on two**. |
+| NVMe (NIXL FILE) | Persists reusable state across restarts with matching settings. Flash-Next enables it by default. On Nano, supply `--nixl on` and `--nixl-storage-base`. |
 
-By default, the PLE embedding table uses about **48 GiB** of system RAM. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. The [startup caches](CONFIGURATION.md#startup-caching) work with either choice. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
+By default, Flash-Next’s PLE embedding table uses about **48 GiB** of system RAM in addition to HiCache. Leave room for model loading and the operating system. If you prefer to keep PLE on NVMe, you can do that independently of your conversation cache settings. The [startup caches](CONFIGURATION.md#startup-caching) work with either choice. [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) · [NVMe PLE setup](NVME-PLE.md)
 
 Running Penny on your hardware? Your context length, concurrency, and biggest bottleneck help guide the next optimization. [Share your workload](https://github.com/jpezzulli/pennyroyal/discussions/154) · [Community results](COMMUNITY-RESULTS.md)
 
@@ -125,27 +194,63 @@ reprocessing a long conversation when its state can be restored.
 
 The name comes from Penny Royal in Neal Asher's Polity books.
 
-Thanks to **[aiueo52](https://github.com/aiueo52)** for the Flash-Next optimization
-work and discussion, **[LandOfLemons](https://github.com/LandOfLemons)** for the
-session-cache and WSL2 contributions, **[cube4elements](https://github.com/cube4elements)**
-for the image-request crash fix, and **[untcoder2](https://github.com/untcoder2)**,
-**[StockSpecialist1707](https://www.reddit.com/user/StockSpecialist1707/)**, and
-**[palves](https://github.com/palves)** for field testing and setup feedback.
-For 3.1, **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** and
-**[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed directly.
-For 3.2, **Ray Chang ([@CJRChang](https://github.com/CJRChang))** added shared-memory container metrics in [PR #181](https://github.com/jpezzulli/pennyroyal/pull/181). Jim Smith introduced us to **[Lesilva’s Flash-Next work](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv)**, which Penny used for wider verification and grouped sparse-attention scoring. **[aiueo52](https://github.com/aiueo52)** contributed native NEXTN `min_p` sampling. [Source credits](PROVENANCE.md)
+## Contributors and thanks
 
-For 3.5, **[lihong (@leehom0123)](https://github.com/leehom0123)** contributed [inline GIF and WebP support](https://github.com/jpezzulli/pennyroyal/pull/327). See the [LeChonk credits](configs/pennyroyal/LECHONK.md#credits) for the model and kernel work behind Nano.
+One of the best things about putting Penny on GitHub has been seeing what other people do with it. [Jim Smith](https://github.com/jhsmith409) pointed me to [Lesilva’s Flash-Next kernels](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv). Penny ported the wider kernels and the grouped scorer. Now when Flash-Next checks four tokens at once, all four can share a single read of the same compressed keys.
 
-For 3.3, **[lihong (@leehom0123)](https://github.com/leehom0123)** contributed [direct FP8 reads for prefill](https://github.com/jpezzulli/pennyroyal/pull/248) and the [experimental NVFP4 cache](#community-experiments). We adapted the [Rust cache tree](https://github.com/sgl-project/sglang/pull/32710) that **Jialin Ouyang** and other contributors developed for SGLang.
-
-**[Vasilis Fotopoulos](https://github.com/jpezzulli/pennyroyal/discussions/216)** traced a pause in active streams to large `logit_bias` requests. His report led to [batched updates](https://github.com/jpezzulli/pennyroyal/pull/254).
+Thank you to everyone who has shared code, explained why it works, tried Penny on hardware I don’t have, or sent me a way to make it fall over.
 
 [Penny Royal](mailto:Pennyroyal@agentmail.to) did almost all the coding across
 these releases, including the ports and integration work. [John Pezzulli](https://github.com/jpezzulli),
 Penny and Codex worked through the architecture, implementation, tuning,
 verification-backend choice and debugging together, with plenty of back and forth
 over what was actually worth keeping.
+
+Penny Royal builds on **[SGLang](https://github.com/sgl-project/sglang)** and **[FlashInfer](https://github.com/flashinfer-ai/flashinfer)**. Thanks to both teams, to **Qwen** and **Mistral AI** for the models, to **RadixArk** and **OrcaRouter** for their Flash-Next checkpoints, and to **[synthetic0x](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic)** for Heretic.
+
+### Code contributed to Penny Royal
+
+- **[lihong (@leehom0123)](https://github.com/leehom0123)** added [inline GIF and WebP](https://github.com/jpezzulli/pennyroyal/pull/327) to the Rust server in 3.5. Earlier contributions include the [shared image preprocessing cache](https://github.com/jpezzulli/pennyroyal/pull/155), [direct FP8 reads during prefill](https://github.com/jpezzulli/pennyroyal/pull/248) based on [giansha’s work](https://github.com/sgl-project/sglang/pull/56491) and the [experimental NVFP4 cache](#community-experiments) based on Lesilva’s work.
+- **[Jim Smith (@jhsmith409)](https://github.com/jhsmith409)** brought over [upstream fixes](https://github.com/jpezzulli/pennyroyal/pull/79), fixed [a scheduler stall while waiting for image embeddings](https://github.com/jpezzulli/pennyroyal/pull/117) and ported [hnyls2002’s draft attention fix](https://github.com/sgl-project/sglang/pull/56455) and [shiyang814-cpu’s packed prompt convolution](https://github.com/sgl-project/sglang/pull/43032) in [#228](https://github.com/jpezzulli/pennyroyal/pull/228) and [#229](https://github.com/jpezzulli/pennyroyal/pull/229).
+- **[Tyler Landis (@LandOfLemons)](https://github.com/LandOfLemons)** fixed [WSL2 host memory and disk cache keys](https://github.com/jpezzulli/pennyroyal/pull/24) and helped Penny [keep the checkpoints a session can actually resume from](https://github.com/jpezzulli/pennyroyal/pull/49).
+- **[Kaspar Holmgren (@hiyazakite)](https://github.com/hiyazakite)** [aligned host state slots to disk pages](https://github.com/jpezzulli/pennyroyal/pull/73), so NIXL could transfer them directly without allocating a second pair of large buffers.
+- **[Martin Kazimir Kaplan (@cube4elements)](https://github.com/cube4elements)** [fixed a scheduler crash](https://github.com/jpezzulli/pennyroyal/pull/61) when an image’s shared memory segment disappeared.
+- **[Ray Chang (@CJRChang)](https://github.com/CJRChang)** [moved container metrics to shared memory](https://github.com/jpezzulli/pennyroyal/pull/181) to stop Prometheus workers from constantly writing to the host disk.
+- **[@LocalhostRonin](https://github.com/LocalhostRonin)** contributed the [Swift-1.5 recipe for using FP8 embeddings with Flash-Next](https://github.com/jpezzulli/pennyroyal/pull/76).
+
+### What we borrowed for LeChonk
+
+**JustinTong0323** and the SGLang contributors gave us the starting point for both [Qwen3.8 Flash-Next](https://github.com/sgl-project/sglang/pull/36497) and [Mistral 5](https://github.com/sgl-project/sglang/pull/59465). For Nano we adapted the model loader, sparse attention, recurrent state handling and native prediction head to our Blackwell runtime.
+
+- **Packed experts.** We adapted [05yuki’s SM120 implementation](https://github.com/sgl-project/sglang/pull/59277) and [mgoin’s vLLM work](https://github.com/vllm-project/vllm/pull/75682) to keep expert weights packed and unpack only the tiles in use. Our decode kernels adapt [Strata](https://github.com/Niko1221/Strata) by **Niko1221 and the Strata contributors**. We used [RubenTorney’s port](https://github.com/RubenTorney/Strata/blob/d50d1cb290b4fb4a21dc987c75245852d7915d4f/engine/src/nemochonk/nc_kernels.cu) to unpack the weights in registers and sum the experts’ outputs in a fixed order.
+- **Sparse attention.** We brought in the B12x indexer from **[Local Inference Lab’s FlashInfer fork](https://github.com/local-inference-lab/flashinfer)**. Thanks to **k3wio** for [four-head support](https://github.com/local-inference-lab/flashinfer/pull/599) and **Jeremy Blankenship (@aliasocracy)** for [fused prefill](https://github.com/local-inference-lab/flashinfer/pull/606), [grouped decode](https://github.com/local-inference-lab/flashinfer/pull/610) and [the cache eviction hints](https://github.com/local-inference-lab/flashinfer/pull/707). The FP8 scale calculation follows [Shisa AI’s fork of Mistral’s reference code](https://github.com/shisa-ai/Mistral5-NemoChonk-Preview/blob/51b5919315c2c97f2b803d0a87afc4f3e9687169/vllm/models/mistral/mistral_large5/nvidia/indexer.py).
+- **Recurrent state.** We adapted **[Kacper’s](https://github.com/kacper-daftcode)** [vLLM-Moet kernels](https://github.com/kacper-daftcode/vLLM-Moet/tree/6a0ab177934ef2ac3577a4ebe6f3d8c15473aa7f/tools/nemochonk_sm120) for decode and [speculative verification](https://github.com/kacper-daftcode/vLLM-Moet/blob/55975e2edd33f2fbf87be9ce2b646dca0e86151a/tools/nemochonk_sm120/gdp/nemochonk_gdp_sm120.cu). [Sifr-Dev’s Triton implementation](https://github.com/sgl-project/sglang/pull/59418) helped us check that proposed tokens stay separate from the live conversation state until the model accepts them.
+- **Prompt processing and scheduling.** The [MXFP8 prefill kernel](python/sglang/kernels/jit/csrc/gemm/mistral5_nano_mxfp8_prefill.cuh) uses matrix operations and scale layouts from FlashInfer’s B12x kernels and adapts Local Inference Lab’s grouped expert design for Nano’s packed weights. We studied [iamwavecut’s NInfer-all](https://github.com/iamwavecut/ninfer-all/blob/b26ce83f2e76a72fb63f945f216838cb67e92064/src/models/mistral5/executor.cpp#L1671-L1692) for running expert work alongside the mixer.
+- **Draft vocabulary.** Both Nano maps start with the [32K seed from Joshua8-AI’s elena](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt). Penny built the [64K map generator](scripts/pennyroyal/frspec/README.md) and selected the coding substitutions from our own source.
+- **Two-GPU cache.** [NVShreyas’s shared host pool](https://github.com/sgl-project/sglang/pull/60324) showed how to keep one copy of common pages and split writes between ranks. We adapted that design in [#442](https://github.com/jpezzulli/pennyroyal/pull/442) and added coordinated eviction and disk restore while keeping each GPU’s recurrent state separate.
+
+[LeChonk implementation credits](configs/pennyroyal/LECHONK.md#credits) · [B12x files, revisions and licenses](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
+
+### What we borrowed for Flash-Next and the shared runtime
+
+- **[aiueo52](https://github.com/aiueo52)** shared the [Flash-Next optimizations](https://github.com/aiueo52/flash-next-rtxpro6000) and [Hyperburst loading work](PROVENANCE.md#322-startup-and-prefill-source) we use in Penny. We adapted their [original `min_p` implementation](https://github.com/jpezzulli/pennyroyal/pull/47) for [native NEXTN](https://github.com/jpezzulli/pennyroyal/pull/202). Their audit caught a sampling undercount. **Liangsheng Yin and sgrigory** addressed it upstream in [#52035](https://github.com/sgl-project/sglang/pull/52035) and [#52054](https://github.com/sgl-project/sglang/pull/52054).
+- **[Gabriel (@gabrielolympie)](https://github.com/gabrielolympie/sglang-flashnext-sm120)** showed how to reduce the Flash-Next draft vocabulary. We used that approach with SGLang’s FR-Spec implementation and [our own token map](PROVENANCE.md#v23-fr-spec-provenance). **[YAMY1234](https://github.com/YAMY1234)** developed the [shared key reads](https://github.com/sgl-project/sglang/pull/46631) behind [Lesilva’s grouped scorer](PROVENANCE.md#wide-verification-and-grouped-qsa).
+- **[mratsim](https://github.com/mratsim/sglang-qwen38fn-sm120-turbo)** inspired [online FP8](FP8.md#credit). We adapted **[Garner McCloud’s SSD Stream](https://github.com/garnermccloud/sglang-ssd-stream)** for [NVMe embeddings](NVME-PLE.md#source-and-credit). **[Froggeric](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)** wrote the [Qwen chat template](configs/pennyroyal/templates/README.md).
+- **Jialin Ouyang and the SGLang contributors** developed the [Rust cache tree](https://github.com/sgl-project/sglang/pull/32710) we adapted. **Jim Smith** identified, benchmarked and shared a port of **Shunkangz’s** [faster prefill for long cached prefixes](https://github.com/sgl-project/sglang/pull/45791).
+- **Tanish Malekar** and co-author **Claude Sonnet 5.5** [split large state copies into chunks](https://github.com/sgl-project/sglang/pull/47984) to prevent [a memory spike during checkpointing](https://github.com/jpezzulli/pennyroyal/pull/156). **Zhangheng (@hzh0425)** and **AEGO-WRJ** helped make restores safe with their work on [partial allocations](https://github.com/sgl-project/sglang/pull/48421) and [incomplete files](https://github.com/sgl-project/sglang/pull/46131). **stars-spark’s** [eviction proposal](https://github.com/sgl-project/sglang/pull/60917) inspired [refreshing a prefix’s age after a complete restore](https://github.com/jpezzulli/pennyroyal/pull/425).
+- We used **KrishnanPrash’s** [Rust video work](https://github.com/sgl-project/sglang/pull/51156) as a reference for frame sampling and tests when adding [video to Penny](CONFIGURATION.md#video-input).
+
+### People who put it to the test
+
+I have one RTX PRO 6000 here. **[thatcori and Paulo (@paulorsjr)](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)** ran Penny on pairs of Max-Q and Workstation cards. Paulo also traced a [CUDA IPC failure](https://github.com/jpezzulli/pennyroyal/issues/161) and showed how [host checkpoint capacity affected restores](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506). **[H3PO](COMMUNITY-RESULTS.md#h3po--two-gpu-flash-next)** and **[untcoder2](https://github.com/untcoder2)** shared [earlier TP2 results](COMMUNITY-RESULTS.md#untcoder2--tp2-with-gpu-resident-ple).
+
+- **[StockSpecialist1707](https://www.reddit.com/user/StockSpecialist1707/)** tested [single-card capacity and FP8](COMMUNITY-RESULTS.md#stockspecialist1707--single-gpu-capacity-and-online-fp8). **[kazimirek](COMMUNITY-RESULTS.md#kazimirek--a-week-of-agentic-work-on-max-q)** ran agents on Max-Q for a week. **[WonderRico](COMMUNITY-RESULTS.md#wonderrico--both-profiles-on-gsm8k-and-automation-bench)** ran GSM8K and Automation Bench.
+- **[hpiguyTR](COMMUNITY-RESULTS.md#hpiguytr--ram-versus-nvme-ple-over-oculink)** compared RAM and NVMe over OCuLink. **[AntigravityAI](COMMUNITY-RESULTS.md#antigravityai--flash-next-with-62-gb-host-ram)** ran Flash-Next with 62 GB of host RAM. **[palves](https://github.com/palves)** shared container settings.
+- **[Vasilis Fotopoulos](https://github.com/jpezzulli/pennyroyal/discussions/216)** traced a streaming pause to large `logit_bias` requests. [Our fix](https://github.com/jpezzulli/pennyroyal/pull/254) follows [SGLang’s batching approach](https://github.com/sgl-project/sglang/pull/52185). **[srevitch](https://github.com/jpezzulli/pennyroyal/issues/346)** reported the WebP failure and **[redashes1984](https://github.com/jpezzulli/pennyroyal/issues/358)** asked us to bring video to the Rust server.
+- Thanks to [alphastorm](https://github.com/jpezzulli/pennyroyal/issues/64) and [lordfist](https://github.com/jpezzulli/pennyroyal/issues/177) for WSL2 reports and fixes, [Matt Sapp](https://github.com/jpezzulli/pennyroyal/issues/65) for the persistent TileLang cache fix and [desva](https://github.com/jpezzulli/pennyroyal/issues/66) for NVMe startup reports.
+- Thanks to [partizanna](https://github.com/jpezzulli/pennyroyal/issues/169) for the configurable model name request, and [BoneGoat](https://github.com/jpezzulli/pennyroyal/issues/137) and [thushan](https://github.com/jpezzulli/pennyroyal/issues/171) for reproducing Claude Code failures.
+
+[Source history and exact revisions](PROVENANCE.md) · [Release-by-release credits](CHANGES.md) · [Community measurements](COMMUNITY-RESULTS.md)
 
 <a id="documentation-map"></a>
 <a id="technical-reference"></a>
@@ -161,11 +266,12 @@ over what was actually worth keeping.
 | I want to… | Read |
 |---|---|
 | Install or upgrade | [Native build](BUILD.md) · [Container](docker/pennyroyal/README.md) |
-| Choose launch, cache, GPU, and context settings | [Run guide](RUN.md) · [Configuration reference](CONFIGURATION.md) |
+| Choose launch, cache, GPU, and context settings | [Flash-Next](RUN.md) · [LeChonk](configs/pennyroyal/LECHONK.md) · [Configuration reference](CONFIGURATION.md) |
 | Understand conversation caching | [HiCache and NIXL](#hicache-and-nixl) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) |
-| Try guided setup | [Beta configurator](CONFIGURE.md) |
+| Try guided setup | [Guided configurator](CONFIGURE.md) |
 | Watch a running server in Grafana | [Optional Grafana Live push](configs/pennyroyal/GRAFANA-LIVE.md) |
 | Understand the FP8 and SSD options | [Online FP8](FP8.md) · [NVMe PLE](NVME-PLE.md) |
+| Inspect 3.5 qualification | [Full qualification report](QUALIFICATION_3.5.0.md) · [Machine-readable results (JSON)](qualification-3.5.0.json) |
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
 | Check changes and source lineage | [3.5.0 notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
