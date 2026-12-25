@@ -16,9 +16,9 @@ use crate::node::{KeyNamespaceRef, NodeId, TreeCoreRuntimeError};
 use crate::unified_tree_core::KvCacheEvent;
 use crate::unified_tree_core::{
     BufferBackupSnapshot, BufferBackupState, CacheAction, CacheInitParams, CacheTransferPhase,
-    DecLockRefParams, EvictLayer, EvictionStepResult, InsertParams, InsertResult, InsertStepResult,
-    MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, Req,
-    UnifiedTreeCore,
+    DecLockRefParams, EvictLayer, EvictionStepResult, HostVictim, InsertParams, InsertResult,
+    InsertStepResult, MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName, PoolTransfer,
+    PoolTransferResult, Req, UnifiedTreeCore,
 };
 
 /// Parse a torch-style device string (e.g. "cpu", "cuda", "cuda:1"); a bare
@@ -865,6 +865,28 @@ impl HostEvictionResultBinding {
     }
 }
 
+/// Python-visible logical host victim decision.
+#[pyclass(get_all)]
+pub struct HostEvictionVictimBinding {
+    node_id: NodeId,
+    component_type: u8,
+    prefix_hash: u64,
+    namespace_hash: u64,
+    whole_leaf: bool,
+}
+
+impl HostEvictionVictimBinding {
+    fn from_victim(victim: HostVictim) -> Self {
+        Self {
+            node_id: victim.node_id,
+            component_type: victim.component_type as u8,
+            prefix_hash: victim.prefix_hash,
+            namespace_hash: victim.namespace_hash,
+            whole_leaf: victim.whole_leaf,
+        }
+    }
+}
+
 /// The generic UnifiedTreeCore adapter the per-key-type pyclasses delegate to;
 /// the Mutex makes the Send-only core satisfy pyclass's Sync bound.
 struct TreeCoreBinding<K: ChildKeyType> {
@@ -1497,11 +1519,7 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
 
     /// The node's in-flight write-through backup id, or None when nothing is
     /// pending (the python Controller's write-through dedupe read).
-    fn write_through_pending_id(
-        &self,
-        py: Python<'_>,
-        node_id: NodeId,
-    ) -> PyResult<Option<usize>> {
+    fn write_through_pending_id(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<usize>> {
         py.allow_threads(|| self.core().try_write_through_pending_id(node_id))
             .map_err(tree_core_runtime_error)
     }
@@ -1682,6 +1700,67 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
             new_device_frees: frees_to_py(py, result.device_frees)?,
             new_host_frees: frees_to_py(py, result.host_frees)?,
         })
+    }
+
+    /// Stable logical prefix and namespace identity for a tree node.
+    fn logical_prefix_identity(&self, py: Python<'_>, node_id: NodeId) -> Option<(u64, u64)> {
+        py.allow_threads(|| self.core().logical_prefix_identity(node_id))
+    }
+
+    /// Rank zero's logical host victim choice.
+    fn select_host_eviction_victim(
+        &self,
+        py: Python<'_>,
+        component_type: u8,
+    ) -> PyResult<Option<HostEvictionVictimBinding>> {
+        let component_type = parse_component_type(component_type)?;
+        Ok(py
+            .allow_threads(|| self.core().select_host_eviction_victim(component_type))
+            .map(HostEvictionVictimBinding::from_victim))
+    }
+
+    /// Validate the exact logical victim without selecting another one.
+    fn validate_host_eviction_victim(
+        &self,
+        py: Python<'_>,
+        node_id: NodeId,
+        component_type: u8,
+        prefix_hash: u64,
+        namespace_hash: u64,
+        whole_leaf: bool,
+    ) -> PyResult<bool> {
+        let victim = HostVictim {
+            node_id,
+            component_type: parse_component_type(component_type)?,
+            prefix_hash,
+            namespace_hash,
+            whole_leaf,
+        };
+        Ok(py.allow_threads(|| self.core().validate_host_eviction_victim(victim)))
+    }
+
+    /// Execute the exact validated victim and return actual freed tensors.
+    fn evict_host_victim(
+        &self,
+        py: Python<'_>,
+        node_id: NodeId,
+        component_type: u8,
+        prefix_hash: u64,
+        namespace_hash: u64,
+        whole_leaf: bool,
+    ) -> PyResult<Option<HostEvictionResultBinding>> {
+        let victim = HostVictim {
+            node_id,
+            component_type: parse_component_type(component_type)?,
+            prefix_hash,
+            namespace_hash,
+            whole_leaf,
+        };
+        let result = py.allow_threads(|| self.core().evict_host_victim(victim));
+        match result {
+            Some(result) => HostEvictionResultBinding::from_eviction_step(py, result).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Evict up to num_tokens of one component's host resources.
@@ -2732,6 +2811,64 @@ macro_rules! tree_core_binding {
                 self.inner.demote(py, node_id)
             }
 
+            /// Stable logical prefix and namespace identity for a tree node.
+            fn logical_prefix_identity(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> Option<(u64, u64)> {
+                self.inner.logical_prefix_identity(py, node_id)
+            }
+
+            /// Rank zero's logical host victim choice.
+            fn select_host_eviction_victim(
+                &self,
+                py: Python<'_>,
+                component_type: u8,
+            ) -> PyResult<Option<HostEvictionVictimBinding>> {
+                self.inner.select_host_eviction_victim(py, component_type)
+            }
+
+            /// Validate the exact logical victim without selecting another one.
+            fn validate_host_eviction_victim(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                prefix_hash: u64,
+                namespace_hash: u64,
+                whole_leaf: bool,
+            ) -> PyResult<bool> {
+                self.inner.validate_host_eviction_victim(
+                    py,
+                    node_id,
+                    component_type,
+                    prefix_hash,
+                    namespace_hash,
+                    whole_leaf,
+                )
+            }
+
+            /// Execute the exact validated victim and return actual freed tensors.
+            fn evict_host_victim(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                prefix_hash: u64,
+                namespace_hash: u64,
+                whole_leaf: bool,
+            ) -> PyResult<Option<HostEvictionResultBinding>> {
+                self.inner.evict_host_victim(
+                    py,
+                    node_id,
+                    component_type,
+                    prefix_hash,
+                    namespace_hash,
+                    whole_leaf,
+                )
+            }
+
             /// Evict up to num_tokens of one component's host resources.
             fn drive_host_eviction(
                 &self,
@@ -3263,6 +3400,7 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BufferBackupSnapshotBinding>()?;
     m.add_class::<BufferBackupStateBinding>()?;
     m.add_class::<HostEvictionResultBinding>()?;
+    m.add_class::<HostEvictionVictimBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
     Ok(())

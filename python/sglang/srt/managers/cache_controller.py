@@ -111,6 +111,11 @@ class CacheOperation:
         node_id: int,
         priority: Optional[int] = None,
         pool_transfers: Optional[List[PoolTransfer]] = None,
+        *,
+        reservation_id: Optional[int] = None,
+        reservation_span: Optional[int] = None,
+        reservation_prefix: Optional[tuple[int, int]] = None,
+        reservation_records: Optional[List[tuple]] = None,
     ):
         self.host_indices = host_indices
         self.device_indices = device_indices
@@ -122,6 +127,21 @@ class CacheOperation:
         CacheOperation.counter += 1
         # default priority is the order of creation
         self.priority = priority if priority is not None else self.id
+        self.reservation_records = list(reservation_records or [])
+        if reservation_id is not None:
+            # The node tag disambiguates records after operations are merged.
+            self.reservation_records.append(
+                (
+                    reservation_id,
+                    (
+                        len(device_indices)
+                        if reservation_span is None
+                        else reservation_span
+                    ),
+                    reservation_prefix,
+                    node_id,
+                )
+            )
 
     @staticmethod
     def _merge_pool_transfers(
@@ -163,13 +183,26 @@ class CacheOperation:
         priority = min(op.priority for op in ops)
         for op in ops:
             node_ids.extend(op.node_ids)
-        merged_op = CacheOperation(
-            host_indices,
-            device_indices,
-            -1,
-            priority,
-            pool_transfers=CacheOperation._merge_pool_transfers(ops),
-        )
+        reservation_records = [
+            record for op in ops for record in getattr(op, "reservation_records", [])
+        ]
+        if reservation_records:
+            merged_op = CacheOperation(
+                host_indices,
+                device_indices,
+                -1,
+                priority,
+                pool_transfers=CacheOperation._merge_pool_transfers(ops),
+                reservation_records=reservation_records,
+            )
+        else:
+            merged_op = CacheOperation(
+                host_indices,
+                device_indices,
+                -1,
+                priority,
+                pool_transfers=CacheOperation._merge_pool_transfers(ops),
+            )
         merged_op.node_ids = node_ids
         return merged_op
 
@@ -188,6 +221,24 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+
+
+class HiCacheAckWithReservation:
+    """Delegate an ACK while retaining original reservation identities.
+
+    Iteration intentionally yields the original HiCacheAck fields so existing
+    tuple unpacking remains valid.
+    """
+
+    def __init__(self, ack: HiCacheAck, reservation_records: List[tuple]):
+        self._ack = ack
+        self.reservation_records = list(reservation_records)
+
+    def __getattr__(self, name: str):
+        return getattr(self._ack, name)
+
+    def __iter__(self):
+        return iter(self._ack)
 
 
 @dataclass
@@ -215,6 +266,13 @@ class PrefetchAck:
     pool_hits: Optional[dict[str, int]] = None
     completed_req: Optional[bool] = None
 
+    def __post_init__(self):
+        # Dynamic metadata keeps the original dataclass fields and equality
+        # semantics for unshared callers.
+        self.reservation_records = list(
+            getattr(self.operation, "reservation_records", [])
+        )
+
 
 class StorageOperation:
     counter = 0
@@ -230,6 +288,7 @@ class StorageOperation:
         self.host_indices = host_indices
         self.token_ids = token_ids
         self.last_hash = last_hash
+        self.reservation_records = []
         self.completed_tokens = 0
         self.hash_value = hash_value if hash_value is not None else []
         self.prefix_keys = prefix_keys
@@ -847,6 +906,17 @@ class HiCacheController:
 
         attn_cp_rank, attn_cp_size = self.get_attn_cp_rank_and_size()
 
+        shared_across_ranks = False
+        if (
+            self._has_kv_scales_profile()
+            and self.tp_size == 2
+            and not is_rank_replicated
+        ):
+            anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
+            anchor_host_pool = getattr(anchor_entry, "host_pool", None)
+            allocator = getattr(anchor_host_pool, "allocator", None)
+            shared_across_ranks = bool(getattr(allocator, "shared_across_ranks", False))
+
         return HiCacheStorageConfig(
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
@@ -862,6 +932,7 @@ class HiCacheController:
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,
             extra_config=storage_backend_extra_config,
+            shared_across_ranks=shared_across_ranks,
         )
 
     def reset(self):
@@ -917,21 +988,48 @@ class HiCacheController:
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
-        completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers)
-        )
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
 
-        self.ack_write_queue.append(
-            HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        anchor_entry = getattr(self.mem_pool_host, "anchor_entry", None)
+        shared_write = anchor_entry is not None and getattr(
+            getattr(anchor_entry.host_pool, "allocator", None),
+            "shared_across_ranks",
+            False,
         )
+        if shared_write:
+            anchor_host = anchor_entry.host_pool
+            anchor_tokens = len(host_indices)
+            num_tokens_by_pool = {anchor_entry.name.value: anchor_tokens}
+            num_bytes = anchor_tokens * anchor_host.size_per_token
+            for transfer in pool_transfers or []:
+                if transfer.host_indices is None:
+                    continue
+                entry = self.mem_pool_host.entry_map.get(transfer.name)
+                if entry is None:
+                    continue
+                count = len(transfer.host_indices)
+                if transfer.indices_from_pool is None:
+                    name = transfer.name.value
+                    num_tokens_by_pool[name] = num_tokens_by_pool.get(name, 0) + count
+                num_bytes += count * entry.host_pool.size_per_token
+        else:
+            num_tokens_by_pool = self._num_tokens_by_pool(op)
+            num_bytes = self._transfer_num_bytes(op)
+
+        ack = HiCacheAck(
+            start_event=completion.start_event,
+            finish_event=completion.finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            timing_enabled=completion.timing_enabled,
+            num_tokens_by_pool=num_tokens_by_pool,
+            num_bytes=num_bytes,
+        )
+        reservation_records = getattr(op, "reservation_records", None)
+        if reservation_records:
+            ack = HiCacheAckWithReservation(ack, reservation_records)
+        self.ack_write_queue.append(ack)
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:
         return len(op.device_indices) * self.mem_pool_host.size_per_token
@@ -1044,17 +1142,19 @@ class HiCacheController:
             layer_num=self.layer_num,
         )
 
-        self.ack_load_queue.append(
-            HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        ack = HiCacheAck(
+            start_event=completion.start_event,
+            finish_event=completion.finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            timing_enabled=completion.timing_enabled,
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
         )
+        reservation_records = getattr(op, "reservation_records", None)
+        if reservation_records:
+            ack = HiCacheAckWithReservation(ack, reservation_records)
+        self.ack_load_queue.append(ack)
         return producer_id
 
     def evict_device(self, device_indices: torch.Tensor) -> int:
