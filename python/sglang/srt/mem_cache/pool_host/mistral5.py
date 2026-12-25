@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     MISTRAL5_DSA_KV_SCALE_BYTES,
     Mistral5DsaTokenToKVPool,
 )
+from sglang.srt.mem_cache.pool_host.common import SHARED_ALLOCATOR_TYPE
 from sglang.srt.mem_cache.pool_host.qsa import QSACompressedPoolHost
 
 
@@ -74,23 +75,51 @@ class Mistral5PagePoolHost(QSACompressedPoolHost):
         device: str = "cpu",
         allocator_type: str = "default",
     ):
-        buffers, bytes_per_layer = self._validate_layout(
-            device_pool, anchor_host, layout, scales=scales
-        )
-        adapter = _Mistral5PageQSAAdapter(device_pool, buffers, bytes_per_layer)
-        super().__init__(
-            adapter,
-            anchor_host,
-            layout,
-            pin_memory=pin_memory,
-            device=device,
-            allocator_type=allocator_type,
-            allocation_label=(
-                "Mistral 5 FP8 KV scales"
-                if scales
-                else "Mistral 5 DSA index keys and row scales"
-            ),
-        )
+        shared = allocator_type == SHARED_ALLOCATOR_TYPE
+        setup_error = None
+        try:
+            buffers, bytes_per_layer = self._validate_layout(
+                device_pool, anchor_host, layout, scales=scales
+            )
+            adapter = _Mistral5PageQSAAdapter(device_pool, buffers, bytes_per_layer)
+        except Exception as exc:
+            if not shared:
+                raise
+            setup_error = exc
+        if shared:
+            # Keep validation/adapter preparation in one collective phase;
+            # neither rank may proceed to QSA allocation after a peer failure.
+            from sglang.srt.mem_cache.pool_host.shared import gather_setup_errors
+
+            failures = gather_setup_errors(setup_error)
+            if failures:
+                raise RuntimeError(f"Shared Mistral 5 preparation failed: {failures}")
+
+        try:
+            super().__init__(
+                adapter,
+                anchor_host,
+                layout,
+                pin_memory=pin_memory,
+                device=device,
+                allocator_type=allocator_type,
+                allocation_label=(
+                    "Mistral 5 FP8 KV scales"
+                    if scales
+                    else "Mistral 5 DSA index keys and row scales"
+                ),
+            )
+            self._finish_init(
+                adapter, device_pool, buffers, bytes_per_layer, scales=scales
+            )
+        except BaseException:
+            if getattr(getattr(self, "allocator", None), "shared_across_ranks", False):
+                self.destroy()
+            raise
+
+    def _finish_init(
+        self, adapter, device_pool, buffers, bytes_per_layer, *, scales: bool
+    ):
         # QSA initialization used the adapter for its geometry and pointer
         # tables.  Keep the real Mistral pool as the public device_pool and
         # use the adapter only for the inherited transfer methods.

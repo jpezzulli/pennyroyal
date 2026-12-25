@@ -86,17 +86,25 @@ class MHATokenToKVPoolHost(HostKVCache):
     ):
         self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
         self.target_layer_num = device_pool.layer_num
-        super().__init__(
-            device_pool,
-            host_to_device_ratio,
-            host_size,
-            page_size,
-            layout,
-            pin_memory,
-            device,
-            allocator_type,
-            pool_label=pool_label,
-        )
+        try:
+            super().__init__(
+                device_pool,
+                host_to_device_ratio,
+                host_size,
+                page_size,
+                layout,
+                pin_memory,
+                device,
+                allocator_type,
+                pool_label=pool_label,
+            )
+            self._init_transfer_state()
+        except BaseException:
+            if getattr(getattr(self, "allocator", None), "shared_across_ranks", False):
+                self.destroy()
+            raise
+
+    def _init_transfer_state(self):
         self.element_dim = self.device_pool.head_num * self.device_pool.head_dim
         # The JIT HiCache kernels also build with hipcc (ROCm): the PTX-only
         # helpers in hicache.cuh are guarded by USE_ROCM and the staged
@@ -149,6 +157,11 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers()
+
+    def _clear_shared_buffer_references(self) -> None:
+        self.k_data_refs = []
+        self.v_data_refs = []
+        self.host_kv_data_refs = []
 
     def get_size_per_token(self):
         self.head_num = self.device_pool.head_num

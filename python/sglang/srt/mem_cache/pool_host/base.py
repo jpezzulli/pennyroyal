@@ -171,10 +171,13 @@ class HostKVCache(abc.ABC):
                 device_pool.size,
             )
 
-        # Verify there is enough available host memory.
+        # Shared mappings are admitted together by the assembler after both
+        # private GDP allocations.  Do not raise independently before the
+        # collective mapping sequence.  Other allocators retain their local check.
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes()
-        if requested_bytes > available_bytes:
+        shared = getattr(self.allocator, "shared_across_ranks", False)
+        available_bytes = None if shared else host_memory_budget_bytes()
+        if not shared and requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
                 f"{requested_bytes / 1e9:.2f} GB but only have "
@@ -222,9 +225,20 @@ class HostKVCache(abc.ABC):
             return
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)
+        allocator = getattr(self, "allocator", None)
+        if getattr(allocator, "shared_across_ranks", False):
+            # The shared allocator owns the collective registration lifetime and
+            # also drops allocator-held mappings.  Clear subclass views below so
+            # they cannot keep the memfd alive after destroy().
+            release = getattr(allocator, "release", None)
+            if release is not None:
+                release()
+            clear_refs = getattr(self, "_clear_shared_buffer_references", None)
+            if clear_refs is not None:
+                clear_refs()
         # torch cudaHostAlloc'd buffers are unpinned by torch's pinned-memory
         # pool; cudaHostUnregister on them would only log spurious failures.
-        if (
+        elif (
             buffers is not None
             and self.pin_memory
             and (_is_cuda or _is_hip)
@@ -236,6 +250,9 @@ class HostKVCache(abc.ABC):
                 if buf is not None:
                     _cuda_host_unregister(buf)
         self.kv_buffer = None
+
+    def _clear_shared_buffer_references(self) -> None:
+        """Drop host views which would otherwise retain a shared mapping."""
 
     @abc.abstractmethod
     def get_size_per_token(self):

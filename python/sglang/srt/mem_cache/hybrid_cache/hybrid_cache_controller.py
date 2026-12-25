@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -351,18 +352,110 @@ class HybridCacheController(BaseHiCacheController):
         self, op: CacheOperation
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[list[PoolTransfer]]]:
         host_group = self.mem_pool_host
-        if self.io_backend != "kernel" or host_group.layout != "page_first":
+        anchor_host_pool = host_group.anchor_entry.host_pool
+        shared_write = getattr(
+            getattr(anchor_host_pool, "allocator", None), "shared_across_ranks", False
+        )
+        stream = getattr(
+            getattr(self, "l2_transfer_engine", None),
+            "device_to_host_stream",
+            None,
+        )
+        if shared_write:
+            # Select once while host indices are still on the CPU.  Anchor-derived
+            # sidecars reuse this exact pair; private GDP/Mamba indices are untouched.
+            # A shallow copy preserves the tree-owned, unfiltered operation.
+            from sglang.srt.mem_cache.pool_host.shared import owner_filter
+
+            filtered_op = copy.copy(op)
+
+            def select_owned(host_pool, host_indices, device_indices):
+                if device_indices.is_cuda:
+                    if stream is None:
+                        raise RuntimeError(
+                            "Shared page selection requires the L2 device-to-host stream"
+                        )
+                    # Issue the asynchronous gather on the same stream as the
+                    # subsequent backup, and retain the unfiltered source storage.
+                    previous_stream = torch.cuda.current_stream(device_indices.device)
+                    with torch.cuda.stream(stream):
+                        if previous_stream != stream:
+                            stream.wait_stream(previous_stream)
+                        return owner_filter(host_pool, host_indices, device_indices)
+                return owner_filter(host_pool, host_indices, device_indices)
+
+            filtered_host, filtered_device = select_owned(
+                anchor_host_pool, op.host_indices, op.device_indices
+            )
+            filtered_op.host_indices = filtered_host
+            filtered_op.device_indices = filtered_device
+
+            filtered_transfers = []
+            for transfer in op.pool_transfers or []:
+                entry = host_group.entry_map[transfer.name]
+                shared_entry = transfer.name in (
+                    PoolName.INDEXER,
+                    PoolName.KV_SCALES,
+                ) or getattr(
+                    getattr(entry.host_pool, "allocator", None),
+                    "shared_across_ranks",
+                    False,
+                )
+                if shared_entry:
+                    if transfer.indices_from_pool == host_group.anchor_entry.name:
+                        transfer_host = filtered_host
+                        transfer_device = filtered_device
+                    else:
+                        transfer_host, transfer_device = select_owned(
+                            entry.host_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                        )
+                    transfer = replace(
+                        transfer,
+                        host_indices=transfer_host,
+                        device_indices=transfer_device,
+                    )
+                filtered_transfers.append(transfer)
+            filtered_op.pool_transfers = filtered_transfers or None
+            op = filtered_op
+
+        def move_hybrid():
+            if shared_write and stream is not None and op.device_indices.is_cuda:
+                previous_stream = torch.cuda.current_stream(op.device_indices.device)
+                with torch.cuda.stream(stream):
+                    if previous_stream != stream:
+                        stream.wait_stream(previous_stream)
+                    return self.move_hybrid_indices(op)
             return self.move_hybrid_indices(op)
+
+        if self.io_backend != "kernel" or host_group.layout != "page_first":
+            return move_hybrid()
         if not getattr(host_group, "supports_per_pool_backup_indices", False):
             if not getattr(host_group, "can_use_write_back_jit", False):
-                return self.move_hybrid_indices(op)
+                return move_hybrid()
             return op.host_indices, op.device_indices, op.pool_transfers
 
         def move_for_pool(host_pool, host_indices, device_indices):
+            shared_host = getattr(
+                getattr(host_pool, "allocator", None), "shared_across_ranks", False
+            )
+            if shared_host and host_indices.is_cuda:
+                raise RuntimeError(
+                    "Shared host indices must remain on CPU for write-back"
+                )
             if getattr(host_pool, "can_use_write_back_jit", False):
                 if host_indices.is_cuda:
                     host_indices = host_indices.cpu()
                 return host_indices, device_indices
+            if (
+                shared_host
+                and stream is not None
+                and device_indices.is_cuda
+                and not host_indices.is_cuda
+            ):
+                with torch.cuda.stream(stream):
+                    return self.move_indices(host_indices, device_indices)
             return self.move_indices(host_indices, device_indices)
 
         host_indices, device_indices = move_for_pool(

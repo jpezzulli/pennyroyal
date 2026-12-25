@@ -4,6 +4,7 @@ import logging
 import math
 import mmap
 import os
+import sys
 import uuid
 import weakref
 
@@ -136,12 +137,17 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
 
 
-def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.mmap]:
+def alloc_shm(
+    dims: tuple, dtype: torch.dtype, *, trackfd: bool = True
+) -> tuple[torch.Tensor, int, mmap.mmap]:
     """Allocate a host tensor via shared memory (/dev/shm).
 
     Returns a tuple of (tensor, fd, mm).
     The caller is responsible for keeping the fd open if they need to share it,
-    and closing it when they are done.
+    and closing it when they are done.  ``trackfd=False`` avoids a duplicate
+    descriptor inside Python 3.13+ mappings for users that close the creator fd.
+    Shared callers using that mode also require ``MADV_POPULATE_WRITE`` to
+    succeed; the default retains the best-effort population fallback.
     """
     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
@@ -177,25 +183,39 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
         except Exception as e:
             raise OSError(f"Failed to create shm file: {e}")
 
+    mm = None
     try:
         os.ftruncate(fd, alloc_bytes)
+        mmap_kwargs = (
+            {"trackfd": False} if not trackfd and sys.version_info >= (3, 13) else {}
+        )
         mm = mmap.mmap(
             fd,
             alloc_bytes,
             flags=mmap.MAP_SHARED | _MAP_POPULATE,
             prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            **mmap_kwargs,
         )
         try:
             # MADV_POPULATE_WRITE guarantees pages are populated and writable,
             # throwing an error on failure (e.g. out of memory).
             mm.madvise(_MADV_POPULATE_WRITE)
         except OSError:
+            if not trackfd:
+                # Shared pages require real population; rank zero reports this
+                # through the collective attach error path.
+                raise
             # Fall back to MAP_POPULATE if MADV_POPULATE_WRITE is not supported (<5.14 kernel).
             pass
+        tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     except Exception as e:
         if fd is not None:
             os.close(fd)
+        if not trackfd and mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
         raise e
 
-    tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     return tensor, fd, mm
