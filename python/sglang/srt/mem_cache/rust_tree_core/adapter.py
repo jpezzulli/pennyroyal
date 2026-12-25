@@ -663,6 +663,33 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return _fill_evict_result(binding_result, DriveHostEvictionResult())
 
+    def logical_prefix_identity(self, node_id: NodeId):
+        return self._binding.logical_prefix_identity(node_id)
+
+    def select_host_eviction_victim(self, component_type: ComponentType):
+        return self._binding.select_host_eviction_victim(int(component_type))
+
+    def validate_host_eviction_victim(self, victim) -> bool:
+        return self._binding.validate_host_eviction_victim(
+            victim.node_id,
+            victim.component_type,
+            victim.prefix_hash,
+            victim.namespace_hash,
+            victim.whole_leaf,
+        )
+
+    def evict_host_victim(self, victim) -> Optional[DriveHostEvictionResult]:
+        binding_result = self._binding.evict_host_victim(
+            victim.node_id,
+            victim.component_type,
+            victim.prefix_hash,
+            victim.namespace_hash,
+            victim.whole_leaf,
+        )
+        if binding_result is None:
+            return None
+        return _fill_evict_result(binding_result, DriveHostEvictionResult())
+
     def evict_excess_path_states(
         self,
         tail_node_id: NodeId,

@@ -2,7 +2,9 @@
 #![allow(unused_variables)]
 
 use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -494,6 +496,17 @@ pub struct EvictionStepResult {
     pub tracker: HashMap<ComponentType, usize>,
     pub device_frees: HashMap<ComponentType, Vec<Tensor>>,
     pub host_frees: HashMap<ComponentType, Vec<Tensor>>,
+}
+
+/// A logical host victim decision. Hashes cover the complete root-to-node
+/// key/namespace path; node_id is only the resolver handle for this decision.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HostVictim {
+    pub node_id: NodeId,
+    pub component_type: ComponentType,
+    pub prefix_hash: u64,
+    pub namespace_hash: u64,
+    pub whole_leaf: bool,
 }
 
 /// The radix tree mechanism: owns the tree structure, per-node values, the
@@ -2200,6 +2213,109 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.iteratively_delete_tombstone_leaf_(parent, tracker, device_frees, host_frees);
     }
 
+    /// Stable logical identity of a node, independent of its arena number.
+    pub fn logical_prefix_identity(&self, node_id: NodeId) -> Option<(u64, u64)> {
+        let node_id = self.arena.try_resolve(node_id)?;
+        Some(self.logical_prefix_hashes_(node_id))
+    }
+
+    fn logical_prefix_hashes_(&self, node_id: NodeIdx_) -> (u64, u64) {
+        let mut path = Vec::new();
+        let mut cursor = Some(node_id);
+        while let Some(idx) = cursor {
+            path.push(idx);
+            cursor = self.arena.node(idx).try_parent();
+        }
+        let mut prefix = DefaultHasher::new();
+        let mut namespace = DefaultHasher::new();
+        for idx in path.into_iter().rev() {
+            let node = self.arena.node(idx);
+            node.namespace.as_ref().hash(&mut namespace);
+            node.key.hash(&mut prefix);
+            node.key.atom_len().hash(&mut prefix);
+        }
+        (prefix.finish(), namespace.finish())
+    }
+
+    fn host_victim_at_(
+        &self,
+        node_id: NodeIdx_,
+        component_type: ComponentType,
+    ) -> HostVictim {
+        let node = self.arena.node(node_id);
+        let (prefix_hash, namespace_hash) = self.logical_prefix_hashes_(node_id);
+        HostVictim {
+            node_id: node.id,
+            component_type,
+            prefix_hash,
+            namespace_hash,
+            whole_leaf: self.evictable_host_leaves.contains(node_id),
+        }
+    }
+
+    /// Rank zero's single logical victim choice. No follower selector is
+    /// consulted by the reservation path.
+    pub fn select_host_eviction_victim(
+        &mut self,
+        component_type: ComponentType,
+    ) -> Option<HostVictim> {
+        let component = self.try_component_by_type_(component_type)?;
+        let node_id = component.next_host_eviction_candidate(self)?;
+        Some(self.host_victim_at_(node_id, component_type))
+    }
+
+    /// Validate the exact logical victim, including residency, scope, and all
+    /// host/load-back/lock pins. This never selects a local preference.
+    pub fn validate_host_eviction_victim(&self, victim: HostVictim) -> bool {
+        let Some(node_id) = self.arena.try_resolve(victim.node_id) else {
+            return false;
+        };
+        let node = self.arena.node(node_id);
+        if node.id != victim.node_id || !node.has_host_value(victim.component_type) {
+            return false;
+        }
+        let (prefix_hash, namespace_hash) = self.logical_prefix_hashes_(node_id);
+        if prefix_hash != victim.prefix_hash || namespace_hash != victim.namespace_hash {
+            return false;
+        }
+        let whole_leaf = self.evictable_host_leaves.contains(node_id);
+        if whole_leaf != victim.whole_leaf
+            || node.is_load_back_pending()
+            || node.write_through_pending_id.is_some()
+            || node.host_lock_ref(victim.component_type) != 0
+            || node.is_host_locked()
+        {
+            return false;
+        }
+        if whole_leaf {
+            return (victim.component_type == FULL || victim.component_type == MAMBA)
+                && self.is_evictable_host_leaf_(node);
+        }
+        victim.component_type == MAMBA && self.host_lru_list(MAMBA).in_list(Some(node_id))
+    }
+
+    /// Execute a validated victim and return its actual freed tensors.
+    pub fn evict_host_victim(
+        &mut self,
+        victim: HostVictim,
+    ) -> Option<EvictionStepResult> {
+        if !self.validate_host_eviction_victim(victim) {
+            return None;
+        }
+        let component = self.try_component_by_type_(victim.component_type)?;
+        let node_id = self.arena.resolve(victim.node_id);
+        let mut result = EvictionStepResult::default();
+        result.tracker.insert(victim.component_type, 0);
+        component.evict_host_victim(
+            self,
+            node_id,
+            &mut result.tracker,
+            &mut result.device_frees,
+            &mut result.host_frees,
+        );
+        Some(result)
+    }
+
     /// Evict a component's host-side resources.
     pub fn drive_host_eviction(
         &mut self,
@@ -2660,7 +2776,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Whether the node is an evictable Full host leaf.
-    fn is_evictable_host_leaf_(&self, node: &Node<K>) -> bool {
+    pub(crate) fn is_evictable_host_leaf_(&self, node: &Node<K>) -> bool {
         if node.is_root() || !node.evicted() {
             return false;
         }
