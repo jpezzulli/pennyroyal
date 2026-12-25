@@ -2237,11 +2237,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         (prefix.finish(), namespace.finish())
     }
 
-    fn host_victim_at_(
-        &self,
-        node_id: NodeIdx_,
-        component_type: ComponentType,
-    ) -> HostVictim {
+    fn host_victim_at_(&self, node_id: NodeIdx_, component_type: ComponentType) -> HostVictim {
         let node = self.arena.node(node_id);
         let (prefix_hash, namespace_hash) = self.logical_prefix_hashes_(node_id);
         HostVictim {
@@ -2295,10 +2291,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Execute a validated victim and return its actual freed tensors.
-    pub fn evict_host_victim(
-        &mut self,
-        victim: HostVictim,
-    ) -> Option<EvictionStepResult> {
+    pub fn evict_host_victim(&mut self, victim: HostVictim) -> Option<EvictionStepResult> {
         if !self.validate_host_eviction_victim(victim) {
             return None;
         }

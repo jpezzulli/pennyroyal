@@ -133,7 +133,11 @@ class CacheOperation:
             self.reservation_records.append(
                 (
                     reservation_id,
-                    len(device_indices) if reservation_span is None else reservation_span,
+                    (
+                        len(device_indices)
+                        if reservation_span is None
+                        else reservation_span
+                    ),
                     reservation_prefix,
                     node_id,
                 )
@@ -180,9 +184,7 @@ class CacheOperation:
         for op in ops:
             node_ids.extend(op.node_ids)
         reservation_records = [
-            record
-            for op in ops
-            for record in getattr(op, "reservation_records", [])
+            record for op in ops for record in getattr(op, "reservation_records", [])
         ]
         if reservation_records:
             merged_op = CacheOperation(

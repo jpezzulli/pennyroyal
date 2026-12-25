@@ -237,10 +237,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         }
     }
 
-    fn next_host_eviction_candidate(
-        &self,
-        tree_core: &UnifiedTreeCore<K>,
-    ) -> Option<NodeIdx_> {
+    fn next_host_eviction_candidate(&self, tree_core: &UnifiedTreeCore<K>) -> Option<NodeIdx_> {
         let arena = &tree_core.arena;
         let strategy = &tree_core.eviction_strategy;
         let mut heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>> = tree_core

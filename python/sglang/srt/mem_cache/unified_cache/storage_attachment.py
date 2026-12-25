@@ -378,10 +378,7 @@ class StorageAttachment:
 
         for req_id in list(cache.ongoing_prefetch):
             info = cache.ongoing_prefetch[req_id]
-            if (
-                getattr(cache, "_shared_host_pool_enabled", lambda: False)()
-                is True
-            ):
+            if getattr(cache, "_shared_host_pool_enabled", lambda: False)() is True:
                 try:
                     cache._settle_shared_prefetch_failure(info.operation)
                 except Exception:

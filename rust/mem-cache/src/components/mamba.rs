@@ -125,7 +125,9 @@ impl MambaComponent {
         let mut validators: Vec<_> = tree_core
             .component_drivers()
             .iter()
-            .map(|component| component.create_match_validator(tree_core, /* device_only = */ false))
+            .map(|component| {
+                component.create_match_validator(tree_core, /* device_only = */ false)
+            })
             .collect();
 
         // Stateful validators (notably SWA's window) must first observe the same
@@ -785,10 +787,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
     }
 
-    fn next_host_eviction_candidate(
-        &self,
-        tree_core: &UnifiedTreeCore<K>,
-    ) -> Option<NodeIdx_> {
+    fn next_host_eviction_candidate(&self, tree_core: &UnifiedTreeCore<K>) -> Option<NodeIdx_> {
         Self::select_host_eviction_candidate(tree_core)
     }
 
