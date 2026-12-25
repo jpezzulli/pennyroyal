@@ -56,6 +56,7 @@ from .contiguous_kernel import (
     _smem_addr_from_b128_offset,
     _to_kernel_tensor,
 )
+from .stable_selection import _stable_select
 from .tiled_topk import (
     _convert_to_uint32,
     _smem_ld,
@@ -670,6 +671,69 @@ def _admit_quad_4(
                 ) | Uint64(f32_to_raw_bits(s3))
 
 
+@cute.jit
+def _select_carry_slots_smem(
+    carry_pairs: cute.Tensor,
+    carry_base: Int64,
+    n_total: Int32,
+    topk_static: cutlass.Constexpr[int],
+    tx: Int32,
+    warp: Int32,
+    lane: Int32,
+    s_pairs: cute.Tensor,
+    s_hist0: cute.Tensor,
+    s_warp_scratch: cute.Tensor,
+    s_out: cute.Tensor,
+    s_cand_idx0: cute.Tensor,
+    s_cand_idx1: cute.Tensor,
+    h0_addr: Int32,
+    s_ctrl_addr: Int32,
+    threads: cutlass.Constexpr[int],
+    stable_ties: cutlass.Constexpr[bool],
+):
+    if cutlass.const_expr(stable_ties):
+        _stable_select(
+            carry_pairs,
+            carry_base,
+            Int64(0),
+            s_hist0,
+            Int32(1),
+            n_total,
+            topk_static,
+            tx,
+            warp,
+            lane,
+            s_pairs,
+            s_hist0,
+            s_warp_scratch,
+            s_out,
+            s_pairs,
+            h0_addr,
+            s_ctrl_addr,
+            threads,
+            False,
+        )
+    else:
+        _radix_select_carry_slots_smem(
+            carry_pairs,
+            carry_base,
+            n_total,
+            topk_static,
+            tx,
+            warp,
+            lane,
+            s_pairs,
+            s_hist0,
+            s_warp_scratch,
+            s_out,
+            s_cand_idx0,
+            s_cand_idx1,
+            h0_addr,
+            s_ctrl_addr,
+            threads,
+        )
+
+
 @dsl_user_op
 def _cp_async4_shared_global_l2_256b_l2hint(
     smem_addr: Int32,
@@ -1039,11 +1103,13 @@ class _FP8GroupedScoreKernel:
         topk: int,
         carry_slots: int,
         carry_cap: int,
+        stable_ties: bool = False,
     ):
         self.num_heads = int(num_heads)
         self.topk = int(topk)
         self.carry_slots = int(carry_slots)
         self.carry_cap = int(carry_cap)
+        self.stable_ties = bool(stable_ties)
         self.threads = _THREADS
 
     @cute.jit
@@ -1357,6 +1423,8 @@ class _FP8GroupedScoreKernel:
             if num_steps > Int32(0):
                 q_sl_lo = Int32(s_seqlen[q_lo_local])
                 q_sl_hi = Int32(s_seqlen[q_hi_local])
+                # Stable trims retain the highest logical positions.  Later
+                # pages are older, so strict cutoff admission is sufficient.
                 q_cut_lo = Float32(float("-inf"))
                 q_cut_hi = Float32(float("-inf"))
 
@@ -1585,7 +1653,7 @@ class _FP8GroupedScoreKernel:
                             cnt = Int32(s_count[ql])
                             if cnt > Int32(trim_trigger):
                                 q_cbase = cta_carry_base + Int64(ql) * Int64(carry_cap)
-                                _radix_select_carry_slots_smem(
+                                _select_carry_slots_smem(
                                     carry_pairs,
                                     q_cbase,
                                     cnt,
@@ -1602,6 +1670,7 @@ class _FP8GroupedScoreKernel:
                                     h0_addr,
                                     s_ctrl_addr,
                                     threads,
+                                    stable_ties=self.stable_ties,
                                 )
                                 local_min = Float32(float("inf"))
                                 i = tx
@@ -1691,7 +1760,7 @@ class _FP8GroupedScoreKernel:
                 if num_splits == Int32(1):
                     out_base = Int64(qg) * Int64(topk_static)
                     if cnt > Int32(topk_static):
-                        _radix_select_carry_slots_smem(
+                        _select_carry_slots_smem(
                             carry_pairs,
                             q_cbase,
                             cnt,
@@ -1708,6 +1777,7 @@ class _FP8GroupedScoreKernel:
                             h0_addr,
                             s_ctrl_addr,
                             threads,
+                            stable_ties=self.stable_ties,
                         )
                         i = tx
                         while i < Int32(topk_static):
@@ -1737,7 +1807,7 @@ class _FP8GroupedScoreKernel:
                         carry_slots
                     ) + Int64(ql)
                     if cnt > Int32(topk_static):
-                        _radix_select_carry_slots_smem(
+                        _select_carry_slots_smem(
                             carry_pairs,
                             q_cbase,
                             cnt,
@@ -1754,6 +1824,7 @@ class _FP8GroupedScoreKernel:
                             h0_addr,
                             s_ctrl_addr,
                             threads,
+                            stable_ties=self.stable_ties,
                         )
                         i = tx
                         while i < Int32(topk_static):
@@ -1770,6 +1841,10 @@ class _FP8GroupedScoreKernel:
                 ql += Int32(1)
 
             g += groups_per_wave
+
+
+class _FP8GroupedStableScoreKernel(_FP8GroupedScoreKernel):
+    """Distinct compile identity for logical-position tie resolution."""
 
 
 class _FP8GroupedMergeKernel:
@@ -2364,6 +2439,172 @@ class _FP8GroupedMergeKernel:
                             s += Int32(1)
 
 
+class _FP8GroupedStableMergeKernel(_FP8GroupedMergeKernel):
+    """Cross-split selection with logical-position tie resolution.
+
+    The native merge has several candidate-buffer paths.  Stable mode scans
+    the original per-split pairs directly, so none can drop a tied candidate.
+    """
+
+    @cute.jit
+    def __call__(
+        self,
+        group_meta: cute.Tensor,
+        carry_pairs: cute.Tensor,
+        split_counts: cute.Tensor,
+        out_indices: cute.Tensor,
+        out_scores: cute.Tensor,
+        q_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            group_meta,
+            carry_pairs,
+            split_counts,
+            out_indices,
+            out_scores,
+            q_rows,
+        ).launch(grid=(q_rows, 1, 1), block=(self.threads, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self,
+        group_meta: cute.Tensor,
+        carry_pairs: cute.Tensor,
+        split_counts: cute.Tensor,
+        out_indices: cute.Tensor,
+        out_scores: cute.Tensor,
+        q_rows: Int32,
+    ):
+        tx_u, _, _ = cute.arch.thread_idx()
+        bx_u, _, _ = cute.arch.block_idx()
+        tx = Int32(tx_u)
+        qg = Int32(bx_u)
+        warp = tx >> Int32(5)
+        lane = tx & Int32(31)
+        topk_static = self.topk
+        carry_slots = self.carry_slots
+        carry_cap = self.carry_cap
+        smem_cap = self.smem_cap
+        threads = self.threads
+
+        num_splits = Int32(group_meta[Int32(1)])
+        rev_base = Int32(2) + q_rows * Int32(_GROUP_STRIDE)
+        g = Int32(group_meta[rev_base + qg * Int32(2)])
+        ql = Int32(group_meta[rev_base + qg * Int32(2) + Int32(1)])
+        out_base = Int64(qg) * Int64(topk_static)
+
+        smem = cutlass.utils.SmemAllocator()
+        s_hist0 = smem.allocate_tensor(
+            Int32, cute.make_layout((4097,)), byte_alignment=128
+        )
+        s_cand0 = smem.allocate_tensor(
+            Uint64, cute.make_layout((smem_cap,)), byte_alignment=128
+        )
+        s_cand1 = smem.allocate_tensor(
+            Uint64, cute.make_layout((smem_cap,)), byte_alignment=128
+        )
+        s_warp_scratch = smem.allocate_tensor(
+            Int32, cute.make_layout((_WARPS,)), byte_alignment=16
+        )
+        s_counts = smem.allocate_tensor(
+            Int32, cute.make_layout((64,)), byte_alignment=16
+        )
+        s_offsets = smem.allocate_tensor(
+            Int32, cute.make_layout((65,)), byte_alignment=16
+        )
+        s_ctrl = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+        s_ctrl_addr = shared_ptr_to_u32(s_ctrl.iterator)
+        h0_addr = shared_ptr_to_u32(s_hist0.iterator)
+
+        if g < Int32(0):
+            i = tx
+            while i < Int32(topk_static):
+                out_indices[out_base + Int64(i)] = Int32(-1)
+                out_scores[out_base + Int64(i)] = Float32(float("-inf"))
+                i += Int32(threads)
+        elif num_splits > Int32(1):
+            if tx < num_splits:
+                slot_idx = (Int64(g) * Int64(num_splits) + Int64(tx)) * Int64(
+                    carry_slots
+                ) + Int64(ql)
+                s_counts[tx] = Int32(split_counts[slot_idx])
+            cute.arch.sync_threads()
+            if tx == Int32(0):
+                acc = Int32(0)
+                s = Int32(0)
+                while s < num_splits:
+                    s_offsets[s] = acc
+                    acc = acc + Int32(s_counts[s])
+                    s += Int32(1)
+                s_offsets[num_splits] = acc
+            cute.arch.sync_threads()
+
+            n_total = Int32(s_offsets[num_splits])
+            out_count = Int32(0)
+            if n_total <= Int32(topk_static):
+                s = Int32(0)
+                while s < num_splits:
+                    cnt = Int32(s_counts[s])
+                    off = Int32(s_offsets[s])
+                    slot_idx = (Int64(g) * Int64(num_splits) + Int64(s)) * Int64(
+                        carry_slots
+                    ) + Int64(ql)
+                    sb = slot_idx * Int64(carry_cap)
+                    i = tx
+                    while i < cnt:
+                        s_cand0[off + i] = Uint64(carry_pairs[sb + Int64(i)])
+                        i += Int32(threads)
+                    s += Int32(1)
+                out_count = n_total
+            else:
+                slot_base = (Int64(g) * Int64(num_splits)) * Int64(carry_slots) + Int64(
+                    ql
+                )
+                segment_base = slot_base * Int64(carry_cap)
+                segment_stride = Int64(carry_slots) * Int64(carry_cap)
+                s_dummy_out = cute.make_tensor(
+                    cute.recast_ptr(s_cand1.iterator, dtype=Uint16),
+                    cute.make_layout((topk_static,)),
+                )
+                _stable_select(
+                    carry_pairs,
+                    segment_base,
+                    segment_stride,
+                    s_counts,
+                    num_splits,
+                    n_total,
+                    topk_static,
+                    tx,
+                    warp,
+                    lane,
+                    s_cand1,
+                    s_hist0,
+                    s_warp_scratch,
+                    s_dummy_out,
+                    s_cand0,
+                    h0_addr,
+                    s_ctrl_addr,
+                    threads,
+                    True,
+                )
+                out_count = Int32(topk_static)
+            cute.arch.sync_threads()
+
+            i = tx
+            while i < Int32(topk_static):
+                if i < out_count:
+                    pair = Uint64(s_cand0[i])
+                    out_indices[out_base + Int64(i)] = Int32(pair >> Uint64(32))
+                    out_scores[out_base + Int64(i)] = _raw_bits_to_f32(
+                        Uint32(pair & Uint64(0xFFFFFFFF))
+                    )
+                else:
+                    out_indices[out_base + Int64(i)] = Int32(-1)
+                    out_scores[out_base + Int64(i)] = Float32(float("-inf"))
+                i += Int32(threads)
+
+
 @lru_cache(maxsize=64)
 def _build_group_kernel(carry_slots: int) -> _FP8GroupBuildKernel:
     return _FP8GroupBuildKernel(carry_slots=carry_slots)
@@ -2371,23 +2612,28 @@ def _build_group_kernel(carry_slots: int) -> _FP8GroupBuildKernel:
 
 @lru_cache(maxsize=64)
 def _build_score_kernel(
-    num_heads: int, topk: int, carry_slots: int, carry_cap: int
+    num_heads: int,
+    topk: int,
+    carry_slots: int,
+    carry_cap: int,
+    stable_ties: bool = False,
 ) -> _FP8GroupedScoreKernel:
-    return _FP8GroupedScoreKernel(
+    kernel_cls = _FP8GroupedStableScoreKernel if stable_ties else _FP8GroupedScoreKernel
+    return kernel_cls(
         num_heads=num_heads,
         topk=topk,
         carry_slots=carry_slots,
         carry_cap=carry_cap,
+        stable_ties=stable_ties,
     )
 
 
 @lru_cache(maxsize=64)
 def _build_merge_kernel(
-    topk: int, carry_slots: int, carry_cap: int
+    topk: int, carry_slots: int, carry_cap: int, stable_ties: bool = False
 ) -> _FP8GroupedMergeKernel:
-    return _FP8GroupedMergeKernel(
-        topk=topk, carry_slots=carry_slots, carry_cap=carry_cap
-    )
+    kernel_cls = _FP8GroupedStableMergeKernel if stable_ties else _FP8GroupedMergeKernel
+    return kernel_cls(topk=topk, carry_slots=carry_slots, carry_cap=carry_cap)
 
 
 def clear_fp8_grouped_decode_cache() -> None:
@@ -2437,8 +2683,12 @@ def run_fp8_grouped_decode(
     carry_slots: int | None = None,
     launcher_sink: dict[object, object] | None = None,
     launchers: tuple[object, object, object] | None = None,
+    stable_ties: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run grouped multi-query shared-K planar-FP8 decode top-k selection."""
+    stable_ties = bool(stable_ties)
+    if stable_ties and launchers is not None:
+        raise ValueError("stable_ties requires unprepared grouped launchers")
     if q_bytes.ndim != 3:
         raise ValueError(
             f"q_bytes must be 3-D [rows, heads, 128], got {tuple(q_bytes.shape)}"
@@ -2637,8 +2887,14 @@ def run_fp8_grouped_decode(
         return out_indices, out_scores
 
     k_build = _build_group_kernel(eff_slots)
-    k_score = _build_score_kernel(num_heads, topk, eff_slots, carry_cap)
-    k_merge = _build_merge_kernel(topk, eff_slots, carry_cap)
+    if stable_ties:
+        k_score = _build_score_kernel(
+            num_heads, topk, eff_slots, carry_cap, stable_ties=True
+        )
+        k_merge = _build_merge_kernel(topk, eff_slots, carry_cap, stable_ties=True)
+    else:
+        k_score = _build_score_kernel(num_heads, topk, eff_slots, carry_cap)
+        k_merge = _build_merge_kernel(topk, eff_slots, carry_cap)
 
     build_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_build",
@@ -2646,25 +2902,35 @@ def run_fp8_grouped_decode(
         (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS),
         labels=("carry_slots", "max_splits", "smem_groups"),
     )
+    score_key = (
+        num_heads,
+        topk,
+        eff_slots,
+        carry_cap,
+        tensor_compile_fact("q", q_flat, dynamic_dims=(0,)),
+        tensor_compile_fact("w", w_flat, dynamic_dims=(0,)),
+        tensor_compile_fact("k", k_1page, dynamic_dims=(0,)),
+    )
+    score_labels = ("num_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k")
+    merge_key = (topk, eff_slots, carry_cap, _MERGE_SMEM_CAP)
+    merge_labels = ("topk", "carry_slots", "carry_cap", "smem_cap")
+    if stable_ties:
+        score_key = score_key + (True,)
+        score_labels = score_labels + ("stable_ties",)
+        merge_key = merge_key + (True,)
+        merge_labels = merge_labels + ("stable_ties",)
+    # Imported stable selector changes require these version bumps.
     score_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_score",
-        4,
-        (
-            num_heads,
-            topk,
-            eff_slots,
-            carry_cap,
-            tensor_compile_fact("q", q_flat, dynamic_dims=(0,)),
-            tensor_compile_fact("w", w_flat, dynamic_dims=(0,)),
-            tensor_compile_fact("k", k_1page, dynamic_dims=(0,)),
-        ),
-        labels=("num_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k"),
+        5 if stable_ties else 4,
+        score_key,
+        labels=score_labels,
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_merge",
-        3,
-        (topk, eff_slots, carry_cap, _MERGE_SMEM_CAP),
-        labels=("topk", "carry_slots", "carry_cap", "smem_cap"),
+        4 if stable_ties else 3,
+        merge_key,
+        labels=merge_labels,
     )
 
     l_build = b12x_launch(
@@ -2686,9 +2952,10 @@ def run_fp8_grouped_decode(
         compile_spec=merge_spec,
     )
     if launcher_sink is not None:
-        launcher_sink["fp8_grouped_build"] = l_build
-        launcher_sink["fp8_grouped_score"] = l_score
-        launcher_sink["fp8_grouped_merge"] = l_merge
+        sink_suffix = "_stable" if stable_ties else ""
+        launcher_sink["fp8_grouped_build" + sink_suffix] = l_build
+        launcher_sink["fp8_grouped_score" + sink_suffix] = l_score
+        launcher_sink["fp8_grouped_merge" + sink_suffix] = l_merge
 
     return out_indices, out_scores
 
