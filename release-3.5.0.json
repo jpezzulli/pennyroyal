@@ -1,0 +1,1216 @@
+{
+  "schema": "release-notes/3.5.0",
+  "version": "3.5.0",
+  "status": {
+    "is_draft": true,
+    "published": false,
+    "publication_approved": false,
+    "release_url": null,
+    "published_date": null
+  },
+  "source": {
+    "previous_release_tag": "pennyroyal-v3.3.1",
+    "previous_release_commit": "11b63e3780e8907b66ed3ab7decad3188f83251f",
+    "native_qualified": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
+    "native_tree": "ddef405a7987dbd4a67d6a1cacc670ba3ecd375b",
+    "accepted": "2026-12-25",
+    "image_build_revision": "3b36670555c868df08ce1a98d510366b7864423e",
+    "image_build_tree": "8397b9bd3e828d5b0ec8e53f67debf3d25275a94",
+    "packaging_merge": "b3be0fb4ec91e3f7a560daf6d73770a08f0fe849",
+    "release_tag": null,
+    "dependency_baseline": {
+      "pins": "docker/pennyroyal/native-baseline.json",
+      "pins_revision": "3b36670555c868df08ce1a98d510366b7864423e",
+      "pins_sha256": "25b66f397a52dad0ca69e5d921a73850c50d02edbfa2b2d21c293143e7825099",
+      "python": "3.12.13",
+      "platform": "linux-x86_64",
+      "inspected": "2026-12-25",
+      "native_distributions": 232,
+      "native_inventory_sha256": "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
+      "qualification_editable_version": "0.5.24.dev1447+g1d84dc237",
+      "native_only_development_tools": 14,
+      "image_only": [
+        "types-PyYAML==6.0.12.20260906"
+      ],
+      "expected_image_distributions": 219,
+      "shared_runtime_pin_changes_from_331": {
+        "mistral-common": [
+          "1.11.7",
+          "1.13.0"
+        ]
+      },
+      "nixl_source": "https://github.com/ai-dynamo/nixl@aecbc3846d92c34c7507a58d776e1fda50ff4fba"
+    },
+    "flashinfer": {
+      "distribution": "flashinfer-python==0.7.5.post1",
+      "sm120_aot_module": "flashinfer/data/aot/fused_moe_120/fused_moe_120.so",
+      "sm120_aot_sha256": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de"
+    },
+    "rust": {
+      "lockfiles": {
+        "rust/Cargo.lock": "6a1e51746e3433bd443347dcac0f01c537763a8130214efa2fa141a1cdbce9cf",
+        "rust/mem-cache/Cargo.lock": "1981a006a8ecb66b416413af5c6c1bb3b03080c616321d6e8584b8bfd6c3ef8b"
+      }
+    },
+    "native_compiled_modules_sha256": {
+      "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "d24c69ea4689ef1e2731b709379c1e3fbcaf6c060dad1c23affc00d2e208506d",
+      "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "23094d09216f9350abdf442e21890d18939dcbb2f354553a2d28a7d179b0669a",
+      "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
+      "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
+    }
+  },
+  "changes": [
+    "Official NemoChonk Nano 95B A7B Preview on the native single-GPU LeChonk launcher",
+    "Editable native launch commands and matching Flash-Next container switches",
+    "Inline GIF and WebP, sampled video in Chat Completions on video-enabled builds",
+    "Codex standalone page images, Claude Code JPEG tool results, ordered replies and image token accounting on Nano",
+    "NIXL FILE age refresh after a complete restore and Rust KV scale accounting"
+  ],
+  "native_qualification": {
+    "date": "2026-12-25",
+    "source": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
+    "hardware": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120",
+    "tp_size": 1,
+    "server": "Rust HTTP",
+    "profiles": [
+      {
+        "name": "Flash-Next",
+        "scope": "supported",
+        "model": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+        "expert_scales": "packed",
+        "cache_tree": "Rust",
+        "context_length": 524288,
+        "requests": 7,
+        "mamba_slots": 36,
+        "tool_gate": 25,
+        "reasoning": {
+          "sequential": 95.14,
+          "three_user": 97.55
+        },
+        "generation_requests": 18
+      },
+      {
+        "name": "Nano",
+        "scope": "supported native, TP1",
+        "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "experts": "MXFP4",
+        "indexer": "B12x",
+        "expert_prefill": "MXFP8",
+        "cache_tree": "UnifiedTreeCore",
+        "context_length": 1048576,
+        "requests": 8,
+        "mamba_slots": 40,
+        "tool_gate": 25,
+        "reasoning": {
+          "sequential": 98.62,
+          "three_user": 98.95
+        },
+        "generation_requests": 19
+      }
+    ],
+    "settings": {
+      "draft": "native NEXTN",
+      "width": 4,
+      "token_map_entries": 65536,
+      "kv": "FP8 E4M3",
+      "reasoning": "xhigh",
+      "hicache_gb": 48,
+      "nixl": "FILE",
+      "preprocessing": "cpu",
+      "token_cap": "auto"
+    },
+    "client_checks": {
+      "codex": {
+        "version": "0.180.0",
+        "passed": [
+          "stream",
+          "shell result",
+          "resume",
+          "standalone page and interleaved history",
+          "local image and standalone page image",
+          "Nano reversed tool replies with interleaved same-ID page, both image orders"
+        ]
+      },
+      "claude_code": {
+        "version": "2.1.353",
+        "passed": [
+          "text Read",
+          "thinking",
+          "resume",
+          "JPEG Read and deleted ticket recall on both models"
+        ]
+      },
+      "pi": {
+        "version": "1.8.0",
+        "proof": "Separate CLI Read with a fresh value on each model"
+      },
+      "open_webui": {
+        "version": "0.14.0",
+        "proof": "Streamed reply and dependent follow-up on each model"
+      },
+      "messages_counts": {
+        "date": "2026-12-25",
+        "cache_creation_tokens": 0,
+        "nano_cache_reporting": "--enable-cache-report for measurement",
+        "verified_device_hits": true,
+        "cases": [
+          {
+            "model": "Flash-Next",
+            "jpeg": "user",
+            "cold_input_tokens": 3364,
+            "replay_fresh": 36,
+            "replay_cached": 3328
+          },
+          {
+            "model": "Flash-Next",
+            "jpeg": "Read",
+            "cold_input_tokens": 3795,
+            "replay_fresh": 3731,
+            "replay_cached": 64
+          },
+          {
+            "model": "Flash-Next",
+            "jpeg": "Read, second history",
+            "cold_input_tokens": 3795,
+            "replay_fresh": 19,
+            "replay_cached": 3776
+          },
+          {
+            "model": "Nano",
+            "jpeg": "user",
+            "cold_input_tokens": 2609,
+            "replay_fresh": 49,
+            "replay_cached": 2560
+          },
+          {
+            "model": "Nano",
+            "jpeg": "Read",
+            "cold_input_tokens": 2694,
+            "replay_fresh": 6,
+            "replay_cached": 2688
+          }
+        ]
+      }
+    },
+    "decode_method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate.",
+    "decode": [
+      {
+        "model": "Flash-Next",
+        "active": 1,
+        "mean_tokens_per_second": 208.46,
+        "peak_tokens_per_second": 323.44,
+        "intervals": 197,
+        "median_client_ttft_seconds": 0.243
+      },
+      {
+        "model": "Flash-Next",
+        "active": 4,
+        "mean_tokens_per_second": 548.77,
+        "peak_tokens_per_second": 681.96,
+        "intervals": 147,
+        "median_client_ttft_seconds": 0.768
+      },
+      {
+        "model": "Flash-Next",
+        "active": 6,
+        "mean_tokens_per_second": 678.97,
+        "peak_tokens_per_second": 1077.52,
+        "intervals": 160,
+        "median_client_ttft_seconds": 0.876
+      },
+      {
+        "model": "Flash-Next",
+        "active": 7,
+        "mean_tokens_per_second": 758.43,
+        "peak_tokens_per_second": 934.07,
+        "intervals": 130,
+        "median_client_ttft_seconds": 0.439
+      },
+      {
+        "model": "Nano",
+        "active": 1,
+        "mean_tokens_per_second": 181.27,
+        "peak_tokens_per_second": 264.08,
+        "intervals": 191,
+        "median_client_ttft_seconds": 0.196
+      },
+      {
+        "model": "Nano",
+        "active": 4,
+        "mean_tokens_per_second": 502.47,
+        "peak_tokens_per_second": 626.71,
+        "intervals": 148,
+        "median_client_ttft_seconds": 0.37
+      },
+      {
+        "model": "Nano",
+        "active": 6,
+        "mean_tokens_per_second": 647.76,
+        "peak_tokens_per_second": 786.81,
+        "intervals": 151,
+        "median_client_ttft_seconds": 1.001
+      },
+      {
+        "model": "Nano",
+        "active": 8,
+        "mean_tokens_per_second": 735.39,
+        "peak_tokens_per_second": 877.46,
+        "intervals": 147,
+        "median_client_ttft_seconds": 0.556
+      }
+    ],
+    "cold_lan_ttft_seconds": {
+      "Flash-Next": {
+        "63906": 5.457,
+        "489921": 40.426
+      },
+      "Nano": {
+        "63870": 4.184,
+        "489874": 34.845
+      }
+    },
+    "nano_million": {
+      "input_tokens": 1000000,
+      "cached_tokens": 0,
+      "native_prefill_seconds": 84.08846,
+      "native_prefill_tokens_per_second": 11892.24,
+      "server_ttft_seconds": 84.702,
+      "lan_ttft_seconds": 85.298,
+      "keys_recovered": 3,
+      "samples": 1
+    },
+    "disk_restart": {
+      "Flash-Next": {
+        "input": 63911,
+        "restored": 63872,
+        "edited": 28672,
+        "original_fork_additional": 31936
+      },
+      "Nano": {
+        "input": 63863,
+        "restored": 63808,
+        "edited": 29440,
+        "original_fork_additional": 31936
+      },
+      "original_and_edited_answers_correct": true
+    },
+    "limits": [
+      "No TP2 device run.",
+      "Nano v15 parallel result blocks have no ID labels in the rendered prompt. Video uses timestamped stills. Audio is ignored.",
+      "Each model passed 25 of 30 automatic tool checks. Both had 30 parseable outputs and 29 exact selections with arguments. Nano C13 reached the generation cap on retry.",
+      "Natural-decode scorer read token_ids and counted zero. response_token_ids contained 3072 entries on each model.",
+      "M4 reference mode mismatch and combined-process peak memory fixture remain. Same-mode and isolated controls passed. B12x layer checks used the bundled implementation.",
+      "The 994979-token Nano retrieval used a Tekken adaptation. The 1000000-token cold input was a separate run.",
+      "Nano five-marker text replay exhausted 4096 output tokens. A repeat with 16384 available returned all five in order and used 4038 tokens."
+    ],
+    "measurements_date": "2026-12-24",
+    "measurements_timezone": "America/New_York"
+  },
+  "release_checks": {
+    "version_banner": "Penny Royal 3.5.0",
+    "package_tests": 31,
+    "launcher_tests": 304,
+    "launcher_subtests": 351,
+    "launcher_skips": 3,
+    "setup_after_help_update": {
+      "passed": 265,
+      "skips": 0,
+      "compose_version": "5.8.1",
+      "tests": "test_penny_setup, test_penny_config, test_penny_recipes"
+    },
+    "public_defaults_diagnostics_enabled": false,
+    "prior_packaging_tests": 27,
+    "qualified_package_and_label_tests": 52,
+    "launcher_skip_note": "The three earlier Docker Compose skips passed in the combined 399-test run.",
+    "combined_package_and_guides": {
+      "passed": 399,
+      "subtests": 381,
+      "skips": 0,
+      "compose_version": "5.8.1",
+      "tp2": "Launch settings only"
+    }
+  },
+  "reuse": [
+    {
+      "date": "2026-12-24",
+      "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+      "scope": "Flash-Next reasoning, tools, performance, media, RAM, Pi and Open WebUI. Earlier disk failure superseded."
+    },
+    {
+      "date": "2026-12-24",
+      "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1",
+      "scope": "Both FILE reruns and Nano suite including Pi, Open WebUI and prefill. Earlier page replay failure superseded."
+    },
+    {
+      "date": "2026-12-24",
+      "revision": "9352058317bcfdea67d4cf68504ec6fce61179fe",
+      "scope": "Previous native fix for standalone text page history. December 25 image checks supersede earlier Nano image limitations."
+    }
+  ],
+  "container": {
+    "repository": "ghcr.io/jpezzulli/sglang-rtxpro6000",
+    "profile": "next",
+    "local": {
+      "status": "verified",
+      "source": "3b36670555c868df08ce1a98d510366b7864423e",
+      "gpu_tested": true,
+      "size_bytes": 16979259460,
+      "image_id": "sha256:7d1f5d32c36fde6068c9b1f536f6c81a96fc8c2f2c6c1f895488c496d8adcffb",
+      "local_manifest_digest": "sha256:619742a9d91f0740c8116673e1ee7dce0966de81c58a7fb7e4ebc07d0bf88f5a",
+      "version_banner": "Penny Royal 3.5.0 | source 3b36670555",
+      "sglang_package": "0.5.19+g3b36670555c8",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6c5483ecdc26de20a52856f73c3bdbef915922d39fc3db22e6d7004220ab7c56",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "35d295de85657dda6bd62f30bdc5f9d89598532c3cb00fbec6be674224439ed2",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "f2e71b6d2489577210c3ce1adc5f505737ed0ef223435a939588cd8a7bd0c0e8",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "21f7628084a6bdddd8ca628ee2d8a5293af9d5094d040c0d26050cc70b815376"
+      },
+      "healthcheck_configured": true,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "smoke": {
+        "profile": "Flash-Next ModelOpt NVFP4",
+        "hardware": "1 × RTX PRO 6000 Blackwell 96 GB",
+        "tp": 1,
+        "strict_thinking": true,
+        "fr_spec_width": 4,
+        "packed_scales": true,
+        "fp8_kv": true,
+        "automatic_kv_tokens": 1513408,
+        "max_requests": 7,
+        "mamba_slots": 36,
+        "nixl_file_posix_direct_io": true,
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image_checks": 8,
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "warm_start": {
+          "expert_plan_tensors": 270336,
+          "packed_files_reused": 48,
+          "packed_bytes": 4161755321,
+          "streamed_responses_page": "Juniper"
+        },
+        "healthcheck": "The probe passed under the service's unlimited locked memory. The separate rootless Podman probe could not start under an 8 MiB limit."
+      },
+      "podman_healthcheck_imported": true
+    },
+    "hosted": {
+      "status": "verified by digest",
+      "source": "3b36670555c868df08ce1a98d510366b7864423e",
+      "build_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/51764830375",
+      "digest": "sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "size_bytes": 16979216883,
+      "image_id": "sha256:a744fa331e818a3eecc6c717a81e976762f89907c4e2923d89b989e744e02d5f",
+      "local_manifest_digest": "sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "version_banner": "Penny Royal 3.5.0 | source 3b36670555",
+      "sglang_package": "0.5.19+g3b36670555c8",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "6c5483ecdc26de20a52856f73c3bdbef915922d39fc3db22e6d7004220ab7c56",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298cafe35a5785b0c36c225a5d74018c19062afe84a945d494eb93ab6d5bec0d",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "c3e644ca290168e514cea79d8732e8567f58afac6ec8fc63fadd0a2923fb28af",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "c95dca3e648fb38b6d1b4d66b2bb21862cc03b2a4b3c183f714f0a6d0c151559",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "27951db1428d925dbf5b2cfd4c8f7bd5f82851ed50f2662642677f7d497fb8e1"
+      },
+      "healthcheck_configured": true,
+      "podman_healthcheck_imported": false,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "reference": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "linux_amd64_manifest": "sha256:65db0c160a08e422246758c2c029322d7142aeef3e8421857eae4948ac0d611d",
+      "compressed_layer_bytes": 8003021069,
+      "flashinfer_sm120": "The hosted build compiled a fresh module and refreshed the registry build cache.",
+      "healthcheck": "The raw OCI config includes the Docker probe. Podman 5.8.11 omitted it on import. We supplied the identical command, intervals, timeouts and retries for the Podman test.",
+      "gpu_tested": true,
+      "smoke": {
+        "profile": "Flash-Next ModelOpt NVFP4",
+        "hardware": "1 × RTX PRO 6000 Blackwell 96 GB",
+        "tp": 1,
+        "strict_thinking": true,
+        "fr_spec_width": 4,
+        "packed_scales": true,
+        "fp8_kv": true,
+        "automatic_kv_tokens": 1513408,
+        "max_requests": 7,
+        "mamba_slots": 36,
+        "nixl_file_posix_direct_io": true,
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image_checks": 8,
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "warm_start": {
+          "expert_plan_tensors": 270336,
+          "packed_files_reused": 48,
+          "packed_bytes": 4161755320,
+          "streamed_responses_page": "Juniper"
+        },
+        "healthcheck": "Matched the Docker command and timing from the raw registry config. The probe passed with unlimited locked memory in the service context. Automatic rootless Podman probes did not pass under the login limit."
+      }
+    },
+    "promoted": false,
+    "verified_on": "2026-12-25",
+    "engine": "Podman 5.8.11, rootless, linux/amd64"
+  },
+  "pull_requests": [
+    {
+      "number": 326,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/326",
+      "change": "Match 3.3.1’s pull request list to the 3.3 release notes",
+      "disposition": "merged",
+      "area": "Release and contributor guides"
+    },
+    {
+      "number": 327,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/327",
+      "change": "Accept inline GIF and WebP image data URLs in the Rust API routes",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 329,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/329",
+      "change": "Direct Penny Royal contributors to the dev branch",
+      "disposition": "merged",
+      "area": "Release and contributor guides"
+    },
+    {
+      "number": 330,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/330",
+      "change": "Pin mistral-common 1.13.0 for Penny Royal native and image installs",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 331,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/331",
+      "change": "Document host Mamba sizing and NIXL restart checks for Flash-Next",
+      "disposition": "merged",
+      "area": "Release and contributor guides"
+    },
+    {
+      "number": 332,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/332",
+      "change": "Report host and GPU Mamba slots in the HiCache startup warning",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 333,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/333",
+      "change": "Skip redundant target-worker tokenizer setup on single-GPU Rust serving paths",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 334,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/334",
+      "change": "Add the opt-in LeChonk 95B text beta for single-GPU SM120",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 335,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/335",
+      "change": "Identify native preview builds as DEV and document installation from dev",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 336,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/336",
+      "change": "Link to the native Penny Royal development preview",
+      "disposition": "merged",
+      "area": "Release and contributor guides"
+    },
+    {
+      "number": 337,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/337",
+      "change": "[LeChonk] Bound prefill key scoring to each request’s live context",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 338,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/338",
+      "change": "[LeChonk] Keep grouped expert padding on the GPU during graph capture",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 339,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/339",
+      "change": "[LeChonk] Let the runtime size the KV pool when no token cap is set",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 340,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/340",
+      "change": "[LeChonk] Use packed experts and stream overlap for three to seven decoding requests",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 341,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/341",
+      "change": "[LeChonk] Support block-scaled FP8 KV with scale-aware pool sizing",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 342,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/342",
+      "change": "[LeChonk] Use BF16 tensor cores and density-based tiles during expert prefill",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 343,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/343",
+      "change": "[LeChonk] Limit captured decode key reads to each request’s live pages",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 344,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/344",
+      "change": "[LeChonk] Preserve image order and patch boundaries for stacked vision inputs",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 345,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/345",
+      "change": "[LeChonk] Read block-scaled FP8 KV tiles directly during sparse prefill",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 347,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/347",
+      "change": "[LeChonk] Accept standard launch options and preserve automatic KV pool sizing",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 348,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/348",
+      "change": "[LeChonk] Test divergent continuations from one saved recurrent prefix",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 349,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/349",
+      "change": "[LeChonk] Test FP8 sparse prefix sharing and suffix page reuse",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 350,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/350",
+      "change": "[Core] Honor Mistral5 snapshot support for 64-token prefix-cache pages",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 351,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/351",
+      "change": "[Core] Group Flash-Next settings in one native or container launch command",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 352,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/352",
+      "change": "[Core] Preserve LeChonk’s native v15 prompts and constrain Rust API tool calls",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 353,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/353",
+      "change": "[Core] Add native LeChonk image intake to Rust Chat Completions",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 354,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/354",
+      "change": "[LeChonk] Use the optional four-head b12x indexer for SM120 sparse attention",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 355,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/355",
+      "change": "[LeChonk] Bundle the SM120 b12x FP8 sparse indexer",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 356,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/356",
+      "change": "[LeChonk] Add opt-in native MXFP8 routed expert prefill on SM120",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 357,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/357",
+      "change": "[LeChonk] Expose sparse indexer and expert prefill choices in the recipe",
+      "disposition": "merged",
+      "area": "Nano model, sparse attention and prefix reuse"
+    },
+    {
+      "number": 359,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/359",
+      "change": "Restore video input in Rust Chat Completions with selectable media preprocessing",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 360,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/360",
+      "change": "[LeChonk] Load the checkpoint’s native MTP draft for NEXTN",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 361,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/361",
+      "change": "[LeChonk] Verify MTP proposals causally in sparse attention",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 362,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/362",
+      "change": "Pass the missing FlashInfer FA2 argument during draft graph replay",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 363,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/363",
+      "change": "Size the native Mistral 5 draft KV cache from its physical layer",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 364,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/364",
+      "change": "[LeChonk] Use BF16 matrix-vector projections for small Nano GDP batches",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 365,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/365",
+      "change": "[LeChonk] Keep Nano’s recurrent gates in BF16 during FP8 input projection",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 366,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/366",
+      "change": "[LeChonk] Fuse Nano’s gate, normalization and BF16 output projection",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 367,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/367",
+      "change": "[LeChonk] Improve block scheduling for Nano MXFP8 expert prefill",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 368,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/368",
+      "change": "Plan native Mistral 5 draft replay from existing CPU lengths",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 369,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/369",
+      "change": "Defer the native Mistral 5 accepted-length wait until draft inputs are ready",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 370,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/370",
+      "change": "Let operators reserve logical CPUs for the scheduler launch thread",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 371,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/371",
+      "change": "[LeChonk] Run wide Nano verification through the packed MXFP4 expert path",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 372,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/372",
+      "change": "Split long speculative KV index gathers into parallel token blocks",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 373,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/373",
+      "change": "[LeChonk] Add an optional FP8 target output head for Nano",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 374,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/374",
+      "change": "Identify the unfinished request during EAGLE draft prefill",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 375,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/375",
+      "change": "[LeChonk] Skip unused FlashInfer planning during sparse Nano verification",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 376,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/376",
+      "change": "[LeChonk] Use packed Nano experts during native MTP draft extension",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 377,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/377",
+      "change": "[LeChonk] Use the Nano GDP FP8 input projection for decode and verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 378,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/378",
+      "change": "[LeChonk] Select the bundled Mistral 5 draft for same-checkpoint NEXTN",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 379,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/379",
+      "change": "[LeChonk] Reuse sparse attention scores across Nano W4 verification layers",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 380,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/380",
+      "change": "[LeChonk] Share Nano expert output weights during wide target verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 381,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/381",
+      "change": "[LeChonk] Share packed W1 weight loads during wide Nano verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 382,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/382",
+      "change": "[LeChonk] Combine sparse attention score reduction and masking during Nano prefill",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 383,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/383",
+      "change": "[LeChonk] Bound the Nano grouped expert verification grid to 128 rows",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 384,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/384",
+      "change": "[LeChonk] Group four native verification queries per request in the bundled B12x indexer",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 385,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/385",
+      "change": "Select optional FlashInfer draft backends for native Mistral 5 MTP",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 386,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/386",
+      "change": "[LeChonk] Fuse Nano wide residual operations during native W4 verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 387,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/387",
+      "change": "[LeChonk] Fuse the Nano GDP recurrence across a verification chain",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 388,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/388",
+      "change": "[LeChonk] Add a split-KV reader for Nano W4 FP8 attention",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 389,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/389",
+      "change": "[LeChonk] Read selected Nano FP8 cache rows directly during decode and verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 390,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/390",
+      "change": "[LeChonk] Reuse the B12x prefill workspace across compatible layers",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 391,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/391",
+      "change": "[LeChonk] Map B12x prefill rankings directly to physical slots",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 392,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/392",
+      "change": "[LeChonk] Skip unused target graph buffers for bundled Nano W4 verification",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 393,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/393",
+      "change": "[LeChonk] Size native Nano draft graph buffers for the actual request table",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 394,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/394",
+      "change": "[LeChonk] Reduce convolution copies during Nano W4 verification",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 395,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/395",
+      "change": "[LeChonk] Size Nano FA2 draft-extension planning buffers per graph",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 396,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/396",
+      "change": "[LeChonk] Avoid packing Nano GDP convolution inputs during prefill",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 397,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/397",
+      "change": "[LeChonk] Route small Nano W4 verification batches to split-KV attention",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 398,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/398",
+      "change": "[LeChonk] Limit draft prefill queries to finishing requests",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 399,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/399",
+      "change": "[LeChonk] Reuse residual kernels during Nano shortcut prefill",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 400,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/400",
+      "change": "[LeChonk] Reuse the residual writer for single-branch Nano prefill",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 401,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/401",
+      "change": "Report LeChonk FP8 KV scaling separately for the target and NEXTN draft",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 402,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/402",
+      "change": "Avoid redundant tokenizer loading on native LeChonk startup",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 403,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/403",
+      "change": "Let shared HiCache diagnostics name the pool being allocated",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 404,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/404",
+      "change": "Log the disabled prefill graph setting once per target",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 405,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/405",
+      "change": "Accept SGLANG_MM_RS_CACHE_BYTES in the Rust image worker",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 406,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/406",
+      "change": "Summarize successful metrics polls in the Rust access log",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 407,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/407",
+      "change": "Skip the unused M-RoPE fallback for native Mistral5 vision",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 408,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/408",
+      "change": "Avoid a progress semaphore in single-rank Rust schedulers",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 409,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/409",
+      "change": "Pass the active FlashInfer 4over6 recipe explicitly when loading weights",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 410,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/410",
+      "change": "Report real B12x workspace growth during LeChonk prefill",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 411,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/411",
+      "change": "Preserve LeChonk sparse index keys and FP8 KV scales in HiCache",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 412,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/412",
+      "change": "Identify LeChonk's index and FP8 scale pools in host memory diagnostics",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 413,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/413",
+      "change": "Assemble shared HiCache pools for Mistral 5 with a bundled W4 draft",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 414,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/414",
+      "change": "Require complete HiCache reads and NIXL FILE registration for Mistral 5",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 415,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/415",
+      "change": "Report LeChonk MXFP4 expert preparation and first kernel calls",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 416,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/416",
+      "change": "Detect NIXL FILE path support without forcing a startup error",
+      "disposition": "superseded by #421",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 417,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/417",
+      "change": "Add --suppress-metrics-access-log for successful Rust metrics polls",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 419,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/419",
+      "change": "Reject irregular NGRAM drafts before LeChonk chain verification",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 420,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/420",
+      "change": "Reproduce the LeChonk 64K FR-Spec draft map offline",
+      "disposition": "merged",
+      "area": "NEXTN, replay and FR-Spec"
+    },
+    {
+      "number": 421,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/421",
+      "change": "Use shipped NIXL FILE paths directly and remove the startup probe",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 422,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/422",
+      "change": "Fix repeated tool-call IDs across native Mistral v15 turns",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 423,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/423",
+      "change": "Use editable native serve commands for Flash-Next and the LeChonk beta",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 424,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/424",
+      "change": "Reuse grouped LeChonk expert weights at smaller W4 verification batches",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 425,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/425",
+      "change": "Keep restored prefixes recent during NIXL FILE cache eviction",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 426,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/426",
+      "change": "Use upstream B12x L2 eviction hints for LeChonk grouped FP8 index reads",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 427,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/427",
+      "change": "Score the four LeChonk C1 verification queries in independent B12x groups",
+      "disposition": "merged",
+      "area": "SM120 expert and recurrent kernels"
+    },
+    {
+      "number": 428,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/428",
+      "change": "Fix Rust HiCache restores that reject kv_scales on Flash-Next and LeChonk",
+      "disposition": "merged",
+      "area": "Memory and disk persistence"
+    },
+    {
+      "number": 429,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/429",
+      "change": "Preserve standalone Codex page context in Nano Responses history",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 430,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/430",
+      "change": "Align the 3.5.0 image with native pins and build Rust video support",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    },
+    {
+      "number": 431,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/431",
+      "change": "Support Nano images in Messages, token counts and Responses",
+      "disposition": "merged",
+      "area": "Client history, tools and media"
+    },
+    {
+      "number": 432,
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/432",
+      "change": "Align 3.5.0 package provenance and Nano startup labels with native qualification",
+      "disposition": "merged",
+      "area": "Setup, dependencies and diagnostics"
+    }
+  ],
+  "publication_pr": null
+}

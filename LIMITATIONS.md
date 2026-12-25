@@ -2,50 +2,53 @@
 
 ## Evidence scope
 
-Penny Royal 3.3.1 supports **Qwen3.8 Flash-Next ModelOpt NVFP4** on RTX PRO
-6000 Blackwell with native NEXTN and FR-Spec. Use the
-checkpoint files in their original distributed shard layout; user-repacked
-checkpoints are outside the supported configuration. The [release
-record](release-3.3.1.json) names the image identity.
+Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 with native
+NEXTN and FR-Spec on RTX PRO 6000 Blackwell. Use the distributed checkpoint
+shards in their original layout. LeChonk Nano runs natively on one GPU.
 
-| Configuration | What we checked |
+| Configuration | Coverage |
 |---|---|
-| One GPU, FR-Spec (`next`) | [December 18 native checks](RESULTS.md#qualification-by-revision) covered retrieval, cache reuse, Chat, Responses, Messages and vision. The [3.3.1 container check](release-3.3.1.json) covered Codex, dependent tools, vision and redirected image URLs. |
-| Two GPUs (TP2) | We checked the launch settings on CPU. [Community GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) cover the earlier test image, 3.2.1 and 3.2.2. |
+| Flash-Next `next` | One GPU, fixed W4, packed scales, FP8 KV and automatic sizing. |
+| Flash-Next TP2 | CPU launch checks only in 3.5.0. See [earlier community GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus). |
+| Official Nano Preview | Single SM120 GPU, native W4, B12x, MXFP8 prefill, FP8 KV and an optional 64K draft map. Launch it [directly](configs/pennyroyal/LECHONK.md). |
 
-The 3.3.0 native run used xhigh reasoning and 48 GB of HiCache. The 3.3.0
-container used medium reasoning and 32 GB. Both explicitly disabled NIXL.
+[3.5.0 results](RESULTS.md#penny-royal-350) separate the live runs, focused tests
+and dated reuse. A single million-token request does not establish capacity
+for eight such requests at once.
 
-The [3.3.1 native checks](RESULTS.md#penny-royal-331) covered Codex,
-Claude Code, Open WebUI and Pi on one GPU. Responses is stateless.
-Keep conversation history in your client. Penny accepts the encrypted
-reasoning include without returning encrypted content. Hosted OpenAI web
-search remains unsupported. [Client settings](CONFIGURATION.md#codex-and-claude-code)
+Responses is stateless. Keep history in your client. Codex page selections,
+tool results and resume passed on both models. Hosted OpenAI search remains
+unsupported. Nano v15 tool results carry no ID labels in the rendered prompt.
+When results could be confused, call tools sequentially. Match each result
+to a real call exactly once. [Client settings](CONFIGURATION.md#codex-and-claude-code)
 
 ## Images in chat
 
-Send images [inline or by HTTP or HTTPS URL](CONFIGURATION.md#image-urls).
-The model sees only the first frame of an animated GIF or WebP image.
-The Rust Chat Completions endpoint rejects video, audio and file parts.
-Python preprocessing settings do not control the Rust image cache.
+Send images [inline or by URL](CONFIGURATION.md#image-urls). Animated GIF and
+WebP contribute their first frame. Both models handle images in Chat
+Completions, Responses and Messages, including Claude Code Read. Check
+[image counts](RESULTS.md#image-token-accounting) against fresh and cached input together.
+
+Video requires [FFmpeg headers at build time](BUILD.md#optional-video-support)
+and a decoder for the clip at runtime. Chat Completions samples frames and
+ignores audio. Nano receives timestamped stills. The tests used CPU
+preprocessing. Python cache settings do not control the Rust image cache.
 
 ## Memory and startup
 
-- **The 524,288-token limit applies to one request.** All active requests
-  share the GPU pool. More concurrent requests and extra recurrent state
-  slots can reduce the space available for long prompts. Check the capacity
-  reported at startup.
-- **Budget for the model as well as the cache.** The tested FP8 embedding
-  table alone occupies 47.68 GiB of host RAM. The default 32 GB HiCache
-  budget is additional. The host Mamba pool is carved from that same
-  budget, not added on top: the December 18 run moved 6.77 GB onto it
-  inside the 48 GB tier. Leave room for loading and the rest of the system.
+- **Context limits apply per request.** Flash-Next allows 524,288 tokens.
+  The official Nano checkpoint allows 1,048,576. Concurrent requests share
+  the GPU pool. Reserving extra recurrent state slots reduces the space
+  available for KV. Check the capacity reported at startup.
+- **Allow room for the model and the cache.** The tested Flash-Next FP8
+  embedding table alone occupies 47.68 GiB of host RAM. Its default HiCache
+  budget adds 32 GB per rank. Nano defaults to 48 GB on one GPU. Both
+  recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
-- **The NEXTN recipes need the Rust serving parts.** These launches serve
-  through the compiled Rust HTTP frontend and run the cache tree in Rust.
-  The image and a complete build carry both, and a launch missing either
-  stops at startup. A buffer-only host cache mode is not supported on the
-  Rust tree, and the offline engine interface refuses the Rust frontend.
+- **Both recipes require the Rust HTTP server.** Flash-Next also requires
+  the Rust cache tree, which rejects a buffer-only host cache. Nano uses
+  UnifiedTreeCore. The offline engine interface cannot start the Rust
+  frontend.
 - **Packed expert scales require one GPU.** Two-GPU FR-Spec uses the model’s
   default scales. The packed backend cannot use CPU weight offload, CUDA IPC
   weight caching or live weight updates.
@@ -67,17 +70,19 @@ eviction, incomplete state or changed [namespace](MEMORY-AND-PERSISTENCE.md#repr
 can require recomputation. Keep an independent copy of any conversation you
 need to retain.
 
-Both releases recorded a cold retrieval and a separate restore. For 3.3,
-the December 18 run at `50338b41558` cold-retrieved all three keys in
+Flash-Next enables NIXL FILE by default. On Nano, supply `--nixl on` and
+`--nixl-storage-base DIR` for disk reuse. In the [3.5.0 restart checks](RESULTS.md#disk-restore-and-branching),
+Flash-Next restored 63,872 tokens and Nano restored 63,808. Both answered
+the edited question and then recovered the original answer.
+
+For 3.3, the December 18 run at `50338b41558` retrieved all three keys in
 **489,921 tokens**, and a separate fresh-process check at `7e32f9f4b5f`
 restored **31,936 of a 31,940-token prompt** through NIXL FILE with all keys.
 The December 11 3.2.2 checks at `0e1ce6eadcf` recorded the same pair, as
 [earlier results](RESULTS.md#penny-royal-322) show. The focused December 18
-run and the December 19 container check each disabled NIXL explicitly;
-`NIXL=off` is an opt-out, not the default. The earlier Docker restart
-checks exercised the model’s startup files with NIXL off.
+run and the December 19 container check each disabled NIXL explicitly.
 
-The experimental NVFP4 KV cache is off and unqualified. It takes an explicit
+The experimental Flash-Next NVFP4 KV cache is off and unqualified. It takes an explicit
 `--kv-cache-dtype nvfp4` with `SGLANG_QSA_NVFP4_KV=1`, runs only on SM120
 with the FlashInfer attention paths and a native draft that inherits the KV
 format, keeps the host tier in RAM only without the disk tier, and has no
@@ -87,9 +92,11 @@ configurator selector. No measurement in this guide covers it.
 tracks a TP2 report of short or missing disk writes when the host Mamba
 pool filled on 3.1.7 and 3.2.0. On the same host, a
 [3.2.1 follow-up](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7590338593)
-restored 24,064 tokens after a full-pool write. That successful run leaves
-the cause of the earlier failures open. To check your own workload, compare
-`cached_storage_len` with the prefix you expected to reuse after restart.
+restored 24,064 tokens after a full-pool write. The problem recurred on
+[3.3.0 with 16 host slots and 48 GPU slots](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7878831356).
+On 3.3.1 the reporter restored 24,064 tokens after increasing host capacity
+to 87 slots per rank. See [host Mamba sizing and restart checks](MEMORY-AND-PERSISTENCE.md#host-mamba-slots)
+for the workaround. These runs do not establish a minimum slot count.
 
 Filesystem watermarks include other data on the drive. The optional NIXL
 byte budget applies to the active namespace and can be exceeded between
@@ -102,6 +109,10 @@ measures the named checkpoint, settings and prompts. It does not establish
 how much quality changes relative to the original higher-precision model or
 unmodified upstream SGLang. Lossless reconstruction of expert scale bytes
 answers a narrower question about how Penny stores the loaded model.
+
+In 3.5.0 both models passed 25 of 30 automatic tool checks. Each made
+29 exact selections with arguments. [The results](RESULTS.md#penny-royal-350)
+explain the wording misses and Nano's retry at the generation limit.
 
 In the [3.3 reasoning suite](RESULTS.md#qualification-by-revision), one
 sequential answer contained a pseudocode error that capped the score at
@@ -143,7 +154,7 @@ a change to a particular optimization.
 ## Reproducibility
 
 The [native build](BUILD.md) and [prebuilt image](docker/pennyroyal/README.md)
-need a compatible driver and separately downloaded model files. The [release record](release-3.3.1.json) lists the image digest and the package checks against the December 19 native environment.
+need a compatible driver and separately downloaded model files. The [release record](release-3.5.0.json) distinguishes the native baseline from image verification.
 
 For a repeatable setup, record your checkpoint revision, launch settings,
 GPU configuration and the source commit or image digest.

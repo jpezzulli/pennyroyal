@@ -1,5 +1,14 @@
 # Penny Royal release history
 
+## 3.5.0 — Native LeChonk Nano, video and disk cache reuse
+
+Flash-Next remains the default. Both native recipes expose editable serve
+commands. The Rust frontend handles inline GIF and WebP, video on builds with
+FFmpeg support, and images in Codex page history and Claude Code tool results. Disk cleanup
+now accounts for complete prefix restores.
+
+[Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)
+
 ## 3.3.1 — Client compatibility
 
 Restores Codex history replay, Claude Code thinking and tool handling, and image input across all three APIs. Chat Completions again honors sampling, stop and reasoning controls and keeps separate cache keys isolated. We tested the native server with Codex, Claude Code, Open WebUI and Pi.

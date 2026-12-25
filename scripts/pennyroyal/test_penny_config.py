@@ -2315,7 +2315,7 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
         line = [line for line in reloaded.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: recipe default", line)
-        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        self.assertIn("(unset: single-GPU FR-Spec uses fixed-w4 from 3.3 onward", line)
         # The same literal typed with double quotes for the shell is that policy,
         # not a value wrapped in punctuation: the quotes are quoting, the name is
         # the name, and nothing was expanded or evaluated to find out.
@@ -3504,13 +3504,13 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             (
                 {},
                 {},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(unset:",
             ),
             (
                 {"PENNY_MTP_POLICY": ""},
                 {"PENNY_MTP_POLICY": "adaptive"},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(saved blank:",
             ),
             ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "tiered", "(unset:"),

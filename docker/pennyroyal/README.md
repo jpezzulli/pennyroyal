@@ -37,18 +37,18 @@ is copied out of the image and no image rebuild is needed.
 - <a id="selinux-hosts"></a>**SELinux hosts.** Check that directory labels and ownership
   let the container read the model and startup mounts, write to `/cache`,
   and write to `/nixl` when the disk tier is enabled.
-- Allow 32 GB for HiCache and about 48 GiB for the RAM-backed PLE embedding
-  table at the default settings. Leave room for loading and the OS.
+- Allow 32 GB per rank for HiCache (64 GB on TP2) and about 48 GiB for
+  the RAM-backed PLE embedding table. Leave room for loading and the OS.
 - If using NIXL, a local filesystem supporting its O_DIRECT/io_uring path.
 
 <a id="configure-and-start"></a>
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.3.1 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.3.1.md) · [Release record](../../release-3.3.1.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.0.md) · [Release record](../../release-3.5.0.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.3.1'
+RELEASE_REF='pennyroyal-v3.5.0'
 BASE="https://raw.githubusercontent.com/jpezzulli/pennyroyal/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -93,7 +93,8 @@ turn them on; the Prometheus `/metrics` endpoint is unchanged.
 
 <a id="profiles-and-checks"></a>
 
-3.3 ships only `next`. It uses the model’s native NEXTN head with FR-Spec.
+For Nano, use the [native LeChonk guide](../../configs/pennyroyal/LECHONK.md).
+The 3.5.0 image launches Flash-Next with `next` and the model’s native NEXTN head with FR-Spec.
 The head drafts from 65,536 token IDs and the target verifies against the
 full vocabulary. Strict thinking filters tool-call markers during reasoning
 on both GPU configurations.
@@ -126,28 +127,35 @@ image cache is off by default. The `PENNY_MM_PREPROCESS_CACHE_DIR` and
 `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` settings apply to Python preprocessing
 and do not enable the Rust cache.
 
+The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
+built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
+Both the local and hosted images decoded VP9 in WebM and H.264 Baseline in
+MP4. Neither includes an HEVC decoder. Check the codec if an MP4 works on
+the host but fails in the container.
+
 ## Start and verify
 
-Start the 3.3.1 image from your launch folder. The default Flash-Next FR-Spec
+Start the 3.5.0 image from your launch folder. The default Flash-Next FR-Spec
 recipe needs only the target checkpoint.
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0'
 ./run.sh --image "$IMAGE"
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-To pin the exact image we tested, use this reference in place of the tag.
+To pin the exact [build](../../release-3.5.0.json), use
+`ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f`
+in place of the versioned image name.
 
-```text
-ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:316871ad94783da6d08129f1cb530c9f210a44beb14088d9661b07696fc0aec2
-```
-
-**Upgrading from 3.3.0.** Keep your launch folder and mounted settings.
-Stop the old container and start the new image with the command above,
-preserving any extra flags you normally pass. Update saved image tags and
-digest pins as well. [Check the Responses endpoint](../../RUN.md#check-codex-compatibility)
-after the server starts.
+**Upgrading from 3.3.x.** Download the [matching files](#get-the-launch-files)
+in a fresh directory or regenerate the folder with the 3.5.0 configurator.
+Transfer your host paths, model path inside the container, GPU selection,
+user IDs and cache settings. Update any saved image tag or digest. Keep the
+old folder with its matching image for rollback. Stop the previous container,
+start the new one and [check Responses](../../RUN.md#check-codex-compatibility).
+Existing disk namespaces can remain in place. The launcher selects the
+namespace for this revision.
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from
@@ -173,17 +181,18 @@ in `run.sh`, `--image` or `PENNYROYAL_IMAGE`. If you use the
 launch folder. Keep the original folder with its matching image if you
 still need a [3.2.2 launcher](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/docker/pennyroyal/README.md).
 
-### Development launcher switches
+<a id="development-launcher-switches"></a>
 
-With matching development launch files and an image built from the same
-source, `./run.sh --image "$DEV_IMAGE" -- --help` lists the
-[Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec) without
-requesting GPUs or mounting data.
-The released 3.3.1 image uses the saved settings above.
+### Recipe switches
+
+With the matching 3.5.0 startup files, `./run.sh --image "$IMAGE" -- --help`
+lists the [Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec)
+without requesting GPUs or mounting data. Options after `--` override
+the saved recipe values for that launch.
 
 ```bash
 ./run.sh \
-  --image "$DEV_IMAGE" \
+  --image "$IMAGE" \
   --models "$HOME/models" \
   --cache "$HOME/.cache/pennyroyal" \
   --no-nixl \
@@ -195,7 +204,7 @@ The released 3.3.1 image uses the saved settings above.
   --nixl off
 ```
 
-Set `DEV_IMAGE` to your matching image. Before `--`, choose host mounts,
+Before `--`, choose host mounts,
 devices and permissions. After `--`, use paths inside the container.
 These switches override the mounted startup file. Without them the file
 retains its saved choices and existing environment handling. The built-in
@@ -203,7 +212,7 @@ retains its saved choices and existing environment handling. The built-in
 
 ## Optional disk caching
 
-NIXL is **on by default**. To turn it off:
+NIXL is **on by default**. With `run.sh`, make both changes to turn it off.
 
 1. Set `NIXL=off` in your startup file.
 2. Add `--no-nixl` to `run.sh` so it skips the disk-cache mount.
@@ -211,6 +220,10 @@ NIXL is **on by default**. To turn it off:
 ```bash
 ./run.sh --image "$IMAGE" --startup config/start-flash-next-frspec.sh --no-nixl
 ```
+
+For Compose, add `NIXL: "off"` under the service's `environment` in
+`compose.yaml`. The supplied file does not read this key from `.env`.
+You can then remove the bind mount whose target is `/nixl`.
 
 GPU radix caching and RAM HiCache stay active. Existing disk-cache data is
 not deleted. NVMe PLE is separate: if using it with NIXL off, also pass

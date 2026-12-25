@@ -1,10 +1,11 @@
 # Penny Royal configuration reference
 
-Penny Royal 3.3 runs Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
+Penny Royal 3.5.0 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
+For the single-GPU native Nano profile, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options).
 
-[Native startup](RUN.md) · [Docker](docker/pennyroyal/README.md) · [Guided setup](CONFIGURE.md) · [Measured results](RESULTS.md#penny-royal-33)
+[Native startup](RUN.md) · [Docker](docker/pennyroyal/README.md) · [Guided setup](CONFIGURE.md) · [Measured results](RESULTS.md#penny-royal-350)
 
 ## Where settings live
 
@@ -43,7 +44,7 @@ Each request can use up to 524,288 tokens within the shared GPU cache.
 
 ### Legacy profiles
 
-3.3 retires `next-plain`, `next-dflash2` and `27b`. Setup refuses a saved
+Version 3.3 retired `next-plain`, `next-dflash2` and `27b`. Setup refuses a saved
 selection of any of these profiles. Start a fresh `next` setup with a
 supported checkpoint or use the [3.2.2 configuration guide](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/CONFIGURATION.md).
 A saved `container:next` still selects `next`. An old `DRAFT_MODEL` line in
@@ -77,9 +78,10 @@ W4 sampler and cache reporting are specific to the single-GPU packed
 |---|---|---|
 | `TARGET_MODEL` | required | Use an absolute path for the direct recipe. Native setup also accepts paths relative to `REPO_ROOT`. For Docker, use the path inside `/models`. |
 | `SERVED_MODEL_NAME` | `pennyroyal` | Export an alias before starting the launcher, or set it in Compose. Use that ID in API requests. Avoid a leading dash or colon. Requested by @partizanna in [#169](https://github.com/jpezzulli/pennyroyal/issues/169). |
-| `PENNYROYAL_PROFILE` | `next` | The only 3.3 profile. An explicit `--profile next` overrides an inherited selection. Reconfigure a retired saved file first. |
+| `PENNYROYAL_PROFILE` | `next` | Flash-Next profile for guided setup. An explicit `--profile next` overrides an inherited selection. Reconfigure a retired saved file first. |
 | `REPO_ROOT` / `VENV_PATH` | Checkout and its `.venv` | Native setup uses these to locate the recipe and environment. |
-| `PYTHON` | `$REPO_ROOT/.venv/bin/python` | Interpreter for the native FR-Spec launcher. |
+| `PYTHON` | `$REPO_ROOT/.venv/bin/python` | With only this override, the native launcher selects `sglang` from the same directory. |
+| `SGLANG_EXE` | `$REPO_ROOT/.venv/bin/sglang` | An explicit path selects the CLI. Keep the Python interpreter in the same environment. |
 | `CACHE_BASE` | Native setup `~/.cache/pennyroyal`, Docker `/cache` | Writable root for compiler, runtime and [startup caches](#startup-caching). See the WSL2 note below. |
 | `NIXL_STORAGE_BASE` | Native setup `~/.local/share/pennyroyal/nixl`, Docker `/nixl` | Persistent NIXL root; required only while `NIXL=on`. |
 
@@ -90,7 +92,8 @@ When running the shell recipe directly, set `CACHE_BASE` and, if NIXL is on,
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_HICACHE_SIZE_GB` | 32 | Host KV and Mamba state share this budget in decimal GB. Use a positive integer. Allow about 48 GiB more for RAM-backed PLE on the tested model. |
+| `PENNY_HICACHE_SIZE_GB` | 32 | Host RAM per rank for KV, sparse index keys and Mamba state. Use a positive integer in decimal GB. Allow about 48 GiB more for RAM-backed PLE on the tested model. |
+| `SGLANG_HICACHE_MAMBA_EXTRA_GB` | Unset | Shift part of that budget from KV and sparse index keys to host Mamba slots. [How to set it](#adjust-the-host-mamba-pool) |
 | `MAX_TOTAL_TOKENS` | Automatic | Leave blank for automatic GPU KV sizing. A manual cap must be a positive multiple of 64. The per-request limit stays at 524,288. |
 | `MAX_RUNNING_REQUESTS` | 7 at TP1, 4 at TP2 | Maximum number of active requests. |
 | `MAX_MAMBA_CACHE_SIZE` | 36 at TP1, 24 at TP2 | Device slots for recurrent state. |
@@ -98,6 +101,49 @@ When running the shell recipe directly, set `CACHE_BASE` and, if NIXL is on,
 | `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). [Startup caching](#startup-caching) under `CACHE_BASE` is separate and stays on with `NIXL=off`. |
 | `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
 | `PENNY_PLE_NVME_MODEL` | unset | Path to the prepared NVMe PLE snapshot. |
+
+### Adjust the host Mamba pool
+
+By default, HiCache divides RAM in proportion to the GPU pool sizes in bytes.
+If [NIXL writes fall short under load](MEMORY-AND-PERSISTENCE.md#host-mamba-slots),
+you can give host Mamba more room at the cost of fewer cached KV tokens.
+The override leaves total HiCache RAM and GPU Mamba slots unchanged.
+
+A positive value requests extra decimal GB per rank. The transfer stops
+when KV and sparse index keys together have 16 GB left. If they already
+have 16 GB or less, nothing moves. With a 16 GB HiCache budget, raise the
+total first if you have RAM available.
+
+In the [two-GPU example from #217](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506),
+each rank shifts 2 GB within its 20 GB budget. Total HiCache RAM is 40 GB.
+
+On the native recipe, or after `--` in the matching Docker wrapper, pass
+`--hicache-size 20 --hicache-mamba-extra-gb 2` to use these values for
+one launch. The same settings can be saved as follows.
+
+**Native.** Put both lines in the file passed to `./run-penny --config`.
+For the [direct recipe](RUN.md#launch-flash-next-with-fr-spec), export both
+variables in the launching shell.
+
+```dotenv
+PENNY_HICACHE_SIZE_GB=20
+SGLANG_HICACHE_MAMBA_EXTRA_GB=2
+```
+
+**Docker with `run.sh`.** Replace the existing size line in the mounted
+[`config/start-flash-next-frspec.sh`](docker/pennyroyal/launch/config/start-flash-next-frspec.sh)
+with these two lines. The script passes the size as a flag and must export
+the override to the server.
+
+```bash
+HICACHE_SIZE_GB=20
+export SGLANG_HICACHE_MAMBA_EXTRA_GB=2
+```
+
+**Compose.** Set `PENNY_HICACHE_SIZE_GB=20` in `.env`. The supplied Compose
+file does not forward the Mamba override from `.env`. Add
+`SGLANG_HICACHE_MAMBA_EXTRA_GB: "2"` to the `pennyroyal` service’s
+[`environment` mapping](docker/pennyroyal/compose.yaml).
 
 ## GPUs, TP and media
 
@@ -114,7 +160,7 @@ Expose both cards and set `TP_SIZE=2`. Use `CUDA_VISIBLE_DEVICES=0,1` for the
 direct native recipe, `--gpu 0,1` for `run.sh`, or `device_ids: ["0", "1"]`
 in the Compose device reservation. Remove any saved packed-scale override.
 The [community reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) cover
-earlier two-GPU builds. The 3.3 two-GPU launch checks ran on CPU.
+earlier two-GPU builds. The 3.5.0 two-GPU launch checks ran on CPU.
 
 ### CUDA memory allocation
 
@@ -141,9 +187,8 @@ controls the pinned HiCache pool in host RAM.
 
 ### Image preprocessing device
 
-The default is `cpu`. GPU preprocessing in Rust requires the [native
-development checkout](BUILD.md#development-checkouts) and its matching Rust
-server extension. The 3.3.1 Rust server processes images on the CPU.
+The default is `cpu`. This is the path tested on both models for 3.5.0.
+For GPU preprocessing, use the 3.5.0 Rust extension and select a visible device.
 
 In the Flash-Next [launch command](configs/pennyroyal/flash-next.sh.example),
 set `--mm-preprocess-device cpu` or `--mm-preprocess-device cuda:N`.
@@ -166,9 +211,9 @@ allocations are separate from this budget.
 
 Flash-Next uses nvJPEG for supported JPEGs on CUDA. Other images decode
 on the CPU. The selected GPU resizes, normalizes and packs the pixels.
-With vision enabled, LeChonk beta uses the same environment setting and
+LeChonk Nano uses the same environment setting and
 keeps its CPU image decoder. Its selected GPU resizes and normalizes the
-pixels. The stock text-only LeChonk recipe leaves vision off.
+pixels. The native Nano recipe enables vision.
 
 An explicit CUDA selection requires a visible device and the CUDA driver
 and NVRTC libraries. Flash-Next also needs nvJPEG. Check the Rust startup
@@ -185,23 +230,21 @@ installation. A saved directory requires a positive budget in MiB.
 
 ### Image URLs
 
-Chat Completions, Responses, Messages and Messages token counting accept
-inline PNG, JPEG, GIF and WebP images. For animated GIF and WebP files,
-the model sees only the first frame. If you run 3.3.1, send inline images
-as PNG or JPEG.
-
-All four endpoints also accept HTTP and HTTPS image URLs. The server
-fetches the image, so the address must be reachable from the server or
-container.
+Flash-Next accepts inline PNG, JPEG, GIF and WebP in Chat Completions,
+Responses, Messages and Messages token counting. Animated images contribute
+their first frame. Nano also accepts images on all four routes.
+Use an inline data URL or an HTTP or HTTPS URL reachable from the server.
 
 By default the server allows downloads from any host and limits each
-file to 64 MiB. To restrict downloads, add these server flags inside
-`launch_args=(serve ...)` in your native `serve-flash-next-frspec.sh` or
-mounted Docker `config/start-flash-next-frspec.sh`, then restart.
+file to 64 MiB. To restrict downloads, insert the two lines below before
+`--model-path` in the server command and restart. On native, edit the
+`exec "$SGLANG_EXE" serve` command in the selected recipe. For mounted Docker
+edit the `launch_args=(serve ...)` array in `config/start-flash-next-frspec.sh`.
+These options go directly to the server, so keep the trailing backslashes.
 
 ```text
---allowed-media-domains images.example.org cdn.example.org
---media-url-max-file-size-mb 32
+  --allowed-media-domains images.example.org cdn.example.org \
+  --media-url-max-file-size-mb 32 \
 ```
 
 Replace the example names with exact hostnames, without schemes, paths or
@@ -217,7 +260,7 @@ all ports, or `[2001:db8::1]:8443` to match that explicit port only.
 
 ### Video input
 
-The [native development build with video support](BUILD.md#optional-video-support)
+A [native build with video support](BUILD.md#optional-video-support)
 accepts `video_url` in user messages on `/v1/chat/completions`. Replace
 the example URL with an MP4 or WebM the server can reach.
 
@@ -246,8 +289,7 @@ The worker samples about two frames per second across the clip, including
 the first and last frames. It selects an even count from 2 to 768 and
 ignores audio. Times use frame indices and average frame rate, so they can
 be approximate on variable-rate clips. Flash-Next sees timestamped frame
-pairs. With vision enabled, LeChonk beta sees individual timestamped
-images in order. Its default launcher is text-only.
+pairs. LeChonk Nano sees individual timestamped stills in order.
 
 For Flash-Next video, omit the `video` section of `--mm-process-config`
 or leave it empty. Leave `VIDEO_MAX_PIXELS` unset or set it to the
@@ -261,7 +303,7 @@ The default is CPU. Selecting `cuda:1`, for example, requires NVDEC support
 for the clip on the second visible GPU. Unsupported clips fail on that
 device. Sampled frames pass through host memory for color conversion and
 Flash-Next's initial resize. The selected GPU handles the final pixel
-transforms. GPU video decoding remains unverified in this preview.
+transforms. The 3.5.0 tests used CPU video decoding.
 
 ## Speculation and precision escape hatches
 
@@ -273,14 +315,17 @@ transforms. GPU video decoding remains unverified in this preview.
 **Experimental NVFP4 KV** is separate from the model’s NVFP4 weights.
 It is off by default and has no configurator option. The [experimental
 instructions](docs/qsa-nvfp4-kv.md) require one SM120 GPU, FlashInfer
-attention and NIXL off. The 3.3 qualification used FP8 KV.
+attention and NIXL off. The 3.5.0 qualification used FP8 KV.
 
 ## Reasoning and request behaviour
 
-`PENNY_REASONING_EFFORT` defaults to `medium`. Choose `none`, `minimal`, `low`,
+For Flash-Next, `PENNY_REASONING_EFFORT` defaults to `medium`. Choose `none`, `minimal`, `low`,
 `medium`, `high`, `xhigh` or `max`. An explicit Chat `reasoning_effort` or
 Responses `reasoning.effort` takes precedence. The launch uses the bundled
 [Froggeric template](configs/pennyroyal/templates/README.md).
+
+LeChonk Nano uses the checkpoint’s v15 format and defaults to `xhigh`.
+Requesting `reasoning_effort=none` on Nano returns HTTP 400.
 
 The launcher exports `SGLANG_FORWARD_UNKNOWN_TOOLS=true` for Python tool
 detection. The Rust server uses its own parser. A client that executes
@@ -315,10 +360,21 @@ Keep the model name exact. Adding `[1m]` changes the requested model ID.
 See [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
 and [gateway credentials](https://code.claude.com/docs/en/llm-gateway-connect).
 
-Both adapters accept images in user messages and tool results.
+On Flash-Next, both adapters accept images in user messages and tool results.
 Responses uses `input_image` with a data URL or an [image URL](#image-urls).
 Messages uses an `image` block with a `base64` or `url` source. File
 references are unsupported.
+
+**LeChonk Nano.** Codex can resume a conversation containing page images,
+selections and tool results. Each image stays with the result that supplied
+it when parallel replies arrive in reverse order. Keep the original call IDs and send each
+result once. The v15 prompt format leaves parallel result blocks unlabelled.
+Use sequential calls when the distinction between outputs matters.
+
+Claude Code can use a JPEG returned by Read on both models. For Messages,
+compare `/v1/messages/count_tokens` with `input_tokens` plus cache reads
+and any cache creation tokens when cache reporting is enabled. Responses
+already includes cached tokens in its input total. [Measured examples](RESULTS.md#image-token-accounting)
 
 Messages can constrain a text response to a JSON schema or
 apply a tool constraint. Send those requests separately. With
@@ -333,6 +389,20 @@ The Rust server exposes Prometheus metrics at `/metrics`. For the optional
 value is a path to a file the server can read. In Docker, mount the file
 read-only and use its container path. Leave both settings blank to keep
 Live off. Published stall diagnostics also default off.
+
+By default the Rust access log groups repeated successful metrics polls.
+Add `--suppress-metrics-access-log` to a native recipe to silence successful
+GETs to `/metrics` and `/metrics/`, including queries. Collection continues.
+Errors and requests to other routes still follow the normal logging settings.
+The mounted Docker startup script does not accept this switch.
+
+### CPU reservation
+
+The direct `sglang serve --scheduler-launch-cores N` option reserves CPUs
+from the process’s allowed set for scheduler launch with the embedded Rust
+server. Use a positive count that leaves room for the other workers. The
+native Nano command requests eight. Check CPU affinity if startup rejects
+the reservation.
 
 ## Host and build controls
 
@@ -387,7 +457,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |
@@ -409,8 +479,8 @@ from a launch generated with `NIXL=off`.
   to `run.sh`. If you stream PLE from NVMe, also pass `--nvme-ple`.
 - Keep `CACHE_BASE` writable even with NIXL off. The startup caches and
   compiled kernels still use it.
-- Clear saved policy, request and slot overrides to adopt the defaults
-  for a new GPU count.
+- To adopt the defaults for a new GPU count, [clear the saved policy,
+  request and slot overrides](CONFIGURE.md#update-the-setup-files).
 
 ## Restarts and cache effects
 

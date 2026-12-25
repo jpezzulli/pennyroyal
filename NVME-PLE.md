@@ -103,7 +103,7 @@ only in NVMe mode.
 
 ### Inside the container
 
-Use the [3.3.1 launch files](docker/pennyroyal/README.md) with the matching
+Use the [3.5.0 launch files](docker/pennyroyal/README.md) with the matching
 image. It includes the required reader (`0.2.0+pennyroyal2`) in
 `/opt/pennyroyal/.ple-nvme`. This example keeps conversation caching in
 GPU and host memory while streaming the PLE table from NVMe.
@@ -120,7 +120,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --volume /srv/models/RadixArk-Qwen3.8-Flash-Next-NVFP4:/models/RadixArk-Qwen3.8-Flash-Next-NVFP4:ro \
   --volume /srv/models/prepared:/models/prepared \
   --entrypoint /opt/pennyroyal/.venv/bin/python \
-  ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1 \
+  ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0 \
   /opt/pennyroyal/scripts/pennyroyal/prepare_ple_nvme.py \
     --source /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
     --output /models/prepared/flash-next-ple

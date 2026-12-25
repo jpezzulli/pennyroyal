@@ -726,7 +726,7 @@ class SetupSessionTests(FixtureMixin):
         self.assertEqual(plan.origins["PENNY_MTP_POLICY"], "not set")
         line = [line for line in plan.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: recipe default", line)
-        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        self.assertIn("(unset: single-GPU FR-Spec uses fixed-w4 from 3.3 onward", line)
         self.assertNotIn("--speculative", line)
         # The blank the file already carries is a decision, so Enter keeps the
         # blank (and the suppression it buys) instead of dropping the line.
