@@ -451,11 +451,14 @@ class HiCacheL3Cleaner:
         # (the active namespace). Concurrent writers can transiently exceed it.
         cache_bytes = sum(group.allocated for group in groups.values())
         quota_pressure = quota_enabled and cache_bytes > self.max_cache_bytes
-        ordered = sorted(groups.values(), key=lambda group: group.mtime)
-        if not any(quota_pressure or group.base_dirs & hot_dirs for group in ordered):
+        if not quota_pressure and (
+            not hot_dirs
+            or not any(group.base_dirs & hot_dirs for group in groups.values())
+        ):
             # No quota pressure and no group lives on a hot filesystem.
             return False
 
+        ordered = sorted(groups.values(), key=lambda group: group.mtime)
         deleted_groups = 0
         deleted_files = 0
         bytes_deleted = 0
