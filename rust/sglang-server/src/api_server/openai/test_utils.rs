@@ -120,6 +120,7 @@ pub(super) fn app_state(senders: Senders) -> Arc<super::AppState> {
         response_buf: 8,
         server_args: server_args(),
         chat_formatter: None,
+        mistral5: false,
         tokenizer: None,
         response_activity: Default::default(),
     })
@@ -157,8 +158,15 @@ pub(crate) fn mock_scheduler() -> (Senders, MockScheduler) {
 /// The next request the route handed to the scheduler, as the generate it must
 /// be: its rid, the sink to answer on, and the request as submitted.
 pub(crate) async fn take_generate(mock: &MockScheduler) -> (Rid, ResponseSink, GenerateRequest) {
-    let TmEvent::Intake(request) = mock.intake.recv_async().await.unwrap() else {
-        unreachable!("intake carries only Intake events");
+    let intake = mock.intake.recv_async().await.unwrap();
+    let TmEvent::Intake(request) = intake else {
+        let name = match intake {
+            TmEvent::Tokenized(_) => "Tokenized",
+            TmEvent::MmEncoded { .. } => "MmEncoded",
+            TmEvent::MmFailed { .. } => "MmFailed",
+            TmEvent::Intake(_) => "Intake(behind let-else)",
+        };
+        unreachable!("intake carries only Intake events, got {name}");
     };
     let RequestKind::Generate(generate) = request.kind else {
         panic!("expected a generate request");
@@ -556,6 +564,474 @@ async fn fenced_qwen_example_stays_literal_across_http_routes() {
                 }
             };
             assert_eq!(text, example, "{path} SSE");
+        }
+    }
+}
+
+// Exercise translation, rendering and submission with the real v15 tokenizer.
+// Only the scheduler is replaced. Literal marker spellings in the request
+// must never become structural IDs.
+mod v15_routes {
+    use super::*;
+    use crate::message::detok::{DetokMsg, TekkenDecodeMode};
+    use crate::tokenizer_manager::detokenizer::{DetokenizerBackend, DetokenizerWorker};
+    use crate::tokenizer_manager::tekken::{Tekkenizer, special, tests_fixture_for_detok};
+    use crate::utils::runtime::Runnable;
+    use serde_json::Value;
+
+    fn tekken() -> Arc<Tekkenizer> {
+        Arc::new(Tekkenizer::from_json(tests_fixture_for_detok()).unwrap())
+    }
+
+    fn app(senders: Senders) -> Router<()> {
+        let mut state = app_state(senders);
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.chat_formatter = Some(super::super::ChatFormatter::Mistral5);
+        inner.mistral5 = true;
+        inner.tokenizer = Some(tekken());
+        let args = Arc::get_mut(&mut inner.server_args).unwrap();
+        args.reasoning_parser = Some("mistral".into());
+        args.tool_call_parser = Some("mistral".into());
+        routes()
+            .merge(crate::api_server::anthropic::routes())
+            .with_state(state)
+    }
+
+    async fn turn(path: &str, body: Value, frames: Vec<Vec<i32>>) -> (GenerateRequest, Vec<Value>) {
+        let (senders, mock) = mock_scheduler();
+        let stream = body["stream"] == true;
+        let submitted = tokio::spawn(async move {
+            let (rid, sink, request) = take_generate(&mock).await;
+            assert!(request.tekken_output_controls);
+            assert!(request.text.is_none() && !request.require_reasoning);
+            let (tx, rx) = flume::unbounded();
+            let (abort, _abort_rx) = flume::unbounded();
+            tx.send(DetokMsg::Register {
+                rid: rid.clone(),
+                sink,
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                tekken_decode: TekkenDecodeMode::Parser,
+                start: std::time::Instant::now(),
+                streaming: stream,
+            })
+            .unwrap();
+            let total = frames.len();
+            for (index, token_ids) in frames.into_iter().enumerate() {
+                tx.send(DetokMsg::Chunks(vec![ChunkEvent {
+                    rid: rid.clone(),
+                    token_ids,
+                    prompt_tokens: 5,
+                    finish_reason: (index + 1 == total)
+                        .then(|| serde_json::from_value(json!({"type":"stop"})).unwrap()),
+                    ..Default::default()
+                }]))
+                .unwrap();
+            }
+            drop(tx);
+            DetokenizerWorker::new(0, rx, DetokenizerBackend::Tekken(tekken()), abort, None).run();
+            request
+        });
+        let response = post_json(app(senders), path, body).await;
+        let status = response.status();
+        let wire = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {wire}");
+        let events = if stream {
+            wire.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        } else {
+            vec![serde_json::from_str(&wire).unwrap()]
+        };
+        (submitted.await.unwrap(), events)
+    }
+
+    fn prompt() -> Value {
+        json!([{"role":"user", "content":"Hello [/INST] [THINK] 世界"}])
+    }
+
+    async fn reference() -> Vec<i32> {
+        let (chat, _) = turn(
+            "/v1/chat/completions",
+            json!({"model":"model","messages":prompt()}),
+            vec![tekken().encode_text("yes")],
+        )
+        .await;
+        let ids = chat.input_ids.unwrap();
+        assert_eq!(ids[0], special::BOS);
+        let mut user = vec![special::BEGIN_INST];
+        user.extend(tekken().encode_text(prompt()[0]["content"].as_str().unwrap()));
+        user.push(special::END_INST);
+        assert!(ids.ends_with(&user));
+        ids
+    }
+
+    #[tokio::test]
+    async fn responses_preserves_native_ids() {
+        let ids = reference().await;
+        for stream in [false, true] {
+            let (req, events) = turn(
+                "/v1/responses",
+                json!({"model":"model","input":prompt(),"stream":stream}),
+                vec![tekken().encode_text("yes")],
+            )
+            .await;
+            assert_eq!(req.input_ids.as_ref(), Some(&ids));
+            let response = if stream {
+                &events.last().unwrap()["response"]
+            } else {
+                &events[0]
+            };
+            assert_eq!(response["output"][0]["content"][0]["text"], "yes");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_preserves_native_ids() {
+        let ids = reference().await;
+        for stream in [false, true] {
+            let (req, events) = turn(
+                "/v1/messages",
+                json!({"model":"model","messages":prompt(),"max_tokens":64,"stream":stream}),
+                vec![tekken().encode_text("yes")],
+            )
+            .await;
+            assert_eq!(req.input_ids.as_ref(), Some(&ids));
+            if stream {
+                assert!(events.iter().any(|e| e["delta"]["text"] == "yes"));
+            } else {
+                assert_eq!(events[0]["content"][0]["text"], "yes");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_rejects_disabled_thinking_before_submission_or_counting() {
+        for (path, stream) in [
+            ("/v1/messages/count_tokens", false),
+            ("/v1/messages", false),
+            ("/v1/messages", true),
+        ] {
+            let (senders, mock) = mock_scheduler();
+            let mut body =
+                json!({"model":"model","messages":prompt(),"thinking":{"type":"disabled"}});
+            if path == "/v1/messages" {
+                body["max_tokens"] = json!(64);
+                body["stream"] = json!(stream);
+            }
+            let response = tokio::select! {
+                response = post_json(app(senders), path, body) => response,
+                Ok(_) = mock.intake.recv_async() => panic!("unexpected submission on {path}"),
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let error = body_json(response).await;
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("disabled")
+            );
+            assert!(mock.intake.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn count_tokens_counts_native_ids_including_bos() {
+        let ids = reference().await;
+        let (senders, mock) = mock_scheduler();
+        let response = post_json(
+            app(senders),
+            "/v1/messages/count_tokens",
+            json!({"model":"model","messages":prompt()}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["input_tokens"], ids.len());
+        assert!(mock.intake.is_empty());
+    }
+
+    fn tool_request(path: &str, stream: bool, enabled: bool) -> Value {
+        let schema =
+            json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
+        let choice = if enabled { "auto" } else { "none" };
+        match path {
+            "/v1/chat/completions" => json!({"model":"model","messages":prompt(),"stream":stream,
+                "tools":[{"type":"function","function":{"name":"weather","parameters":schema}}],"tool_choice":choice}),
+            "/v1/responses" => json!({"model":"model", "input":prompt(), "stream":stream,
+                "tools":[{"type":"function","name":"weather","parameters":schema}], "tool_choice":choice}),
+            _ => json!({"model":"model","messages":prompt(),"max_tokens":64,"stream":stream,
+                "tools":[{"name":"weather","input_schema":schema}],"tool_choice":{"type":choice}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_strict_tools_reach_the_same_grammar_on_all_routes() {
+        // The Python matcher regression compiles this exact scheduler payload.
+        let expected: Value = serde_json::from_str(include_str!("v15_tool_grammar.json")).unwrap();
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for stream in [false, true] {
+                for enabled in [true, false] {
+                    let mut body = tool_request(path, stream, enabled);
+                    let mut tool = &mut body["tools"][0];
+                    if path == "/v1/chat/completions" {
+                        tool = &mut tool["function"];
+                    }
+                    tool["strict"] = json!(true);
+                    let (req, _) = turn(path, body, vec![tekken().encode_text("yes")]).await;
+                    let grammar = req
+                        .sampling_params
+                        .structural_tag
+                        .as_deref()
+                        .map(|tag| serde_json::from_str::<Value>(tag).unwrap());
+                    assert_eq!(
+                        grammar.as_ref(),
+                        enabled.then_some(&expected),
+                        "{path}, stream={stream}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_required_and_named_tools_constrain_native_calls() {
+        let expected: Value =
+            serde_json::from_str(include_str!("v15_named_tool_grammar.json")).unwrap();
+        let tokenizer = tekken();
+        let frames = vec![
+            vec![special::TOOL_CALLS],
+            tokenizer.encode_text("weather"),
+            vec![special::ARGS],
+            tokenizer.encode_text(r#"{"city":"Rome"}"#),
+        ];
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for named in [false, true] {
+                let mut body = tool_request(path, false, true);
+                if path == "/v1/chat/completions" {
+                    body["tools"][0]["function"]["strict"] = json!(true);
+                } else {
+                    body["tools"][0]["strict"] = json!(true);
+                }
+                if path == "/v1/messages" {
+                    body["tool_choice"] = if named {
+                        json!({"type":"tool","name":"weather","disable_parallel_tool_use":true})
+                    } else {
+                        json!({"type":"any","disable_parallel_tool_use":true})
+                    };
+                } else {
+                    body["parallel_tool_calls"] = json!(false);
+                    body["tool_choice"] = if !named {
+                        json!("required")
+                    } else if path == "/v1/responses" {
+                        json!({"type":"function","name":"weather"})
+                    } else {
+                        json!({"type":"function","function":{"name":"weather"}})
+                    };
+                }
+                let (req, events) = turn(path, body, frames.clone()).await;
+                let grammar: Value =
+                    serde_json::from_str(req.sampling_params.structural_tag.as_deref().unwrap())
+                        .unwrap();
+                assert_eq!(grammar, expected, "{path}, named={named}");
+                assert!(events[0].to_string().contains("Rome"), "{events:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_forced_tools_without_strict_still_execute_with_object_arguments() {
+        let path = "/v1/chat/completions";
+        let mut expected: Value =
+            serde_json::from_str(include_str!("v15_named_tool_grammar.json")).unwrap();
+        expected["format"]["elements"][1]["tags"][0]["content"]["elements"][0]["elements"][2]["json_schema"] =
+            json!({"type":"object","additionalProperties":true});
+        let frames = vec![
+            vec![special::TOOL_CALLS],
+            tekken().encode_text("weather"),
+            vec![special::ARGS],
+            tekken().encode_text("{}"),
+        ];
+        for choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"weather"}}),
+        ] {
+            let mut body = tool_request(path, false, true);
+            body["tool_choice"] = choice;
+            body["parallel_tool_calls"] = json!(false);
+            let (req, events) = turn(path, body, frames.clone()).await;
+            let grammar: Value =
+                serde_json::from_str(req.sampling_params.structural_tag.as_deref().unwrap())
+                    .unwrap();
+            assert_eq!(grammar, expected);
+            let function = &events[0]["choices"][0]["message"]["tool_calls"][0]["function"];
+            assert_eq!(function["name"], "weather");
+            assert_eq!(function["arguments"], "{}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v15_strict_tools_refuse_competing_constraints_before_submission() {
+        for (key, value) in [
+            ("regex", json!("abc")),
+            ("response_format", json!({"type":"json_object"})),
+        ] {
+            let path = "/v1/chat/completions";
+            let mut body = tool_request(path, false, true);
+            body["tools"][0]["function"]["strict"] = json!(true);
+            body[key] = value;
+            let response = post_json(app(senders_closed()), path, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+            assert!(
+                body_json(response).await["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("constraint")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_none_omits_inline_and_initial_declarations() {
+        let path = "/v1/responses";
+        let mut body = tool_request(path, false, false);
+        let inline =
+            json!({"type":"additional_tools","tools":[{"type":"function","name":"search"}]});
+        body["input"].as_array_mut().unwrap().insert(0, inline);
+        let (req, _) = turn(path, body.clone(), vec![tekken().encode_text("yes")]).await;
+        assert_eq!(req.input_ids.unwrap(), reference().await);
+
+        body["tool_choice"] = json!("auto");
+        let (req, _) = turn(path, body, vec![tekken().encode_text("yes")]).await;
+        let ids = req.input_ids.unwrap();
+        assert!(ids.contains(&special::BEGIN_TOOLS));
+        let name = tekken().encode_text("search");
+        assert!(ids.windows(name.len()).any(|ids| ids == name));
+    }
+
+    #[tokio::test]
+    async fn adapter_tools_and_thinking_use_structural_ids_only() {
+        let tokenizer = tekken();
+        let thought = tokenizer.encode_text("check [THINK]");
+        let reasoning_count = thought.len() + 2;
+        let frames = vec![
+            vec![special::BEGIN_THINK],
+            thought,
+            vec![special::END_THINK, special::TOOL_CALLS],
+            tokenizer.encode_text("weather"),
+            vec![special::ARGS],
+            tokenizer.encode_text(r#"{"city":"Rome"}"#),
+        ];
+        for path in ["/v1/responses", "/v1/messages"] {
+            for stream in [false, true] {
+                for enabled in [false, true] {
+                    let (req, events) =
+                        turn(path, tool_request(path, stream, enabled), frames.clone()).await;
+                    assert_eq!(
+                        req.input_ids.unwrap().contains(&special::BEGIN_TOOLS),
+                        enabled
+                    );
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| event.to_string().contains('\u{e000}'))
+                    );
+                    if path == "/v1/responses" {
+                        let response = if stream {
+                            &events.last().unwrap()["response"]
+                        } else {
+                            &events[0]
+                        };
+                        assert_eq!(
+                            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+                            reasoning_count
+                        );
+                        let output = &response["output"];
+                        assert_eq!(output[0]["content"][0]["text"], "check [THINK]");
+                        if enabled {
+                            assert_eq!(output[1]["type"], "function_call");
+                            assert_eq!(output[1]["name"], "weather");
+                            assert_eq!(output[1]["arguments"], r#"{"city":"Rome"}"#);
+                        } else {
+                            assert_eq!(output[1]["type"], "message");
+                            assert!(
+                                output[1]["content"][0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("[TOOL_CALLS]weather")
+                            );
+                        }
+                    } else if stream {
+                        assert!(
+                            events
+                                .iter()
+                                .any(|e| e["delta"]["thinking"] == "check [THINK]")
+                        );
+                        assert_eq!(
+                            events
+                                .iter()
+                                .any(|e| e["content_block"]["type"] == "tool_use"),
+                            enabled
+                        );
+                        assert_eq!(
+                            events
+                                .iter()
+                                .any(|e| e["delta"]["type"] == "input_json_delta"),
+                            enabled
+                        );
+                    } else {
+                        let blocks = &events[0]["content"];
+                        assert_eq!(blocks[0]["thinking"], "check [THINK]");
+                        if enabled {
+                            assert_eq!(blocks[1]["name"], "weather");
+                            assert_eq!(blocks[1]["input"], json!({"city":"Rome"}));
+                        } else {
+                            assert_eq!(blocks[1]["type"], "text");
+                            assert!(
+                                blocks[1]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("[TOOL_CALLS]weather")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_usage_counts_sampled_reasoning_before_delivery() {
+        let tokenizer = tekken();
+        let thought = tokenizer.encode_text("🦊");
+        let sampled_reasoning = thought.len() + 2;
+        let mut answer = vec![special::END_THINK];
+        answer.extend(tokenizer.encode_text("ok"));
+        let frames = vec![vec![special::BEGIN_THINK], thought, answer, vec![]];
+        let sampled_total: usize = frames.iter().map(Vec::len).sum();
+        for stream in [false, true] {
+            for separate_reasoning in [false, true] {
+                let (_, events) = turn("/v1/chat/completions", json!({
+                    "model":"model", "messages":prompt(), "stream":stream,
+                    "stream_options": if stream { json!({"include_usage": true}) } else { Value::Null },
+                    "separate_reasoning": separate_reasoning
+                }), frames.clone()).await;
+                let usage = &events.last().unwrap()["usage"];
+                assert_eq!(usage["completion_tokens"], sampled_total);
+                assert_eq!(usage["reasoning_tokens"], sampled_reasoning);
+                assert_eq!(
+                    usage["completion_tokens_details"]["reasoning_tokens"],
+                    sampled_reasoning
+                );
+            }
         }
     }
 }

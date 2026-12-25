@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import logging
 import threading
 import time
@@ -51,6 +52,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     CacheAction,
     ComponentAction,
     FreeComponentDeviceSlot,
+    FreeComponentHostSlot,
     FreeDeviceKV,
     ReplaceWriteThroughOnNodeSplit,
 )
@@ -119,6 +121,21 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 logger = logging.getLogger(__name__)
 
 
+class _SharedVictim(NamedTuple):
+    node_id: NodeId
+    component_type: int
+    prefix_hash: int
+    namespace_hash: int
+    whole_leaf: bool
+
+
+class _SharedReclaimResult(NamedTuple):
+    freed: dict[ComponentType, int]
+    capacity: dict[ComponentType, int]
+    local_capacity: dict[ComponentType, int]
+    stalled: bool = True
+
+
 class _OngoingWriteThrough(NamedTuple):
     """Tracks an in-flight D→H write-through operation."""
 
@@ -133,6 +150,20 @@ class _OngoingLoadBack(NamedTuple):
     node_id: NodeId
     lock_params: DecLockRefParams
     host_lock_params: DecLockRefParams
+
+
+class _OngoingReservationView:
+    """Delegate an ongoing tuple while retaining shared reservation records."""
+
+    def __init__(self, value, reservation_records: tuple):
+        self._value = value
+        self.reservation_records = tuple(reservation_records)
+
+    def __getattr__(self, name: str):
+        return getattr(self._value, name)
+
+    def __iter__(self):
+        return iter(self._value)
 
 
 class _OngoingPrefetch(NamedTuple):
@@ -252,6 +283,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.storage_existence_cache = StorageExistenceCache()
         # Cumulative prefetch-outcome counters, exported through the
         # log_storage_metrics flow.
+        # Rank zero alone advances this sequence. It is intentionally independent
+        # of CacheOperation/StorageOperation construction counters.
+        self._shared_reservation_counter = 0
         self._prefetch_outcome_stats: dict[str, float] = {
             "attempts": 0,
             "issued": 0,
@@ -281,6 +315,169 @@ class UnifiedRadixCache(BasePrefixCache):
                 reduced = True
         if not reduced and self.tp_world_size > 1:
             torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+
+    def _shared_host_pool_enabled(self) -> bool:
+        group = getattr(self, "host_pool_group", None)
+        anchor = getattr(group, "anchor_entry", None)
+        host_pool = getattr(anchor, "host_pool", None)
+        allocator = getattr(host_pool, "allocator", None)
+        return getattr(allocator, "shared_across_ranks", False) is True
+
+    def _shared_group(self):
+        group = self.attn_tp_group if self.attn_tp_group is not None else self.tp_group
+        host_pool_group = getattr(self, "host_pool_group", None)
+        if host_pool_group is not None:
+            host_pool_group.shared_group = group
+        return group
+
+    def _shared_rank_zero(self) -> bool:
+        group = self._shared_group()
+        if group is None or not torch.distributed.is_initialized():
+            return True
+        return torch.distributed.get_rank(group=group) == 0
+
+    def _shared_broadcast(self, tensor: torch.Tensor) -> None:
+        if not torch.distributed.is_initialized():
+            return
+        group = self._shared_group()
+        if group is None:
+            if (
+                torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                torch.distributed.broadcast(tensor, src=0)
+        elif torch.distributed.get_world_size(group=group) > 1:
+            torch.distributed.broadcast(tensor, group_src=0, group=group)
+
+    def _shared_accept(self, local_ok: bool) -> bool:
+        decision = torch.tensor([int(bool(local_ok))], dtype=torch.int64)
+        self._all_reduce_attn_groups(decision, torch.distributed.ReduceOp.MIN)
+        return bool(decision.item() == 1)
+
+    @staticmethod
+    def _shared_hash_words(value: int) -> tuple[int, int]:
+        value &= (1 << 64) - 1
+        return value & 0xFFFFFFFF, value >> 32
+
+    def _shared_prefix_identity(self, node_id: NodeId) -> tuple[int, int]:
+        if node_id < 0:
+            return 0, 0
+        identity = self.tree_core.logical_prefix_identity(node_id)
+        return (0, 0) if identity is None else (int(identity[0]), int(identity[1]))
+
+    @staticmethod
+    def _reservation_records_for_node(records, node_id, index, node_count):
+        if any(len(record) > 3 for record in records):
+            return tuple(
+                record for record in records if len(record) > 3 and record[3] == node_id
+            )
+        if len(records) == node_count:
+            return (records[index],)
+        return ()
+
+    def _shared_reservation_id(self) -> int:
+        """Issue one rank-zero ticket for this ordered reservation attempt."""
+        if self._shared_rank_zero():
+            self._shared_reservation_counter += 1
+            ticket_value = self._shared_reservation_counter
+        else:
+            ticket_value = 0
+        ticket = torch.tensor([ticket_value], dtype=torch.int64)
+        self._shared_broadcast(ticket)
+        return int(ticket.item())
+
+    @staticmethod
+    def _shared_work_digest(value: bytes) -> tuple[int, int]:
+        digest = hashlib.sha256(value).digest()
+        return int.from_bytes(digest[:4], "big"), int.from_bytes(digest[4:8], "big")
+
+    def _shared_intent_agree(
+        self,
+        *,
+        kind: int,
+        instance: int,
+        prefix: tuple[int, int],
+        existing: bool,
+        span: int,
+        full_length: int,
+        mamba_length: int,
+        ready: bool = True,
+        original_span: int,
+        checkpoint_valid: bool = True,
+        request_id: str = "",
+        anchor: tuple[int, int] | None = None,
+        token_sequence=(),
+        token_sequence_bigram: bool = False,
+        request_namespace: tuple[Optional[str], Optional[str]] | None = None,
+    ) -> bool:
+        """Compare a fixed-shape intent before any local skip or variable work."""
+        prefix_lo, prefix_hi = self._shared_hash_words(prefix[0])
+        namespace_lo, namespace_hi = self._shared_hash_words(prefix[1])
+        anchor = prefix if anchor is None else anchor
+        anchor_lo, anchor_hi = self._shared_hash_words(anchor[0])
+        anchor_namespace_lo, anchor_namespace_hi = self._shared_hash_words(anchor[1])
+        request_lo, request_hi = self._shared_work_digest(str(request_id).encode())
+        tokens = list(token_sequence)
+        token_lo, token_hi = self._shared_work_digest(
+            repr((tokens, bool(token_sequence_bigram), request_namespace)).encode()
+        )
+        local = torch.tensor(
+            [
+                kind,
+                instance,
+                prefix_lo,
+                prefix_hi,
+                namespace_lo,
+                namespace_hi,
+                int(existing),
+                span,
+                full_length,
+                mamba_length,
+                int(ready),
+                original_span,
+                int(checkpoint_valid),
+                len(str(request_id)),
+                request_lo,
+                request_hi,
+                anchor_lo,
+                anchor_hi,
+                anchor_namespace_lo,
+                anchor_namespace_hi,
+                len(tokens),
+                token_lo,
+                token_hi,
+                int(token_sequence_bigram),
+            ],
+            dtype=torch.int64,
+        )
+        minimum = local.clone()
+        maximum = local.clone()
+        self._all_reduce_attn_groups(minimum, torch.distributed.ReduceOp.MIN)
+        self._all_reduce_attn_groups(maximum, torch.distributed.ReduceOp.MAX)
+        return torch.equal(minimum, maximum) and torch.equal(minimum, local)
+
+    def _shared_broadcast_reservation(
+        self, rank_zero_ok: bool, rank_zero_indices: Optional[torch.Tensor]
+    ) -> tuple[bool, torch.Tensor]:
+        """Send rank zero's chosen positions; the follower only pins them."""
+        length = int(rank_zero_indices.numel()) if rank_zero_ok else 0
+        header = torch.tensor([int(rank_zero_ok), length], dtype=torch.int64)
+        self._shared_broadcast(header)
+        ok = bool(header[0].item())
+        length = int(header[1].item())
+        if self._shared_rank_zero():
+            wire = (
+                rank_zero_indices.detach()
+                .to(device="cpu", dtype=torch.int64)
+                .contiguous()
+                if rank_zero_indices is not None
+                else torch.empty(0, dtype=torch.int64)
+            )
+        else:
+            wire = torch.empty(length, dtype=torch.int64)
+        if length:
+            self._shared_broadcast(wire)
+        return ok, wire
 
     def _barrier_attn_groups(self):
         waited = False
@@ -349,11 +546,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Reset Controller.
         self.session.slots.clear()
-        self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
-        self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
+        self.ongoing_write_through: dict[
+            int, _OngoingWriteThrough | _OngoingReservationView
+        ] = {}
+        self.ongoing_load_back: dict[
+            int, _OngoingLoadBack | _OngoingReservationView
+        ] = {}
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[str, int] = {}
+        self._prefetch_metrics_reservation_by_reqid: dict[str, int] = {}
         # FULL KV tokens actually moved host->device by the most recent
         # init_load_back (admission attribution; re-set on every attempt).
         self._load_back_full_tokens = 0
@@ -1101,7 +1303,16 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         # Free per component host-pool slots, consuming each entry as it frees.
         for ct in list(host_frees):
-            self.components[ct].free_host_values(host_frees.pop(ct))
+            tensors = host_frees.pop(ct)
+            self.components[ct].free_host_values(tensors)
+            if self._shared_host_pool_enabled() and ct in (
+                ComponentType.FULL,
+                ComponentType.MAMBA,
+            ):
+                for indices in tensors:
+                    self.host_pool_group.commit_shared_releases(
+                        indices, pool=self._shared_pool_name(ct)
+                    )
 
     def evict_host(
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
@@ -1111,9 +1322,214 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        if self._shared_host_pool_enabled():
+            # Shared pressure belongs to the ordered reservation caller.
+            return 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._free_values(result.device_frees, result.host_frees)
         return result.tracker.get(component_type, 0)
+
+    def _shared_pool_name(self, component_type: ComponentType) -> PoolName:
+        if component_type == ComponentType.FULL:
+            return PoolName.KV
+        if component_type == ComponentType.MAMBA:
+            return PoolName.MAMBA
+        raise ValueError(f"unsupported shared component: {component_type}")
+
+    def _shared_usable_capacity(self, component_type: ComponentType) -> int:
+        return self.host_pool_group.usable_size(
+            pool=self._shared_pool_name(component_type)
+        )
+
+    def _shared_min_capacity_value(self, value: int) -> int:
+        capacity = torch.tensor([int(value)], dtype=torch.int64)
+        self._all_reduce_attn_groups(capacity, torch.distributed.ReduceOp.MIN)
+        return int(capacity.item())
+
+    def _shared_capacity_snapshot(self, components: list[ComponentType]):
+        local = {
+            component: self._shared_usable_capacity(component)
+            for component in components
+        }
+        minimum = {}
+        for component in components:
+            if component == ComponentType.FULL:
+                rank_zero_full = torch.tensor(
+                    [local[component] if self._shared_rank_zero() else 0],
+                    dtype=torch.int64,
+                )
+                self._shared_broadcast(rank_zero_full)
+                minimum[component] = int(rank_zero_full.item())
+            else:
+                minimum[component] = self._shared_min_capacity_value(local[component])
+        return local, minimum
+
+    def _evict_host_shared(
+        self,
+        num_tokens: int,
+        component_type: ComponentType,
+        *,
+        required_need: int | None = None,
+        initial=None,
+    ) -> _SharedReclaimResult:
+        """Reclaim one component on both ranks until its shared need is met."""
+        if num_tokens <= 0:
+            return _SharedReclaimResult({}, {}, {})
+        if initial is None:
+            components = [
+                component
+                for component in (ComponentType.FULL, ComponentType.MAMBA)
+                if component in self.tree_components
+            ]
+            local, minimum = self._shared_capacity_snapshot(components)
+        else:
+            local, minimum = initial
+            components = list(local)
+        required = num_tokens if required_need is None else required_need
+        freed = {component: 0 for component in components}
+        remaining = num_tokens
+
+        while remaining > 0:
+            rank_zero = self._shared_rank_zero()
+            selected = (
+                self.tree_core.select_host_eviction_victim(component_type)
+                if rank_zero
+                else None
+            )
+            victim = None
+            if selected is not None:
+                victim = _SharedVictim(
+                    selected.node_id,
+                    selected.component_type,
+                    selected.prefix_hash,
+                    selected.namespace_hash,
+                    selected.whole_leaf,
+                )
+            prefix_lo, prefix_hi = self._shared_hash_words(
+                victim.prefix_hash if victim is not None else 0
+            )
+            namespace_lo, namespace_hi = self._shared_hash_words(
+                victim.namespace_hash if victim is not None else 0
+            )
+            decision = torch.tensor(
+                [
+                    victim.node_id if victim is not None else 0,
+                    victim.component_type if victim is not None else 0,
+                    prefix_lo,
+                    prefix_hi,
+                    namespace_lo,
+                    namespace_hi,
+                    int(victim.whole_leaf) if victim is not None else 0,
+                    int(victim is not None),
+                ],
+                dtype=torch.int64,
+            )
+            self._shared_broadcast(decision)
+            if not bool(decision[7].item()):
+                return _SharedReclaimResult(freed, minimum, local)
+            if not rank_zero:
+                victim = _SharedVictim(
+                    int(decision[0].item()),
+                    int(decision[1].item()),
+                    int(decision[2].item()) | (int(decision[3].item()) << 32),
+                    int(decision[4].item()) | (int(decision[5].item()) << 32),
+                    bool(decision[6].item()),
+                )
+            if not self._shared_accept(
+                self.tree_core.validate_host_eviction_victim(victim)
+            ):
+                return _SharedReclaimResult(freed, minimum, local)
+
+            eviction = self.tree_core.evict_host_victim(victim)
+            if not self._shared_accept(eviction is not None) or eviction is None:
+                return _SharedReclaimResult(freed, minimum, local)
+            freed_now = {
+                component: sum(
+                    int(indices.numel())
+                    for indices in eviction.host_frees.get(component, [])
+                )
+                for component in components
+            }
+            progress = torch.tensor(
+                [freed_now.get(component_type, 0)], dtype=torch.int64
+            )
+            self._all_reduce_attn_groups(progress, torch.distributed.ReduceOp.MIN)
+            common_progress = int(progress.item())
+
+            # All frees are drained only after both ranks executed the same
+            # validated victim. FULL uses the shared boundary; MAMBA uses its
+            # own private pool, including whole-leaf eviction's auxiliary frees.
+            self._free_values(eviction.device_frees, eviction.host_frees)
+            for component in components:
+                freed[component] += freed_now.get(component, 0)
+                local[component] += freed_now.get(component, 0)
+                if component == ComponentType.FULL:
+                    rank_zero_full = torch.tensor(
+                        [local[component] if rank_zero else 0],
+                        dtype=torch.int64,
+                    )
+                    self._shared_broadcast(rank_zero_full)
+                    minimum[component] = int(rank_zero_full.item())
+                else:
+                    minimum[component] = self._shared_min_capacity_value(
+                        local[component]
+                    )
+            if common_progress <= 0:
+                return _SharedReclaimResult(freed, minimum, local)
+            remaining -= common_progress
+            sufficient = minimum.get(component_type, 0) >= required
+            if sufficient:
+                return _SharedReclaimResult(freed, minimum, local, False)
+            if remaining <= 0:
+                # Progress was made, but recheck the actual shared capacity in
+                # the outer coordinator before deciding whether another victim
+                # is required. A later no-progress round will decline.
+                return _SharedReclaimResult(freed, minimum, local, False)
+        return _SharedReclaimResult(freed, minimum, local)
+
+    def _prepare_shared_capacity(self, kv_need: int, gdp_need: int) -> bool:
+        """Agree on capacity before either rank allocates KV or GDP rows."""
+        if kv_need <= 0 and gdp_need <= 0:
+            return True
+        components = []
+        if kv_need > 0:
+            components.append(ComponentType.FULL)
+        if gdp_need > 0:
+            if ComponentType.MAMBA not in self.tree_components:
+                return False
+            components.append(ComponentType.MAMBA)
+        local, minimum = self._shared_capacity_snapshot(components)
+
+        while True:
+            rank_zero_full = minimum.get(ComponentType.FULL, 0)
+            kv_shortfall = max(0, kv_need - rank_zero_full) if kv_need > 0 else 0
+            gdp_shortfall = (
+                max(0, gdp_need - minimum.get(ComponentType.MAMBA, 0))
+                if gdp_need > 0
+                else 0
+            )
+            if kv_shortfall == 0 and gdp_shortfall == 0:
+                return True
+
+            # GDP is handled first when both pools are short. A whole-leaf
+            # victim can free the other pool, so the next iteration rechecks both.
+            if gdp_shortfall > 0:
+                component = ComponentType.MAMBA
+                shortfall = gdp_shortfall
+                required = gdp_need
+            else:
+                component = ComponentType.FULL
+                shortfall = kv_shortfall
+                required = kv_need
+            result = self._evict_host_shared(
+                shortfall,
+                component,
+                required_need=required,
+                initial=(local, minimum),
+            )
+            local, minimum = result.local_capacity, result.capacity
+            if result.stalled:
+                return False
 
     # ---- Decode retraction ----
 
@@ -1243,6 +1659,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if resolved is None and extra_transfers:
             self.host_pool_group.free(host_indices)
+            self.host_pool_group.commit_shared_releases(host_indices)
             return None
 
         backup = RetractionBackup(
@@ -1320,6 +1737,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def retraction_discard(self, backup: RetractionBackup) -> None:
         self.host_pool_group.free(backup.host_indices)
+        self.host_pool_group.commit_shared_releases(backup.host_indices)
         self.host_pool_group.release_transfers(backup.pool_transfers)
 
     # ---- HiCache: Backup / LoadBack ----
@@ -1338,8 +1756,58 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.tree_core.node_by_id(node_id)
                 )
             return 0
+        if self._shared_host_pool_enabled():
+            action_ids = list(action.node_ids)
+            digest = hashlib.sha256()
+            for node_id in action_ids:
+                digest.update(repr(self._shared_prefix_identity(node_id)).encode())
+            action_hash = digest.digest()
+            action_intent = torch.tensor(
+                [
+                    len(action_ids),
+                    int.from_bytes(action_hash[:4], "big"),
+                    int.from_bytes(action_hash[4:8], "big"),
+                ],
+                dtype=torch.int64,
+            )
+            action_min = action_intent.clone()
+            action_max = action_intent.clone()
+            self._all_reduce_attn_groups(action_min, torch.distributed.ReduceOp.MIN)
+            self._all_reduce_attn_groups(action_max, torch.distributed.ReduceOp.MAX)
+            if not (
+                torch.equal(action_min, action_max)
+                and torch.equal(action_min, action_intent)
+            ):
+                return 0
+
         written = 0
         for node_id in action.node_ids:
+            shared = self._shared_host_pool_enabled()
+            if shared:
+                reservation_id = self._shared_reservation_id()
+                device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+                prefix = self._shared_prefix_identity(node_id)
+                mamba_length = sum(
+                    len(x.device_indices)
+                    for x in comp_xfers.get(ComponentType.MAMBA, [])
+                    if x.host_indices is None and x.device_indices is not None
+                )
+                pending = not write_back and (
+                    self.tree_core.write_through_pending_id(node_id) is not None
+                )
+                empty = device_value.numel() == 0 and not comp_xfers
+                if not self._shared_intent_agree(
+                    kind=1,
+                    instance=reservation_id,
+                    prefix=prefix,
+                    existing=device_value.numel() == 0 and bool(comp_xfers),
+                    span=len(device_value),
+                    full_length=len(device_value),
+                    mamba_length=mamba_length,
+                    ready=not pending and not empty,
+                    original_span=len(device_value),
+                ):
+                    return 0
             if not write_back and (
                 self.tree_core.write_through_pending_id(node_id) is not None
             ):
@@ -1347,22 +1815,46 @@ class UnifiedRadixCache(BasePrefixCache):
                 # chain actions reach it again); its ack publishes the host
                 # copy. A second one would allocate orphaned host slots.
                 continue
-            device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+            if not shared:
+                device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
             if device_value.numel() == 0 and not comp_xfers:
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
-            host_indices = self._execute_kv_backup(
-                node_id, device_value, comp_xfers, sidecar_xfers
-            )
+            if shared:
+                host_indices = self._execute_kv_backup(
+                    node_id,
+                    device_value,
+                    comp_xfers,
+                    sidecar_xfers,
+                    reservation_id=reservation_id,
+                )
+            else:
+                host_indices = self._execute_kv_backup(
+                    node_id, device_value, comp_xfers, sidecar_xfers
+                )
             if host_indices is None:
                 return 0
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
-            self._track_write_through_node(node_id, lock_params)
+            if shared:
+                active_operation = getattr(self, "_active_backup_operation", None)
+                reservation_records = (
+                    tuple(getattr(active_operation, "reservation_records", ()))
+                    if active_operation is not None
+                    else ()
+                )
+                self._track_write_through_node(
+                    node_id,
+                    lock_params,
+                    reservation_records=reservation_records,
+                )
+            else:
+                self._track_write_through_node(node_id, lock_params)
+            self._active_backup_operation = None
             written = len(host_indices)
         return written
 
@@ -1373,29 +1865,79 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
 
-    def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
+    def _execute_kv_backup(
+        self, node_id, device_value, comp_xfers, sidecar_xfers, reservation_id=None
+    ):
         """Execute Backup action."""
         kv_tokens = len(device_value)
-        host_avail = self.cache_controller.mem_pool_host.available_size()
-        if host_avail < kv_tokens:
-            needed = kv_tokens - host_avail
-            if self.evict_host(needed) < needed:
-                return None
+        if not self._shared_host_pool_enabled():
+            host_avail = self.cache_controller.mem_pool_host.available_size()
+            if host_avail < kv_tokens:
+                needed = kv_tokens - host_avail
+                if self.evict_host(needed) < needed:
+                    return None
+            aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+            aux_xfers.extend(sidecar_xfers)
+            return self.cache_controller.write(
+                device_value, node_id=node_id, extra_pools=aux_xfers or None
+            )
+
+        prefix = self._shared_prefix_identity(node_id)
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        return self.cache_controller.write(
-            device_value, node_id=node_id, extra_pools=aux_xfers or None
+        mamba_length = sum(
+            len(x.device_indices)
+            for x in comp_xfers.get(ComponentType.MAMBA, [])
+            if x.host_indices is None and x.device_indices is not None
         )
+        if not self._prepare_shared_capacity(kv_tokens, mamba_length):
+            return None
+        rank_zero = self._shared_rank_zero()
+        operation = None
+        if rank_zero:
+            operation = self.cache_controller.reserve_write(
+                device_value,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+                reservation_id=reservation_id,
+                reservation_span=kv_tokens,
+                reservation_prefix=prefix,
+            )
+        rank_zero_ok, wire_indices = self._shared_broadcast_reservation(
+            operation is not None,
+            operation.host_indices if operation is not None else None,
+        )
+        if not rank_zero and rank_zero_ok:
+            operation = self.cache_controller.reserve_write(
+                device_value,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+                shared_host_indices=wire_indices,
+                reservation_id=reservation_id,
+                reservation_span=kv_tokens,
+                reservation_prefix=prefix,
+            )
+        accepted = self._shared_accept(operation is not None)
+        if not accepted:
+            if operation is not None:
+                self.cache_controller.discard_write(operation)
+            return None
+        self._active_backup_operation = operation
+        self.cache_controller.queue_write(operation)
+        return operation.host_indices
 
     def _track_write_through_node(
         self,
         node_id: NodeId,
         lock_params: Optional[DecLockRefParams],
+        *,
+        reservation_records: tuple = (),
     ) -> None:
         self.tree_core.mark_write_through_pending(node_id)
-        self.ongoing_write_through[node_id] = _OngoingWriteThrough(
-            node_id, lock_params, [node_id]
-        )
+        ongoing = _OngoingWriteThrough(node_id, lock_params, [node_id])
+        if reservation_records:
+            ongoing = _OngoingReservationView(ongoing, reservation_records)
+        self.ongoing_write_through[node_id] = ongoing
 
     def _replace_pending_write_through_node(
         self, ack_id: int, old_node_id: NodeId, new_node_ids: list[NodeId]
@@ -1405,6 +1947,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         lock_node_id, lock_params, publish_node_ids = pending
+        reservation_records = getattr(pending, "reservation_records", ())
         updated_node_ids = []
         replaced = False
         for node_id in publish_node_ids:
@@ -1417,21 +1960,49 @@ class UnifiedRadixCache(BasePrefixCache):
         if not replaced:
             return
 
-        self.ongoing_write_through[ack_id] = _OngoingWriteThrough(
-            lock_node_id,
-            lock_params,
-            updated_node_ids,
-        )
+        ongoing = _OngoingWriteThrough(lock_node_id, lock_params, updated_node_ids)
+        if reservation_records:
+            ongoing = _OngoingReservationView(ongoing, reservation_records)
+        self.ongoing_write_through[ack_id] = ongoing
 
-    def _finish_write_through_ack(self, ack_id: int) -> None:
+    def _finish_write_through_ack(
+        self, ack_id: int, reservation_records: tuple = ()
+    ) -> bool:
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.finish_backup_ack(ack_id)
-            return
+            return True
+
+        records = tuple(reservation_records or ())
+        pending = self.ongoing_write_through.get(ack_id)
+        key = ack_id
+        if records:
+            pending_records = (
+                tuple(getattr(pending, "reservation_records", ()))
+                if pending is not None
+                else ()
+            )
+            if any(record not in pending_records for record in records):
+                matches = [
+                    candidate
+                    for candidate, candidate_pending in self.ongoing_write_through.items()
+                    if all(
+                        record
+                        in tuple(getattr(candidate_pending, "reservation_records", ()))
+                        for record in records
+                    )
+                ]
+                if len(matches) != 1:
+                    # A stale completion must not finish a newer reservation.
+                    return False
+                key = matches[0]
+            pending = self.ongoing_write_through[key]
+        elif pending is None or getattr(pending, "reservation_records", ()):
+            return False
 
         lock_node_id, lock_params, publish_node_ids = self.ongoing_write_through.pop(
-            ack_id
+            key
         )
-        self.tree_core.finish_write_through(publish_node_ids, ack_id)
+        self.tree_core.finish_write_through(publish_node_ids, pending.node_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
         if self.enable_storage:
@@ -1439,31 +2010,70 @@ class UnifiedRadixCache(BasePrefixCache):
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
                 self.write_backup_storage(node_id)
+        return True
 
     def load_back(
         self,
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        reservation_id=None,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
             return False
+        shared = self._shared_host_pool_enabled()
+        if shared and not self._shared_accept(node_id not in self.ongoing_load_back):
+            return False
+        if not shared:
+            host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
+            result = self.inc_lock_ref(node_id)
+            ancestor_lock_params = result.to_dec_params()
+            preps: dict[ComponentType, PrepareLoadBackResult] = {
+                comp.component_type: comp.prepare_load_back(node_id, req=req)
+                for comp in self._components_tuple
+            }
+            success = False
+            try:
+                success = self._load_back_transfers(
+                    node_id=node_id,
+                    mem_quota=mem_quota,
+                    req=req,
+                    result=result,
+                    ancestor_lock_params=ancestor_lock_params,
+                    host_anchor_params=host_anchor_params,
+                )
+                return success
+            finally:
+                for comp in self._components_tuple:
+                    comp.finalize_load_back(req, preps[comp.component_type], success)
 
-        host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
-
-        # Lock the path before building transfers (the aux build can evict).
-        result = self.inc_lock_ref(node_id)
-        ancestor_lock_params = result.to_dec_params()
-
-        # Let each component pre-allocate per-request state for the load-back;
-        # the finally below lets components recover it unless the load succeeds.
-        preps: dict[ComponentType, PrepareLoadBackResult] = {
-            comp.component_type: comp.prepare_load_back(node_id, req=req)
-            for comp in self._components_tuple
-        }
+        # Each public shared attempt gets a fresh rank-zero ticket. The
+        # optional argument remains for the internal transfer helper only.
+        reservation_id = self._shared_reservation_id()
+        host_anchor_params = None
+        ancestor_lock_params = None
+        prepared = []
         success = False
         try:
+            # Preparation can fail on just one rank. Both must reach the same
+            # vote before either queues a copy. Preserve unexpected exceptions.
+            ready = False
+            try:
+                host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
+                result = self.inc_lock_ref(node_id)
+                ancestor_lock_params = result.to_dec_params()
+                for comp in self._components_tuple:
+                    prep = comp.prepare_load_back(node_id, req=req)
+                    prepared.append((comp, prep))
+                    if getattr(prep, "alloc_failed", False):
+                        break
+                else:
+                    ready = True
+            finally:
+                both_ready = self._shared_accept(ready)
+            if not both_ready:
+                return False
             success = self._load_back_transfers(
                 node_id=node_id,
                 mem_quota=mem_quota,
@@ -1471,11 +2081,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                reservation_id=reservation_id,
             )
             return success
         finally:
-            for comp in self._components_tuple:
-                comp.finalize_load_back(req, preps[comp.component_type], success)
+            try:
+                for comp, prep in prepared:
+                    comp.finalize_load_back(req, prep, success)
+            finally:
+                if ancestor_lock_params is not None:
+                    self.dec_lock_ref(node_id, ancestor_lock_params)
+                if not success and host_anchor_params is not None:
+                    self.dec_host_lock_ref(node_id, host_anchor_params)
 
     def _load_back_transfers(
         self,
@@ -1486,7 +2103,12 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        reservation_id=None,
     ) -> bool:
+        shared = self._shared_host_pool_enabled()
+        if shared and reservation_id is None:
+            reservation_id = self._shared_reservation_id()
+
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
         kv_tokens = len(kv_xfer.host_indices)
@@ -1494,37 +2116,104 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
         )
 
+        eligible = (kv_tokens >= self.load_back_threshold or bool(comp_xfers)) and (
+            mem_quota is None or kv_tokens <= mem_quota + result.delta
+        )
+        if shared:
+            prefix = self._shared_prefix_identity(node_id)
+            instance = reservation_id
+            mamba_length = sum(
+                len(x.host_indices)
+                for x in comp_xfers.get(ComponentType.MAMBA, [])
+                if x.host_indices is not None
+            )
+            if req is not None:
+                fill_ids = (
+                    req.get_fill_ids()
+                    if hasattr(req, "get_fill_ids")
+                    else getattr(req, "full_untruncated_fill_ids", ())
+                )
+                incoming_key = RadixKey(fill_ids, is_bigram=self.tree_core.is_eagle)
+                token_sequence = incoming_key.page_aligned(self.page_size)[
+                    :kv_tokens
+                ].raw_token_ids()
+            else:
+                token_sequence = ()
+            if not self._shared_intent_agree(
+                kind=3,
+                instance=instance,
+                prefix=prefix,
+                existing=True,
+                span=kv_tokens,
+                full_length=kv_tokens,
+                mamba_length=mamba_length,
+                original_span=kv_tokens,
+                ready=eligible,
+                request_namespace=(
+                    getattr(req, "extra_key", None),
+                    getattr(req, "cache_salt", None),
+                ),
+                request_id=getattr(req, "rid", "") if req is not None else "",
+                anchor=prefix,
+                token_sequence=token_sequence,
+                token_sequence_bigram=self.tree_core.is_eagle,
+            ):
+                return False
+
         # Skip if there is nothing to load, or if the Full-KV transfer is too
         # small / exceeds memory quota. Aux transfers should still run even
         # when the Full-KV load is skipped by thresholding.
-        if (kv_tokens < self.load_back_threshold and not comp_xfers) or (
-            mem_quota is not None and kv_tokens > mem_quota + result.delta
-        ):
-            self.dec_lock_ref(node_id, ancestor_lock_params)
-            self.dec_host_lock_ref(node_id, host_anchor_params)
+        if not eligible:
+            if not shared:
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
         avail = self._component_available_size(ComponentType.FULL)
-        if avail < kv_tokens:
+        if avail < kv_tokens and not shared:
             needed = kv_tokens - avail
             self.evict_for_alloc(EvictParams(num_tokens=needed))
             if self._component_available_size(ComponentType.FULL) < kv_tokens:
-                self.dec_lock_ref(node_id, ancestor_lock_params)
-                self.dec_host_lock_ref(node_id, host_anchor_params)
+                if not shared:
+                    self.dec_lock_ref(node_id, ancestor_lock_params)
+                    self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
 
         # Load H→D
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        device_indices = self.cache_controller.load(
-            host_indices=kv_xfer.host_indices,
-            node_id=node_id,
-            extra_pools=aux_xfers or None,
-        )
+        reservation_records = ()
+        if shared:
+            operation = self.cache_controller.load(
+                host_indices=kv_xfer.host_indices,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+                reservation_id=instance,
+                reservation_span=kv_tokens,
+                reservation_prefix=prefix,
+                enqueue=False,
+            )
+            if not self._shared_accept(operation is not None):
+                if operation is not None:
+                    self.cache_controller.discard_load(operation)
+                return False
+            # The scheduler submits the whole batch and passes its event index
+            # to the layer consumers. Submitting here loses that dependency.
+            self.cache_controller.load_queue.append(operation)
+            device_indices = operation.device_indices
+            reservation_records = tuple(operation.reservation_records)
+        else:
+            device_indices = self.cache_controller.load(
+                host_indices=kv_xfer.host_indices,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+            )
 
-        self.dec_lock_ref(node_id, ancestor_lock_params)
+        if not shared:
+            self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
-            self.dec_host_lock_ref(node_id, host_anchor_params)
+            if not shared:
+                self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
@@ -1540,11 +2229,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # host/FILE for a warm prefix.
         self._load_back_full_tokens = kv_tokens
 
-        self.ongoing_load_back[node_id] = _OngoingLoadBack(
+        ongoing = _OngoingLoadBack(
             node_id,
             self.inc_lock_ref(node_id).to_dec_params(),
             host_anchor_params,
         )
+        if reservation_records:
+            ongoing = _OngoingReservationView(ongoing, reservation_records)
+        self.ongoing_load_back[node_id] = ongoing
 
         return True
 
@@ -1698,7 +2390,9 @@ class UnifiedRadixCache(BasePrefixCache):
         last_hash: Optional[str] = None,
         prefix_keys: Optional[list[str]] = None,
         matched_prefix_tokens: Optional[list[int]] = None,
-    ) -> None:
+        *,
+        request_namespace: tuple[Optional[str], Optional[str]] | None = None,
+    ) -> Optional[int]:
         if not self.enable_storage or self.cache_controller is None:
             return
 
@@ -1711,22 +2405,84 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=cache_salt,
         ).page_aligned(self.page_size)
         prefetch_length = len(prefetch_key)
+        shared = self._shared_host_pool_enabled()
         stats = self._prefetch_outcome_stats
+        gdp_need = 1 if ComponentType.MAMBA in self.tree_components else 0
+        shared_operation = None
+        if shared:
+            instance = self._shared_reservation_id()
+            shared_operation = self.cache_controller.prefetch(
+                req_id,
+                prefetch_key,
+                last_hash,
+                prefix_keys,
+                enqueue=False,
+            )
+            prefix = self._shared_prefix_identity(last_host_node_id)
+            shared_operation.reservation_id = instance
+            shared_operation.reservation_span = prefetch_length
+            shared_operation.reservation_prefix = prefix
+            shared_operation.reservation_records = [(instance, prefetch_length, prefix)]
+            shared_operation.prefetch_key = prefetch_key
+            shared_operation.anchor_node_id = last_host_node_id
+            shared_operation._shared_dispatched = False
+            shared_operation._shared_settled = False
+            shared_operation._shared_operation_finished = False
+            shared_operation._shared_action_freed_slots = set()
+            shared_operation._shared_occupancy_held = False
+            shared_operation._shared_occupancy_span = 0
+            too_short = prefetch_length < self.prefetch_threshold
+            rate_limited = (
+                not buffer_mode and self.cache_controller.prefetch_rate_limited()
+            )
+            duplicate = req_id in self.ongoing_prefetch or (
+                buffer_mode and self.buffer_pipeline.has_staged(req_id)
+            )
+            shared_ready = not (too_short or rate_limited or duplicate)
+            if not self._shared_intent_agree(
+                kind=2,
+                instance=instance,
+                prefix=prefix,
+                existing=False,
+                span=prefetch_length,
+                full_length=prefetch_length,
+                mamba_length=gdp_need,
+                ready=shared_ready,
+                original_span=prefetch_length,
+                request_id=req_id,
+                # The cold radix root is shared by all namespaces. Compare
+                # the incoming request too, without changing FILE keys.
+                request_namespace=request_namespace,
+                anchor=prefix,
+                token_sequence=prefetch_key.raw_token_ids(),
+                token_sequence_bigram=prefetch_key.is_bigram,
+            ):
+                return
+            if not shared_ready:
+                if prefetch_length > 0:
+                    stats["attempts"] += 1
+                if too_short:
+                    if prefetch_length > 0:
+                        stats["declined_too_short"] += 1
+                elif rate_limited:
+                    stats["declined_rate_limited"] += 1
+                return
         if prefetch_length > 0:
             stats["attempts"] += 1
-        if prefetch_length < self.prefetch_threshold:
-            if prefetch_length > 0:
-                stats["declined_too_short"] += 1
-            return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
-            stats["declined_rate_limited"] += 1
-            return
-        if req_id in self.ongoing_prefetch or (
-            buffer_mode and self.buffer_pipeline.has_staged(req_id)
-        ):
-            # A fetch (or an unconsumed hold) already exists for this rid;
-            # overwriting would leak its staging slots.
-            return
+        if not shared:
+            if prefetch_length < self.prefetch_threshold:
+                if prefetch_length > 0:
+                    stats["declined_too_short"] += 1
+                return
+            if not buffer_mode and self.cache_controller.prefetch_rate_limited():
+                stats["declined_rate_limited"] += 1
+                return
+            if req_id in self.ongoing_prefetch or (
+                buffer_mode and self.buffer_pipeline.has_staged(req_id)
+            ):
+                # A fetch (or an unconsumed hold) already exists for this rid;
+                # overwriting would leak its staging slots.
+                return
 
         # Buffer mode holds no tree state during the fetch: buffers are
         # operation-owned, so the anchor needs no pin.
@@ -1735,6 +2491,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if buffer_mode
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
+        if shared:
+            shared_operation.anchor_lock_params = anchor_lock_params
+            # GDP reclaim can evict the entire matched leaf. Hold its pin
+            # across victim selection and release it on a paired refusal.
+            if not self._prepare_shared_capacity(0, gdp_need):
+                self._settle_shared_prefetch_failure(shared_operation)
+                return
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
         alloc_failed = False
         for ct in self.tree_components:
@@ -1760,11 +2523,17 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if transfers:
                 comp_xfers[ct] = transfers
+        if shared:
+            shared_operation.comp_xfers = comp_xfers
         kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
         )
-        if alloc_failed:
+        if shared:
+            aux_accepted = self._shared_accept(not alloc_failed)
+        else:
+            aux_accepted = not alloc_failed
+        if not aux_accepted:
             # The whole storage fetch is forfeited over one aux staging
             # alloc (e.g. a single SWA window) — count it, or write-burst
             # starvation of the aux pool reads as generic hit-rate loss.
@@ -1775,22 +2544,37 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.storage_metrics_collector.log_prefetch_aux_alloc_failed_tokens(
                     len(prefetch_key)
                 )
-            self.cache_controller.append_host_mem_release(
-                extra_pools=[x for xfers in comp_xfers.values() for x in xfers],
-            )
+            if shared:
+                # This agreement is the veto boundary: unwind directly through
+                # each owning pool, never through MIN-drained release queues.
+                shared_operation.pool_transfers = [
+                    x for xfers in comp_xfers.values() for x in xfers
+                ] + sidecar_xfers
+                self._settle_shared_prefetch_failure(shared_operation)
+                anchor_lock_params = None
+            else:
+                self.cache_controller.append_host_mem_release(
+                    extra_pools=[x for xfers in comp_xfers.values() for x in xfers],
+                )
             if anchor_lock_params is not None:
                 self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
             return
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        operation = self.cache_controller.prefetch(
-            req_id,
-            prefetch_key,
-            last_hash,
-            prefix_keys,
-            extra_pools=aux_xfers or None,
-        )
+        if shared:
+            operation = shared_operation
+            operation.pool_transfers = aux_xfers or None
+            operation.pool_transfers_done = not bool(aux_xfers)
+            self.cache_controller.prefetch_queue.put(operation)
+        else:
+            operation = self.cache_controller.prefetch(
+                req_id,
+                prefetch_key,
+                last_hash,
+                prefix_keys,
+                extra_pools=aux_xfers or None,
+            )
         stats["issued"] += 1
         # Snapshots for the L3 miss accounting at the query outcome (the
         # hit/revoke drains): requested span and total prompt length.
@@ -1800,6 +2584,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # Absolute token offset at which this storage-prefetched span starts.
         operation.storage_start = len(matched_prefix_tokens or [])
+        if shared:
+            self._prefetch_metrics_reservation_by_reqid[req_id] = instance
         self.ongoing_prefetch[req_id] = _OngoingPrefetch(
             last_host_node_id,
             prefetch_key,
@@ -1814,6 +2600,256 @@ class UnifiedRadixCache(BasePrefixCache):
             # Cache mode reserves the requested span up front; buffer mode
             # grants occupancy later at hit-alloc time, sized to the hit.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
+            if shared:
+                shared_operation._shared_occupancy_held = True
+                shared_operation._shared_occupancy_span = len(prefetch_key)
+        return instance if shared else None
+
+    def _shared_live_prefetch(self, operation):
+        info = self.ongoing_prefetch.get(operation.request_id)
+        if info is not None and info.operation is operation:
+            return info
+        return None
+
+    def _shared_can_publish(self, operation, complete: bool) -> bool:
+        """Only the paired terminal drain may transfer ownership to the tree."""
+        ticket = operation.reservation_id
+        # MIN(x, -x) gives min and negative max in a single rendezvous.
+        # A cancellation is a veto even when all data arrived successfully.
+        state = torch.tensor([ticket, -ticket, int(complete)], dtype=torch.int64)
+        self._all_reduce_attn_groups(state, torch.distributed.ReduceOp.MIN)
+        if state[0].item() != -state[1].item():
+            # Neither terminal event fences the other rank's rows in this case.
+            raise RuntimeError("Mismatched shared HiCache terminal reservations")
+        return bool(state[2].item())
+
+    def _shared_release_indices(self, indices, operation, pool=None) -> None:
+        if indices is None:
+            return
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        freed_slots = getattr(operation, "_shared_action_freed_slots", None) or set()
+        if pool is None:
+            pool = self.host_pool_group.anchor_entry.name
+        pool_freed = {index for freed_pool, index in freed_slots if freed_pool == pool}
+        if pool_freed and indices_cpu.numel():
+            freed_tensor = torch.tensor(
+                list(pool_freed), dtype=torch.int64, device="cpu"
+            )
+            indices_cpu = indices_cpu[~torch.isin(indices_cpu, freed_tensor)]
+        if indices_cpu.numel():
+            self.host_pool_group.free(indices_cpu, pool=pool)
+            self.host_pool_group.commit_shared_releases(indices_cpu, pool=pool)
+
+    def _shared_release_operation_resources(self, operation) -> None:
+        # KV has a single owner even when several sidecars alias its rows.
+        # Only independent transfers (Nano's private recurrent state) own more.
+        if operation.host_indices is not None:
+            self._shared_release_indices(operation.host_indices, operation)
+            operation.host_indices = None
+        for transfer in operation.pool_transfers or ():
+            if transfer.indices_from_pool is None and transfer.host_indices is not None:
+                self._shared_release_indices(
+                    transfer.host_indices, operation, pool=transfer.name
+                )
+                transfer.host_indices = None
+
+    def _shared_finish_operation(
+        self, operation, *, loaded_tokens: Optional[int], storage_start=None
+    ) -> None:
+        if getattr(operation, "_shared_operation_finished", False):
+            return
+        operation._shared_operation_finished = True
+        live = self._shared_live_prefetch(operation)
+        anchor_lock_params = getattr(operation, "anchor_lock_params", None)
+        if anchor_lock_params is not None:
+            self.dec_host_lock_ref(operation.anchor_node_id, anchor_lock_params)
+            operation.anchor_lock_params = None
+        if getattr(operation, "_shared_occupancy_held", False):
+            cc = self.cache_controller
+            cc.prefetch_tokens_occupied = max(
+                0,
+                cc.prefetch_tokens_occupied
+                - getattr(operation, "_shared_occupancy_span", 0),
+            )
+            operation._shared_occupancy_held = False
+        req_id = operation.request_id
+        if live is None:
+            if (
+                req_id not in self.ongoing_prefetch
+                and getattr(operation, "reservation_id", None) is not None
+                and self._prefetch_metrics_reservation_by_reqid.get(req_id)
+                == getattr(operation, "reservation_id", None)
+            ):
+                self.prefetch_loaded_tokens_by_reqid.pop(req_id, None)
+                self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
+                self._prefetch_metrics_reservation_by_reqid.pop(req_id, None)
+            return
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.pop_prefix_ctx(req_id)
+            self.buffer_pipeline.release_anchor_lock(req_id)
+        if loaded_tokens is not None:
+            self.prefetch_loaded_tokens_by_reqid[req_id] = loaded_tokens
+            self._prefetch_metrics_reservation_by_reqid[req_id] = getattr(
+                operation, "reservation_id", None
+            )
+            if loaded_tokens > 0 and storage_start is not None:
+                self.prefetch_loaded_storage_start_by_reqid[req_id] = storage_start
+            else:
+                self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
+        current = self.ongoing_prefetch.get(req_id)
+        if current is not None and current.operation is operation:
+            del self.ongoing_prefetch[req_id]
+
+    def _settle_shared_prefetch_failure(self, operation) -> None:
+        if getattr(operation, "_shared_settled", False):
+            return
+        self._shared_release_operation_resources(operation)
+        live = self._shared_live_prefetch(operation)
+        self._shared_finish_operation(
+            operation, loaded_tokens=0 if live is not None else None
+        )
+        operation._shared_settled = True
+
+    def _apply_shared_prefetch_actions(self, actions, operation) -> None:
+        for action in actions:
+            if isinstance(action, FreeComponentHostSlot):
+                if not hasattr(operation, "_shared_action_freed_slots"):
+                    operation._shared_action_freed_slots = set()
+                for indices in action.host_indices:
+                    if indices is None:
+                        continue
+                    freed_pool = self._shared_pool_name(action.component_type)
+                    operation._shared_action_freed_slots.update(
+                        (freed_pool, int(index))
+                        for index in indices.detach().cpu().tolist()
+                    )
+                    for transfer in getattr(operation, "pool_transfers", None) or []:
+                        if (
+                            transfer.name == freed_pool
+                            and transfer.host_indices is not None
+                            and torch.equal(transfer.host_indices, indices)
+                        ):
+                            transfer.host_indices = None
+            self._apply_cache_action(action)
+
+    def _shared_release_success_resources(self, operation, insert_result) -> None:
+        self._shared_release_indices(
+            operation.host_indices[: insert_result.prefix_len], operation
+        )
+        # Remaining independent transfers were attached by the successful
+        # commit; derived aliases never own a separate allocation.
+        for transfer in getattr(operation, "pool_transfers", None) or []:
+            transfer.host_indices = None
+        operation.host_indices = None
+
+    def _handle_shared_prefetch_result(self, operation) -> None:
+        host_indices = operation.host_indices
+        hash_value = operation.hash_value
+        completed_tokens = operation.completed_tokens
+        expected_tokens = len(hash_value) * self.page_size
+        pool_transfers = [
+            transfer
+            for transfer in operation.pool_transfers or []
+            if transfer.indices_from_pool != PoolName.KV
+        ]
+        complete = (
+            self._shared_live_prefetch(operation) is not None
+            and not operation.is_terminated()
+            and operation.pool_transfers_done
+            and completed_tokens > 0
+            and completed_tokens == expected_tokens == operation.storage_hit_count
+            and host_indices is not None
+            and completed_tokens == len(host_indices)
+            and all(
+                transfer.keys is not None
+                and operation.pool_storage_result.extra_pool_hit_pages.get(
+                    transfer.name, 0
+                )
+                == len(transfer.keys)
+                for transfer in pool_transfers
+            )
+        )
+        if not self._shared_can_publish(operation, complete):
+            self._settle_shared_prefetch_failure(operation)
+            return
+
+        prefetch_key = operation.prefetch_key
+        insert_result = self.tree_core.insert_host(
+            operation.anchor_node_id,
+            prefetch_key[:completed_tokens],
+            host_indices[:completed_tokens],
+            hash_value[: completed_tokens // self.page_size],
+        )
+        actions = insert_result.cache_actions
+        insert_result.cache_actions = []
+        self._apply_shared_prefetch_actions(actions, operation)
+        if insert_result.host_insert_dropped:
+            self._settle_shared_prefetch_failure(operation)
+            return
+
+        commit_actions: list[CacheAction | ComponentAction] = []
+        self.tree_core.commit_hicache_transfers(
+            operation.anchor_node_id,
+            CacheTransferPhase.PREFETCH,
+            operation.comp_xfers,
+            cache_actions=commit_actions,
+            insert_result=insert_result,
+            pool_storage_result=operation.pool_storage_result,
+        )
+        self._apply_shared_prefetch_actions(commit_actions, operation)
+        loaded_from_storage = completed_tokens - insert_result.prefix_len
+        self._shared_release_success_resources(operation, insert_result)
+        self._shared_finish_operation(
+            operation,
+            loaded_tokens=loaded_from_storage,
+            storage_start=(
+                operation.storage_start + insert_result.prefix_len
+                if loaded_from_storage > 0
+                else None
+            ),
+        )
+        operation._shared_settled = True
+        if self.enable_storage_metrics and self.storage_metrics_collector is not None:
+            self.storage_metrics_collector.log_prefetched_tokens(loaded_from_storage)
+
+    def _cancel_shared_prefetch(self, operation) -> None:
+        if operation._shared_settled:
+            return
+        self.cache_controller.terminate_prefetch(operation)
+        # The dispatch queue and its ACK own the operation through completion.
+        # Release the client ID immediately, never the rows still used by I/O.
+        if self._shared_live_prefetch(operation) is not None:
+            req_id = operation.request_id
+            del self.ongoing_prefetch[req_id]
+            self.prefetch_loaded_tokens_by_reqid.pop(req_id, None)
+            self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
+            self._prefetch_metrics_reservation_by_reqid.pop(req_id, None)
+        if not operation._shared_dispatched:
+            self._settle_shared_prefetch_failure(operation)
+
+    def _revoke_shared_pending_prefetch(self, req_id, operation=None) -> None:
+        info = self.ongoing_prefetch.get(req_id)
+        if info is None:
+            return
+        if operation is not None and info.operation is not operation:
+            return
+        self._cancel_shared_prefetch(info.operation)
+
+    def _drain_shared_ack_prefetch(self, ack) -> None:
+        operation = ack.operation
+        if operation._shared_settled:
+            return
+        # Record progress on the original operation even if its client left.
+        # Do not reclaim or publish on a local cancellation or progress event.
+        if ack.completed_tokens is not None:
+            operation.completed_tokens = max(
+                operation.completed_tokens, ack.completed_tokens
+            )
+        if ack.pool_hits is not None:
+            operation.pool_storage_result.update_extra_pool_hit_pages(ack.pool_hits)
+            operation.pool_transfers_done = True
+        if ack.completed_req:
+            self._handle_shared_prefetch_result(operation)
 
     def _prefetch_timeout_check_linear_func(self, operation: PrefetchOperation) -> bool:
         return (
@@ -1832,12 +2868,34 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             return True
 
-    @rank_consensus(same_params=True, same_results=True)
-    def check_prefetch_progress(self, req_id: str) -> bool:
-        if req_id not in self.ongoing_prefetch:
-            return True
-
-        _, _, _, operation, _, _ = self.ongoing_prefetch[req_id]
+    @rank_consensus(same_params=["req_id"], same_results=True)
+    def check_prefetch_progress(self, req_id: str, reservation_id=None) -> bool:
+        shared = self._shared_host_pool_enabled()
+        if shared:
+            info = self.ongoing_prefetch.get(req_id)
+            present = info is not None
+            identity_matches = (
+                present
+                and info.operation.request_id == req_id
+                and reservation_id is not None
+                and getattr(info.operation, "reservation_id", None) == reservation_id
+            )
+            state = torch.tensor(
+                [int(present), int(identity_matches)], dtype=torch.int64
+            )
+            minimum = state.clone()
+            maximum = state.clone()
+            self._all_reduce_attn_groups(minimum, torch.distributed.ReduceOp.MIN)
+            self._all_reduce_attn_groups(maximum, torch.distributed.ReduceOp.MAX)
+            if int(maximum[0].item()) == 0:
+                return True
+            if int(minimum[1].item()) != 1:
+                return False
+            operation = info.operation
+        else:
+            if req_id not in self.ongoing_prefetch:
+                return True
+            _, _, _, operation, _, _ = self.ongoing_prefetch[req_id]
 
         # Determine whether or not we should terminate this prefetch request.  Make all
         # ranks agree on the decision.  When running with PP, PPn will follow PP0's decision.
@@ -1855,6 +2913,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if not should_terminate:
             return False
 
+        if self._shared_host_pool_enabled():
+            self._cancel_shared_prefetch(operation)
+            return True
         self.cache_controller.terminate_prefetch(operation)
         if operation.host_indices is None:
             self.revoke_pending_prefetch(req_id)
@@ -1863,6 +2924,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return True
 
     def _handle_prefetch_result(self, operation: PrefetchOperation) -> None:
+        if self._shared_host_pool_enabled():
+            return self._handle_shared_prefetch_result(operation)
         # This function **owns**:
         # - host_indices[0 : completed_tokens]
         # - sidecar pool hits if operation.pool_transfers_done is true
@@ -1936,8 +2999,10 @@ class UnifiedRadixCache(BasePrefixCache):
             # The commit emits via commit_actions only; the walk's were applied above.
             assert not insert_result.cache_actions
 
-            self.cache_controller.mem_pool_host.free(
-                host_indices[: insert_result.prefix_len]
+            unused_host_indices = host_indices[: insert_result.prefix_len]
+            self.cache_controller.mem_pool_host.free(unused_host_indices)
+            self.cache_controller.mem_pool_host.commit_shared_releases(
+                unused_host_indices
             )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
 
@@ -2045,10 +3110,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def pop_prefetch_loaded_tokens(self, req_id: str) -> int:
         self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None)
+        self._prefetch_metrics_reservation_by_reqid.pop(req_id, None)
         return self.prefetch_loaded_tokens_by_reqid.pop(req_id, 0)
 
     def pop_prefetch_loaded_span(self, req_id: str) -> tuple[int, Optional[int]]:
         """Pop the loaded L3 token count and its absolute prefix start."""
+        self._prefetch_metrics_reservation_by_reqid.pop(req_id, None)
         return (
             self.prefetch_loaded_tokens_by_reqid.pop(req_id, 0),
             self.prefetch_loaded_storage_start_by_reqid.pop(req_id, None),
@@ -2074,8 +3141,23 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return self.buffer_pipeline.staged_prefetch_swa_tokens(req_id)
 
-    @rank_consensus(same_params=True)
-    def release_aborted_request(self, rid: str) -> None:
+    @rank_consensus(same_params=["rid"])
+    def release_aborted_request(self, rid: str, reservation_id=None) -> None:
+        if self._shared_host_pool_enabled():
+            if (
+                reservation_id is not None
+                and self._prefetch_metrics_reservation_by_reqid.get(rid)
+                == reservation_id
+            ):
+                self.prefetch_loaded_tokens_by_reqid.pop(rid, None)
+                self.prefetch_loaded_storage_start_by_reqid.pop(rid, None)
+                self._prefetch_metrics_reservation_by_reqid.pop(rid, None)
+            info = self.ongoing_prefetch.get(rid)
+            if info is None or reservation_id is None:
+                return
+            if getattr(info.operation, "reservation_id", None) == reservation_id:
+                self._cancel_shared_prefetch(info.operation)
+            return
         self.prefetch_loaded_tokens_by_reqid.pop(rid, None)
         self.prefetch_loaded_storage_start_by_reqid.pop(rid, None)
         if (
@@ -2170,7 +3252,16 @@ class UnifiedRadixCache(BasePrefixCache):
             return len(host_indices) if host_indices is not None else 0
         return len(prefetch_key)
 
-    def revoke_pending_prefetch(self, req_id: str) -> None:
+    def _revoke_prefetch_operation(self, req_id, operation) -> None:
+        if self._shared_host_pool_enabled():
+            self.revoke_pending_prefetch(req_id, operation)
+        else:
+            self.revoke_pending_prefetch(req_id)
+
+    def revoke_pending_prefetch(self, req_id: str, operation=None) -> None:
+        if self._shared_host_pool_enabled():
+            self._revoke_shared_pending_prefetch(req_id, operation)
+            return
         info = self.ongoing_prefetch.pop(req_id, None)
         if info is None:
             return
@@ -2241,10 +3332,51 @@ class UnifiedRadixCache(BasePrefixCache):
             (buffer mode parks and retries; cache mode revokes)."""
             req_id = operation.request_id
             info = self.ongoing_prefetch.get(req_id)
+            shared = self._shared_host_pool_enabled() and not buffer_mode
+            if shared:
+                # A late lookup belongs to this ticket, not the current user
+                # of the same request ID. The peer must still vote if its own
+                # lookup was cancelled locally before this ordered drain.
+                current = info is not None and info.operation is operation
+                ready = (
+                    current
+                    and not operation.is_terminated()
+                    and not operation._shared_dispatched
+                )
+                hit = operation.storage_hit_count
+                valid = (
+                    hit >= 0
+                    and hit <= operation.reservation_span
+                    and hit == len(operation.hash_value) * self.page_size
+                    and (hit == 0 or operation.all_hash_values is not None)
+                )
+                agreed = self._shared_intent_agree(
+                    kind=2,
+                    instance=operation.reservation_id,
+                    prefix=operation.reservation_prefix,
+                    existing=operation._shared_dispatched,
+                    span=hit,
+                    full_length=hit,
+                    mamba_length=len(operation.comp_xfers.get(ComponentType.MAMBA, ())),
+                    ready=ready,
+                    original_span=operation.reservation_span,
+                    checkpoint_valid=valid,
+                    request_id=req_id,
+                )
+                if not agreed or not ready or not valid:
+                    if current and not operation._shared_dispatched:
+                        self._cancel_shared_prefetch(operation)
+                    return True
+                revoked = hit < self.prefetch_threshold
+                self._account_prefetch_outcome(operation, revoked=revoked)
+                if revoked:
+                    self._cancel_shared_prefetch(operation)
+                    return True
+                self._invalidate_absent_from_hit_query(operation)
             if info is None:
                 return True  # aborted/cleaned; nothing to retry
             if operation.is_terminated():
-                self.revoke_pending_prefetch(req_id)
+                self._revoke_prefetch_operation(req_id, operation)
                 return True
 
             if buffer_mode and cc.prefetch_rate_limited():
@@ -2252,6 +3384,43 @@ class UnifiedRadixCache(BasePrefixCache):
                 # prefetches ahead of us are consumed. The op stays in
                 # ongoing_prefetch, so wait_complete keeps gating admission.
                 return False
+            if shared:
+                alloc_len = operation.storage_hit_count
+                if not self._prepare_shared_capacity(alloc_len, 0):
+                    self._revoke_prefetch_operation(req_id, operation)
+                    return True
+                rank_zero = self._shared_rank_zero()
+                host_indices = None
+                if rank_zero:
+                    host_indices = cc.mem_pool_host.alloc(alloc_len)
+                rank_zero_ok, wire_indices = self._shared_broadcast_reservation(
+                    rank_zero and host_indices is not None,
+                    host_indices if rank_zero else None,
+                )
+                pinned = False
+                if not rank_zero and rank_zero_ok:
+                    pinned = cc.mem_pool_host.pin(wire_indices)
+                local_ok = host_indices is not None if rank_zero else pinned
+                if not self._shared_accept(local_ok):
+                    if rank_zero and host_indices is not None:
+                        cc.mem_pool_host.free(host_indices)
+                        cc.mem_pool_host.commit_shared_releases(host_indices)
+                    elif not rank_zero and pinned:
+                        cc.mem_pool_host.unpin(wire_indices)
+                    self._revoke_prefetch_operation(req_id, operation)
+                    return True
+
+                host_indices = host_indices if rank_zero else wire_indices
+                operation.storage_hit_count = alloc_len
+                operation.hash_value = operation.hash_value[
+                    : alloc_len // self.page_size
+                ]
+                operation.host_indices = host_indices
+                self.ongoing_prefetch[req_id] = info._replace(host_indices=host_indices)
+                operation._shared_dispatched = True
+                cc.prefetch_buffer.put(operation)
+                return True
+
             alloc_len = operation.storage_hit_count
             host_indices = cc.mem_pool_host.alloc(alloc_len)
             if host_indices is None:
@@ -2305,34 +3474,51 @@ class UnifiedRadixCache(BasePrefixCache):
                     if not _try_alloc_storage_hit(parked[0]):
                         break
                     parked.popleft()
+            shared_hit = self._shared_host_pool_enabled() and not buffer_mode
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 req_id = operation.request_id
                 info = self.ongoing_prefetch.get(req_id)
+                if shared_hit:
+                    _try_alloc_storage_hit(operation)
+                    continue
                 if info is None:
-                    # Request already aborted/cleaned up; still flush the
-                    # query's absent-hash feedback.
                     self._invalidate_absent_from_hit_query(operation)
                     continue
+                if info.operation is not operation:
+                    continue
                 if operation.is_terminated():
-                    # Aborted while the storage query was in flight.
                     self.revoke_pending_prefetch(req_id)
                     continue
                 if operation.storage_hit_count < self.prefetch_threshold:
-                    # Below-threshold hit: classify + feed the L3 miss
-                    # accounting, then revoke (not enough benefit).
                     self._account_prefetch_outcome(operation, revoked=True)
                     self.revoke_pending_prefetch(req_id)
                     continue
                 self._invalidate_absent_from_hit_query(operation)
                 self._account_prefetch_outcome(operation, revoked=False)
                 if not _try_alloc_storage_hit(operation):
-                    # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
 
         def _drain_ack_prefetch():
             for ack in _drain_queue(cc.ack_prefetch_queue, n_ack_prefetch):
+                if self._shared_host_pool_enabled():
+                    self._drain_shared_ack_prefetch(ack)
+                    continue
                 operation = ack.operation
+                live = self.ongoing_prefetch.get(operation.request_id)
+                ack_records = tuple(getattr(ack, "reservation_records", None) or ())
+                live_records = (
+                    tuple(getattr(live.operation, "reservation_records", ()))
+                    if live is not None
+                    else ()
+                )
+                if ack_records or live_records:
+                    if (
+                        live is None
+                        or ack.operation is not live.operation
+                        or ack_records != live_records
+                    ):
+                        continue
                 if ack.completed_tokens is not None:
                     if operation.request_id in self.ongoing_prefetch:
                         assert operation.completed_tokens <= ack.completed_tokens
@@ -2455,7 +3641,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices_list.append(host_indices)
                 released_tokens += len(host_indices)
             if host_indices_list:
-                cc.mem_pool_host.free(torch.cat(host_indices_list, dim=0))
+                released_indices = torch.cat(host_indices_list, dim=0)
+                cc.mem_pool_host.free(released_indices)
+                cc.mem_pool_host.commit_shared_releases(released_indices)
             return len(host_indices_list), released_tokens
 
         def _drain_extra_release():
@@ -2472,8 +3660,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     host_indices_list.append(host_indices)
                     released_tokens += len(host_indices)
                 if host_indices_list:
-                    cc.mem_pool_host.free(
-                        torch.cat(host_indices_list, dim=0), pool=pool_name
+                    released_indices = torch.cat(host_indices_list, dim=0)
+                    cc.mem_pool_host.free(released_indices, pool=pool_name)
+                    cc.mem_pool_host.commit_shared_releases(
+                        released_indices, pool=pool_name
                     )
                 drained[pool_name] = (len(host_indices_list), released_tokens)
             return drained
@@ -2765,6 +3955,23 @@ class UnifiedRadixCache(BasePrefixCache):
         if write_back:
             # Blocking: wait for all pending write-backs
             while self.ongoing_write_through:
+                shared_ack = any(
+                    getattr(ack, "reservation_records", ())
+                    for ack in cc.ack_write_queue
+                )
+                if shared_ack:
+                    if not cc.ack_write_queue:
+                        continue
+                    ack = cc.ack_write_queue.pop(0)
+                    ack.finish_event.synchronize()
+                    records = tuple(getattr(ack, "reservation_records", ()) or ())
+                    for index, ack_id in enumerate(ack.node_ids):
+                        node_records = self._reservation_records_for_node(
+                            records, ack_id, index, len(ack.node_ids)
+                        )
+                        self._finish_write_through_ack(ack_id, node_records)
+                    self._log_write_ack_metrics(ack)
+                    continue
                 for ack in cc.ack_write_queue:
                     ack.finish_event.synchronize()
                     for ack_id in ack.node_ids:
@@ -2772,7 +3979,7 @@ class UnifiedRadixCache(BasePrefixCache):
                             self._finish_write_through_ack(ack_id)
                     self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
-                assert len(self.ongoing_write_through) == 0
+            assert len(self.ongoing_write_through) == 0
             return
 
         if finish_count is None:
@@ -2791,8 +3998,16 @@ class UnifiedRadixCache(BasePrefixCache):
         while finish_count > 0:
             ack = cc.ack_write_queue.pop(0)
             ack.finish_event.synchronize()
-            for ack_id in ack.node_ids:
-                self._finish_write_through_ack(ack_id)
+            records = tuple(getattr(ack, "reservation_records", ()) or ())
+            if records:
+                for index, ack_id in enumerate(ack.node_ids):
+                    node_records = self._reservation_records_for_node(
+                        records, ack_id, index, len(ack.node_ids)
+                    )
+                    self._finish_write_through_ack(ack_id, node_records)
+            else:
+                for ack_id in ack.node_ids:
+                    self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
             finish_count -= 1
 
@@ -2837,13 +4052,45 @@ class UnifiedRadixCache(BasePrefixCache):
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
-            for ack_id in ack.node_ids:
+            ack_records = tuple(getattr(ack, "reservation_records", ()) or ())
+            for index, ack_id in enumerate(ack.node_ids):
                 if (
                     self.buffer_pipeline is not None
                     and self.buffer_pipeline.try_finish_load_back(ack_id)
                 ):
                     continue
-                node, lock_params, host_lock_params = self.ongoing_load_back.pop(ack_id)
+                records = self._reservation_records_for_node(
+                    ack_records, ack_id, index, len(ack.node_ids)
+                )
+                pending = self.ongoing_load_back.get(ack_id)
+                key = ack_id
+                if records:
+                    pending_records = (
+                        tuple(getattr(pending, "reservation_records", ()))
+                        if pending is not None
+                        else ()
+                    )
+                    if any(record not in pending_records for record in records):
+                        matches = [
+                            candidate
+                            for candidate, candidate_pending in self.ongoing_load_back.items()
+                            if all(
+                                record
+                                in tuple(
+                                    getattr(
+                                        candidate_pending, "reservation_records", ()
+                                    )
+                                )
+                                for record in records
+                            )
+                        ]
+                        if len(matches) != 1:
+                            continue
+                        key = matches[0]
+                    pending = self.ongoing_load_back[key]
+                elif pending is None or getattr(pending, "reservation_records", ()):
+                    continue
+                node, lock_params, host_lock_params = self.ongoing_load_back.pop(key)
                 self.dec_lock_ref(node, lock_params)
                 self.dec_host_lock_ref(node, host_lock_params)
                 # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
@@ -2886,7 +4133,7 @@ class UnifiedRadixCache(BasePrefixCache):
         last_best_match_device_node_id = req.last_node
         self._load_back_full_tokens = 0
 
-        if (
+        if self._shared_host_pool_enabled() or (
             self.tree_core.is_full_device_evicted(best_match_node_id)
             or params.host_hit_length > 0
             or (

@@ -75,6 +75,7 @@ pub fn default_registry() -> ProcessorRegistry {
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum PipelineSpec {
     QwenVl(crate::qwen_vl::QwenVlSpec),
+    Mistral5(crate::mistral5::Mistral5Spec),
 }
 
 /// Build a family processor from a typed spec. `Err` when the family
@@ -82,8 +83,36 @@ pub enum PipelineSpec {
 pub fn build_pipeline(
     spec: PipelineSpec,
 ) -> Result<Box<dyn crate::pipeline::MmFamilyProcessor>, String> {
+    build_pipeline_inner(spec, None)
+}
+
+/// Build a family whose image misses use one shared native device.
+pub fn build_pipeline_with_device(
+    spec: PipelineSpec,
+    device: std::sync::Arc<dyn crate::pipeline::ImageDevice>,
+) -> Result<Box<dyn crate::pipeline::MmFamilyProcessor>, String> {
+    build_pipeline_inner(spec, Some(device))
+}
+
+fn build_pipeline_inner(
+    spec: PipelineSpec,
+    device: Option<std::sync::Arc<dyn crate::pipeline::ImageDevice>>,
+) -> Result<Box<dyn crate::pipeline::MmFamilyProcessor>, String> {
     match spec {
-        PipelineSpec::QwenVl(spec) => Ok(Box::new(crate::qwen_vl::QwenVlProcessor::new(spec)?)),
+        PipelineSpec::QwenVl(spec) => {
+            let processor = match device {
+                Some(device) => crate::qwen_vl::QwenVlProcessor::new_with_device(spec, device)?,
+                None => crate::qwen_vl::QwenVlProcessor::new(spec)?,
+            };
+            Ok(Box::new(processor))
+        }
+        PipelineSpec::Mistral5(spec) => {
+            let processor = match device {
+                Some(device) => crate::mistral5::Mistral5Processor::new_with_device(spec, device)?,
+                None => crate::mistral5::Mistral5Processor::new(spec)?,
+            };
+            Ok(Box::new(processor))
+        }
     }
 }
 

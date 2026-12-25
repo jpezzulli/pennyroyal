@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from unittest import mock
 
 import torch
 
@@ -26,6 +27,51 @@ from sglang.test.test_utils import CustomTestCase
 
 # Stress tests are opt-in: CI never sets this; set locally to exercise them.
 STRESS_ENABLED = bool(os.environ.get("SGLANG_RUN_NIXL_STRESS"))
+
+
+def _file_descriptors(path: str) -> set[int]:
+    """Return this process's descriptors currently referring to ``path``."""
+    path = os.path.realpath(path)
+    descriptors = set()
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            target = os.readlink(os.path.join("/proc/self/fd", name))
+        except FileNotFoundError:
+            continue
+        if target.endswith(" (deleted)"):
+            target = target[: -len(" (deleted)")]
+        if os.path.realpath(target) == path:
+            descriptors.add(int(name))
+    return descriptors
+
+
+def _private_storage_dir(test, prefix: str) -> str:
+    path = tempfile.mkdtemp(prefix=prefix)
+    # Later cleanups (environment and HiCache) must run before root removal.
+    test.addCleanup(shutil.rmtree, path, ignore_errors=True)
+    env = mock.patch.dict(os.environ, {"SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR": path})
+    env.start()
+    test.addCleanup(env.stop)
+    return path
+
+
+def _fd_identity(fd):
+    stat = os.fstat(fd)
+    return stat.st_dev, stat.st_ino
+
+
+def _assert_fd_released(test, fd, identity):
+    """Check closure while allowing an unrelated descriptor to reuse ``fd``."""
+    import errno
+
+    try:
+        current = _fd_identity(fd)
+    except OSError as exc:
+        test.assertEqual(exc.errno, errno.EBADF)
+    else:
+        test.assertNotEqual(
+            current, identity, f"fd {fd} still refers to the registered file"
+        )
 
 
 class MockHybridPool:
@@ -330,8 +376,7 @@ class TestNixlUnified(CustomTestCase):
 
     def setUp(self):
         """Set up test environment."""
-        self.test_dir = "/tmp/test_nixl_unified"
-        os.makedirs(self.test_dir, exist_ok=True)
+        self.test_dir = _private_storage_dir(self, "test_nixl_unified_")
 
         # Disable O_DIRECT here: these tests use small, arbitrarily-aligned
         # tensors that do not satisfy the sector-alignment constraints required
@@ -359,81 +404,37 @@ class TestNixlUnified(CustomTestCase):
                 storage_config=self.storage_config,
                 file_path=self.test_dir,
             )
+            self.addCleanup(self.hicache.close)
         except ImportError:
             self.skipTest("NIXL not available, skipping NIXL storage tests")
 
-    def tearDown(self):
-        """Clean up test directories."""
-        if os.path.exists(self.test_dir):
-            shutil.rmtree(self.test_dir, ignore_errors=True)
+    def test_storage_register_failure_creates_valid_file_without_fds(self):
+        """A failed WRITE yields None and leaves no descriptors for either path.
 
-    @staticmethod
-    def _open_fds() -> int:
-        return len(os.listdir("/proc/self/fd"))
+        The valid file is created; the path below a missing parent is not.
+        """
+        valid = os.path.join(self.test_dir, "failure-valid")
+        invalid = os.path.join(self.test_dir, "missing-parent", "failure-invalid")
+        self.assertFalse(os.path.exists(os.path.dirname(invalid)))
+        with self.hicache.registry.storage(
+            [(0, 64), (0, 64)], [valid, invalid], "WRITE"
+        ) as descs:
+            self.assertIsNone(descs, "storage CM should yield None on register failure")
+        self.assertTrue(os.path.isfile(valid))
+        self.assertFalse(os.path.exists(invalid))
+        self.assertFalse(_file_descriptors(valid))
+        self.assertFalse(_file_descriptors(invalid))
 
-    def test_storage_register_failure_closes_fds(self):
-        """If NIXL register_memory raises after fds are opened, all fds are still closed."""
-        files = [os.path.join(self.test_dir, f"fail_{i}.bin") for i in range(3)]
-        buffers = [(0, 64) for _ in range(3)]
-
-        fds_before = self._open_fds()
-
-        orig = self.hicache.agent.register_memory
-
-        def boom(*args, **kwargs):
-            raise RuntimeError("simulated register_memory failure")
-
-        self.hicache.agent.register_memory = boom
-        try:
-            with self.hicache.registry.storage(buffers, files, "WRITE") as descs:
-                self.assertIsNone(
-                    descs, "storage CM should yield None on register failure"
-                )
-        finally:
-            self.hicache.agent.register_memory = orig
-
-        self.assertEqual(
-            self._open_fds(),
-            fds_before,
-            "fd leak after register_memory failure mid-storage",
-        )
-
-    def test_path_mode_dev_ids_are_disjoint_across_overlapping_contexts(self):
+    def test_file_dev_ids_are_disjoint_across_overlapping_contexts(self):
         registry = self.hicache.registry
-        if not registry.path_mode:
-            self.skipTest("installed NIXL does not support path-mode FILE registration")
-
         captured = []
         original_registered = registry._registered
-
-        class _FakeRegistration:
-            def trim(self):
-                return self
 
         @contextmanager
         def capture_registered(items, mem_type):
             captured.append([item[2] for item in items])
-            yield _FakeRegistration()
-
-        registry._registered = capture_registered
-        try:
-            with registry.storage([(0, 64), (0, 64)], ["first-a", "first-b"], "WRITE"):
-                with registry.storage(
-                    [(0, 64), (0, 64)], ["second-a", "second-b"], "WRITE"
-                ):
-                    pass
-        finally:
-            registry._registered = original_registered
-
-        self.assertEqual(len(captured), 2)
-        self.assertEqual(len(captured[0]), len(set(captured[0])))
-        self.assertEqual(len(captured[1]), len(set(captured[1])))
-        self.assertTrue(set(captured[0]).isdisjoint(captured[1]))
-
-    def test_overlapping_path_mode_registrations_succeed(self):
-        registry = self.hicache.registry
-        if not registry.path_mode:
-            self.skipTest("installed NIXL does not support path-mode FILE registration")
+            with original_registered(items, mem_type) as reg:
+                yield reg
 
         first_paths = [
             os.path.join(self.test_dir, "first-a"),
@@ -443,14 +444,62 @@ class TestNixlUnified(CustomTestCase):
             os.path.join(self.test_dir, "second-a"),
             os.path.join(self.test_dir, "second-b"),
         ]
+        registry._registered = capture_registered
+        try:
+            with registry.storage([(0, 64), (0, 64)], first_paths, "WRITE") as first:
+                self.assertIsNotNone(first, "first FILE registration failed")
+                with registry.storage(
+                    [(0, 64), (0, 64)], second_paths, "WRITE"
+                ) as second:
+                    self.assertIsNotNone(second, "second FILE registration failed")
+        finally:
+            registry._registered = original_registered
 
-        # Keep the first registration active while opening the second one.
-        # Newer NIXL rejects active devId collisions; older supported versions
-        # accept them but cannot unambiguously associate both paths with one ID.
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(len(captured[0]), len(set(captured[0])))
+        self.assertEqual(len(captured[1]), len(set(captured[1])))
+        self.assertTrue(set(captured[0]).isdisjoint(captured[1]))
+
+    def test_overlapping_file_registrations_succeed(self):
+        registry = self.hicache.registry
+        first_paths = [
+            os.path.join(self.test_dir, "first-a"),
+            os.path.join(self.test_dir, "first-b"),
+        ]
+        second_paths = [
+            os.path.join(self.test_dir, "second-a"),
+            os.path.join(self.test_dir, "second-b"),
+        ]
+        before_fds = {path: _file_descriptors(path) for path in first_paths}
+        before_inner_fds = {path: _file_descriptors(path) for path in second_paths}
+        outer_identities = {}
+        inner_identities = {}
+
+        # Keep both real POSIX registrations active at the same time.
         with registry.storage([(0, 64), (0, 64)], first_paths, "WRITE") as first:
-            self.assertIsNotNone(first)
+            self.assertIsNotNone(first, "first FILE registration failed")
+            self.assertTrue(all(os.path.exists(path) for path in first_paths))
+            for path in first_paths:
+                fds = _file_descriptors(path) - before_fds[path]
+                self.assertTrue(fds, f"No descriptor for outer path {path}")
+                outer_identities.update((fd, _fd_identity(fd)) for fd in fds)
             with registry.storage([(0, 64), (0, 64)], second_paths, "WRITE") as second:
-                self.assertIsNotNone(second)
+                self.assertIsNotNone(second, "second FILE registration failed")
+                self.assertTrue(all(os.path.exists(path) for path in second_paths))
+                for path in second_paths:
+                    fds = _file_descriptors(path) - before_inner_fds[path]
+                    self.assertTrue(fds, f"No descriptor for inner path {path}")
+                    inner_identities.update((fd, _fd_identity(fd)) for fd in fds)
+            for fd, identity in inner_identities.items():
+                _assert_fd_released(self, fd, identity)
+            for fd, identity in outer_identities.items():
+                self.assertEqual(
+                    _fd_identity(fd),
+                    identity,
+                    f"outer fd {fd} did not survive inner exit",
+                )
+        for fd, identity in outer_identities.items():
+            _assert_fd_released(self, fd, identity)
 
     def _assert_host_addrs_pre_registered(
         self, is_zero_copy_mode: bool, hicache: HiCacheNixl = None
@@ -638,7 +687,9 @@ class TestNixlUnified(CustomTestCase):
             },
         )
         try:
-            return HiCacheNixl(storage_config=obj_config, file_path="")
+            hicache = HiCacheNixl(storage_config=obj_config, file_path="")
+            self.addCleanup(hicache.close)
+            return hicache
         except Exception as e:
             self.skipTest(f"NIXL OBJ backend unavailable: {e}")
 
@@ -1173,7 +1224,6 @@ class TestNixlUnified(CustomTestCase):
 
     def test_batch_exists_rejects_incomplete_files(self):
         """Empty files miss lookup; truncated reads cannot publish partial KV."""
-        self.addCleanup(self.hicache.close)
         keys = ["complete", "incomplete", "later"]
         for zero_copy in (False, True):
             with self.subTest(zero_copy=zero_copy):
@@ -1235,7 +1285,6 @@ class TestNixlUnified(CustomTestCase):
 
     def test_read_rejects_missing_file_and_query_errors(self):
         """A deleted object misses lookup; query failures take the recompute channel."""
-        self.addCleanup(self.hicache.close)
         keys = ["gone-first", "gone-second", "gone-third"]
         host = MockMemPoolHost(is_zero_copy_mode=False)
         self.hicache.register_mem_pool_host(host)
@@ -1267,7 +1316,6 @@ class TestNixlUnified(CustomTestCase):
 
     def test_batch_exists_v2_rejects_incomplete_sidecars(self):
         """Complete KV cannot make a truncated indexer or Mamba state a hit."""
-        self.addCleanup(self.hicache.close)
         keys = ["sidecar-first", "sidecar-second", "sidecar-third"]
         self.hicache.register_mem_pool_host(MockMemPoolHost(False))
         self.assertEqual(self.hicache.batch_set_v1(keys, torch.arange(6)), [True] * 3)
@@ -1431,43 +1479,49 @@ class TestNixlDirectIO(CustomTestCase):
     """Tests for the O_DIRECT file I/O path in NixlFileManager and HiCacheNixl."""
 
     def setUp(self):
-        self.test_dir = "/tmp/test_nixl_direct_io"
-        os.makedirs(self.test_dir, exist_ok=True)
+        self.test_dir = _private_storage_dir(self, "test_nixl_direct_io_")
 
-    def tearDown(self):
-        if os.path.exists(self.test_dir):
-            shutil.rmtree(self.test_dir, ignore_errors=True)
-
-    def test_open_file_sets_o_direct(self):
-        """open_file sets O_DIRECT on the file descriptor when use_direct_io=True."""
+    def _assert_file_registration_flags(self, use_direct_io: bool):
         import fcntl
 
-        from sglang.srt.mem_cache.storage.nixl.nixl_utils import NixlFileManager
+        hicache = self._make_direct_io_hicache(use_direct_io=use_direct_io)
+        file_path = hicache.file_manager.get_file_path("registered-flags")
+        before_fds = _file_descriptors(file_path)
+        with hicache.registry.storage([(0, 4096)], [file_path], "WRITE") as descs:
+            self.assertIsNotNone(descs, "FILE registration failed")
+            self.assertTrue(os.path.isfile(file_path))
+            active_fds = _file_descriptors(file_path) - before_fds
+            self.assertTrue(
+                active_fds, f"No descriptor for registered path {file_path}"
+            )
+            active_identities = {fd: _fd_identity(fd) for fd in active_fds}
+            for fd in active_identities:
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                self.assertEqual(
+                    bool(flags & os.O_DIRECT),
+                    use_direct_io,
+                    f"unexpected O_DIRECT state for fd {fd}",
+                )
+        self.assertTrue(os.path.isfile(file_path))
+        for fd, identity in active_identities.items():
+            _assert_fd_released(self, fd, identity)
 
-        fm = NixlFileManager(self.test_dir, use_direct_io=True)
-        test_file = os.path.join(self.test_dir, "test_odirect.bin")
-        fd = fm.open_file(test_file, create=True)
-        try:
-            self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT)
-        finally:
-            os.close(fd)
+    def test_file_registration_sets_o_direct(self):
+        """The POSIX registration opens the registered path with O_DIRECT."""
+        self._assert_file_registration_flags(use_direct_io=True)
 
-    def test_open_file_no_o_direct(self):
-        """open_file does not set O_DIRECT when use_direct_io=False."""
-        import fcntl
+    def test_file_registration_no_o_direct(self):
+        """The POSIX registration leaves O_DIRECT disabled when requested."""
+        self._assert_file_registration_flags(use_direct_io=False)
 
-        from sglang.srt.mem_cache.storage.nixl.nixl_utils import NixlFileManager
-
-        fm = NixlFileManager(self.test_dir, use_direct_io=False)
-        test_file = os.path.join(self.test_dir, "test_buffered.bin")
-        fd = fm.open_file(test_file, create=True)
-        try:
-            self.assertFalse(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT)
-        finally:
-            os.close(fd)
-
-    def _make_direct_io_hicache(self) -> HiCacheNixl:
-        """Return a HiCacheNixl configured for O_DIRECT (default) with the POSIX backend."""
+    def _make_direct_io_hicache(self, use_direct_io=None) -> HiCacheNixl:
+        """Return a POSIX HiCacheNixl, optionally overriding O_DIRECT."""
+        extra_config = {
+            "plugin": {"posix": {"active": True}},
+            "l3_cleaner_enabled": False,
+        }
+        if use_direct_io is not None:
+            extra_config["use_direct_io"] = use_direct_io
         storage_config = HiCacheStorageConfig(
             tp_rank=0,
             tp_size=1,
@@ -1479,11 +1533,14 @@ class TestNixlDirectIO(CustomTestCase):
             is_page_first_layout=False,
             model_name="test_model",
             enable_storage_metrics=False,
-            extra_config={"plugin": {"posix": {"active": True}}},
-            # use_direct_io defaults to True (env var)
+            extra_config=extra_config,
         )
         try:
-            return HiCacheNixl(storage_config=storage_config, file_path=self.test_dir)
+            hicache = HiCacheNixl(
+                storage_config=storage_config, file_path=self.test_dir
+            )
+            self.addCleanup(hicache.close)
+            return hicache
         except ImportError:
             self.skipTest("NIXL not available")
 
@@ -1508,7 +1565,6 @@ class TestNixlDirectIO(CustomTestCase):
     def test_odirect_read_rejects_truncated_object(self):
         """Real O_DIRECT round trip: complete bytes restore, short files reject."""
         hicache = self._make_direct_io_hicache()
-        self.addCleanup(hicache.close)
         # head_dim=64 makes each layer_first flat page exactly 4096 bytes so
         # the copy-mode bounce slots satisfy O_DIRECT sector alignment the
         # same way a real page-64 KV pool does.
@@ -1571,6 +1627,7 @@ class TestNixlDirectIO(CustomTestCase):
             )
         except ImportError:
             self.skipTest("NIXL not available")
+        self.addCleanup(hicache.close)
         self.assertFalse(hicache.needs_page_alignment)
         self.assertFalse(hicache.file_manager.use_direct_io)
 
@@ -1579,10 +1636,40 @@ class TestNixlFileLayout(CustomTestCase):
     """Tests for deterministic NIXL FILE storage path layout."""
 
     def setUp(self):
-        self.test_dir = tempfile.mkdtemp(prefix="test_nixl_layout_")
+        self.test_dir = _private_storage_dir(self, "test_nixl_layout_")
 
-    def tearDown(self):
-        shutil.rmtree(self.test_dir, ignore_errors=True)
+    def _register_nested_file(self):
+        storage_config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            is_page_first_layout=False,
+            model_name="test_model",
+            enable_storage_metrics=False,
+            extra_config={
+                "plugin": {"posix": {"active": True}},
+                "use_direct_io": False,
+                "l3_cleaner_enabled": False,
+            },
+        )
+        hicache = HiCacheNixl(storage_config=storage_config, file_path=self.test_dir)
+        self.addCleanup(hicache.close)
+        from sglang.srt.mem_cache.storage.nixl.nixl_routing import route_key
+
+        fm = hicache.file_manager
+        _, bucket = route_key("page-123", 1)
+        file_path = fm.get_file_path("page-123")
+        self.assertEqual(file_path, os.path.join(self.test_dir, bucket, "page-123"))
+        self.assertTrue(os.path.isdir(os.path.dirname(file_path)))
+        with hicache.registry.storage([(0, 64)], [file_path], "WRITE") as descs:
+            self.assertIsNotNone(descs, "FILE registration failed")
+            self.assertTrue(os.path.isfile(file_path))
+        self.assertTrue(os.path.isfile(file_path))
+        return fm, file_path
 
     def test_route_key_is_stable_and_bucketed(self):
         from sglang.srt.mem_cache.storage.nixl.nixl_routing import (
@@ -1621,26 +1708,15 @@ class TestNixlFileLayout(CustomTestCase):
         )
         self.assertEqual(fm.iter_all_base_dirs(), base_dirs)
 
-    def test_open_file_creates_bucket_directory(self):
-        from sglang.srt.mem_cache.storage.nixl.nixl_utils import NixlFileManager
-
-        fm = NixlFileManager(self.test_dir, use_direct_io=False)
-        file_path = fm.get_file_path("page-123")
-        fd = fm.open_file(file_path, create=True)
-        try:
-            self.assertIsNotNone(fd)
-            self.assertTrue(os.path.exists(file_path))
-        finally:
-            if fd is not None:
-                os.close(fd)
+    def test_file_registration_uses_precreated_bucket_directory(self):
+        fm, file_path = self._register_nested_file()
+        self.assertEqual(fm.iter_all_base_dirs(), [self.test_dir])
+        self.assertTrue(os.path.isdir(os.path.dirname(file_path)))
+        self.assertTrue(os.path.isfile(file_path))
 
     def test_clear_removes_nested_bucket_files(self):
-        from sglang.srt.mem_cache.storage.nixl.nixl_utils import NixlFileManager
-
-        fm = NixlFileManager(self.test_dir, use_direct_io=False)
-        file_path = fm.get_file_path("page-123")
-        fd = fm.open_file(file_path, create=True)
-        os.close(fd)
+        fm, file_path = self._register_nested_file()
+        self.assertTrue(os.path.isfile(file_path))
 
         fm.clear()
 

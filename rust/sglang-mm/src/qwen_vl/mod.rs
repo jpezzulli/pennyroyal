@@ -7,11 +7,16 @@
 //! copies duplicated for stills) — plus the image-only M-RoPE fast path.
 //! All parameters come from the runtime spec; nothing is hardcoded per model.
 
+use std::sync::Arc;
+
 use crate::common::{self, par, resize, token_layout};
 use crate::pipeline::{
-    DecodedMedia, Geometry, MmFamilyProcessor, PositionOutput, ProcessedItem, Tensor, TensorData,
-    TokenLayout,
+    DecodedMedia, Geometry, ImageDevice, MmFamilyProcessor, PositionOutput, ProcessedItem,
+    QwenImage, Tensor, TensorData, TokenLayout,
 };
+
+mod video;
+pub use video::pair_video_frames;
 
 const MAX_RATIO: f64 = 200.0;
 
@@ -68,6 +73,7 @@ pub struct QwenVlProcessor {
     /// [`crate::cache`] identity of `spec`; see
     /// [`MmFamilyProcessor::processor_fingerprint`].
     fingerprint: u64,
+    device: Option<Arc<dyn ImageDevice>>,
 }
 
 /// [`MmFamilyProcessor::processor_fingerprint`] of one resolved spec: every
@@ -97,6 +103,17 @@ fn normalize_lut(resample: Resampler, mean: f32, std: f32) -> [f32; 256] {
 
 impl QwenVlProcessor {
     pub fn new(spec: QwenVlSpec) -> Result<Self, String> {
+        Self::new_inner(spec, None)
+    }
+
+    pub(crate) fn new_with_device(
+        spec: QwenVlSpec,
+        device: Arc<dyn ImageDevice>,
+    ) -> Result<Self, String> {
+        Self::new_inner(spec, Some(device))
+    }
+
+    fn new_inner(spec: QwenVlSpec, device: Option<Arc<dyn ImageDevice>>) -> Result<Self, String> {
         if spec.patch_size == 0 || spec.merge_size == 0 || spec.temporal_patch_size == 0 {
             return Err("qwen_vl spec: sizes must be positive".into());
         }
@@ -108,6 +125,7 @@ impl QwenVlProcessor {
             spec,
             lut,
             fingerprint,
+            device,
         })
     }
 
@@ -124,11 +142,18 @@ impl QwenVlProcessor {
     /// HF flatten: patches ordered `(gh/m, gw/m, m, m)`, features `(C, tps,
     /// ps, ps)`; parallel over merged-block rows.
     fn patchify(&self, rgb: &[u8], h: usize, w: usize) -> Vec<f32> {
-        let (ps, m, tps) = (
-            self.spec.patch_size,
-            self.spec.merge_size,
-            self.spec.temporal_patch_size,
-        );
+        self.patchify_with(rgb, h, w, &self.lut, self.spec.temporal_patch_size)
+    }
+
+    fn patchify_with(
+        &self,
+        rgb: &[u8],
+        h: usize,
+        w: usize,
+        lut: &[[f32; 256]; 3],
+        temporal: usize,
+    ) -> Vec<f32> {
+        let (ps, m, tps) = (self.spec.patch_size, self.spec.merge_size, temporal);
         let (gh, gw) = (h / ps, w / ps);
         let dim = 3 * tps * ps * ps;
         let block_row = gw * m * dim; // one merged-block row of patches
@@ -147,7 +172,7 @@ impl QwenVlProcessor {
                             for py in 0..ps {
                                 let src = ((y0 + py) * w + x0) * 3 + c;
                                 for px in 0..ps {
-                                    ch[py * ps + px] = self.lut[c][rgb[src + px * 3] as usize];
+                                    ch[py * ps + px] = lut[c][rgb[src + px * 3] as usize];
                                 }
                             }
                             // Temporal copies of a still are duplicates.
@@ -163,6 +188,94 @@ impl QwenVlProcessor {
         });
         out
     }
+
+    fn grid(&self, th: usize, tw: usize) -> Result<(usize, usize, usize), String> {
+        let (gh, gw) = (th / self.spec.patch_size, tw / self.spec.patch_size);
+        // `smart_resize` guarantees both: dims are positive and divisible by
+        // `patch_size * merge_size`. Keep the same loud failure if that guarantee
+        // changes, and validate the device output length before constructing it.
+        if gh == 0 || gw == 0 || gh % self.spec.merge_size != 0 || gw % self.spec.merge_size != 0 {
+            return Err(format!(
+                "qwen_vl: patch grid {gh}x{gw} is empty or not a multiple of \
+                 merge_size {}",
+                self.spec.merge_size
+            ));
+        }
+        let dim = 3 * self.spec.temporal_patch_size * self.spec.patch_size * self.spec.patch_size;
+        Ok((gh, gw, dim))
+    }
+
+    fn processed(
+        &self,
+        pixel_values: Vec<f32>,
+        gh: usize,
+        gw: usize,
+        dim: usize,
+    ) -> Result<ProcessedItem, String> {
+        if pixel_values.len() != gh * gw * dim {
+            return Err("qwen_vl: pixel buffer length does not match patch grid".into());
+        }
+        Ok(ProcessedItem {
+            feature: Tensor {
+                shape: vec![gh * gw, dim],
+                data: TensorData::F32(pixel_values),
+            },
+            aux: vec![(
+                "image_grid_thw".to_string(),
+                Tensor {
+                    shape: vec![3],
+                    data: TensorData::I64(vec![1, gh as i64, gw as i64]),
+                },
+            )],
+            geometry: Geometry::Grid([1, gh as u32, gw as u32]),
+        })
+    }
+
+    fn cuda_image(
+        &self,
+        device: &dyn ImageDevice,
+        bytes: &[u8],
+        jpeg: bool,
+        height: usize,
+        width: usize,
+    ) -> Result<Option<ProcessedItem>, String> {
+        let (th, tw) = smart_resize(
+            height,
+            width,
+            self.factor(),
+            self.spec.min_pixels,
+            self.spec.max_pixels,
+        )?;
+        let (gh, gw, dim) = self.grid(th, tw)?;
+        let horizontal_coeffs =
+            (tw != width).then(|| resize::precompute_coeffs(width, tw, self.spec.resample.into()));
+        let vertical_coeffs = (th != height)
+            .then(|| resize::precompute_coeffs(height, th, self.spec.resample.into()));
+        let horizontal = horizontal_coeffs
+            .as_ref()
+            .map(|coeffs| resize::device_axis(coeffs));
+        let vertical = vertical_coeffs
+            .as_ref()
+            .map(|coeffs| resize::device_axis(coeffs));
+        let image = QwenImage {
+            bytes,
+            jpeg,
+            height,
+            width,
+            out_h: th,
+            out_w: tw,
+            patch: self.spec.patch_size,
+            merge: self.spec.merge_size,
+            temporal: self.spec.temporal_patch_size,
+            lut: &self.lut,
+            horizontal,
+            vertical,
+        };
+        let Some(pixel_values) = device.qwen(image)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.processed(pixel_values, gh, gw, dim)?))
+    }
 }
 
 impl QwenVlProcessor {
@@ -175,6 +288,64 @@ impl QwenVlProcessor {
 impl MmFamilyProcessor for QwenVlProcessor {
     fn processor_fingerprint(&self) -> Option<u64> {
         Some(self.fingerprint)
+    }
+
+    fn image_digest(&self, bytes: &[u8]) -> [u8; 32] {
+        if self.device.is_some() {
+            crate::pipeline::cuda_image_digest(bytes)
+        } else {
+            crate::common::content_digest(bytes)
+        }
+    }
+
+    fn process_image(&self, bytes: &[u8]) -> Result<ProcessedItem, String> {
+        let Some(device) = self.device.as_deref() else {
+            let (rgb, height, width) = self.decode_image(bytes)?;
+            return self.process_item(&DecodedMedia::Image { rgb, height, width });
+        };
+
+        // nvJPEG can consume the encoded bitstream directly. Header dimensions
+        // avoid a CPU pixel decode; only an unsupported JPEG returns `None` and
+        // takes the family decode/retry path below. Device errors are fatal.
+        if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            if let Some((width, height)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok())
+            {
+                // `into_dimensions` does not run ImageReader's decode-time
+                // allocation reservation. Apply the library's default budget
+                // before device dispatch or resize coefficient allocation.
+                let source_bytes = u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|pixels| pixels.checked_mul(3))
+                    .ok_or_else(|| "qwen_vl: JPEG decoded RGB8 size overflow".to_string())?;
+                let mut limits = image::Limits::default();
+                limits
+                    .reserve(source_bytes)
+                    .map_err(|error| format!("qwen_vl: JPEG allocation limit: {error}"))?;
+                if let Some(item) =
+                    self.cuda_image(device, bytes, true, height as usize, width as usize)?
+                {
+                    return Ok(item);
+                }
+            }
+        }
+
+        let (rgb, height, width) = self.decode_image(bytes)?;
+        self.cuda_image(device, &rgb, false, height, width)?
+            .ok_or_else(|| "qwen_vl: CUDA returned no features for RGB input".into())
+    }
+
+    fn process_video_frame(
+        &self,
+        rgb: &[u8],
+        height: usize,
+        width: usize,
+        frame_count: usize,
+        video_limits: Option<(usize, usize)>,
+    ) -> Result<ProcessedItem, String> {
+        video::process_video_frame(self, rgb, height, width, frame_count, video_limits)
     }
 
     fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem, String> {
@@ -194,34 +365,9 @@ impl MmFamilyProcessor for QwenVlProcessor {
         } else {
             rgb.as_slice()
         };
-        let (gh, gw) = (th / self.spec.patch_size, tw / self.spec.patch_size);
-        // `smart_resize` guarantees both: dims are positive and divisible by
-        // `patch_size * merge_size`. `patchify` indexes on that (and the `dim`
-        // division below needs a non-empty grid), so fail loudly rather than
-        // panic if a future spec change breaks the guarantee.
-        if gh == 0 || gw == 0 || gh % self.spec.merge_size != 0 || gw % self.spec.merge_size != 0 {
-            return Err(format!(
-                "qwen_vl: patch grid {gh}x{gw} is empty or not a multiple of \
-                 merge_size {}",
-                self.spec.merge_size
-            ));
-        }
+        let (gh, gw, dim) = self.grid(th, tw)?;
         let pixel_values = self.patchify(data, th, tw);
-        let dim = pixel_values.len() / (gh * gw);
-        Ok(ProcessedItem {
-            feature: Tensor {
-                shape: vec![gh * gw, dim],
-                data: TensorData::F32(pixel_values),
-            },
-            aux: vec![(
-                "image_grid_thw".to_string(),
-                Tensor {
-                    shape: vec![3],
-                    data: TensorData::I64(vec![1, gh as i64, gw as i64]),
-                },
-            )],
-            geometry: Geometry::Grid([1, gh as u32, gw as u32]),
-        })
+        self.processed(pixel_values, gh, gw, dim)
     }
 
     fn layout(

@@ -86,16 +86,48 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def _mistral5_native_mtp_target(server_args: ServerArgs) -> bool:
+    """Whether the target checkpoint bundles the Mistral 5 MTP block that the
+    NEXTN/EAGLE alias serves, i.e. the draft is the target's own checkpoint.
+
+    Reads the algorithm through ``resolving_view`` and case-folds it, so this
+    is valid before normalization and the alias resolution (``nextn`` ->
+    ``EAGLE``) and afterwards. EAGLE3 / STANDALONE bring their own draft
+    checkpoint and are not native. A checkpoint whose ``mtp`` block is absent
+    declares ``mtp_n_layers: 0`` (``mistral_utils.py``) and has nothing to
+    bundle, so inventing a draft layer would size a block the checkpoint
+    cannot load.
+    """
+    cfg = resolving_view(server_args)
+    if (cfg.speculative_algorithm or "").upper() not in ("EAGLE", "NEXTN"):
+        return False
+    model_config = server_args.get_model_config()
+    if (model_config.hf_config.architectures or [None])[0] not in (
+        "Mistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+    ):
+        return False
+    return int(getattr(model_config.hf_text_config, "mtp_n_layers", 0) or 0) > 0
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
         cfg.speculative_draft_model_path is not None
         and cfg.speculative_draft_model_revision is None
     ):
+        # A draft that rides the target checkpoint rides its revision too, so
+        # it cannot land on a different snapshot than the weights it shares.
+        # The view still answers with what the caller typed here (nothing is
+        # declared yet), so an explicit ``main`` never reaches this branch and
+        # every other draft keeps the generic default.
+        native = cfg.speculative_draft_model_path == cfg.model_path and (
+            _mistral5_native_mtp_target(server_args)
+        )
         declare_resolution(
             server_args,
             "handle_speculative_decoding",
-            speculative_draft_model_revision="main",
+            speculative_draft_model_revision=cfg.revision if native else "main",
         )
 
     # Moved to the resolution pipeline (arg_groups/overrides.py:
@@ -126,6 +158,19 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     kwargs = {}
     if cfg.speculative_draft_model_path:
         kwargs = _draft_config_kwargs(server_args)
+        if cfg.speculative_draft_model_path == cfg.model_path and (
+            _mistral5_native_mtp_target(server_args)
+        ):
+            # The draft is the target checkpoint, so the probe has to read it
+            # the way the draft is actually loaded: at the revision resolution
+            # settled on (a repo whose usable config exists only at the pin
+            # would otherwise fail, or classify another snapshot) and through
+            # the parser the target was read with -- an explicitly selected
+            # ``mistral`` parser is not re-derived from a bare params.json path.
+            # Every other draft keeps the lookup kwargs it had.
+            kwargs["revision"] = cfg.speculative_draft_model_revision
+            if cfg.model_config_parser:
+                kwargs["model_config_parser"] = cfg.model_config_parser
 
     declare_resolution(
         server_args,
@@ -804,6 +849,30 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             ]:
                 logger.warning(
                     "DeepSeek MTP does not require setting speculative_draft_model_path."
+                )
+
+    if _mistral5_native_mtp_target(server_args):
+        if cfg.speculative_draft_model_path is None:
+            declare_resolution(
+                server_args,
+                "_handle_eagle_family",
+                speculative_draft_model_path=cfg.model_path,
+            )
+            logger.info(
+                "Mistral 5 native MTP weights are bundled in the target "
+                "checkpoint; defaulting --speculative-draft-model-path to "
+                "--model-path (%s).",
+                cfg.model_path,
+            )
+            # The generic ``main`` default did not fire (no draft path was
+            # supplied), so the draft takes the target's revision -- including
+            # when the target pins none. A caller who pinned a revision keeps
+            # it; an explicit draft path had its revision decided at entry.
+            if cfg.speculative_draft_model_revision is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_eagle_family",
+                    speculative_draft_model_revision=cfg.revision,
                 )
 
     if not cfg.speculative_adaptive and cfg.speculative_num_steps is None:

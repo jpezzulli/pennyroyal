@@ -7,17 +7,20 @@ use std::sync::{Arc, Mutex};
 use super::shm::{ShmSegment, shm_name};
 
 /// One parked result: the buffers the drain-time Python adapter needs (the
-/// expanded `input_ids` travel separately, via `TmEvent::MmEncoded`). The qwen
-/// drain shape (`sglang_mm::qwen_vl::pack_drain`); generalizes to a
-/// named-tensor handoff once a family needs a different one.
+/// expanded `input_ids` travel separately, via `TmEvent::MmEncoded`).
 ///
 /// Constructed from outside the module only by tests; the worker parks every
 /// real entry itself.
 pub struct MmSidecarEntry {
     pub features: FeatureStore,
+    /// Qwen patch grid (T,H,W) or native Mistral5 pixel shape (C,H,W).
     pub grids: Vec<[u32; 3]>,
     pub hashes: Vec<u64>,
+    /// Qwen: a contiguous placeholder block per item.
     pub offsets: Vec<(u32, u32)>,
+    /// Mistral5: original (height,width) and disjoint image-token rows.
+    pub image_sizes: Vec<(u32, u32)>,
+    pub row_offsets: Vec<Vec<(u32, u32)>>,
     pub mrope: Vec<i64>,
     pub mrope_delta: i64,
 }
@@ -51,7 +54,8 @@ impl Sidecar {
     }
 }
 
-/// Split the flat feature buffer per item (`t*h*w` rows per grid) and park each
+/// Split the flat feature buffer per item (`t*h*w` patch rows for Qwen,
+/// `c*h*w` individual floats for Mistral5) and park each
 /// slice in its own segment. Any shm failure (`/dev/shm` full, odd shape) falls
 /// back to inline, as Python's `_wrap_shm_or_inline` does: degrade to the slow
 /// path, never fail the request.

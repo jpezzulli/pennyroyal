@@ -40,6 +40,7 @@ from .common import (
 )
 from .mistral_utils import (
     is_mistral_model,
+    is_native_tekken_checkpoint,
     load_mistral_config,
     patch_mistral_common_tokenizer,
     wrap_as_pixtral,
@@ -233,7 +234,8 @@ def get_processor(
     if model_name is not None:
         model_name = resolve_runai_obj_uri(model_name)
 
-    if is_mistral_model(tokenizer_name):
+    mistral_model = is_mistral_model(tokenizer_name)
+    if mistral_model:
         config = load_mistral_config(
             tokenizer_name,
             trust_remote_code=trust_remote_code,
@@ -260,9 +262,25 @@ def get_processor(
         if is_ocr2:
             _override_v_head_dim_if_zero(config)
 
+    # Native Mistral5 keeps image geometry in Tekken. Explicit HF mappings win.
+    model_type = getattr(config, "model_type", None)
+    auto_map = getattr(config, "auto_map", None) or {}
+    has_hf_override = isinstance(auto_map, dict) and any(
+        auto_map.get(name) for name in ("AutoProcessor", "AutoTokenizer")
+    )
+    native_bare_tekken = (
+        mistral_model
+        and (model_name is None or model_name == tokenizer_name)
+        and not args
+        and not kwargs
+        and model_type in {"mistral5", "mistral5_text"}
+        and model_type not in _CUSTOMIZED_MM_PROCESSOR
+        and not has_hf_override
+        and is_native_tekken_checkpoint(tokenizer_name)
+    )
     # Checkpoints with language_model_only=True are text-only despite their
     # multimodal-family config; route to tokenizer instead of the mm processor.
-    if getattr(config, "language_model_only", False):
+    if not native_bare_tekken and getattr(config, "language_model_only", False):
         return AutoTokenizer.from_pretrained(
             tokenizer_name,
             *args,
@@ -276,7 +294,17 @@ def get_processor(
             kwargs["size"] = {"shortest_edge": 3136, "longest_edge": 1003520}
 
     try:
-        if "InternVL3_5" in tokenizer_name:
+        if native_bare_tekken:
+            from .tokenizer import get_tokenizer
+
+            processor = get_tokenizer(
+                tokenizer_name,
+                tokenizer_mode=tokenizer_mode,
+                trust_remote_code=trust_remote_code,
+                tokenizer_revision=revision,
+                tokenizer_backend=tokenizer_backend,
+            )
+        elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
                 *args,
@@ -303,6 +331,8 @@ def get_processor(
                 )
 
     except ValueError as e:
+        if native_bare_tekken:
+            raise
         error_message = str(e)
         if "Unrecognized feature extractor" in error_message:
             logger.info(

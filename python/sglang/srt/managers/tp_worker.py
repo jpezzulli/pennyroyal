@@ -54,6 +54,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_model,
     get_schedule,
@@ -61,7 +62,15 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import MultiprocessingSerializer, broadcast_pyobj, set_random_seed
+from sglang.srt.utils import (
+    MultiprocessingSerializer,
+    broadcast_pyobj,
+    is_sm120,
+    set_random_seed,
+)
+from sglang.srt.utils.hf_transformers.mistral_utils import (
+    is_native_tekken_checkpoint,
+)
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
     get_tokenizer,
@@ -348,9 +357,12 @@ class TpModelWorker(BaseTpWorker):
 
         self._init_dllm_algorithm()
 
-        if get_serving().skip_tokenizer_init or self.is_draft_worker:
-            # A draft worker's tokenizer would only duplicate the target's:
-            # tokenizer_path always points at the target model.
+        # tokenizer_path points at the target model, even for draft workers.
+        if (
+            get_serving().skip_tokenizer_init
+            or self.is_draft_worker
+            or self._can_skip_target_tokenizer_init()
+        ):
             self.tokenizer = self.processor = None
         else:
             if self.model_config.is_multimodal:
@@ -393,6 +405,130 @@ class TpModelWorker(BaseTpWorker):
         self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
+
+    def _can_skip_target_tokenizer_init(self) -> bool:
+        # The scheduler already initializes its own tokenizer for request and
+        # grammar handling and its processor for Rust multimodal ingress and
+        # M-RoPE. These two single-GPU serving paths have no worker consumer.
+        config = self.model_config
+        if (
+            not envs.SGLANG_RUST_SERVER.get()
+            or (self.ps.tp_size, self.ps.pp_size, self.ps.dp_size) != (1, 1, 1)
+            or self.model_runner.device != "cuda"
+            or not config.is_generation
+            or get_disagg().disaggregation_mode != "null"
+            or self.is_dllm()
+        ):
+            return False
+
+        arch = config.hf_config.architectures[0]
+        model = get_model()
+        spec = get_spec()
+        if arch == "Qwen4ExpForConditionalGeneration":
+            # NEXTN resolves to EAGLE. Match the same-checkpoint FR-Spec draft.
+            return (
+                config.is_multimodal
+                and config.quantization == "modelopt_fp4"
+                and spec.speculative_algorithm == "EAGLE"
+                and spec.speculative_draft_model_path == model.model_path
+                and spec.speculative_draft_model_revision == model.revision
+                and not config.is_multi_layer_eagle
+                and spec.speculative_eagle_topk == 1
+                and spec.speculative_token_map is not None
+            )
+        if arch == "Mistral5ForConditionalGeneration" and config.is_multimodal:
+            architectures = config.hf_config.architectures
+            mtp_layers = getattr(
+                getattr(config, "hf_text_config", None), "mtp_n_layers", 0
+            )
+            if (
+                spec.speculative_algorithm != "EAGLE"
+                or architectures != ["Mistral5ForConditionalGeneration"]
+                or config.is_lm_only
+                or config.is_multi_layer_eagle
+                or getattr(spec, "speculative_adaptive", False)
+                or mtp_layers != 1
+                or getattr(spec, "speculative_num_steps", None) != 3
+                or getattr(spec, "speculative_eagle_topk", None) != 1
+                or getattr(spec, "speculative_num_draft_tokens", None) != 4
+                or spec.speculative_draft_model_path != model.model_path
+                or spec.speculative_draft_model_revision != model.revision
+            ):
+                return False
+
+            from sglang.srt.managers.multimodal_processor import PROCESSOR_MAPPING
+            from sglang.srt.multimodal.customized_mm_processor_utils import (
+                _CUSTOMIZED_MM_PROCESSOR,
+            )
+
+            auto_map = getattr(config.hf_config, "auto_map", None) or {}
+            has_hf_override = isinstance(auto_map, dict) and any(
+                auto_map.get(name) for name in ("AutoProcessor", "AutoTokenizer")
+            )
+            if (
+                getattr(config.hf_config, "model_type", None)
+                in _CUSTOMIZED_MM_PROCESSOR
+                or has_hf_override
+                or getattr(self.server_args, "model_impl", "auto") == "transformers"
+                or getattr(config, "_resolved_model_impl", None) == "transformers"
+                or any(
+                    arch in getattr(model_cls, "__name__", "")
+                    for model_cls in PROCESSOR_MAPPING
+                )
+                or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.is_set()
+            ):
+                return False
+
+            model_overrides = getattr(config, "model_override_args", None) or {}
+            compute_only_override_keys = {
+                "pennyroyal_moe_prefill",
+                "pennyroyal_fp8_lm_head",
+                "pennyroyal_dsa_indexer",
+            }
+            has_unknown_model_overrides = not isinstance(
+                model_overrides, dict
+            ) or not set(model_overrides).issubset(compute_only_override_keys)
+
+            serving = get_serving()
+            if (
+                serving.tokenizer_path != model.model_path
+                or not is_native_tekken_checkpoint(serving.tokenizer_path)
+                or getattr(serving, "chat_template", None) is not None
+                or serving.tokenizer_backend != "huggingface"
+                or serving.tokenizer_mode != "auto"
+                or getattr(model, "trust_remote_code", False)
+                or has_unknown_model_overrides
+                or (
+                    getattr(spec, "speculative_draft_model_override_args", None)
+                    is not None
+                )
+                or getattr(self.server_args, "mm_process_config", None)
+                or getattr(self.server_args, "image_processor_backend", "auto")
+                not in (None, "auto")
+                or getattr(self.server_args, "disable_fast_image_processor", False)
+                or getattr(get_disagg(), "enable_pdmux", False)
+            ):
+                return False
+
+            # NEXTN is resolved to EAGLE. The bundled one-layer MTP draft has
+            # no target-worker tokenizer consumer in this fixed native case.
+            return (
+                config.model_config_parser == "mistral"
+                and model.load_format == "mistral"
+                and config.quantization == "mistral5_mxfp4"
+                and is_sm120()
+                and self.ps.attn_cp_size == 1
+                and self.ps.attn_dcp_size == 1
+            )
+        return (
+            arch == "Mistral5ForConditionalGeneration"
+            and config.is_lm_only
+            and not config.is_multimodal
+            and spec.speculative_algorithm is None
+            and config.model_config_parser == "mistral"
+            and model.load_format == "mistral"
+            and config.quantization == "mistral5_mxfp4"
+        )
 
     def alloc_memory_pool(
         self,

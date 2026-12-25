@@ -46,12 +46,15 @@ use super::{
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
-use crate::message::request::{GenerateRequest, HeapBytes, MmData, check_broadcast_budget};
+use crate::message::request::{
+    GenerateRequest, HeapBytes, MediaKind, MmData, VideoPlan, check_broadcast_budget,
+};
 use crate::message::response::{ChunkExtras, ResponseItem};
 use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 
 const IMAGE_PAD: &str = "<|image_pad|>";
+const VIDEO_PAD: &str = "<|video_pad|>";
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/chat/completions", post(chat_completions))
@@ -87,7 +90,7 @@ fn take_reasoning_switch(body: &mut Value, name: &str) -> Option<bool> {
 }
 
 /// Read a nullable sampling field before the typed request drops it.
-fn body_lax_float(body: &Value, name: &str) -> Result<Option<f64>, ()> {
+pub(in crate::api_server) fn body_lax_float(body: &Value, name: &str) -> Result<Option<f64>, ()> {
     match body.get(name).filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => value
@@ -461,21 +464,18 @@ async fn chat_completions(
     }
 
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
+    // `tool_choice: none` on v15 must omit the declarations from the prompt and
+    // leave nothing executable (a hallucinated call re-enters as content text).
+    let v15_no_tools = state.mistral5 && tool_choice == DynamoToolChoice::None;
     let tools_enabled = request
         .tools
         .as_ref()
         .is_some_and(|tools| !tools.is_empty())
         && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
-        .then(|| state.server_args.tool_call_parser.clone())
-        .flatten();
-    if tools_enabled && parser.is_none() {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "tool calls require --tool-call-parser",
-            false,
-        );
-    }
+    let parser = match chat_parser(&state, tools_enabled) {
+        Ok(parser) => parser,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
+    };
     let tools = chat_tools(&request);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
@@ -485,13 +485,15 @@ async fn chat_completions(
         mut assistant_prefix,
         image_data,
         mut image_slots,
+        mut video_plan,
     } = match render_chat_request(
         &state,
         request,
         request_template_kwargs,
-        raw_tools,
+        if v15_no_tools { None } else { raw_tools },
         ImageRoles::User,
         continue_final_message,
+        &[],
     ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
@@ -499,11 +501,16 @@ async fn chat_completions(
 
     // Rendering decides the parser's initial state and scheduler requirement.
     // The request switches affect only delivery, after that choice is made.
-    let (reasoning_parser, require_reasoning) = reasoning_for_chat_continuation(
-        state.server_args.reasoning_parser.as_deref(),
-        &prompt,
-        assistant_prefix.as_deref(),
-    );
+    let (reasoning_parser, require_reasoning) = match &prompt {
+        // v15: reasoning is an OPTIONAL `[THINK]` block (handled natively, not by
+        // the Dynamo `mistral` parser which forces reasoning from the first token).
+        ChatPrompt::NativeIds(_) => (ReasoningMode::mistral5(), false),
+        ChatPrompt::Text(text) => reasoning_for_chat_continuation(
+            state.server_args.reasoning_parser.as_deref(),
+            text,
+            assistant_prefix.as_deref(),
+        ),
+    };
     let reasoning_parser =
         reasoning_parser.with_chat_delivery(separate_reasoning, stream_reasoning, tools_enabled);
 
@@ -511,20 +518,48 @@ async fn chat_completions(
     // models, even when the request has no image. Only media from the rendered
     // history can consume image slots; placeholder text in the prefix is literal.
     if state.server_args.model_is_multimodal()
+        && let ChatPrompt::Text(prompt) = &mut prompt
         && let Some(prefix) = assistant_prefix.take()
     {
+        let image_count = video_plan.as_ref().map_or_else(
+            || {
+                image_data
+                    .as_ref()
+                    .and_then(rmpv::Value::as_array)
+                    .map_or(0, |sources| sources.len())
+            },
+            |plan| {
+                plan.kinds
+                    .iter()
+                    .filter(|&&kind| kind == MediaKind::Image)
+                    .count()
+            },
+        );
         let literal_slots = prefix.matches(IMAGE_PAD).count();
-        if literal_slots != 0
-            && let Some(images) = image_data.as_ref().and_then(rmpv::Value::as_array)
-        {
-            let slots = image_slots.get_or_insert_with(|| vec![true; images.len()]);
+        if literal_slots != 0 {
+            let slots = image_slots.get_or_insert_with(|| vec![true; image_count]);
             slots.resize(slots.len() + literal_slots, false);
+        }
+        let literal_video_slots = prefix.matches(VIDEO_PAD).count();
+        if literal_video_slots != 0
+            && let Some(plan) = video_plan.as_mut()
+        {
+            let plan = Arc::get_mut(plan).expect("video plan is uniquely owned before fanout");
+            let video_count = plan
+                .kinds
+                .iter()
+                .filter(|&&kind| kind == MediaKind::Video)
+                .count();
+            let slots = plan
+                .video_slots
+                .get_or_insert_with(|| vec![true; video_count]);
+            slots.resize(slots.len() + literal_video_slots, false);
         }
         prompt.push_str(&prefix);
     }
 
-    // Resolve these two model defaults only for Chat. Messages shares the CHAT
-    // constant and must retain its original values.
+    // Resolve Chat's raw sampling extensions at intake. Only repetition_penalty
+    // remains Chat-only; chat_sampling resolves min_p for translated routes too.
     let model_defaults = &state.server_args.model_config.default_sampling_params;
     let defaults = SamplingDefaults {
         min_p: request_min_p.or(model_defaults.min_p).unwrap_or(0.0),
@@ -605,7 +640,7 @@ async fn chat_completions(
     // bumps `Bytes` refcounts rather than copying buffers. Runs after the
     // budget check and validation, before the first submission; a failed
     // fetch is this route's plain 400.
-    let mut base_mm = image_data.map(|data| chat_mm(data, image_slots));
+    let mut base_mm = image_data.map(|data| chat_mm(data, image_slots, video_plan));
     if let Some(mm) = base_mm.as_mut()
         && let Err(error) = crate::api_server::prefetch::prefetch(mm).await
     {
@@ -625,9 +660,12 @@ async fn chat_completions(
         // actually submits (see `to_scheduler::push_to_ring`). `None` when the
         // client asked for no echo: no allocation, no write, no wire change.
         let cell = (return_token_ids || return_prompt_token_ids).then(|| Arc::new(OnceLock::new()));
+        let (text, input_ids) = choice_prompt.into_inputs();
         let native = GenerateRequest {
             rid: rid.clone(),
-            text: Some(choice_prompt),
+            text,
+            input_ids,
+            tekken_output_controls: state.mistral5,
             assistant_prefix: if index + 1 == n {
                 assistant_prefix.take()
             } else {
@@ -694,7 +732,9 @@ async fn chat_completions(
             want_logprobs,
             parser,
             reasoning_parser,
-            tools,
+            // v15 `none` executes nothing: no advertised names (the jail's
+            // streaming counterpart enforces the same through `choice`).
+            if v15_no_tools { None } else { tools },
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
@@ -713,34 +753,32 @@ enum ImageRoles {
     UserAndTool,
 }
 
-/// Ordered image sources of an OpenAI chat request, ready for
-/// `GenerateRequest::mm.image_data` (the native `/generate` MM pipeline takes
-/// `data:` URLs as plain strings).
-///
-/// Takes the serialized `messages` so the walk is the same one
-/// [`super::contains_media`] already performs, and so a caller can pass either
-/// the parsed request or raw JSON. Only image parts of the permitted roles are
-/// accepted, and only as inline `data:` URLs of PNG/JPEG bytes or `http(s)`
-/// URLs; file URLs and disk paths are never fetched. A URL source stays a
-/// plain string in the list — the route fetches it once through the prefetch
-/// step, after this walk, before anything is submitted.
-/// The route checks only the declared content type; the worker decodes the
-/// actual bytes and applies its own format policy.
-///
-/// The order of the returned sources is the order the chat template emits its
-/// image placeholders (message order, then part order), which is
-/// what the MM worker's placeholder expansion requires.
+/// Image-only compatibility walk used by the existing image helpers and
+/// tests. Typed Chat uses [`chat_media_data`] so images and clips share one
+/// ordered source array.
+#[cfg(test)]
 fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, String> {
-    let mut images = Vec::new();
-    // Text-only turns — every request this endpoint served before images — take
-    // the same cheap walk `contains_media` already performed.
+    chat_media_data(messages, roles, false, usize::MAX).map(|(sources, _)| sources)
+}
+
+/// Walk the serialized messages once in render order. The returned sources are
+/// packed into the existing `image_data` array; `kinds` has one entry per source.
+/// Videos are enabled only for the typed Chat route, never for Responses or
+/// Anthropic translations or for the image-only helper above.
+fn chat_media_data(
+    messages: &Value,
+    roles: ImageRoles,
+    allow_videos: bool,
+    item_limit: usize,
+) -> Result<(Vec<String>, Vec<MediaKind>), String> {
+    let mut sources = Vec::new();
+    let mut kinds = Vec::new();
     if !contains_media(messages) {
-        return Ok(images);
+        return Ok((sources, kinds));
     }
     for message in messages.as_array().into_iter().flatten() {
         let parts = match message.get("content") {
             Some(serde_json::Value::Array(parts)) => parts.as_slice(),
-            // A string (or absent) content carries no media.
             _ => continue,
         };
         let role = message.get("role").and_then(Value::as_str);
@@ -748,8 +786,6 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
             let Some(part) = part.as_object() else {
                 continue;
             };
-            // The `type` tag is the discriminator (`#[serde(tag = "type")]`);
-            // a bare payload key is the fallback the template itself sniffs.
             let kind = part
                 .get("type")
                 .and_then(serde_json::Value::as_str)
@@ -758,45 +794,142 @@ fn chat_image_data(messages: &Value, roles: ImageRoles) -> Result<Vec<String>, S
                     ["image_url", "image"]
                         .into_iter()
                         .find(|key| part.contains_key(*key))
+                        .or_else(|| {
+                            if allow_videos {
+                                ["video_url", "video"]
+                                    .into_iter()
+                                    .find(|key| part.contains_key(*key))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .unwrap_or("text");
             if kind == "text" {
                 continue;
             }
-            if kind != "image_url" && kind != "image" {
-                // `video_url` / `input_audio` / `audio_url` / `file` and any
-                // other part all land here: this pipeline has one media kind.
+            let media_kind = match kind {
+                "image_url" | "image" => MediaKind::Image,
+                "video_url" | "video" if allow_videos => MediaKind::Video,
+                _ => return Err(format!("{kind} message content is not supported")),
+            };
+            if media_kind == MediaKind::Image {
+                if role != Some("user")
+                    && !(roles == ImageRoles::UserAndTool && role == Some("tool"))
+                {
+                    return Err(match roles {
+                        ImageRoles::User => "images are only supported in user messages",
+                        ImageRoles::UserAndTool => {
+                            "images are only supported in user messages and tool results"
+                        }
+                    }
+                    .into());
+                }
+            } else if role != Some("user") {
+                return Err("videos are only supported in user messages".into());
+            }
+            let url = match media_kind {
+                MediaKind::Image => part
+                    .get("image_url")
+                    .and_then(|image| image.get("url"))
+                    .or_else(|| part.get("image"))
+                    .and_then(serde_json::Value::as_str),
+                MediaKind::Video => part
+                    .get("video_url")
+                    .and_then(|video| {
+                        video
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| video.as_str())
+                    })
+                    .or_else(|| {
+                        part.get("video").and_then(|video| {
+                            video
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| video.as_str())
+                        })
+                    }),
+            };
+            let Some(url) = url else {
+                return Err(match media_kind {
+                    MediaKind::Image => "image message content must carry a URL".into(),
+                    // Keep the legacy empty-object rejection wording.
+                    MediaKind::Video => format!("{kind} message content is not supported"),
+                });
+            };
+            if media_kind == MediaKind::Video && url.is_empty() {
                 return Err(format!("{kind} message content is not supported"));
             }
-            if role != Some("user") && !(roles == ImageRoles::UserAndTool && role == Some("tool")) {
-                return Err(match roles {
-                    ImageRoles::User => "images are only supported in user messages",
-                    ImageRoles::UserAndTool => {
-                        "images are only supported in user messages and tool results"
+            match media_kind {
+                MediaKind::Image => {
+                    if !is_inline_image_data_url(url) && !is_http_image_url(url) {
+                        return Err(
+                            "unsupported image source: only inline data:image/gif, data:image/jpeg, \
+                             data:image/png and data:image/webp base64 URLs and http(s) URLs are \
+                             supported; file URLs are never fetched"
+                                .to_string(),
+                        );
                     }
                 }
-                .into());
+                MediaKind::Video => {
+                    let inline = inline_video_data_url(url);
+                    if inline.is_none() && !is_http_image_url(url) {
+                        return Err("unsupported video source: only inline data:video/mp4 or \
+                             data:video/webm base64 URLs and http(s) URLs are supported; \
+                             file URLs are never fetched"
+                            .to_string());
+                    }
+                    // Charge the encoded size before cloning the source into
+                    // image_data and then into each n-choice request. This is
+                    // the same pre-decode ceiling used by media fetch.
+                    if let Some(encoded) = inline
+                        && encoded.len() as u64 / 4 * 3 > sglang_mm::common::fetch::MAX_FETCH_BYTES
+                    {
+                        return Err(format!(
+                            "video source exceeds the inline media size limit of {} bytes",
+                            sglang_mm::common::fetch::MAX_FETCH_BYTES
+                        ));
+                    }
+                }
             }
-            let url = part
-                .get("image_url")
-                .and_then(|image| image.get("url"))
-                .or_else(|| part.get("image"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "image message content must carry a URL".to_string())?;
-            if !is_inline_image_data_url(url) && !is_http_image_url(url) {
-                return Err(
-                    "unsupported image source: only inline data:image/png and data:image/jpeg \
-                     base64 URLs and http(s) URLs are supported; file URLs are never fetched"
-                        .to_string(),
-                );
+            // Reject the next source before cloning a potentially large URL.
+            if sources.len() >= item_limit {
+                return Err(format!(
+                    "multimodal request exceeds {item_limit} media items"
+                ));
             }
-            images.push(url.to_owned());
+            sources.push(url.to_owned());
+            kinds.push(media_kind);
         }
     }
-    Ok(images)
+    Ok((sources, kinds))
 }
 
-/// An in-memory PNG/JPEG `data:` URL — the only image source this endpoint
+fn validated_chat_media(
+    state: &AppState,
+    messages: &Value,
+    roles: ImageRoles,
+    allow_videos: bool,
+) -> Result<(Vec<String>, Vec<MediaKind>), Response> {
+    let (sources, kinds) = chat_media_data(messages, roles, allow_videos, MAX_ITEMS_PER_REQUEST)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if !sources.is_empty() && !state.server_args.model_is_multimodal() {
+        let has_videos = kinds.iter().any(|kind| *kind == MediaKind::Video);
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            if has_videos {
+                "video content requires a multimodal model"
+            } else {
+                "image content requires a multimodal model"
+            },
+            false,
+        ));
+    }
+    Ok((sources, kinds))
+}
+
+/// An in-memory GIF/PNG/JPEG/WEBP `data:` URL — the only image source this endpoint
 /// decodes without I/O (the MM worker decodes the base64 inline).
 pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("data:image/") else {
@@ -805,10 +938,22 @@ pub(super) fn is_inline_image_data_url(url: &str) -> bool {
     let Some(mime) = rest.split([';', ',']).next() else {
         return false;
     };
-    matches!(mime, "png" | "jpeg" | "jpg")
+    matches!(mime, "gif" | "png" | "jpeg" | "jpg" | "webp")
         && rest[mime.len()..]
             .strip_prefix(";base64,")
             .is_some_and(|base64| !base64.is_empty())
+}
+
+/// Return the nonempty base64 payload of an allowed inline video URL.
+fn inline_video_data_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("data:video/")?;
+    let mime = rest.split([';', ',']).next()?;
+    if !matches!(mime, "mp4" | "webm") {
+        return None;
+    }
+    rest[mime.len()..]
+        .strip_prefix(";base64,")
+        .filter(|base64| !base64.is_empty())
 }
 
 /// The ordered image sources in the shape a native `/generate` body's
@@ -833,10 +978,15 @@ pub(in crate::api_server) fn is_http_image_url(url: &str) -> bool {
 /// One choice's packed sources. A text request keeps `mm` unset. URL sources
 /// are still plain strings here; the route's prefetch step fills `prefetched`
 /// before the request is submitted.
-fn chat_mm(image_data: rmpv::Value, image_slots: Option<Vec<bool>>) -> Box<MmData> {
+fn chat_mm(
+    image_data: rmpv::Value,
+    image_slots: Option<Vec<bool>>,
+    video_plan: Option<Arc<VideoPlan>>,
+) -> Box<MmData> {
     Box::new(MmData {
         image_data: Some(image_data),
         image_slots,
+        video_plan,
         ..Default::default()
     })
 }
@@ -847,9 +997,53 @@ fn copy_mm(mm: &MmData) -> Box<MmData> {
     Box::new(MmData {
         image_data: mm.image_data.clone(),
         image_slots: mm.image_slots.clone(),
+        video_plan: mm.video_plan.clone(),
         prefetched: mm.prefetched.clone(),
         ..Default::default()
     })
+}
+
+/// All three chat-shaped routes consume the same control-marked v15 stream.
+/// Even without tools, the v15 parser must unescape literal content.
+pub(in crate::api_server) fn chat_parser(
+    state: &AppState,
+    tools_enabled: bool,
+) -> Result<Option<String>, &'static str> {
+    let parser = state.server_args.tool_call_parser.as_deref();
+    if tools_enabled && parser.is_none() {
+        return Err("tool calls require --tool-call-parser");
+    }
+    Ok(if state.mistral5 {
+        Some(super::tools::MISTRAL5_PARSER.to_owned())
+    } else if tools_enabled {
+        parser.map(str::to_owned)
+    } else {
+        None
+    })
+}
+
+/// A template produces exactly one input. Tekken structural IDs cannot be
+/// round-tripped through text without reinterpreting literal user content.
+#[derive(Clone, Debug)]
+pub(in crate::api_server) enum ChatPrompt {
+    Text(String),
+    NativeIds(Vec<i32>),
+}
+
+impl ChatPrompt {
+    pub(in crate::api_server) fn into_inputs(self) -> (Option<String>, Option<Vec<i32>>) {
+        match self {
+            Self::Text(text) => (Some(text), None),
+            Self::NativeIds(ids) => (None, Some(ids)),
+        }
+    }
+
+    pub(in crate::api_server) fn reasoning(&self, name: Option<&str>) -> (Option<String>, bool) {
+        match self {
+            Self::Text(text) => reasoning_for_prompt(name, text),
+            Self::NativeIds(_) => (Some(super::reasoning::MISTRAL5_OPTIONAL.to_owned()), false),
+        }
+    }
 }
 
 /// Render translated Responses and Anthropic histories for one generation.
@@ -860,12 +1054,30 @@ pub(in crate::api_server) fn prepare_chat_with_media(
     request: CreateChatCompletionRequest,
     request_template_kwargs: Option<Map<String, Value>>,
     raw_tools: Option<Value>,
-) -> Result<(CreateChatCompletionRequest, String, Option<Box<MmData>>), Response> {
+) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
+    prepare_chat_with_context(state, request, request_template_kwargs, raw_tools, &[])
+}
+
+pub(super) fn prepare_chat_with_context(
+    state: &AppState,
+    mut request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    mut raw_tools: Option<Value>,
+    standalone_outputs: &[bool],
+) -> Result<(CreateChatCompletionRequest, ChatPrompt, Option<Box<MmData>>), Response> {
+    if state.mistral5 {
+        let choice = dynamo_tool_choice(&request.tool_choice);
+        if choice == DynamoToolChoice::None {
+            request.tools = None;
+            raw_tools = None;
+        }
+    }
     let RenderedChat {
         request,
         prompt,
         image_data,
         image_slots,
+        video_plan,
         ..
     } = render_chat_request(
         state,
@@ -874,23 +1086,24 @@ pub(in crate::api_server) fn prepare_chat_with_media(
         raw_tools,
         ImageRoles::UserAndTool,
         false,
+        standalone_outputs,
     )?;
-    let mm = image_data.map(|data| chat_mm(data, image_slots));
+    let mm = image_data.map(|data| chat_mm(data, image_slots, video_plan));
     Ok((request, prompt, mm))
 }
 
 struct RenderedChat {
     request: CreateChatCompletionRequest,
-    prompt: String,
+    prompt: ChatPrompt,
     assistant_prefix: Option<String>,
     image_data: Option<rmpv::Value>,
     image_slots: Option<Vec<bool>>,
+    video_plan: Option<Arc<VideoPlan>>,
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
-/// formatter or a render failure to the standard 400. The rendered prompt is
-/// submitted as text — the tokenizer pool encodes it (with
-/// `skip_special_tokens`, since the template owns its special tokens).
+/// formatter or a render failure to the standard 400. Only text prompts
+/// need a pass through the tokenizer pool.
 /// `request_template_kwargs` is the raw `chat_template_kwargs` object lifted
 /// out of the request body before the typed parse; it is merged with the
 /// server's `--default-chat-template-kwargs` per
@@ -906,6 +1119,7 @@ fn render_chat_request(
     raw_tools: Option<Value>,
     roles: ImageRoles,
     continue_final_message: bool,
+    standalone_outputs: &[bool],
 ) -> Result<RenderedChat, Response> {
     let Some(formatter) = state.chat_formatter.clone() else {
         return Err(openai_error(
@@ -914,6 +1128,21 @@ fn render_chat_request(
             false,
         ));
     };
+    // Native Mistral5 v15: build the prompt as a token-id sequence (raw text runs
+    // + structural specials by construction) and hand it to the request already
+    // tokenized, so the tokenizer pool never re-tokenizes (and re-splits) caller
+    // text. The native renderer also keeps a continued assistant turn open.
+    if matches!(formatter, ChatFormatter::Mistral5) {
+        return render_mistral5_request(
+            state,
+            request,
+            request_template_kwargs,
+            raw_tools,
+            roles,
+            continue_final_message,
+            standalone_outputs,
+        );
+    }
     let template_kwargs = resolve_chat_template_kwargs(
         &request,
         request_template_kwargs,
@@ -927,7 +1156,7 @@ fn render_chat_request(
     // Python `_apply_jinja_template` runs `normalize_assistant_tool_call_arguments`
     // over the history before rendering; malformed assistant tool-call arguments
     // 400 rather than reaching the template raw.
-    let mut history_messages = normalized_chat_messages(&request)
+    let mut history_messages = normalized_chat_messages(&request, true)
         .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     let assistant_prefix =
         if continue_final_message && matches!(formatter, ChatFormatter::HuggingFace(_)) {
@@ -935,30 +1164,8 @@ fn render_chat_request(
         } else {
             None
         };
-    let images = chat_image_data(&history_messages, roles)
-        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
-    // The pipeline's own per-request item budget: the same borrowed constant the
-    // native prefetch layer charges (`api_server::prefetch`), applied here so an
-    // over-budget request is a 400 before the render, before any choice is
-    // submitted and before the stream opens — not an MM worker error holding 65
-    // decoded images.
-    if images.len() > MAX_ITEMS_PER_REQUEST {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
-            false,
-        ));
-    }
-    // The MM Encoding branch runs only for a multimodal model
-    // (`to_scheduler`'s `mm.enabled`), which would otherwise ignore `image_data`
-    // and answer from a prompt still holding its placeholders: reject here.
-    if !images.is_empty() && !state.server_args.model_is_multimodal() {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "image content requires a multimodal model",
-            false,
-        ));
-    }
+    let (sources, kinds) =
+        validated_chat_media(state, &history_messages, roles, roles == ImageRoles::User)?;
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
@@ -977,30 +1184,191 @@ fn render_chat_request(
             false,
         )
     })?;
-    // With tool truncation an image can be dropped while an equal number
+    // With tool truncation a media marker can be dropped while an equal number
     // of literal placeholders survive. Count alone cannot prove association.
-    let check_truncation = !images.is_empty()
+    let check_truncation = !sources.is_empty()
         && roles == ImageRoles::UserAndTool
         && input
             .template_kwargs
             .get("max_tool_response_chars")
             .and_then(Value::as_u64)
             .is_some_and(|limit| limit > 0);
-    let image_slots = image_slot_mask(
-        &formatter,
-        &mut input,
-        &prompt,
-        images.len(),
-        check_truncation,
-    )
-    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let image_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Image)
+        .count();
+    let video_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Video)
+        .count();
+    let has_videos = video_count != 0;
+    let (image_slots, video_slots) = if has_videos {
+        video_slot_masks(&formatter, &mut input, &prompt, &kinds)
+            .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?
+    } else {
+        let image_slots = image_slot_mask(
+            &formatter,
+            &mut input,
+            &prompt,
+            image_count,
+            check_truncation,
+        )
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+        (image_slots, None)
+    };
+    let video_plan = has_videos.then(|| Arc::new(VideoPlan { kinds, video_slots }));
     Ok(RenderedChat {
         request,
-        prompt,
+        prompt: ChatPrompt::Text(prompt),
         assistant_prefix,
-        image_data: chat_image_payload(images),
+        image_data: chat_image_payload(sources),
         image_slots,
+        video_plan,
     })
+}
+
+/// Build the native Mistral5 v15 token-id prompt for a chat request.
+fn render_mistral5_request(
+    state: &AppState,
+    request: CreateChatCompletionRequest,
+    request_template_kwargs: Option<Map<String, Value>>,
+    raw_tools: Option<Value>,
+    roles: ImageRoles,
+    continue_final_message: bool,
+    standalone_outputs: &[bool],
+) -> Result<RenderedChat, Response> {
+    let messages = normalized_chat_messages(&request, false)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let (mut sources, mut kinds) =
+        validated_chat_media(state, &messages, roles, roles == ImageRoles::User)?;
+    let mut msgs = super::mistral5::parse_messages(&messages)
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    for (msg, standalone) in msgs
+        .iter_mut()
+        .filter(|msg| msg.role == super::mistral5::Role::Tool)
+        .zip(standalone_outputs)
+    {
+        if *standalone {
+            msg.role = super::mistral5::Role::StandaloneContext;
+        }
+    }
+    if continue_final_message
+        && let Some(last) = msgs.last_mut()
+        && last.role == super::mistral5::Role::Assistant
+    {
+        // The v15 prefix is an intact assistant turn without its final EOS.
+        last.prefix = true;
+    }
+    let enc = state
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| openai_error(StatusCode::BAD_REQUEST, "tokenizer unavailable", false))?;
+    // Reasoning effort follows the SAME precedence as every other template
+    // kwarg (`resolve_chat_template_kwargs`, mirroring Python 3.3.1's
+    // `resolve_chat_template_kwargs`): explicit non-null
+    // `chat_template_kwargs.reasoning_effort` > the request field >
+    // `default_chat_template_kwargs` > the native default (high). A JSON null
+    // counts as absent (Python pops it) and cannot mask an explicit field
+    // (review #4). Outside the v15 tiers the request is rejected — a silent
+    // default hid the numeric-effort bug (review #5).
+    let kwargs = resolve_chat_template_kwargs(
+        &request,
+        request_template_kwargs,
+        state
+            .server_args
+            .default_chat_template_kwargs
+            .as_ref()
+            .map(|kwargs| &kwargs.0),
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    let effort = kwargs
+        .get("reasoning_effort")
+        .cloned()
+        .map(mistral5_effort)
+        .transpose()
+        .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?
+        .unwrap_or(super::mistral5::Effort::High);
+    let (ids, media_order) = super::mistral5::render_prompt_ids_with_media_order(
+        &msgs,
+        raw_tools.as_ref(),
+        effort,
+        enc.as_ref(),
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    if media_order.len() != sources.len() || media_order.len() != kinds.len() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "native media order does not match validated sources",
+            false,
+        ));
+    }
+    let mut source_slots = sources.into_iter().map(Some).collect::<Vec<_>>();
+    let mut kind_slots = kinds.into_iter().map(Some).collect::<Vec<_>>();
+    let mut ordered_sources = Vec::with_capacity(media_order.len());
+    let mut ordered_kinds = Vec::with_capacity(media_order.len());
+    for index in media_order {
+        let source = source_slots.get_mut(index).and_then(|slot| slot.take());
+        let kind = kind_slots.get_mut(index).and_then(|slot| slot.take());
+        let (Some(source), Some(kind)) = (source, kind) else {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "native media order is not a permutation of validated sources",
+                false,
+            ));
+        };
+        ordered_sources.push(source);
+        ordered_kinds.push(kind);
+    }
+    sources = ordered_sources;
+    kinds = ordered_kinds;
+    let has_videos = kinds.iter().any(|kind| *kind == MediaKind::Video);
+    let video_plan = has_videos.then(|| {
+        Arc::new(VideoPlan {
+            kinds,
+            // Native Mistral5 emits one structural IMG per typed source, in
+            // source order; unlike Qwen's text render there are no literal
+            // textual pads to mask here.
+            video_slots: None,
+        })
+    });
+    Ok(RenderedChat {
+        request,
+        prompt: ChatPrompt::NativeIds(ids),
+        assistant_prefix: None,
+        // The native renderer inserts structural IMG ids directly, so every
+        // slot belongs to its corresponding source without a literal mask.
+        image_data: chat_image_payload(sources),
+        image_slots: None,
+        video_plan,
+    })
+}
+
+/// Map a request effort value onto the v15 tiers. `low|high|max` (plus the
+/// OpenAI alias spellings) map directly; the normalized numeric effort the
+/// shared pipeline accepts (`[0.0, 0.99]`) maps through monotone thirds;
+/// anything else is a 400, never a silent default (the old `as_i64` on floats
+/// turned every numeric effort into `max`). **`none` is rejected**: this
+/// checkpoint's v15 settings accept only the three tiers (mistral-common's
+/// `V15Effort`), so reasoning cannot be switched off — omitting the settings
+/// block must not be sold as "off" (review #4).
+fn mistral5_effort(value: Value) -> Result<super::mistral5::Effort, String> {
+    use super::mistral5::Effort;
+    match &value {
+        Value::String(s) if matches!(s.trim().to_ascii_lowercase().as_str(), "none" | "false") => {
+            Err(
+                "reasoning_effort 'none' is not supported by Mistral5 (NemoChonk): reasoning is                  always on, valid tiers are low|high|max"
+                    .to_string(),
+            )
+        }
+        Value::String(s) => Effort::from_request(s).ok_or_else(|| {
+            format!("unsupported reasoning_effort {s:?} for Mistral5: use low|high|max")
+        }),
+        Value::Number(n) => n.as_f64().and_then(Effort::from_normalized).ok_or_else(|| {
+            "numeric reasoning_effort for Mistral5 must be a float in [0.0, 0.99]".to_string()
+        }),
+        Value::Null => Ok(Effort::None),
+        other => Err(format!("invalid reasoning_effort {other}")),
+    }
 }
 
 fn take_final_assistant_text(messages: &mut Value) -> Option<String> {
@@ -1097,6 +1465,134 @@ fn image_slot_mask(
     Ok((slots.len() > image_count).then_some(slots))
 }
 
+/// Bind all typed media in one tagged render. Tags are distinct and appear in
+/// source order; removing them must reproduce the original prompt exactly.
+fn video_slot_masks(
+    formatter: &ChatFormatter,
+    input: &mut TemplatedChatRequest<'_>,
+    prompt: &str,
+    kinds: &[MediaKind],
+) -> Result<(Option<Vec<bool>>, Option<Vec<bool>>), String> {
+    const AMBIGUOUS: &str = "cannot associate rendered media placeholders with typed sources";
+    const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+    const VIDEO: &str = "<|vision_start|><|video_pad|><|vision_end|>";
+    if kinds.is_empty() {
+        return Ok((None, None));
+    }
+
+    let mut tags = Vec::with_capacity(kinds.len());
+    for _ in kinds {
+        tags.push(uuid::Uuid::new_v4().simple().to_string());
+    }
+    let tag_len = tags[0].len();
+    let mut tag_indices = std::collections::HashMap::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        tag_indices.insert(tag.as_str().to_owned(), index);
+    }
+    let media_part = |part: &Value| {
+        if part.get("image_url").is_some() || part.get("image").is_some() {
+            Some(MediaKind::Image)
+        } else if part.get("video_url").is_some() || part.get("video").is_some() {
+            Some(MediaKind::Video)
+        } else {
+            None
+        }
+    };
+    let mut source_index = 0;
+    for message in input.messages.as_array_mut().ok_or(AMBIGUOUS)? {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < parts.len() {
+            if let Some(kind) = media_part(&parts[i]) {
+                if kinds.get(source_index) != Some(&kind) {
+                    return Err(AMBIGUOUS.into());
+                }
+                let tag = &tags[source_index];
+                parts.insert(i + 1, serde_json::json!({"type":"text", "text":tag}));
+                source_index += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if source_index != kinds.len() {
+        return Err(AMBIGUOUS.into());
+    }
+
+    let probe = formatter.render(input).map_err(|_| AMBIGUOUS)?;
+    // Scan once for all tags, reconstructing the original prompt at the same
+    // time. This avoids one full find/replace pass per media source.
+    let mut reconstructed = String::with_capacity(prompt.len());
+    let mut found = Vec::with_capacity(tags.len());
+    let mut cursor = 0;
+    let mut offset = 0;
+    while offset + tag_len <= probe.len() {
+        if let Some(tag) = probe.get(offset..offset + tag_len)
+            && let Some(&source) = tag_indices.get(tag)
+        {
+            reconstructed.push_str(&probe[cursor..offset]);
+            found.push((offset, source));
+            cursor = offset + tag_len;
+            offset = cursor;
+        } else {
+            offset += 1;
+        }
+    }
+    reconstructed.push_str(&probe[cursor..]);
+    if reconstructed != prompt
+        || found.len() != tags.len()
+        || !found
+            .iter()
+            .enumerate()
+            .all(|(expected, (_, actual))| expected == *actual)
+    {
+        return Err(AMBIGUOUS.into());
+    }
+
+    let mut image_slots = Vec::new();
+    let mut video_slots = Vec::new();
+    let mut cursor = 0;
+    for (position, source) in found {
+        let before = &probe[cursor..position];
+        let kind = kinds[source];
+        let marker = match kind {
+            MediaKind::Image => IMAGE,
+            MediaKind::Video => VIDEO,
+        };
+        let text = before.strip_suffix(marker).ok_or(AMBIGUOUS)?;
+        image_slots.extend(text.matches(IMAGE_PAD).map(|_| false));
+        video_slots.extend(text.matches(VIDEO_PAD).map(|_| false));
+        match kind {
+            MediaKind::Image => image_slots.push(true),
+            MediaKind::Video => video_slots.push(true),
+        }
+        cursor = position + tag_len;
+    }
+    let rest = &probe[cursor..];
+    image_slots.extend(rest.matches(IMAGE_PAD).map(|_| false));
+    video_slots.extend(rest.matches(VIDEO_PAD).map(|_| false));
+
+    let image_count = kinds
+        .iter()
+        .filter(|&&kind| kind == MediaKind::Image)
+        .count();
+    let video_count = kinds.len() - image_count;
+    if image_slots.iter().filter(|&&real| real).count() != image_count
+        || video_slots.iter().filter(|&&real| real).count() != video_count
+        || image_slots.len() != prompt.matches(IMAGE_PAD).count()
+        || video_slots.len() != prompt.matches(VIDEO_PAD).count()
+    {
+        return Err(AMBIGUOUS.into());
+    }
+    Ok((
+        (image_slots.len() > image_count).then_some(image_slots),
+        (video_slots.len() > video_count).then_some(video_slots),
+    ))
+}
+
 /// The request's function tools as Dynamo definitions — the shape the
 /// tool-choice constraint, the unary parser and the streaming jail all take.
 /// Shared with `/v1/responses`, which reaches the same parser through the
@@ -1163,7 +1659,10 @@ fn flatten_tool_content(message: &mut Value) {
 /// deliberately keeps the unnormalized typed view — only the Jinja context
 /// carries the corrected history (legacy templates render no tool history).
 /// Tool results carry [`flatten_tool_content`] on the way through.
-fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Value, String> {
+fn normalized_chat_messages(
+    request: &CreateChatCompletionRequest,
+    flatten_tool_parts: bool,
+) -> Result<Value, String> {
     let mut messages = serde_json::to_value(&request.messages)
         .map_err(|error| format!("failed to serialize request messages: {error}"))?;
     let Value::Array(rows) = &mut messages else {
@@ -1172,7 +1671,13 @@ fn normalized_chat_messages(request: &CreateChatCompletionRequest) -> Result<Val
     for message in rows {
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("tool") {
-            flatten_tool_content(message);
+            // The space-join is the JINJA layer's rendering of tool parts.
+            // Mistral5 encodes them at the token layer, where mistral-common
+            // concatenates verbatim (`abcd`, not `ab cd`) — the v15 route
+            // passes false and `parse_messages`'s native content fold applies.
+            if flatten_tool_parts {
+                flatten_tool_content(message);
+            }
             continue;
         }
         if role != Some("assistant") {
@@ -1741,13 +2246,18 @@ pub(in crate::api_server) fn chat_sampling(
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
     request_top_k: Option<i64>,
+    request_min_p: Option<f64>,
     server_args: &ServerArgs,
 ) -> Result<SamplingParams, String> {
-    let sampling = chat_sampling_params(
-        request,
-        &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
-        request_top_k,
-    )?;
+    let model_defaults = &server_args.model_config.default_sampling_params;
+    let defaults = defaults.with_model_defaults(model_defaults);
+    let defaults = SamplingDefaults {
+        min_p: request_min_p
+            .or(model_defaults.min_p)
+            .unwrap_or(defaults.min_p),
+        ..defaults
+    };
+    let sampling = chat_sampling_params(request, &defaults, request_top_k)?;
     finish_chat_sampling(
         sampling,
         parser,
@@ -1768,7 +2278,9 @@ fn finish_chat_sampling(
 ) -> Result<SamplingParams, String> {
     // Resolve a tool constraint separately when the client supplied a regex.
     // This also preserves any client JSON schema for normal mutual-exclusion validation.
-    let mut tool_sampling = sampling.regex.is_some().then(SamplingParams::default);
+    let mut tool_sampling = (sampling.regex.is_some()
+        && parser != Some(super::tools::MISTRAL5_PARSER))
+    .then(SamplingParams::default);
     apply_tool_constraint(
         tool_sampling.as_mut().unwrap_or(&mut sampling),
         parser,
@@ -1837,13 +2349,11 @@ pub(in crate::api_server) struct SamplingDefaults {
     /// a Chat request that omits `top_k` inherits it instead of sampling the
     /// full vocabulary.
     top_k: Option<i64>,
-    /// The two float extensions the typed request cannot carry, already
-    /// resolved through the `get_param` chain — the Chat route replaces these
-    /// on a copy of its endpoint defaults at intake (request > generation
-    /// config > terminal). Routes that pass the constants untouched keep the
-    /// terminals, and `with_model_defaults` deliberately leaves both fields
-    /// alone so only Chat consumes a generation config for them.
+    /// The `min_p` terminal. `chat_sampling` replaces it with the request >
+    /// generation config > terminal chain; Chat's direct intake does the same.
     min_p: f64,
+    /// Chat-only extension, resolved at Chat intake. Translated routes retain
+    /// the terminal, and `with_model_defaults` deliberately leaves it alone.
     repetition_penalty: f64,
     /// OpenAI terminal defaults for chat completions.
     fallback_temperature: f64,
@@ -1876,8 +2386,8 @@ impl SamplingDefaults {
         fallback_temperature: 0.7,
         fallback_top_p: 1.0,
     };
-    /// The resolved model defaults (empty in `--sampling-defaults openai`
-    /// mode), which slot between the user's values and the OpenAI terminals.
+    /// Model defaults for temperature, top_p and top_k (empty in
+    /// `--sampling-defaults openai` mode), between the user values and terminals.
     pub(super) fn with_model_defaults(mut self, model: &DefaultSamplingParams) -> SamplingDefaults {
         self.temperature = model.temperature;
         self.top_p = model.top_p;
@@ -1941,9 +2451,9 @@ pub(super) fn chat_sampling_params(
         top_k: request_top_k
             .or(defaults.top_k)
             .unwrap_or(crate::message::sampling::TOP_K_DISABLED),
-        // Already resolved at the caller's intake (see `SamplingDefaults`):
-        // Chat carries its chain's result, other endpoints the constants'
-        // terminals — the values `..Default::default()` used to hand out here.
+        // The caller resolves min_p through request > generation config >
+        // terminal. repetition_penalty remains Chat-only; translated routes
+        // retain its terminal.
         min_p: defaults.min_p,
         repetition_penalty: defaults.repetition_penalty,
         frequency_penalty: request.frequency_penalty.unwrap_or(0.0) as f64,
@@ -2033,7 +2543,14 @@ pub(in crate::api_server) async fn unary_chat(
         )
         .await;
         if reasoning_parser.deliver_as_content() {
-            content = if tool_calls.is_some() {
+            content = if parser.as_deref() == Some(super::tools::MISTRAL5_PARSER) {
+                // v15: the split + jail chain re-literalizes the think block and
+                // unfolds the control encoding exactly once; the raw-text
+                // override below would leak the internal U+E000 markers to the
+                // client (review #2). Non-splitting clients get the model's own
+                // `[THINK]…[/THINK]` spelling, as on the stream path.
+                content
+            } else if tool_calls.is_some() {
                 std::mem::take(&mut reasoning_text) + &content
             } else {
                 reasoning_text.clear();
@@ -2217,6 +2734,12 @@ pub(in crate::api_server) fn chat_event_stream(
     let reasoning_parser = reasoning_parser.into();
     let deliver_reasoning_as_content = reasoning_parser.deliver_as_content();
     let suppress_empty_deltas = reasoning_parser.suppress_empty_deltas();
+    // v15 only: the tool-call finish promotion must see the scheduler's NATIVE
+    // kind (the mapped wire reason collapses bare abort and the unknown
+    // fallback onto `stop`), so the raw loop tags the terminal frame's
+    // annotation and the wire loop promotes on `"stop"` — matching the unary
+    // check (`chat.rs` native-kind == "stop") exactly.
+    let v15_promotion = parser.as_deref() == Some(super::tools::MISTRAL5_PARSER);
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut rids = Vec::with_capacity(count);
@@ -2360,6 +2883,11 @@ pub(in crate::api_server) fn chat_event_stream(
             }
 
             let finish_reason = chat_finish_reason(&output);
+            let native_stop = output
+                .finish_reason
+                .as_ref()
+                .and_then(|reason| reason.kind_name())
+                == Some("stop");
             // Split the step's text into (reasoning, normal) deltas when
             // `--reasoning-parser` is set. Mirrors Python's per-step emission:
             // reasoning chunk first (logprobs ride it), then the content chunk.
@@ -2513,6 +3041,8 @@ pub(in crate::api_server) fn chat_event_stream(
                             .as_ref()
                             .is_some_and(|tokens| !tokens.is_empty())
                     });
+                let finish_marker = (v15_promotion && choice.finish_reason.is_some())
+                    .then(|| if native_stop { "stop" } else { "other" }.to_string());
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -2525,7 +3055,7 @@ pub(in crate::api_server) fn chat_event_stream(
                         usage: snapshot.clone().filter(|_| carries_payload),
                     }),
                     id: None,
-                    event: None,
+                    event: finish_marker,
                     comment: None,
                     error: None,
                 };
@@ -2574,6 +3104,7 @@ pub(in crate::api_server) fn chat_event_stream(
             tools,
             uses_tool_call_structural_tag,
             raw,
+            parallel_tool_calls,
         ))
     } else {
         Box::pin(raw)
@@ -2630,6 +3161,29 @@ pub(in crate::api_server) fn chat_event_stream(
                             if calls.is_empty() {
                                 choice.delta.tool_calls = None;
                             }
+                        }
+                    }
+                } else {
+                    for choice in &mut response.choices {
+                        let index = choice.index as usize;
+                        if choice.delta.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+                            && let Some(seen) = tool_calls_seen.get_mut(index)
+                        {
+                            *seen = true;
+                        }
+                    }
+                }
+                // Promote AFTER the frame's actual calls were filtered and
+                // recorded (review #1): a complete call can ride the terminal
+                // frame itself, and `parallel_tool_calls: false` records its
+                // first call in the block above — same frame, same promotion.
+                if v15_promotion && item.event.as_deref() == Some("stop") {
+                    for choice in &mut response.choices {
+                        let index = choice.index as usize;
+                        if matches!(choice.finish_reason, Some(OpenAIFinishReason::Stop))
+                            && tool_calls_seen.get(index).copied().unwrap_or(false)
+                        {
+                            choice.finish_reason = Some(OpenAIFinishReason::ToolCalls);
                         }
                     }
                 }
@@ -2756,8 +3310,8 @@ mod tests {
     use super::super::AppState;
     use super::super::template::ChatFormatter;
     use super::super::test_utils::{
-        body_json, chat_submitted, chatml_formatter, chunk, chunk_counted, mock_scheduler,
-        post_json, senders, server_args, take_generate,
+        body_json, chat_submitted, chatml_formatter, chunk, chunk_counted, chunk_finishing,
+        mock_scheduler, post_json, senders, server_args, take_generate,
     };
     use super::{
         ImageRoles, SamplingDefaults, apply_reasoning_overrides, chat_event_stream,
@@ -2898,6 +3452,7 @@ mod tests {
             response_buf: 8,
             server_args: args,
             chat_formatter: Some(chatml_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         }));
@@ -3255,12 +3810,12 @@ mod tests {
         .unwrap();
         assert!(err.contains("unsupported image source"), "{err}");
 
-        // Other schemes and mimes are the same rejection; only inline PNG/JPEG
-        // and http(s) survive.
+        // Other schemes and mimes are the same rejection; only inline
+        // GIF/PNG/JPEG/WEBP and http(s) survive.
         for url in [
             "ftp://x/y.png",
             "file:///tmp/y.png",
-            "data:image/gif;base64,R0lGOD",
+            "data:image/tiff;base64,R0lGOD",
             "data:image/png;charset=utf8,R0lGOD",
             "data:image/png;base64,",
             "iVBORw0KGgo",
@@ -3357,6 +3912,22 @@ mod tests {
     const PNG_1X1: &str = concat!(
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8",
         "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    );
+
+    /// The two mimes the allowlist widened to cover, as the same kind of fixture
+    /// rather than a truncated stand-in: bytes the MM worker's decoder takes (it
+    /// is built with the gif/png/jpeg/webp/bmp decoders, and
+    /// `sglang_mm::common::tests::decodes_webp_gif_bmp` pins that), so a test
+    /// that forwards one forwards an image the pipeline can resample. Both
+    /// fixtures are stills; an animated source of either mime resolves to its
+    /// first frame, as the Python `AnthropicServing` path resolves it.
+    const GIF_1X1: &str = concat!(
+        "data:image/gif;base64,R0lGODdhAQABAIEAAH",
+        "goyAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==",
+    );
+    const WEBP_1X1: &str = concat!(
+        "data:image/webp;base64,UklGRjoAAABXRUJQVlA4IC4AAACwAQCdASoBAAEAAUAmJaACdLoABdQAAP",
+        "7xTa/9lY/9Kx/6Vj9kj/cGZ9XX+AAA",
     );
 
     /// How long a route test waits for the submission before calling a hang.
@@ -3543,6 +4114,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -3638,6 +4210,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         }
@@ -3689,7 +4262,7 @@ mod tests {
         };
         rejected(&state, with("file:///tmp/never-read.png", 1));
         rejected(&state, with("ftp://example.com/never-fetch.png", 1));
-        rejected(&state, with("data:image/gif;base64,R0lGOD", 1));
+        rejected(&state, with("data:image/tiff;base64,R0lGOD", 1));
         rejected(&state, with(PNG_1X1, MAX_ITEMS_PER_REQUEST + 1));
         state.server_args = server_args();
         rejected(&state, with(PNG_1X1, 1));
@@ -3724,6 +4297,9 @@ mod tests {
         );
         let (chat, prompt, mm) =
             super::prepare_chat_with_media(&vision_state(), chat, None, None).unwrap();
+        let super::ChatPrompt::Text(prompt) = prompt else {
+            panic!("the template should render text");
+        };
         let rendered = serde_json::to_value(chat.messages).unwrap();
         assert_eq!(rendered[2]["tool_call_id"], "call_1");
         assert!(
@@ -3757,6 +4333,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         })
@@ -3796,6 +4373,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4191,6 +4769,43 @@ mod tests {
         assert!(generated.skip_special_tokens, "the template owns specials");
     }
 
+    /// The GIF/WebP widening at the route, not only at the allowlist: real bytes
+    /// of both mimes take the same inline path as PNG/JPEG, one placeholder
+    /// each, and reach the scheduler as unmodified sources.
+    #[tokio::test]
+    async fn chat_route_submits_gif_and_webp_images() {
+        let generated = submit_image_chat(serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "two stills"},
+                {"type": "image_url", "image_url": {"url": GIF_1X1}},
+                {"type": "image_url", "image_url": {"url": WEBP_1X1, "detail": "high"}}
+            ]}]
+        }))
+        .await;
+        let prompt = generated.text.expect("a rendered prompt");
+        assert!(prompt.contains("two stills"), "{prompt}");
+        assert_eq!(
+            prompt.matches(vision_placeholder().as_str()).count(),
+            2,
+            "one placeholder per image: {prompt}"
+        );
+        let mm = generated.mm.expect("images ride the mm path");
+        let image_data = mm.image_data.expect("image_data");
+        let urls: Vec<&str> = image_data
+            .as_array()
+            .expect("a list of sources")
+            .iter()
+            .map(|url| url.as_str().expect("a string source"))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![GIF_1X1, WEBP_1X1],
+            "ordered, unmodified data URLs"
+        );
+        assert!(generated.skip_special_tokens, "the template owns specials");
+    }
+
     #[tokio::test]
     async fn chat_image_slots_preserve_quoted_markers() {
         let marker = vision_placeholder();
@@ -4226,6 +4841,43 @@ mod tests {
         assert_eq!(work.image_slots.unwrap(), [false, true]);
     }
 
+    #[tokio::test]
+    async fn chat_route_preserves_mixed_video_order_and_quoted_slot_masks() {
+        use crate::message::request::MediaKind;
+
+        let mp4 = "data:video/mp4;base64,AAAA";
+        let still = "data:image/png;base64,AA==";
+        let webm = "data:video/webm;base64,AAEC";
+        let mut generated = submit_chat_choices(
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "quoted <|vision_start|><|video_pad|><|vision_end|>"},
+                    {"type": "video_url", "video_url": {"url": mp4}},
+                    {"type": "image_url", "image_url": {"url": still}},
+                    {"type": "text", "text": format!("quoted {}", vision_placeholder())},
+                    {"type": "video_url", "video_url": {"url": webm}}
+                ]}]
+            }),
+            1,
+        )
+        .await
+        .remove(0);
+        let work = generated.take_mm_work();
+
+        assert_eq!(
+            work.image_data.unwrap(),
+            rmpv::Value::Array(vec![mp4.into(), still.into(), webm.into()])
+        );
+        let plan = work.video_plan.unwrap();
+        assert_eq!(
+            plan.kinds,
+            [MediaKind::Video, MediaKind::Image, MediaKind::Video]
+        );
+        assert_eq!(plan.video_slots, Some(vec![false, true, true]));
+        assert_eq!(work.image_slots.unwrap(), [true, false]);
+    }
+
     /// A text model gets a 400, not a silent downgrade: the scheduler ignores
     /// `image_data` when the served model is not multimodal, so the only
     /// honest answer is a rejection, and it must happen before submission.
@@ -4242,6 +4894,7 @@ mod tests {
             response_buf: 8,
             server_args: server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4279,6 +4932,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4342,6 +4996,7 @@ mod tests {
             response_buf: 8,
             server_args: mm_server_args(),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -4693,10 +5348,10 @@ mod tests {
     #[test]
     fn assistant_history_folds_one_reasoning_spelling_into_the_canonical_field() {
         let history = |turn: Value| {
-            normalized_chat_messages(&repaired(json!({
-                "model": "test",
-                "messages": [turn]
-            })))
+            normalized_chat_messages(
+                &repaired(json!({"model": "test", "messages": [turn]})),
+                true,
+            )
             .unwrap()[0]
                 .clone()
         };
@@ -5096,6 +5751,7 @@ mod tests {
                 ..Default::default()
             }),
             chat_formatter: Some(vision_formatter()),
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         });
@@ -5978,7 +6634,7 @@ mod tests {
         let request: CreateChatCompletionRequest = serde_json::from_value(body).unwrap();
         let template_kwargs =
             resolve_chat_template_kwargs(&request, request_kwargs, defaults).unwrap();
-        let messages = normalized_chat_messages(&request).unwrap();
+        let messages = normalized_chat_messages(&request, true).unwrap();
         let formatter = froggeric_formatter();
         formatter
             .render(&TemplatedChatRequest {
@@ -6160,7 +6816,7 @@ thanks<|im_end|>
     /// An explicit top-level `reasoning_effort: "none"` normalizes to the
     /// false thinking toggles, which the pinned `enable_thinking: true`
     /// default must not undo; the trailer carries an empty think block.
-
+    ///
     /// Two advertised tools and a named `tool_choice`: `_process_messages`
     /// passes the template ONLY the named tool's dump (the full list still
     /// drives sampling/validation). Same expected prompt as the single-tool
@@ -6655,7 +7311,7 @@ Hello.<|im_end|>
                 ]
             }))
             .unwrap();
-            normalized_chat_messages(&request)
+            normalized_chat_messages(&request, true)
         };
         let arguments_of =
             |normalized: Value| normalized[1]["tool_calls"][0]["function"]["arguments"].clone();
@@ -6728,7 +7384,7 @@ Hello.<|im_end|>
                 "messages": [{"role": role, "content": content, "tool_call_id": "call_1"}]
             }))
             .unwrap();
-            normalized_chat_messages(&request).unwrap()[0].clone()
+            normalized_chat_messages(&request, true).unwrap()[0].clone()
         };
         let parts = serde_json::json!([
             {"type": "text", "text": "a"},
@@ -6777,5 +7433,1135 @@ Hello.<|im_end|>
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[1]["type"], serde_json::json!("image_url"));
         assert_eq!(tool["tool_call_id"], serde_json::json!("call_1"));
+    }
+
+    #[test]
+    fn v15_effort_maps_tiers_and_refuses_the_rest() {
+        use super::super::mistral5::Effort;
+        use super::mistral5_effort;
+        // Default tiers map; the normalized numeric field maps through thirds
+        // (the pre-fix code sent every float to `max`).
+        assert_eq!(mistral5_effort(Value::from(0.1)).unwrap(), Effort::Low);
+        assert_eq!(mistral5_effort(Value::from(0.5)).unwrap(), Effort::High);
+        assert_eq!(mistral5_effort(Value::from(0.9)).unwrap(), Effort::Max);
+        assert_eq!(
+            mistral5_effort(Value::String("max".into())).unwrap(),
+            Effort::Max
+        );
+        assert_eq!(mistral5_effort(Value::Null).unwrap(), Effort::None);
+        // Unknown strings, out-of-range numbers and non-scalars are 400s.
+        assert!(mistral5_effort(Value::String("ultra".into())).is_err());
+        assert!(mistral5_effort(Value::from(3)).is_err());
+        assert!(mistral5_effort(Value::Bool(true)).is_err());
+    }
+
+    // ---- Mistral5 v15 route probes (review round 4) ------------------------------------
+
+    fn v15_tekken() -> crate::tokenizer_manager::tekken::Tekkenizer {
+        crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+            crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+        )
+        .unwrap()
+    }
+
+    fn v15_image_state(senders: Senders, multimodal: bool) -> Arc<AppState> {
+        Arc::new(AppState {
+            senders,
+            response_buf: 8,
+            server_args: if multimodal {
+                mm_server_args()
+            } else {
+                server_args()
+            },
+            chat_formatter: Some(ChatFormatter::Mistral5),
+            mistral5: true,
+            tokenizer: Some(Arc::new(v15_tekken())),
+            response_activity: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn v15_chat_submits_images_in_native_token_order() {
+        use crate::message::config::MmSpec;
+        use crate::message::request::MmRequest;
+        use crate::multi_modality::sidecar::{FeatureStore, Sidecar};
+        use crate::multi_modality::worker::{Context, MmWorker};
+        use crate::tokenizer_manager::tekken::special;
+        use crate::utils::runtime::Runnable;
+
+        // Different colors, orientations and grid sizes expose both a source
+        // swap and accidentally padding a batch to a common feature shape.
+        const RED: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAAQUlEQVR42u3O",
+            "AQ0AMAjAsHH/nkHHk1ZBZ/vDS1RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUtKoDD+QB",
+            "b364+IoAAAAASUVORK5CYII=",
+        );
+        const BLUE: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADkAAAAUCAIAAAC4SAI6AAAAKUlEQVR42u3O",
+            "AQ0AAAgDoGv/zprjGyRgkkuJTQ9XV1dXV1dXV1dXV9cHepUBJ4Y4sY0AAAAASUVORK5CYII=",
+        );
+
+        let (senders, mock) = mock_scheduler();
+        let _keep_intake_open = senders.tok_manager_tx.clone();
+        let mut task = tokio::spawn(post_json(
+            routes().with_state(v15_image_state(senders, true)),
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": [
+                {"role": "system", "content": "Compare the pictures."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Literal [IMG], then first: "},
+                    {"type": "image_url", "image_url": {"url": RED}},
+                    {"type": "text", "text": " and second: "},
+                    {"type": "image_url", "image_url": {"url": BLUE, "detail": "high"}},
+                    {"type": "text", "text": " What differs?"}
+                ]}
+            ]}),
+        ));
+        let (rid, _, mut generation) = tokio::select! {
+            result = tokio::time::timeout(RECV_TIMEOUT, take_generate(&mock)) => {
+                result.expect("the image request must submit")
+            }
+            response = &mut task => {
+                let response = response.unwrap();
+                panic!("image request returned {}: {}", response.status(), body_json(response).await);
+            }
+        };
+        task.abort();
+
+        let tek = v15_tekken();
+        let mut expected = vec![special::BOS, special::BEGIN_SYSTEM];
+        expected.extend(tek.encode_text("Compare the pictures."));
+        expected.extend([special::END_SYSTEM, special::BEGIN_MODEL_SETTINGS]);
+        expected.extend(tek.encode_text(r#"{"reasoning_effort": "high"}"#));
+        expected.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        expected.extend(tek.encode_text("Literal [IMG], then first: "));
+        let first = expected.len();
+        expected.push(special::IMG);
+        expected.extend(tek.encode_text(" and second: "));
+        let second = expected.len();
+        expected.push(special::IMG);
+        expected.extend(tek.encode_text(" What differs?"));
+        expected.push(special::END_INST);
+        assert_eq!(generation.input_ids.as_ref().unwrap(), &expected);
+        assert!(generation.text.is_none());
+        assert!(generation.skip_special_tokens);
+        assert!(generation.mm.as_ref().unwrap().image_slots.is_none());
+
+        // The native worker needs no tokenizer. Pass the actual submitted
+        // request through the same extraction and sidecar used at runtime.
+        let sidecar = Sidecar::default();
+        let ctx = Context::new(
+            MmSpec::mistral5(false, 10, 12, 13, 14, 2, 1540),
+            None,
+            sidecar.clone(),
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let (events, results) = flume::unbounded();
+        tx.send(MmRequest {
+            rid: rid.clone(),
+            work: generation.take_mm_work(),
+        })
+        .unwrap();
+        drop(tx);
+        MmWorker::new(rx, events, Arc::new(ctx)).run();
+        let input_ids = match results.try_recv().unwrap() {
+            TmEvent::MmEncoded { input_ids, .. } => input_ids,
+            TmEvent::MmFailed { message, .. } => panic!("{message}"),
+            _ => panic!("expected a multimodal result"),
+        };
+        expected.splice(second..=second, [10, 10, 10, 13]);
+        expected.splice(first..=first, [10, 10, 12, 10, 10, 13]);
+        assert_eq!(input_ids, expected);
+        let entry = sidecar.take(rid.as_str()).unwrap();
+        assert_eq!(entry.grids, [[3, 56, 56], [3, 28, 84]]);
+        assert_eq!(entry.image_sizes, [(56, 56), (20, 57)]);
+        let (a, b) = (first as u32, second as u32 + 5);
+        assert_eq!(
+            entry.row_offsets,
+            [vec![(a, a + 1), (a + 3, a + 4)], vec![(b, b + 2)]]
+        );
+        assert!(entry.mrope.is_empty());
+        let FeatureStore::Inline(pixels) = entry.features else {
+            panic!("expected inline pixels")
+        };
+        assert!(pixels[0] > 1. && pixels[3 * 56 * 56] < 0.);
+    }
+
+    #[tokio::test]
+    async fn v15_chat_rejects_images_disallowed_by_media_policy() {
+        let image = json!({"type": "image_url", "image_url": {"url": PNG_1X1}});
+        for (multimodal, message, expected) in [
+            (
+                false,
+                json!({"role": "user", "content": [image]}),
+                "image content requires a multimodal model".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "tool", "tool_call_id": "c1", "content": [image]}),
+                "images are only supported in user messages".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "file:///unused.png"}}
+                ]}),
+                "unsupported image source:".to_owned(),
+            ),
+            (
+                true,
+                json!({"role": "user", "content": vec![image.clone(); MAX_ITEMS_PER_REQUEST + 1]}),
+                format!("multimodal request exceeds {MAX_ITEMS_PER_REQUEST} media items"),
+            ),
+        ] {
+            let (senders, mock) = mock_scheduler();
+            let response = tokio::time::timeout(
+                RECV_TIMEOUT,
+                post_json(
+                    routes().with_state(v15_image_state(senders, multimodal)),
+                    "/v1/chat/completions",
+                    json!({"model": "model", "messages": [message]}),
+                ),
+            )
+            .await
+            .expect("a rejected image request must finish without submission");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(response).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&expected),
+                "{body}"
+            );
+            assert!(mock.intake.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn v15_translated_requests_preserve_native_image_order() {
+        const JPEG: &str = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+        const JPEG_2: &str =
+            "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQN";
+        const RED: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAA4CAIAAAAn5KxJAAAAQUlEQVR42u3O",
+            "AQ0AMAjAsHH/nkHHk1ZBZ/vDS1RUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUtKoDD+QB",
+            "b364+IoAAAAASUVORK5CYII=",
+        );
+        const BLUE: &str = concat!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADkAAAAUCAIAAAC4SAI6AAAAKUlEQVR42u3O",
+            "AQ0AAAgDoGv/zprjGyRgkkuJTQ9XV1dXV1dXV1dXV9cHepUBJ4Y4sY0AAAAASUVORK5CYII=",
+        );
+        let request = serde_json::from_value(json!({
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": JPEG}},
+                    {"type": "image_url", "image_url": {"url": PNG_1X1}}
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_b", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_b", "content": [
+                    {"type": "text", "text": "beta"},
+                    {"type": "image_url", "image_url": {"url": JPEG_2}}
+                ]},
+                {"role": "tool", "tool_call_id": "page", "content": [
+                    {"type": "text", "text": "page"},
+                    {"type": "image_url", "image_url": {"url": BLUE}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_a", "content": [
+                    {"type": "text", "text": "alpha"},
+                    {"type": "image_url", "image_url": {"url": RED}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let state = v15_image_state(senders(), true);
+        let (_, prompt, mm) =
+            super::prepare_chat_with_context(&state, request, None, None, &[false, true, false])
+                .expect("translated user, tool and standalone images must be accepted");
+        let super::ChatPrompt::NativeIds(ids) = prompt else {
+            panic!("the native v15 renderer must emit token IDs");
+        };
+
+        // Build the expected structure independently: the native renderer owns
+        // these control IDs, while the tokenizer owns only the text runs.
+        let tek = v15_tekken();
+        use crate::tokenizer_manager::tekken::special;
+        let mut expected = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        expected.extend(tek.encode_text(r#"{"reasoning_effort": "high"}"#));
+        expected.extend([
+            special::END_MODEL_SETTINGS,
+            special::BEGIN_INST,
+            special::IMG,
+            special::IMG,
+            special::END_INST,
+        ]);
+        for name in ["a", "b"] {
+            expected.push(special::TOOL_CALLS);
+            expected.extend(tek.encode_text(name));
+            expected.push(special::ARGS);
+            expected.extend(tek.encode_text("{}"));
+        }
+        expected.push(special::EOS);
+        for text in ["alpha", "page", "beta"] {
+            expected.push(special::BEGIN_TOOL_RESULTS);
+            expected.extend(tek.encode_text(text));
+            expected.push(special::IMG);
+            expected.push(special::END_TOOL_RESULTS);
+        }
+        assert_eq!(ids, expected);
+
+        let mm = mm.expect("images must use the native multimodal path");
+        assert!(mm.image_slots.is_none());
+        assert_eq!(
+            mm.image_data.unwrap(),
+            rmpv::Value::Array(vec![
+                JPEG.into(),
+                PNG_1X1.into(),
+                RED.into(),
+                BLUE.into(),
+                JPEG_2.into(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn v15_raw_ids_cannot_bypass_chat_image_intake() {
+        for stream in [false, true] {
+            let (senders, mock) = mock_scheduler();
+            let _keep_intake_open = senders.tok_manager_tx.clone();
+            let app =
+                crate::api_server::native_api::routes().with_state(v15_image_state(senders, true));
+            let request = json!({"input_ids":[1,3,10,4], "image_data": PNG_1X1, "stream":stream});
+            let response = tokio::select! {
+                response = post_json(app,"/generate",request) => response,
+                _ = mock.intake.recv_async() => panic!("raw image request reached intake"),
+            };
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                wire.contains("Chat Completions") && wire.contains("400"),
+                "{wire}"
+            );
+            assert!(mock.intake.is_empty());
+        }
+    }
+
+    /// Decode id frames EXACTLY as the tekken detokenizer would (the shared
+    /// `TekkenStream` engine), one response delta per id frame, minus the
+    /// terminal flush which folds into the last frame.
+    fn v15_detok(chunks: &[Vec<i32>]) -> Vec<String> {
+        use crate::tokenizer_manager::tekken::TekkenStream;
+        let mut stream = TekkenStream::new(Arc::new(v15_tekken()));
+        let mut frames: Vec<String> = Vec::new();
+        for ids in chunks {
+            frames.push(stream.push(ids));
+        }
+        let tail = stream.finish();
+        if !tail.is_empty() {
+            frames.last_mut().expect("frames").push_str(&tail);
+        }
+        let one = frames.len() == 1;
+        frames.retain(|f| !f.is_empty() || one);
+        frames
+    }
+
+    async fn v15_response(
+        extra: Value,
+        parts: &[String],
+        default_kwargs: Option<Value>,
+    ) -> (Vec<Value>, Vec<i32>, StatusCode) {
+        v15_response_finishing(extra, parts, default_kwargs, None).await
+    }
+
+    async fn v15_response_finishing(
+        extra: Value,
+        parts: &[String],
+        default_kwargs: Option<Value>,
+        finish: Option<Value>,
+    ) -> (Vec<Value>, Vec<i32>, StatusCode) {
+        let (senders, mock) = mock_scheduler();
+        let state = Arc::new(AppState {
+            senders,
+            response_buf: 16,
+            server_args: Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                reasoning_parser: Some("mistral".into()),
+                tool_call_parser: Some("mistral".into()),
+                default_chat_template_kwargs: default_kwargs.and_then(|v| {
+                    serde_json::from_value(v)
+                        .ok()
+                        .map(crate::message::config::DefaultChatTemplateKwargs)
+                }),
+                ..Default::default()
+            }),
+            chat_formatter: Some(ChatFormatter::Mistral5),
+            mistral5: true,
+            tokenizer: Some(Arc::new(v15_tekken())
+                as Arc<dyn crate::tokenizer_manager::tokenizer::TextTokenizer>),
+            response_activity: Default::default(),
+        });
+        let mut body = json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let streaming = body["stream"] == true;
+        let task = tokio::spawn(post_json(
+            routes().with_state(state),
+            "/v1/chat/completions",
+            body,
+        ));
+        let intake = tokio::time::timeout(RECV_TIMEOUT, mock.intake.recv_async()).await;
+        let Ok(Ok(TmEvent::Intake(request))) = intake else {
+            // The route rejected the request before scheduling: hand back the
+            // error body and the status (review #4: `none` must 400, not
+            // schedule).
+            let response = task.await.unwrap();
+            let status = response.status();
+            return (vec![body_json(response).await], Vec::new(), status);
+        };
+        let rid = request.rid.clone();
+        let sink = request.sink.clone();
+        let generation = match request.kind {
+            RequestKind::Generate(g) => *g,
+            other => panic!("expected a generate request, got {other:?}"),
+        };
+        assert!(!generation.require_reasoning, "v15 [THINK] is optional");
+        let prompt_ids = generation.input_ids.unwrap_or_default();
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let item = if last && finish.is_some() {
+                chunk_finishing(rid.as_str(), part, finish.clone())
+            } else {
+                chunk(rid.as_str(), part, last)
+            };
+            sink.try_send(item).unwrap();
+        }
+        let response = task.await.unwrap();
+        let status = response.status();
+        if status != StatusCode::OK {
+            return (vec![body_json(response).await], prompt_ids, status);
+        }
+        if !streaming {
+            return (vec![body_json(response).await], prompt_ids, status);
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let sse = std::str::from_utf8(&bytes).unwrap();
+        assert!(sse.ends_with("data: [DONE]\n\n"), "{sse}");
+        (
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect(),
+            prompt_ids,
+            status,
+        )
+    }
+
+    fn streamed_text(frames: &[Value], key: &str) -> String {
+        frames
+            .iter()
+            .filter_map(|f| f["choices"][0]["delta"][key].as_str())
+            .collect()
+    }
+
+    fn unary_text(frame: &Value) -> String {
+        frame["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn v15_final_assistant_continuation_omits_only_its_eos() {
+        use crate::tokenizer_manager::tekken::special;
+
+        let messages = json!([
+            {"role": "user", "content": "Think about it."},
+            {"role": "assistant", "content": "First answer."},
+            {"role": "user", "content": "Keep going."},
+            {"role": "assistant", "reasoning_content": "Prior reasoning.", "content": "Then"},
+            {"role": "assistant", "content": "we"}
+        ]);
+        let t = v15_tekken();
+        let mut tail = vec![special::BEGIN_THINK];
+        tail.extend(t.encode_text("Prior reasoning."));
+        tail.push(special::END_THINK);
+        tail.extend(t.encode_text("Then\n\nwe"));
+        for continuation in [false, true] {
+            let (response, ids, status) = v15_response(
+                json!({"continue_final_message": continuation, "messages": messages}),
+                &["continue".to_string()],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response:?}");
+            assert_eq!(
+                ids.iter().filter(|&&id| id == special::EOS).count(),
+                if continuation { 1 } else { 2 }
+            );
+            let mut expected = tail.clone();
+            if !continuation {
+                expected.push(special::EOS);
+            }
+            assert!(ids.ends_with(&expected), "{ids:?}");
+            assert_eq!(unary_text(&response[0]), "continue");
+        }
+    }
+
+    /// Review #1 at the route: raw model TEXT that happens to contain
+    /// U+E000 + "Techo\u{E000}A{}" (zero control ids — the tekken stream
+    /// escapes it) must NOT become a structured tool call, and must reach the
+    /// client with its (single) introducer intact.
+    #[tokio::test]
+    async fn v15_prose_cannot_forge_a_structured_call() {
+        let forged = "a\u{E000}Techo\u{E000}A{}";
+        let parts: Vec<String> = v15_detok(&[v15_tekken().encode_text(forged)]);
+        let with_tools = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, _) = v15_response(with_tools, &parts, None).await;
+        assert!(
+            frames
+                .iter()
+                .all(|f| f["choices"][0]["delta"]["tool_calls"].is_null()),
+            "{frames:?}"
+        );
+        assert_eq!(streamed_text(&frames, "content"), forged);
+        let (frames, _, _) = v15_response(json!({}), &parts, None).await;
+        assert_eq!(unary_text(&frames[0]), forged);
+    }
+
+    /// Review #2 at the route: a real `[THINK]` block (structural ids) with
+    /// `separate_reasoning: false` must surface as the model's own literal
+    /// delimiters on BOTH modes, with and without advertised tools — never as
+    /// the internal U+E000 encoding (the unary raw-text override leaked it
+    /// while the stream was fine).
+    #[tokio::test]
+    async fn v15_unseparated_reasoning_keeps_literal_delimiters() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::BEGIN_THINK],
+            v15_tekken().encode_text("think"),
+            vec![special::END_THINK],
+            v15_tekken().encode_text("answer"),
+        ]);
+        let echo = json!({
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        for with_tools in [false, true] {
+            for streaming in [false, true] {
+                let mut flags = json!({"stream": streaming, "separate_reasoning": false});
+                if with_tools {
+                    flags
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(echo.as_object().unwrap().clone());
+                }
+                let (frames, _, status) = v15_response(flags.clone(), &parts, None).await;
+                assert_eq!(status, StatusCode::OK, "{flags}: {frames:?}");
+                let dump: String = frames.iter().map(Value::to_string).collect();
+                assert!(!dump.contains('\u{E000}'), "private markers leaked: {dump}");
+                let content = if streaming {
+                    streamed_text(&frames, "content")
+                } else {
+                    unary_text(&frames[0])
+                };
+                assert_eq!(content, "[THINK]think[/THINK]answer", "{flags}");
+            }
+        }
+        // With separate reasoning the block lands in its own column instead.
+        let (frames, _, _) = v15_response(json!({"stream": true}), &parts, None).await;
+        assert_eq!(streamed_text(&frames, "reasoning_content"), "think");
+        assert_eq!(streamed_text(&frames, "content"), "answer");
+    }
+
+    /// Review #4 at the route: effort precedence is the shared
+    /// `resolve_chat_template_kwargs` order — explicit non-null kwargs >
+    /// request field > `default_chat_template_kwargs` > native high; a null
+    /// kwargs entry is absent, not a mask. `none` is refused outright (this
+    /// checkpoint has no reasoning-off mode).
+    #[tokio::test]
+    async fn v15_effort_precedence_and_none_rejected() {
+        let settings =
+            |tier: &str| v15_tekken().encode_text(&format!("{{\"reasoning_effort\": \"{tier}\"}}"));
+        let has = |ids: &Vec<i32>, tier: &str| {
+            let needle = settings(tier);
+            ids.windows(needle.len()).any(|w| w == needle)
+        };
+        // Field low over a server default of max; a null kwargs entry must not
+        // mask the field.
+        let (_, ids, status) = v15_response(
+            json!({"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": null}}),
+            &["ok".to_string()],
+            Some(json!({"reasoning_effort": "max"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(has(&ids, "low") && !has(&ids, "max"), "{ids:?}");
+        // Explicit kwargs beats the field.
+        let (_, ids, _) = v15_response(
+            json!({"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "max"}}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert!(has(&ids, "max") && !has(&ids, "low"), "{ids:?}");
+        // Server default applies when the request says nothing.
+        let (_, ids, _) = v15_response(
+            json!({}),
+            &["ok".to_string()],
+            Some(json!({"reasoning_effort": "max"})),
+        )
+        .await;
+        assert!(has(&ids, "max") && !has(&ids, "high"), "{ids:?}");
+        // Nothing anywhere: the native default is high.
+        let (_, ids, _) = v15_response(json!({}), &["ok".to_string()], None).await;
+        assert!(has(&ids, "high"), "{ids:?}");
+        // `none` is a 400 with a clear reason, not an omitted settings block.
+        let (frames, ids, status) = v15_response(
+            json!({"reasoning_effort": "none"}),
+            &["x".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        let message = frames[0]["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("always on"), "{message}");
+        assert!(ids.is_empty(), "rejected before scheduling");
+    }
+
+    /// Review #3 at the route: promotion to `tool_calls` follows the NATIVE
+    /// finish kind — a complete call plus `stop` promotes, `length` stays
+    /// `length`, and a graceful (status-less) abort stays `stop` (the wire
+    /// mapping collapses it; the jail must not promote on that coincidence).
+    /// Unary parity: an aborted complete call reports `stop` + tool_calls.
+    #[tokio::test]
+    async fn v15_finish_promotion_follows_the_native_kind() {
+        let parts = v15_detok(&[
+            vec![crate::tokenizer_manager::tekken::special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![crate::tokenizer_manager::tekken::special::ARGS],
+            v15_tekken().encode_text("{}"),
+        ]);
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let call_frame = |frames: &[Value]| {
+            frames
+                .iter()
+                .any(|f| !f["choices"][0]["delta"]["tool_calls"].is_null())
+        };
+        for (finish, want) in [
+            (json!({"type": "stop"}), "tool_calls"),
+            (json!({"type": "length"}), "length"),
+            (json!({"type": "abort"}), "stop"),
+        ] {
+            let (frames, _, status) =
+                v15_response_finishing(body.clone(), &parts, None, Some(finish.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{finish}");
+            assert!(call_frame(&frames), "{finish}: the call must stream");
+            let terminal = frames
+                .iter()
+                .rev()
+                .find(|f| !f["choices"][0]["finish_reason"].is_null())
+                .unwrap_or_else(|| panic!("{finish}: terminal frame"));
+            assert_eq!(terminal["choices"][0]["finish_reason"], want, "{finish}");
+        }
+        // Unary parity (no stream): abort + complete call -> stop + tool_calls.
+        let unary = json!({
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) =
+            v15_response_finishing(unary, &parts, None, Some(json!({"type": "abort"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(frames[0]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            frames[0]["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "echo"
+        );
+    }
+
+    #[tokio::test]
+    async fn v15_tool_call_ids_differ_across_fresh_requests() {
+        use crate::tokenizer_manager::tekken::special;
+
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            v15_tekken().encode_text("{\"city\":"),
+            v15_tekken().encode_text("\"Paris\"}"),
+        ]);
+        let tools = json!([{"type": "function", "function": {"name": "echo", "parameters": {}}}]);
+        for stream in [true, false] {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let (frames, _, status) = v15_response(
+                    json!({"stream": stream, "tools": tools.clone()}),
+                    &parts,
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{frames:?}");
+                let calls: Vec<&Value> = if stream {
+                    frames
+                        .iter()
+                        .flat_map(|frame| {
+                            frame["choices"][0]["delta"]["tool_calls"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                        })
+                        .collect()
+                } else {
+                    frames[0]["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                assert_eq!(calls.len(), 1, "stream={stream}: {frames:?}");
+                let call = calls[0];
+                assert_eq!(call["function"]["name"], "echo");
+                let arguments = call["function"]["arguments"].as_str().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(arguments).unwrap(),
+                    json!({"city": "Paris"})
+                );
+                let id = call["id"].as_str().unwrap_or_default();
+                assert!(!id.is_empty(), "stream={stream}: {frames:?}");
+                if stream {
+                    assert_eq!(call["index"], 0);
+                }
+                ids.push(id.to_owned());
+            }
+            assert_ne!(ids[0], ids[1], "stream={stream}: {ids:?}");
+        }
+    }
+
+    /// Review #1: an assistant history carrying `reasoning_content` replays as
+    /// the model's own `[THINK]…[/THINK]` block (structural 34/35, the body a
+    /// plain BPE run) BEFORE the call, and the tool result still pairs by call
+    /// order. Exact token-id match against the reference tail.
+    #[tokio::test]
+    async fn v15_assistant_reasoning_replays_as_think_block() {
+        use crate::tokenizer_manager::tekken::special;
+        let body = json!({
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+            "messages": [
+                {"role": "user", "content": "do both"},
+                {"role": "assistant", "content": null, "reasoning_content": "I need to look this up",
+                 "tool_calls": [{"id": "call_0", "type": "function",
+                                 "function": {"name": "alpha", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "result for alpha"}
+            ],
+        });
+        let (_, ids, status) = v15_response(body, &["done".to_string()], None).await;
+        assert_eq!(status, StatusCode::OK, "{ids:?}");
+        let t = v15_tekken();
+        let mut want = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        want.extend(t.encode_text("{\"reasoning_effort\": \"low\"}"));
+        want.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        want.extend(t.encode_text("do both"));
+        want.push(special::END_INST);
+        want.push(special::BEGIN_THINK);
+        want.extend(t.encode_text("I need to look this up"));
+        want.extend([special::END_THINK, special::TOOL_CALLS]);
+        want.extend(t.encode_text("alpha"));
+        want.extend([special::ARGS]);
+        want.extend(t.encode_text("{}"));
+        want.extend([special::EOS, special::BEGIN_TOOL_RESULTS]);
+        want.extend(t.encode_text("result for alpha"));
+        want.push(special::END_TOOL_RESULTS);
+        assert_eq!(ids, want, "reference tail");
+    }
+
+    /// Review #2: adjacent same-role text turns are normalized (joined with a
+    /// blank line into ONE turn, one delimiter pair, one EOS) before
+    /// tokenizing; systems and tool results keep their own blocks.
+    #[tokio::test]
+    async fn v15_adjacent_same_role_turns_merge() {
+        use crate::tokenizer_manager::tekken::special;
+        let t = v15_tekken();
+        let low = json!({"reasoning_effort": "low"});
+        // Two users -> one [INST]a\n\nb[/INST].
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low.clone(), "messages": [
+                {"role": "user", "content": "do both"},
+                {"role": "user", "content": "more"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        let mut want = vec![special::BOS, special::BEGIN_MODEL_SETTINGS];
+        want.extend(t.encode_text("{\"reasoning_effort\": \"low\"}"));
+        want.extend([special::END_MODEL_SETTINGS, special::BEGIN_INST]);
+        want.extend(t.encode_text("do both\n\nmore"));
+        want.push(special::END_INST);
+        assert_eq!(ids, want, "adjacent users merge");
+        // Two assistants -> one text turn, ONE EOS; a following assistant call
+        // joins the same turn (still a single trailing EOS).
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low.clone(), "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "assistant", "content": "b"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c0", "function": {"name": "alpha", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c0", "content": "r"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(
+            ids.iter().filter(|id| **id == special::EOS).count(),
+            1,
+            "one EOS for the merged assistant turn: {ids:?}"
+        );
+        let mut merged = vec![special::END_INST];
+        merged.extend(t.encode_text("a\n\nb"));
+        let start = ids
+            .windows(merged.len())
+            .position(|w| w == merged)
+            .expect("merged assistant text after the user's [/INST]");
+        assert_eq!(
+            &ids[start..],
+            {
+                let mut tail = merged.clone();
+                tail.extend([special::TOOL_CALLS]);
+                tail.extend(t.encode_text("alpha"));
+                tail.extend([special::ARGS]);
+                tail.extend(t.encode_text("{}"));
+                tail.extend([special::EOS, special::BEGIN_TOOL_RESULTS]);
+                tail.extend(t.encode_text("r"));
+                tail.push(special::END_TOOL_RESULTS);
+                tail
+            },
+            "merged assistant turn layout"
+        );
+        // Systems do NOT merge: two system messages keep two blocks.
+        let (_, ids, _) = v15_response(
+            json!({"chat_template_kwargs": low, "messages": [
+                {"role": "system", "content": "s1"},
+                {"role": "system", "content": "s2"},
+                {"role": "user", "content": "q"}
+            ]}),
+            &["ok".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(
+            ids.iter().filter(|id| **id == special::END_SYSTEM).count(),
+            2
+        );
+    }
+
+    /// Review #1: the full promotion matrix on the route — parallel × stream ×
+    /// native kind × an extra (call-free) terminal frame. Promotion must land
+    /// whenever a call was ACTUALLY delivered for the choice (including a call
+    /// riding the terminal frame under `parallel_tool_calls: false`), on
+    /// native stop only.
+    #[tokio::test]
+    async fn v15_promotion_matrix_all_frame_layouts() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            v15_tekken().encode_text("{}"),
+        ]);
+        for parallel in [true, false] {
+            for stream in [true, false] {
+                for (kind, want) in [
+                    ("stop", serde_json::json!("tool_calls")),
+                    ("length", serde_json::json!("length")),
+                    ("abort", serde_json::json!("stop")),
+                ] {
+                    for extra_frame in [false, true] {
+                        let mut body = json!({
+                            "stream": stream,
+                            "parallel_tool_calls": parallel,
+                            "tools": [{"type": "function",
+                                       "function": {"name": "echo", "parameters": {}}}],
+                        });
+                        let mut frames_in = parts.clone();
+                        if extra_frame {
+                            frames_in.push(String::new());
+                        }
+                        let (frames, _, status) = v15_response_finishing(
+                            body.clone(),
+                            &frames_in,
+                            None,
+                            Some(json!({"type": kind})),
+                        )
+                        .await;
+                        body["x"].take();
+                        assert_eq!(status, StatusCode::OK, "{kind} {frames:?}");
+                        let delivered = frames.iter().any(|f| {
+                            f["choices"][0]["delta"]["tool_calls"]
+                                .as_array()
+                                .is_some_and(|a| !a.is_empty())
+                                || f["choices"][0]["message"]["tool_calls"]
+                                    .as_array()
+                                    .is_some_and(|a| !a.is_empty())
+                        });
+                        assert!(delivered, "call must be delivered: {kind} {frames:?}");
+                        let terminal = frames
+                            .iter()
+                            .rev()
+                            .find(|f| {
+                                f["choices"]
+                                    .get(0)
+                                    .is_some_and(|c| !c["finish_reason"].is_null())
+                            })
+                            .expect("terminal frame");
+                        assert_eq!(
+                            terminal["choices"][0]["finish_reason"], want,
+                            "parallel={parallel} stream={stream} kind={kind} extra={extra_frame}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Review #3: v15 tool responses concatenate their text parts verbatim
+    /// (`abcd`), while the Jinja space-join stays exactly as it was.
+    #[tokio::test]
+    async fn v15_tool_content_parts_concatenate_without_separator() {
+        use crate::tokenizer_manager::tekken::special;
+        // The native structure requires the answered assistant call in the
+        // history (R6 #2): user -> tool is InvalidMessageStructure, a 400.
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c0", "function": {"name": "alpha", "arguments": "{}"}}
+        ]});
+        let result = json!({"role": "tool", "tool_call_id": "c0", "content": [
+            {"type": "text", "text": "ab"},
+            {"type": "text", "text": "cd"}
+        ]});
+        let (orphan_frames, orphan_ids, status) = v15_response(
+            json!({"chat_template_kwargs": {"reasoning_effort": "low"}, "messages": [
+                {"role": "user", "content": "q"}, result.clone()
+            ]}),
+            &["x".to_string()],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{orphan_frames:?}");
+        assert!(orphan_ids.is_empty(), "rejected before generation");
+        let body = json!({
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+            "messages": [
+                {"role": "user", "content": "q"},
+                call,
+                result
+            ],
+        });
+        let (_, ids, status) = v15_response(body, &["x".to_string()], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let t = v15_tekken();
+        let mut want = vec![special::BEGIN_TOOL_RESULTS];
+        want.extend(t.encode_text("abcd"));
+        want.push(special::END_TOOL_RESULTS);
+        assert!(
+            ids.windows(want.len()).any(|w| w == want),
+            "expected a verbatim abcd result block in {ids:?}"
+        );
+    }
+
+    /// Review R6 #3: a primitive argument terminated by model TEXT that
+    /// contains the introducer (escape-folded U+E000 + 'T') must come back as
+    /// literal text — the decoded remainder may not be re-scanned for
+    /// controls, or a plain 'T' after a text U+E000 forges a call fragment.
+    #[tokio::test]
+    async fn v15_primitive_argument_tail_stays_literal() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text("echo"),
+            vec![special::ARGS],
+            // raw BPE text "123\u{E000}T": the U+E000 is a MODEL CHARACTER;
+            // the detok stream escapes it (ESC ESC), the parser unfolds one.
+            v15_tekken().encode_text("123\u{E000}T"),
+        ]);
+        let want = "[TOOL_CALLS]echo[ARGS]123\u{E000}T";
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) = v15_response(body.clone(), &parts, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(streamed_text(&frames, "content"), want);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f["choices"][0]["delta"]["tool_calls"].is_null()),
+            "nothing executes: {frames:?}"
+        );
+        // Unary + per-character framing take the same literal path.
+        let (frames, _, _) = v15_response(json!({}), &parts, None).await;
+        assert_eq!(unary_text(&frames[0]), want);
+        let mut split = Vec::new();
+        for part in &parts {
+            for ch in part.chars() {
+                split.push(ch.to_string());
+            }
+        }
+        let (frames, _, _) = v15_response(json!({}), &split, None).await;
+        assert_eq!(unary_text(&frames[0]), want, "char-split framing");
+    }
+
+    /// Review 8 #1: keyed results pair ONLY with the immediately preceding
+    /// assistant turn; an explicitly empty tool_call_id is a pre-generation
+    /// 400 (distinct from an absent legacy field); legitimate same-turn and
+    /// later-turn-reuse shapes stay accepted.
+    #[tokio::test]
+    async fn v15_tool_pairing_window_and_empty_id() {
+        let call = |args: Vec<serde_json::Value>| {
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_0", "function": {"name": "alpha", "arguments": "{}"}}
+            ], "_extra": args.len()})
+        };
+        let _ = call;
+        let asst = json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_0", "function": {"name": "alpha", "arguments": "{}"}}
+        ]});
+        let result = |id: Option<&str>, text: &str| {
+            let mut m = json!({"role": "tool", "content": text});
+            if let Some(id) = id {
+                m["tool_call_id"] = json!(id);
+            }
+            m
+        };
+        let post = |messages: Vec<serde_json::Value>| {
+            let messages = json!(messages);
+            async move {
+                v15_response(
+                    json!({"chat_template_kwargs": {"reasoning_effort": "low"}, "messages": messages}),
+                    &["x".to_string()],
+                    None,
+                )
+                .await
+            }
+        };
+        // (a) A result for a call from an OLDER turn (user boundary between):
+        //     rejected before scheduling, like the reference.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "do both"}),
+            asst.clone(),
+            json!({"role": "user", "content": "q2"}),
+            result(Some("call_0"), "result for alpha"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty(), "no submission: {ids:?}");
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("tool_call_id"),
+            "{frames:?}"
+        );
+        // (b) Explicitly empty id: 400, distinct message.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst.clone(),
+            result(Some(""), "r"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty());
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("empty"),
+            "{frames:?}"
+        );
+        // (c) Same id legitimately reused in a LATER assistant turn.
+        let (_, _, status) = post(vec![
+            json!({"role": "user", "content": "q1"}),
+            asst.clone(),
+            result(Some("call_0"), "r1"),
+            json!({"role": "user", "content": "q2"}),
+            asst.clone(),
+            result(Some("call_0"), "r2"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::OK, "later-turn reuse is legitimate");
+        // (d) A call answered by no result at all is fine (user follows).
+        let (_, _, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst.clone(),
+            json!({"role": "user", "content": "next"}),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // (e) On this wire model an absent id never reaches the template at
+        //     all (serde requires `tool_call_id` on a tool message); the
+        //     unkeyed path stays for internally normalized histories (unit
+        //     tests below), while the EXPLICIT empty id is the new, distinct
+        //     pre-generation rejection.
+        let (frames, ids, status) = post(vec![
+            json!({"role": "user", "content": "q"}),
+            asst,
+            result(None, "r"),
+        ])
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{frames:?}");
+        assert!(ids.is_empty());
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("tool_call_id"),
+            "{frames:?}"
+        );
+    }
+
+    /// Review 8 #2 at the route: the spaced function name comes back with its
+    /// bytes intact in the streamed literal fallback, every framing.
+    #[tokio::test]
+    async fn v15_spaced_name_literal_fallback_route() {
+        use crate::tokenizer_manager::tekken::special;
+        let parts = v15_detok(&[
+            vec![special::TOOL_CALLS],
+            v15_tekken().encode_text(" echo "),
+            vec![special::ARGS],
+            v15_tekken().encode_text("123\u{E000}T"),
+        ]);
+        let want = "[TOOL_CALLS] echo [ARGS]123\u{E000}T";
+        let body = json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        });
+        let (frames, _, status) = v15_response(body, &parts, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(streamed_text(&frames, "content"), want);
+        let mut split = Vec::new();
+        for part in &parts {
+            for ch in part.chars() {
+                split.push(ch.to_string());
+            }
+        }
+        let (frames, _, _) = v15_response(json!({}), &split, None).await;
+        assert_eq!(unary_text(&frames[0]), want, "1-token framing");
     }
 }

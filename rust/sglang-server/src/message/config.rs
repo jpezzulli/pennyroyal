@@ -8,9 +8,11 @@
 //! also `#[pyclass]`es: the Python scheduler (`RustServer._build_server_args`
 //! / `_build_mm_spec`) constructs them directly by keyword and hands them to
 //! `Server`. There is one schema — this file — and
-//! pyo3 enforces it at construction: every field is a required, typed
-//! constructor argument, so a drifted caller fails at boot rather than running
-//! on a silently-defaulted knob. The `#[pyo3::pymethods]` constructors below
+//! pyo3 enforces it at construction: required fields are typed constructor
+//! arguments, so a drifted caller fails at boot rather than running on a
+//! silently-defaulted knob. The additive `suppress_metrics_access_log` keyword
+//! alone defaults to false so older Python callers remain compatible. The
+//! `#[pyo3::pymethods]` constructors below
 //! each struct — plus the one hand-written extraction,
 //! [`PreferredSamplingParams`] — are the only Python-facing code in this file;
 //! the rest is pure Rust.
@@ -151,6 +153,9 @@ pub struct ServerArgs {
     /// `log_level_http or log_level` (see [`Self::http_access_log_enabled`]).
     pub log_level: String,
     pub log_level_http: Option<String>,
+    /// `--suppress-metrics-access-log`: native Rust HTTP only. The PyO3
+    /// keyword is optional and defaults to false for older Python callers.
+    pub suppress_metrics_access_log: bool,
     /// Optional built-in chat-template name or path to a Jinja/legacy JSON
     /// template file. Without an override, uses the tokenizer config template.
     pub chat_template: Option<String>,
@@ -262,8 +267,9 @@ impl ServerArgs {
         num_reserved_tokens,
         version,
         max_total_num_tokens,
+        suppress_metrics_access_log = false,
     ))]
-    // The parameter list IS the schema; one keyword per field, all required.
+    // All prior keywords are required; only suppression is optional.
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         model_path: String,
@@ -296,6 +302,7 @@ impl ServerArgs {
         num_reserved_tokens: u64,
         version: String,
         max_total_num_tokens: u64,
+        suppress_metrics_access_log: bool,
     ) -> Self {
         Self {
             model_path,
@@ -308,6 +315,7 @@ impl ServerArgs {
             port,
             log_level,
             log_level_http,
+            suppress_metrics_access_log,
             chat_template,
             tool_call_parser,
             reasoning_parser,
@@ -335,7 +343,7 @@ impl ServerArgs {
 impl Default for ServerArgs {
     /// A standalone (test) config: no model, no tokenizer, unified role, but a
     /// complete `model_config` so the runtime boots. Real launches never use
-    /// this — Python supplies every field.
+    /// this — Python supplies the required launch fields.
     fn default() -> Self {
         Self {
             model_path: String::new(),
@@ -348,6 +356,7 @@ impl Default for ServerArgs {
             port: 30000,
             log_level: "info".into(),
             log_level_http: None,
+            suppress_metrics_access_log: false,
             chat_template: None,
             tool_call_parser: None,
             reasoning_parser: None,
@@ -495,10 +504,6 @@ impl Default for ModelConfig {
 /// One `SamplingParams` field per key `get_default_sampling_params()` may emit
 /// (`repetition_penalty`, `temperature`, `top_k`, `top_p`, `min_p`); `None`
 /// where the generation config does not set it.
-///
-/// `top_k` / `min_p` / `repetition_penalty` are carried for parity with the
-/// Python dict but not yet consumed: the Dynamo chat request type only carries
-/// `temperature` and `top_p`, so the conversion resolves just those two.
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
@@ -531,10 +536,21 @@ impl DefaultSamplingParams {
     }
 }
 
+/// Typed video settings carried alongside the Qwen image pipeline. The
+/// constructor remains image-only; Python opts in through `MmSpec::with_video`.
+#[derive(Debug, Copy, Clone)]
+pub struct VideoSpec {
+    pub video_token_id: i32,
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+}
+
 /// The native MM pipeline handoff, built by `RustServer._build_mm_spec` from
 /// the resolved `NativeMmSpec` and passed to `Server.start_mm_workers`. Same
-/// contract as [`ServerArgs`]: every field is a required, typed constructor
-/// keyword, so a drifted Python caller fails at boot.
+/// contract as [`ServerArgs`]: constructor fields are required, typed keywords;
+/// optional video settings are attached only by `with_video`.
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct MmSpec {
@@ -544,13 +560,13 @@ pub struct MmSpec {
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_mm::registry::PipelineSpec,
+    /// Optional native video settings; `None` is the image-only path.
+    pub video: Option<VideoSpec>,
 }
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Existing Qwen-VL handoff, including its family-specific resize options.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -596,12 +612,63 @@ impl MmSpec {
         Self {
             feature_shm,
             pipeline,
+            video: None,
+        }
+    }
+
+    /// Return a new spec with typed video settings, preserving the frozen
+    /// image constructor and allowing older extensions to remain image-only.
+    #[pyo3(signature = (*, video_token_id, vision_start_token_id, vision_end_token_id, min_pixels, max_pixels))]
+    pub fn with_video(
+        &self,
+        video_token_id: i32,
+        vision_start_token_id: i32,
+        vision_end_token_id: i32,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> Self {
+        let mut spec = self.clone();
+        spec.video = Some(VideoSpec {
+            video_token_id,
+            vision_start_token_id,
+            vision_end_token_id,
+            min_pixels,
+            max_pixels,
+        });
+        spec
+    }
+
+    /// The native v15 tokenizer defines the merged image grid and three
+    /// structural tokens. It has no temporal patches or Qwen pixel budgets.
+    #[staticmethod]
+    #[pyo3(signature = (*, feature_shm, image_token_id, image_break_token_id, image_end_token_id, patch_size, merge_size, max_image_size))]
+    pub(crate) fn mistral5(
+        feature_shm: bool,
+        image_token_id: i32,
+        image_break_token_id: i32,
+        image_end_token_id: i32,
+        patch_size: usize,
+        merge_size: usize,
+        max_image_size: usize,
+    ) -> Self {
+        Self {
+            feature_shm,
+            pipeline: sglang_mm::registry::PipelineSpec::Mistral5(
+                sglang_mm::mistral5::Mistral5Spec {
+                    image_token_id,
+                    image_break_token_id,
+                    image_end_token_id,
+                    patch_size,
+                    merge_size,
+                    max_image_size,
+                },
+            ),
+            video: None,
         }
     }
 }
 
-/// Which `sglang_mm` family pipeline serves the model — one variant per
-/// [`sglang_mm::registry::PipelineSpec`] arm. Exposed to Python as an enum
+/// Family served by the original patch-based constructor. Exposed to Python as an enum
 /// (`MmFamily.QwenVl`); `NativeMmFamily.name` maps onto it at handoff.
 #[pyo3::pyclass(
     eq,

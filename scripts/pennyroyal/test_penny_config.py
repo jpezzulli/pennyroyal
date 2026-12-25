@@ -9,11 +9,9 @@ network, or package installs are touched.
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import math
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -541,240 +539,63 @@ class HiCacheSizePlanTests(FixtureMixin):
         )
 
 
-class RecipeHiCacheSizeTests(unittest.TestCase):
-    """The shipped recipes read the chosen size and reject unusable ones.
+class RecipeHiCacheSizeTests(FixtureMixin):
+    """Check the whole shipped recipe, including its shared setup, up to exec."""
 
-    Only the guard block and the launch block run (bash, no GPU, no model, no
-    install): an unset or blank choice must keep the profile's qualified
-    literal, which is what the launch argv contained before this knob existed.
-    """
-
-    RECIPES = {
-        "serve-flash-next-frspec.sh": "32",
-    }
-
-    def source(self, recipe: str) -> str:
-        return (ROOT / "configs" / "pennyroyal" / recipe).read_text()
-
-    def guard_block(self, recipe: str) -> str:
-        lines = self.source(recipe).splitlines()
-        start = next(
-            (
-                index
-                for index, line in enumerate(lines)
-                if line.startswith("HICACHE_SIZE_GB=")
-            ),
-            None,
+    def setUp(self):
+        super().setUp()
+        for name in ("model.safetensors.index.json", "tokenizer.json"):
+            (self.next_model / name).touch()
+        self.capture = self.base / "argv"
+        self.recorder = self.venv / "bin" / "sglang"
+        make_executable(
+            self.recorder, '#!/bin/bash\nprintf \'%s\\0\' "$@" > "$CAPTURE"\n'
         )
-        if start is None:
-            raise AssertionError(f"no HiCache size guard in {recipe}")
-        end = next(index for index in range(start, len(lines)) if lines[index] == "fi")
-        return "\n".join(lines[start : end + 1]) + "\n"
 
-    def run_guard(self, block: str, value: str | None) -> subprocess.CompletedProcess:
-        env = {
-            key: item
-            for key, item in os.environ.items()
-            if key != "PENNY_HICACHE_SIZE_GB"
-        }
+    def launch(self, value):
+        self.capture.unlink(missing_ok=True)
+        env = self.native_env(
+            SGLANG_EXE=str(self.recorder),
+            CAPTURE=str(self.capture),
+            PATH=os.environ["PATH"],
+            HOME=str(self.base),
+        )
         if value is not None:
             env["PENNY_HICACHE_SIZE_GB"] = value
         return subprocess.run(
-            [
-                "bash",
-                "-c",
-                f"set -euo pipefail\n{block}" 'printf "%s\\n" "$HICACHE_SIZE_GB"',
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+            ["bash", str(ROOT / "configs/pennyroyal" / pc.NATIVE_RECIPE)],
             env=env,
+            text=True,
+            capture_output=True,
         )
 
-    def test_unset_keeps_the_profile_literal_and_a_choice_is_honored(self):
-        for recipe, qualified in self.RECIPES.items():
-            with self.subTest(recipe=recipe):
-                block = self.guard_block(recipe)
-                self.assertIn(f'"${{PENNY_HICACHE_SIZE_GB:-{qualified}}}"', block)
-                for value, expected in (
-                    (None, qualified),
-                    ("", qualified),
-                    ("1", "1"),
-                    ("2", "2"),
-                    ("512", "512"),
-                ):
-                    run = self.run_guard(block, value)
-                    self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(run.stdout.strip(), expected)
+    def test_only_the_host_size_changes_in_the_server_arguments(self):
+        baseline = None
+        for value in (None, "", "1", "2", "512"):
+            with self.subTest(size=value):
+                run = self.launch(value)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                argv = self.capture.read_text().split("\0")[:-1]
+                self.assertEqual(argv[0], "serve")
+                self.assertIn("--enable-hierarchical-cache", argv)
+                self.assertEqual(
+                    argv[argv.index("--hicache-storage-backend") + 1], "nixl"
+                )
+                self.assertEqual(argv.count("--hicache-size"), 1)
+                size = argv.index("--hicache-size") + 1
+                self.assertEqual(argv[size], value or "32")
+                if value is None:
+                    baseline = argv
+                else:
+                    self.assertEqual(argv[:size] + ["32"] + argv[size + 1 :], baseline)
 
     def test_invalid_sizes_fail_before_the_recipe_starts(self):
-        for recipe in self.RECIPES:
-            with self.subTest(recipe=recipe):
-                block = self.guard_block(recipe)
-                for bad in ("0", "-1", "1.5", "two", "32 --hicache-ratio 4"):
-                    run = self.run_guard(block, bad)
-                    self.assertNotEqual(run.returncode, 0)
-                    self.assertIn("must be a positive integer", run.stderr)
-
-    # The scalars the final launch block still expands, so the real block can
-    # run against a capturing stub sglang (same fixture idea the startup
-    # summary tests use: bash only, nothing installed, no GPU, no model).
-    LAUNCH_SCALARS = {
-        "SCRIPT_DIR": str(ROOT / "configs" / "pennyroyal"),
-        "TARGET_MODEL": "/models/target model [v1]",
-        "DRAFT_MODEL": "/models/draft model (small)",
-        "TP_SIZE": "1",
-        "COMPUTE_DTYPE": "bfloat16",
-        "KV_DTYPE": "fp8_e4m3",
-        "TARGET_KV_DTYPE": "fp8_e4m3",
-        "DRAFT_KV_DTYPE": "fp8_e5m2",
-        "CONTEXT_LENGTH": "524288",
-        "TARGET_OVERRIDES": '{"path":"target value"}',
-        "DRAFT_OVERRIDES": '{"path":"draft value"}',
-        "PAGE_SIZE": "64",
-        "PREFILL_CHUNK_SIZE": "4096",
-        "MAMBA_SSM_DTYPE": "bfloat16",
-        "MAMBA_CONV_DTYPE": "bfloat16",
-        "MAMBA_TRACK_INTERVAL": "64",
-        "MAX_MAMBA_CACHE_SIZE": "24",
-        "MAX_RUNNING_REQUESTS": "4",
-        # The integrated release sources the default from reasoning-effort.sh.
-        "DEFAULT_CHAT_TEMPLATE_KWARGS": '{"enable_thinking":true,"preserve_thinking":true,"reasoning_effort":"medium"}',
-        "NIXL_CONFIG": "/configs/NIXL config [qualified].toml",
-        "CHAT_TEMPLATE": "/templates/chat template (tools).jinja",
-        "IMAGE_PROCESSOR_BACKEND": "pil",
-        "TOKEN_MAP": "/maps/token map [FR Spec].pt",
-        "ADAPTIVE_CONFIG": "/configs/adaptive policy [approved].json",
-        # The launch width comes from configs/pennyroyal/mtp-policy.sh, which the
-        # extracted block cannot source; the fixture supplies one wider policy's
-        # values so the block expands, and which policy a no-choice launch picks
-        # (and the widths each one carries) is covered in
-        # MTPPolicySelectionTests below.
-        "PENNY_MTP_SPEC_STEPS": "7",
-        "PENNY_MTP_DRAFT_TOKENS": "8",
-        "DRAFT_TOKENS": "8",
-        "DRAFT_WINDOW_SIZE": "2048",
-        "PLE_NAMESPACE_ARGS": "",
-    }
-
-    def launch_argv(self, recipe: str, chosen: str | None) -> tuple[list[str], str]:
-        source = self.source(recipe).splitlines()
-        start = next(
-            index
-            for index, line in enumerate(source)
-            if line.startswith("launch_args=(serve")
-        )
-        block = "\n".join(source[start:])
-        # Drop the summary source/exec tail and print the array instead, so a
-        # stub binary is never needed and nothing is executed. The FR-Spec recipe
-        # execs its launcher, which takes its own flags ahead of the '--' that
-        # starts this same array (the launcher contract itself is pinned in
-        # scripts/pennyroyal/test_frspec_launch.py), so that line stands for the
-        # launch array too.
-        block = block.replace('source "$SCRIPT_DIR/startup-summary.sh"\n', "")
-        launcher_exec = (
-            'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" '
-            '-- "${launch_args[@]}"'
-        )
-        expected_exec = (
-            launcher_exec
-            if recipe == "serve-flash-next-frspec.sh"
-            else 'exec "$SGLANG_EXE" "${launch_args[@]}"'
-        )
-        self.assertIn(expected_exec, block)
-        block = block.replace(
-            expected_exec,
-            "printf '%s\\0' \"${launch_args[@]}\"",
-        )
-        lines = ["set -euo pipefail", "pennyroyal_startup_summary() { :; }"]
-        lines.extend(
-            f"{name}={shlex.quote(value)}"
-            for name, value in self.LAUNCH_SCALARS.items()
-        )
-        lines.append("TOKEN_CAP_ARGS=(--max-total-tokens 824384)")
-        lines.append("PLE_ARGS=(--ple-offload-embedding)")
-        # The FR-Spec block expands the launcher's own flag array; the values are
-        # the launcher's contract, not this launch line, so the fixture states the
-        # default entry the recipe builds before it adds the namespace group.
-        lines.append('LAUNCHER_ARGS=(--tp-size "$TP_SIZE")')
-        # The FR-Spec block selects its target MoE runner and its static memory
-        # fraction from TP_SIZE through the real shared helper, exactly as the recipe
-        # does, profile claim and all; bind them the same way (bash
-        # only, nothing executed) so the extracted launch_args array expands under
-        # set -u. It is harmless for the plain/27B blocks, which never reference it,
-        # and derives the same value the recipe would, so the fixture cannot drift
-        # from the helper. The independent full-path TP1/TP2 coverage stays in
-        # test_prebuilt_container_launch.py.
-        lines.append('source "$SCRIPT_DIR/qfn-execution.sh"')
-        lines.append('pennyroyal_frspec_moe_runner "$TP_SIZE" frspec')
-        lines.append('pennyroyal_frspec_mem_fraction "$TP_SIZE"')
-        if chosen is not None:
-            lines.append(f"HICACHE_SIZE_GB={shlex.quote(chosen)}")
-        else:
-            # No choice at all: the recipe's own guard must produce the
-            # qualified literal (the environment below never defines it).
-            lines.extend(self.guard_block(recipe).splitlines())
-        lines.append(block)
-        run = subprocess.run(
-            ["bash"],
-            input="\n".join(lines) + "\n",
-            capture_output=True,
-            text=True,
-            check=False,
-            env={
-                key: value
-                for key, value in os.environ.items()
-                if key != "PENNY_HICACHE_SIZE_GB"
-            },
-        )
-        self.assertEqual(run.returncode, 0, run.stderr)
-        argv = [item for item in run.stdout.split("\0") if item]
-        return argv, run.stdout
-
-    def test_explicit_size_reaches_the_actual_flag_without_moving_anything(self):
-        # The acceptance pair: unset keeps the qualified literal in the argv we
-        # really build, and a chosen 1 GB / 2 GB reaches --hicache-size while
-        # every other argument keeps its exact place.
-        for recipe, qualified in self.RECIPES.items():
-            with self.subTest(recipe=recipe):
-                base_argv, _ = self.launch_argv(recipe, None)
-                self.assertEqual(
-                    base_argv[base_argv.index("--hicache-size") + 1], qualified
-                )
-                self.assertIn("--enable-hierarchical-cache", base_argv)
-                for size in ("1", "2"):
-                    argv, _ = self.launch_argv(recipe, size)
-                    at = argv.index("--hicache-size")
-                    self.assertNotEqual(at, -1)
-                    self.assertEqual(argv[at + 1], size)
-                    # Only that one slot differs from the untouched argv.
-                    self.assertEqual(
-                        argv[: at + 1] + [qualified] + argv[at + 2 :], base_argv
-                    )
-
-    def test_only_the_hicache_flag_reads_the_new_variable(self):
-        # Every other launch flag keeps its literal: the diff is the size and
-        # nothing else, so hierarchy/NIXL/speculation/backend defaults are
-        # untouched and no cache mode or off switch appeared.
-        for recipe in self.RECIPES:
-            with self.subTest(recipe=recipe):
-                source = self.source(recipe)
-                self.assertIn('--hicache-size "$HICACHE_SIZE_GB"', source)
-                self.assertNotIn("--hicache-size 32", source)
-                self.assertNotIn("--hicache-size 96", source)
-                self.assertIn("--enable-hierarchical-cache", source)
-                self.assertIn("--hicache-storage-backend nixl", source)
-                # The chosen size is read into one local and used once: the
-                # guard reads the environment exactly once and only the flag
-                # consumes the local, so no other flag can drift with it.
-                self.assertEqual(
-                    len(re.findall(r"(?<!PENNY_)HICACHE_SIZE_GB(?![A-Z])", source)), 4
-                )
-                self.assertIn(
-                    '  echo "PENNY_HICACHE_SIZE_GB must be a positive '
-                    "integer number of GB",
-                    source,
-                )
+        for bad in ("0", "-1", "1.5", "two", "32 --hicache-ratio 4"):
+            with self.subTest(size=bad):
+                run = self.launch(bad)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("must be a positive integer", run.stderr)
+                self.assertFalse(self.capture.exists())
 
 
 class DiscoveryTests(FixtureMixin):
@@ -851,6 +672,23 @@ def runtime_max_cache_gb_parser():
 
 
 class NativePlanTests(FixtureMixin):
+    def test_saved_python_selects_its_sibling_unless_an_executable_is_explicit(self):
+        python = self.venv / "bin/python"
+        python.unlink()
+        python.symlink_to(sys.executable)
+        values = self.native_env(VENV_PATH="", PYTHON=str(python), GPU="0")
+        sibling = python.with_name("sglang")
+        explicit = self.base / "other" / "sglang"
+        make_executable(explicit, "#!/bin/bash\nexit 0\n")
+        plan = self.native_plan(values)
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["SGLANG_EXE"], str(sibling))
+        sibling.unlink()
+        self.assertTrue(self.native_plan(values).errors)
+        plan = self.native_plan(dict(values, SGLANG_EXE=str(explicit)))
+        self.assertEqual(plan.errors, [])
+        self.assertEqual(plan.env["SGLANG_EXE"], str(explicit))
+
     def test_plan_uses_saved_values_and_recipe_path(self):
         plan = self.native_plan(self.native_env(GPU="1"))
         self.assertEqual(
@@ -2477,7 +2315,7 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
         line = [line for line in reloaded.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: recipe default", line)
-        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        self.assertIn("(unset: single-GPU FR-Spec uses fixed-w4 from 3.3 onward", line)
         # The same literal typed with double quotes for the shell is that policy,
         # not a value wrapped in punctuation: the quotes are quoting, the name is
         # the name, and nothing was expanded or evaluated to find out.
@@ -3666,13 +3504,13 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             (
                 {},
                 {},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(unset:",
             ),
             (
                 {"PENNY_MTP_POLICY": ""},
                 {"PENNY_MTP_POLICY": "adaptive"},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(saved blank:",
             ),
             ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "tiered", "(unset:"),

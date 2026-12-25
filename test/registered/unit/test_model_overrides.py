@@ -2238,6 +2238,110 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         )
 
+    def test_mistral5_paged_radix_resolution_and_validation(self):
+        from sglang.srt import server_args
+        from sglang.srt.arg_groups.overrides import resolved_view
+        from sglang.srt.configs.mistral5 import CAUSAL_ARCH, MTP_ARCH, VLM_ARCH
+
+        def args_for(arch, strategy="auto", **kwargs):
+            options = dict(
+                page_size=64,
+                attention_backend="flashinfer",
+                linear_attn_backend="triton",
+                disable_radix_cache=False,
+                disable_overlap_schedule=True,
+                enable_mixed_chunk=False,
+                mamba_radix_cache_strategy=strategy,
+            )
+            options.update(kwargs)
+            args = server_args.ServerArgs(model_path="dummy", **options)
+            args.model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=[arch])
+            )
+            return args
+
+        # Exercise the handler's real declaration and validation path on CPU.
+        # Only the accelerator availability check is simulated.
+        with patch.object(server_args, "is_cuda", return_value=True):
+            for arch in (
+                CAUSAL_ARCH,
+                VLM_ARCH,
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen3_5MoeForCausalLM",
+            ):
+                for strategy in ("auto", "extra_buffer"):
+                    with self.subTest(arch=arch, strategy=strategy):
+                        args = args_for(arch, strategy)
+                        args._handle_mamba_radix_cache(arch)
+                        view = resolved_view(args)
+                        self.assertTrue(view.uses_mamba_radix_cache)
+                        self.assertEqual(
+                            view.mamba_radix_cache_strategy, "extra_buffer"
+                        )
+                        self.assertEqual(args.mamba_radix_cache_strategy, strategy)
+                        self.assertEqual(view.page_size, 64)
+                        self.assertTrue(view.disable_overlap_schedule)
+                        self.assertFalse(view.enable_mixed_chunk)
+
+            for arch in (CAUSAL_ARCH, VLM_ARCH):
+                disabled = args_for(arch, disable_radix_cache=True)
+                disabled._handle_mamba_radix_cache(arch)
+                self.assertFalse(resolved_view(disabled).uses_mamba_radix_cache)
+                self.assertEqual(
+                    resolved_view(disabled).mamba_radix_cache_strategy, "auto"
+                )
+                for strategy, backend, error in (
+                    ("no_buffer", "triton", "page_size=1"),
+                    ("auto", "flashinfer", "page_size=1"),
+                    ("extra_buffer", "flashinfer", "extra_buffer is not supported"),
+                    ("extra_buffer_lazy", "triton", "extra_buffer is not supported"),
+                ):
+                    with self.subTest(arch=arch, strategy=strategy, backend=backend):
+                        args = args_for(arch, strategy, linear_attn_backend=backend)
+                        with self.assertRaisesRegex(AssertionError, error):
+                            args._handle_mamba_radix_cache(arch)
+
+            draft = args_for(MTP_ARCH)
+            draft._handle_mamba_radix_cache(MTP_ARCH)
+            self.assertFalse(resolved_view(draft).uses_mamba_radix_cache)
+            self.assertFalse(draft._support_mamba_cache_extra_buffer(MTP_ARCH))
+
+        with patch.multiple(
+            server_args,
+            is_cuda=lambda: False,
+            is_hip=lambda: False,
+            is_musa=lambda: False,
+            is_npu=lambda: False,
+            is_xpu=lambda: False,
+        ), self.assertRaisesRegex(AssertionError, "extra_buffer needs"):
+            args_for(CAUSAL_ARCH)._handle_mamba_radix_cache(CAUSAL_ARCH)
+
+    def test_mistral5_extra_buffer_uses_live_registration(self):
+        from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+        from sglang.srt.configs import linear_attn_model_registry as registry
+        from sglang.srt.configs.mistral5 import CAUSAL_ARCH, VLM_ARCH
+
+        spec = registry.get_linear_attn_spec_by_arch(CAUSAL_ARCH)
+        self.assertIsNotNone(spec)
+        view = SimpleNamespace(
+            linear_attn_backend="triton", mamba_radix_cache_strategy="auto"
+        )
+        with patch.object(registry, "_LINEAR_ATTN_MODEL_REGISTRY", []):
+            self.assertFalse(supports_mamba_cache_extra_buffer(view, CAUSAL_ARCH))
+            registry.register_linear_attn_model(
+                dataclasses.replace(spec, support_mamba_cache_extra_buffer=False)
+            )
+            registry.register_linear_attn_model(spec)
+            # The registry's first match wins, even when a later entry opts in.
+            self.assertFalse(supports_mamba_cache_extra_buffer(view, CAUSAL_ARCH))
+            registry._LINEAR_ATTN_MODEL_REGISTRY.pop(0)
+            for arch in (CAUSAL_ARCH, VLM_ARCH):
+                self.assertTrue(supports_mamba_cache_extra_buffer(view, arch))
+            registry.register_linear_attn_model(
+                dataclasses.replace(spec, arch_names=["OtherHybrid"])
+            )
+            self.assertFalse(supports_mamba_cache_extra_buffer(view, "OtherHybrid"))
+
     def test_qwen3_5_hybrid_coupled_declaration(self):
         from sglang.srt.arg_groups.overrides import _qwen3_5_hybrid_overrides
 

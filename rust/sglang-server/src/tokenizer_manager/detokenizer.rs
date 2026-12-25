@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::api_server::metrics::{Accountant, Tracker};
-use crate::message::detok::DetokMsg;
+use crate::message::detok::{DetokMsg, TekkenDecodeMode};
 use crate::message::finish_reason::Matched;
 use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::response::{ChunkEvent, ResponseItem, ResponseSink, SinkError};
@@ -38,9 +38,7 @@ use crate::utils::{
     fsm::{Event, RequestState},
 };
 
-/// Default for `skip_special_tokens` (SGLang's SamplingParams default). The
-/// per-request value isn't available on the response yet; see the note in
-/// `DetokenizerBackend::new_decoder`.
+/// Keep the existing special-token behavior for the Dynamo backend.
 const SKIP_SPECIAL_TOKENS: bool = true;
 
 /// Per-request incremental decoder. `step` feeds the new token ids for one chunk
@@ -48,6 +46,12 @@ const SKIP_SPECIAL_TOKENS: bool = true;
 /// partial/incomplete multi-byte sequence that needs more tokens).
 pub trait StreamDecoder: Send {
     fn step(&mut self, token_ids: &[i32]) -> Result<String, Error>;
+
+    /// Terminal flush at the last frame (the bytes/markers an incremental
+    /// decoder still holds). Default: nothing pending.
+    fn finish(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Real decoder wrapping a dynamo-tokenizers `DecodeStream`.
@@ -71,11 +75,30 @@ impl StreamDecoder for DynamoDecoder {
     }
 }
 
+/// Per-request tekken decoder: an incremental [`TekkenStream`] (see that type —
+/// split multi-byte characters, invalid-byte replacement, and the id-keyed
+/// control markers the v15 output parsers require).
+struct TekkenDecoder {
+    stream: crate::tokenizer_manager::tekken::TekkenStream,
+}
+
+impl StreamDecoder for TekkenDecoder {
+    fn step(&mut self, token_ids: &[i32]) -> Result<String, Error> {
+        Ok(self.stream.push(token_ids))
+    }
+
+    fn finish(&mut self) -> String {
+        self.stream.finish()
+    }
+}
+
 /// Shard-wide detok backend. Cloned per shard; mints a fresh per-request decoder
 /// on each `Register`.
 #[derive(Clone)]
 pub enum DetokenizerBackend {
     Dynamo(dynamo_tokenizers::Tokenizer),
+    /// Mistral tekken (Mistral5 / NemoChonk), with a per-request output mode.
+    Tekken(Arc<crate::tokenizer_manager::tekken::Tekkenizer>),
     /// No decoding at all — the shard emits each chunk's raw output token ids as
     /// `output_ids` (no `DecodeStream`, no accumulation). Used for
     /// `skip_tokenizer_init` and when no tokenizer is configured.
@@ -85,7 +108,7 @@ pub enum DetokenizerBackend {
 impl DetokenizerBackend {
     /// Mint a per-request decoder, or `None` in skip mode (the shard passes the
     /// token ids through untouched instead of decoding text).
-    fn new_decoder(&self) -> Option<Box<dyn StreamDecoder>> {
+    fn new_decoder(&self, tekken_decode: TekkenDecodeMode) -> Option<Box<dyn StreamDecoder>> {
         match self {
             // NOTE: the stream is seeded with an empty prompt context, which is
             // correct for the common case. Seeding with the prompt's trailing
@@ -94,19 +117,37 @@ impl DetokenizerBackend {
             DetokenizerBackend::Dynamo(t) => Some(Box::new(DynamoDecoder {
                 stream: t.decode_stream(&[], SKIP_SPECIAL_TOKENS),
             })),
+            DetokenizerBackend::Tekken(t) => Some(Box::new(TekkenDecoder {
+                stream: crate::tokenizer_manager::tekken::TekkenStream::with_mode(
+                    t.clone(),
+                    tekken_decode,
+                ),
+            })),
             DetokenizerBackend::Skip => None,
         }
     }
 
     /// Decode one complete sequence without creating request-scoped streaming
     /// state. This runs on a pinned detokenizer worker, never on an API runtime
-    /// thread.
+    /// thread. Token-ID prompt echo skips specials on both backends.
     fn decode_once(&self, token_ids: &[u32]) -> Result<String, Error> {
         match self {
             DetokenizerBackend::Dynamo(tokenizer) => tokenizer
                 .decode(token_ids, true)
                 .map(String::from)
                 .map_err(|error| Error::Detokenize(error.to_string())),
+            DetokenizerBackend::Tekken(tekken) => {
+                let ids: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
+                let mut stream = crate::tokenizer_manager::tekken::TekkenStream::with_mode(
+                    tekken.clone(),
+                    TekkenDecodeMode::Text {
+                        skip_special_tokens: true,
+                    },
+                );
+                let mut text = stream.push(&ids);
+                text.push_str(&stream.finish());
+                Ok(text)
+            }
             DetokenizerBackend::Skip => Err(Error::Validation(
                 "echo for token-ID prompts is unavailable when skip_tokenizer_init=True".into(),
             )),
@@ -127,6 +168,9 @@ impl DetokenizerBackend {
                         .unwrap_or_default()
                 })
                 .collect(),
+            DetokenizerBackend::Tekken(t) => {
+                idxs.iter().map(|&id| t.decode(&[id], false)).collect()
+            }
             DetokenizerBackend::Skip => Vec::new(),
         }
     }
@@ -141,12 +185,13 @@ struct DetokState {
     /// (`false`) trims it off the final chunk (see [`trim_stop_str`]).
     no_stop_trim: bool,
     /// Per-request incremental decoder; `None` in `skip_tokenizer_init` mode.
-    /// This is the *only* per-request accumulation the shard keeps: the decoder's
-    /// internal byte/UTF-8 buffer. Decoded **text deltas** are emitted per chunk
-    /// (no cumulative buffer here) — the api-server's drain loop reassembles the
+    /// Decoded **text deltas** are emitted per chunk — the API server reassembles the
     /// cumulative view where a consumer needs it (every unary response and the
     /// cumulative SGLang `/generate` stream); OpenAI streaming forwards deltas.
     decoder: Option<Box<dyn StreamDecoder>>,
+    /// The scheduler treats reasoning as a forced prefix. Tekken v15 has
+    /// optional reasoning spans delimited by sampled structural ids.
+    v15_reasoning: Option<V15ReasoningUsage>,
     /// Response half of the lifecycle FSM. Lives here because the `Request` (and
     /// its FSM) was handed to the scheduler when queued; the shard is the sole
     /// owner of the response state, so no lock.
@@ -158,6 +203,49 @@ struct DetokState {
     /// final frame and otherwise dropped — an abort, an error or a client that
     /// stopped reading is not a completed request.
     metrics: Option<Tracker>,
+}
+
+#[derive(Default)]
+struct V15ReasoningUsage {
+    in_reasoning: bool,
+    sampled: u32,
+    scheduler: u32,
+}
+
+impl V15ReasoningUsage {
+    fn observe(&mut self, ids: &[i32], scheduler: u32) -> u32 {
+        use crate::tokenizer_manager::tekken::special;
+
+        // A positive scheduler count is already cumulative. A zero column
+        // can mean the sender omitted the counter, including on a metadata
+        // frame, so keep the most recent measured count.
+        if scheduler != 0 {
+            self.scheduler = scheduler;
+        }
+        if self.scheduler != 0 {
+            return self.scheduler;
+        }
+
+        // Count the sampled span including its delimiters. Literal BPE
+        // spellings cannot change the state, and an implicit tool boundary
+        // closes the span before the tool marker.
+        for &id in ids {
+            let reasoning = match id {
+                special::BEGIN_THINK => {
+                    self.in_reasoning = true;
+                    true
+                }
+                special::END_THINK => std::mem::take(&mut self.in_reasoning),
+                special::TOOL_CALLS | special::EOS => {
+                    self.in_reasoning = false;
+                    false
+                }
+                _ => self.in_reasoning,
+            };
+            self.sampled = self.sampled.saturating_add(u32::from(reasoning));
+        }
+        self.sampled
+    }
 }
 
 /// One detokenizer shard: owns a *local* `rid -> DetokState` map (single accessor,
@@ -208,6 +296,7 @@ impl Runnable for DetokenizerWorker {
                     sink,
                     decode_logprob_text,
                     no_stop_trim,
+                    tekken_decode,
                     start,
                     streaming,
                 } => {
@@ -218,7 +307,10 @@ impl Runnable for DetokenizerWorker {
                             sink,
                             decode_logprob_text,
                             no_stop_trim,
-                            decoder: self.backend.new_decoder(),
+                            decoder: self.backend.new_decoder(tekken_decode),
+                            v15_reasoning: (matches!(self.backend, DetokenizerBackend::Tekken(_))
+                                && matches!(tekken_decode, TekkenDecodeMode::Parser))
+                            .then(V15ReasoningUsage::default),
                             // Registered == handed to the scheduler == Queued.
                             fsm: RequestState::Queued,
                             metrics,
@@ -347,6 +439,9 @@ fn handle_chunk(
         .cloned();
     // Count generated tokens (incl. a matched stop token) *before* trimming.
     let n_tok = ev.token_ids.len() as u64;
+    if let Some(usage) = &mut st.v15_reasoning {
+        ev.reasoning_tokens = usage.observe(&ev.token_ids, ev.reasoning_tokens);
+    }
     // The frame is moved into the sink below; save its totals for the tracker
     // fold that happens right after the send.
     let (prompt_tok, cached_tok) = (u64::from(ev.prompt_tokens), u64::from(ev.cached_tokens));
@@ -375,6 +470,12 @@ fn handle_chunk(
         // skip_tokenizer_init: no decode; the token ids pass through in `ev`.
         None => String::new(),
     };
+    // Terminal frame: flush whatever the incremental decoder still holds (an
+    // incomplete UTF-8 tail cut by max-length or a trimmed EOS must surface as
+    // replacements, not vanish; see TekkenStream::finish).
+    if finished && let Some(decoder) = &mut st.decoder {
+        delta_text.push_str(&decoder.finish());
+    }
     // Stop STRING: trim it (and anything after) from the decoded delta's tail.
     if let Some(Matched::Str(stop)) = &matched {
         trim_stop_str(&mut delta_text, stop, no_stop_trim);
@@ -530,6 +631,86 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc;
 
+    /// The tekken detok stream must decode token-by-token without panicking when
+    /// a multi-byte character (e.g. a flag emoji) is split across output ids, and
+    /// must not drop or re-decode the whole prefix. A🇯🇵 exercises the incomplete-
+    /// UTF-8 buffer path the Dynamo `DecodeStream` handled and the first tekken
+    /// draft did not.
+    #[test]
+    fn tekken_decoder_streams_split_multibyte_without_panic() {
+        let tekken = crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+            crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+        )
+        .unwrap();
+        let text = "a🇯🇵b";
+        let ids: Vec<i32> = tekken
+            .encode_text(text)
+            .into_iter()
+            .chain([crate::tokenizer_manager::tekken::special::EOS])
+            .collect();
+        let backend = DetokenizerBackend::Tekken(std::sync::Arc::new(tekken));
+        let mut dec = backend.new_decoder(TekkenDecodeMode::Parser).unwrap();
+        let mut streamed = String::new();
+        for id in &ids {
+            // one id per frame — the worst case for a split character
+            streamed.push_str(&dec.step(&[*id]).unwrap());
+        }
+        // specials kept → </s> present; the split emoji must reassemble exactly.
+        assert_eq!(streamed, format!("{text}</s>"));
+    }
+
+    /// Review #4: invalid bytes are replaced *where they sit*, a trailing
+    /// incomplete sequence is kept even after an invalid byte in the same
+    /// frame (frame-boundary regrouping must not change the output), and a
+    /// still-incomplete tail at `finish` is flushed as U+FFFD instead of lost
+    /// when a stop trims the EOS or the length cap cuts the stream.
+    #[test]
+    fn tekken_stream_groups_invalid_and_incomplete_bytes() {
+        use crate::tokenizer_manager::tekken::TekkenStream;
+        let tekken = std::sync::Arc::new(
+            crate::tokenizer_manager::tekken::Tekkenizer::from_json(
+                crate::tokenizer_manager::tekken::tests_fixture_for_detok(),
+            )
+            .unwrap(),
+        );
+        // Tekken's first 256 vocab ranks are the single bytes; ids carry the
+        // `num_special_tokens` offset (1000 on the real checkpoint).
+        let byte = |b: i32| b + tekken.num_special_tokens() as i32;
+        let (c3, af, b1, c0) = (byte(195), byte(131), byte(177), byte(192));
+        let run = |frames: &[&[i32]]| {
+            let mut s = TekkenStream::new(tekken.clone());
+            let mut out = String::new();
+            for f in frames {
+                out.push_str(&s.push(f));
+            }
+            out.push_str(&s.finish());
+            out
+        };
+        // "Ãñ": (0xC3,0x83) is valid; the following 0xC3 is an incomplete
+        // prefix — held, then completed by the next frame. One frame vs three.
+        assert_eq!(run(&[&[c3, af, c3][..], &[b1][..]]), "Ãñ");
+        assert_eq!(run(&[&[c3][..], &[af][..], &[c3][..], &[b1][..]]), "Ãñ");
+        // Invalid byte first, then an incomplete-valid tail in the SAME frame:
+        // exactly one replacement, the tail survives (not "three replacements").
+        assert_eq!(run(&[&[c0, c3, b1][..]]), "\u{FFFD}ñ");
+        assert_eq!(run(&[&[c0][..], &[c3, b1][..]]), "\u{FFFD}ñ");
+        // A truncated stream (EOS cut by length): flush releases replacements,
+        // bytes are never silently dropped.
+        assert_eq!(run(&[&[c3][..]]), "\u{FFFD}");
+        // A structural marker ends the byte segment: the incomplete 0xC3 is
+        // flushed as a replacement *at the boundary* (review #2: the first cut
+        // buffered it and released the marker after "echo"), the marker comes
+        // before the text the boundary separates, and the byte that would have
+        // completed the cut sequence does not merge across the control.
+        let e = byte(101);
+        let cho = [byte(99), byte(104), byte(111)];
+        assert_eq!(
+            run(&[&[c3][..], &[9][..], &[e, cho[0], cho[1], cho[2]][..]]),
+            "\u{FFFD}\u{E000}Techo"
+        );
+        assert_eq!(run(&[&[c3][..], &[b1, 9][..]]), "ñ\u{E000}T");
+    }
+
     /// A non-terminal chunk that can't be delivered (sink full → client
     /// backpressure) drops the request AND aborts scheduler work — it does not
     /// silently keep state, which would later read as a clean completion at EOS.
@@ -548,6 +729,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: None,
             },
@@ -605,6 +787,26 @@ mod tests {
         assert!(error.to_string().contains("skip_tokenizer_init=True"));
     }
 
+    #[test]
+    fn tekken_plain_prompt_echo_skips_reserved_ids() {
+        use crate::tokenizer_manager::tekken::{Tekkenizer, special, tests_fixture_for_detok};
+
+        let tekken = Arc::new(Tekkenizer::from_json(tests_fixture_for_detok()).unwrap());
+        let literal = "[THINK]🇯🇵\u{e000}H";
+        let ids = [special::BOS, special::BEGIN_THINK]
+            .into_iter()
+            .chain(tekken.encode_text(literal))
+            .chain([special::END_THINK, special::EOS])
+            .map(|id| id as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            DetokenizerBackend::Tekken(tekken)
+                .decode_once(&ids)
+                .unwrap(),
+            literal
+        );
+    }
+
     /// A `Decode` job answers through the REGISTERED sink and consumes the
     /// entry.
     #[test]
@@ -618,6 +820,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: None,
             },
@@ -663,6 +866,7 @@ mod tests {
             decode_logprob_text: false,
             no_stop_trim: false,
             decoder: None,
+            v15_reasoning: None,
             fsm: RequestState::Queued,
             metrics: None,
         };
@@ -723,6 +927,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim,
                 decoder: None, // skip mode → output_ids passthrough
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: None,
             },
@@ -783,6 +988,104 @@ mod tests {
         assert_eq!(out.token_ids, vec![1, 2, 3]);
     }
 
+    #[test]
+    fn v15_reasoning_usage_counts_sampled_ids_across_decode_frames() {
+        use crate::tokenizer_manager::tekken::{Tekkenizer, special, tests_fixture_for_detok};
+
+        let t = Arc::new(Tekkenizer::from_json(tests_fixture_for_detok()).unwrap());
+        let backend = DetokenizerBackend::Tekken(t.clone());
+        let (tx, mut rx) = mpsc::channel::<ResponseItem>(8);
+        let (events, worker_rx) = flume::unbounded();
+        let (abort, _abort_rx) = flume::unbounded();
+        let worker = DetokenizerWorker::new(0, worker_rx, backend, abort, None);
+        let worker_thread = std::thread::spawn(move || worker.run());
+        let rid = Rid::from("v15-usage");
+        events
+            .send(DetokMsg::Register {
+                rid: rid.clone(),
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                tekken_decode: TekkenDecodeMode::Parser,
+                start: Instant::now(),
+                streaming: true,
+            })
+            .unwrap();
+
+        // The literal spelling is ordinary BPE. The emoji can produce several
+        // sampled ids while the decoder waits for one complete character.
+        let literal = t.encode_text("[THINK]");
+        let thought = t.encode_text("🦊");
+        let answer = t.encode_text("ok");
+        let mut close_and_answer = vec![special::END_THINK];
+        close_and_answer.extend_from_slice(&answer);
+        let expected = thought.len() as u32 + 2;
+        for (ids, count) in [
+            (literal, 0),
+            (vec![special::BEGIN_THINK], 1),
+            (thought, expected - 1),
+            (close_and_answer, expected),
+            (vec![], expected),
+        ] {
+            let completion = ids.len() as u64;
+            events
+                .send(DetokMsg::Chunks(vec![ChunkEvent {
+                    rid: rid.clone(),
+                    token_ids: ids,
+                    ..Default::default()
+                }]))
+                .unwrap();
+            let ResponseItem::Frame(out) = rx.blocking_recv().unwrap() else {
+                panic!("expected a decode frame");
+            };
+            assert_eq!(out.reasoning_tokens, count);
+            assert_eq!(out.completion_tokens, completion);
+        }
+        events
+            .send(DetokMsg::Chunks(vec![ChunkEvent {
+                rid,
+                token_ids: vec![special::EOS],
+                finish_reason: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "type": "stop", "matched": special::EOS
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            }]))
+            .unwrap();
+        drop(events);
+        worker_thread.join().unwrap();
+        let ResponseItem::Done(out) = rx.try_recv().unwrap() else {
+            panic!("expected the final decode frame");
+        };
+        assert_eq!(out.reasoning_tokens, expected);
+        assert_eq!(out.completion_tokens, 1);
+        assert!(out.token_ids.is_empty());
+    }
+
+    #[test]
+    fn v15_reasoning_usage_stops_at_tool_calls_and_prefers_scheduler_counts() {
+        use crate::tokenizer_manager::tekken::special;
+
+        let mut usage = V15ReasoningUsage::default();
+        assert_eq!(usage.observe(&[special::BEGIN_THINK, 1001, 1002], 0), 3);
+        // The span already has a measured count if generation ends at its
+        // length limit, even without an explicit closing marker.
+        assert_eq!(usage.observe(&[], 0), 3);
+        assert_eq!(usage.observe(&[special::TOOL_CALLS, 1003], 0), 3);
+        assert_eq!(
+            usage.observe(&[], 2),
+            2,
+            "the scheduler count is authoritative"
+        );
+        assert_eq!(
+            usage.observe(&[], 0),
+            2,
+            "an omitted count leaves it intact"
+        );
+    }
+
     // ── request-level accounting on the delivery path ────────────────────────
 
     use crate::message::config::ServerArgs;
@@ -823,6 +1126,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: tracker,
             },
@@ -954,6 +1258,7 @@ mod tests {
                 decoder: Some(Box::new(Stamping {
                     seen: Arc::clone(&seen),
                 })),
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: Some(Tracker::new(start, true)),
             },
@@ -1039,6 +1344,7 @@ mod tests {
                 decode_logprob_text: false, // return_text_in_logprobs=false
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: Some(Tracker::new(Instant::now(), true)),
             },
@@ -1102,6 +1408,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: Some(Tracker::new(Instant::now(), false)),
             },
@@ -1194,6 +1501,7 @@ mod tests {
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
+                v15_reasoning: None,
                 fsm: RequestState::Queued,
                 metrics: tracker_for(&mine, Some(&acc), Instant::now(), false),
             },

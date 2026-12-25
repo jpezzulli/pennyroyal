@@ -22,7 +22,7 @@ features = ["python", "parallel"]
 # which renames the built artifact.
 name = "sglang_mm_core"
 # cdylib: the PyO3 module (`sglang.srt.rust_extensions._multimodal`).
-# rlib:   pure-Rust core linked by sglang-server's native MM path.
+# rlib:   native core linked by sglang-server's native MM path.
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -30,8 +30,8 @@ crate-type = ["cdylib", "rlib"]
 # features across everything selected in one invocation, so anything default-on
 # here would leak back into sglang-server's copy of this crate under
 # `cargo build --workspace` even though the server depends on it with
-# `default-features = false`. Opting in explicitly keeps the pure-Rust core
-# pure no matter how the workspace is built; the wheel asks for both via
+# `default-features = false`. The native worker does not need PyO3 or Rayon.
+# The wheel asks for both via
 # `[package.metadata.sglang] features` above.
 default = []
 # Every PyO3 binding.
@@ -49,7 +49,10 @@ numpy = { version = "0.29", optional = true }
 base64 = "0.22"
 blake3 = "1"
 half = "2.4"
-# The formats the Python (PIL) path commonly accepts; all pure-Rust decoders.
+# Mistral5 JPEG alone uses Pillow's decoder family. Build the locked,
+# bundled library instead of linking a system or Pillow-private copy.
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
+# Other paths, including Qwen JPEG, retain their original decoders.
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
     "png",

@@ -3,6 +3,15 @@
 use super::ids::Rid;
 use super::response::{ChunkEvent, ResponseSink};
 
+/// Rendering mode for Tekken output on the detokenizer shard.
+#[derive(Clone, Copy)]
+pub enum TekkenDecodeMode {
+    /// Encode structural IDs for the v15 reasoning and tool parsers.
+    Parser,
+    /// Deliver ordinary text, with special IDs kept as their literal text or skipped.
+    Text { skip_special_tokens: bool },
+}
+
 /// Messages to a Detokenizer shard. `Register` carries the per-request sink for
 /// the shard's local `rid -> sink` map. The rid STRING is the identity: `Rid::hash`
 /// picks the shard (collisions there merely co-locate, which is harmless), but two
@@ -20,6 +29,7 @@ pub enum DetokMsg {
         decode_logprob_text: bool,
         /// `SamplingParams.no_stop_trim`: keep the matched stop; default trims it.
         no_stop_trim: bool,
+        tekken_decode: TekkenDecodeMode,
         /// The request's submission clock, for the request series the shard
         /// accounts (see `api_server::metrics`). `streaming` is the request's own
         /// `stream` flag, not the error-formatting one the caller passed to

@@ -323,6 +323,12 @@ class EagleDraftExtendInput(SpecInput):
     # rebuilding plain metadata from seq_lens when this is None.
     kv_indptr: torch.Tensor = None
 
+    # Host row of the unfinished chunked-prefill request in the prefill batch,
+    # or None for final/idle batches and requests parked outside the batch.
+    # This is independent of chunked_req_next_prompt_token, which can be None
+    # at an image boundary because the next prompt item is a placeholder.
+    prefill_nonfinal_chunk_index: Optional[int] = None
+
     def __post_init__(self):
         super().__init__(SpecInputType.EAGLE_DRAFT_EXTEND)
 
@@ -356,6 +362,8 @@ class EagleDraftExtendInput(SpecInput):
         paged_kernel_lens: torch.Tensor,
         paged_kernel_lens_sum: Optional[int],
         req_to_token: torch.Tensor,
+        *,
+        token_blocks: int = 1,
     ):
         device = req_pool_indices.device
         bs = self.num_correct_drafts.numel()
@@ -377,7 +385,11 @@ class EagleDraftExtendInput(SpecInput):
             paged_kernel_lens_sum, dtype=torch.int32, device=device
         )
 
-        create_flashinfer_kv_indices_triton[(bs,)](
+        prefill_grid = (bs,) if token_blocks == 1 else (bs, token_blocks)
+        prefill_launch_kwargs = (
+            {"TOKEN_BLOCK_PARALLEL": True} if token_blocks > 1 else {}
+        )
+        create_flashinfer_kv_indices_triton[prefill_grid](
             req_to_token,
             req_pool_indices,
             paged_kernel_lens,
@@ -385,5 +397,6 @@ class EagleDraftExtendInput(SpecInput):
             None,
             kv_indices,
             req_to_token.size(1),
+            **prefill_launch_kwargs,
         )
         return kv_indices, cum_kv_seq_len, qo_indptr, None

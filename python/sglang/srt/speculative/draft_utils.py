@@ -1,4 +1,6 @@
-from sglang.srt.runtime_context import attention_backends, get_spec
+from functools import cached_property
+
+from sglang.srt.runtime_context import attention_backends, get_model, get_spec
 from sglang.srt.utils.common import (
     cpu_has_amx_support,
     is_blackwell,
@@ -6,6 +8,7 @@ from sglang.srt.utils.common import (
     is_hip,
     is_musa,
     is_npu,
+    is_sm120,
 )
 
 
@@ -239,15 +242,88 @@ class DraftBackendFactory:
             ),
         )
 
-    def _create_flashinfer_decode_backend(self):
-        if not self.draft_model_runner.use_mla_backend:
-            from sglang.srt.layers.attention.flashinfer_backend import (
-                FlashInferMultiStepDraftBackend,
+    @cached_property
+    def _flashinfer_draft_backend_classes(self):
+        runner = self.draft_model_runner
+        model_config = getattr(runner, "model_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        architectures = getattr(hf_config, "architectures", None) or []
+        provider = None
+        if (
+            getattr(runner, "is_draft_worker", False)
+            and architectures
+            and architectures[0] == "Mistral5ForCausalLMMTP"
+        ):
+            provider = getattr(
+                getattr(runner, "model", None),
+                "get_mtp_flashinfer_draft_backends",
+                None,
             )
 
+        if provider is not None:
+            import torch
+
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            spec = get_spec()
+            if (
+                runner.spec_algorithm == SpeculativeAlgorithm.EAGLE
+                and self.topk == 1
+                and self.speculative_num_steps == 3
+                and runner.page_size == 64
+                and (
+                    (runner.ps.tp_size, runner.ps.pp_size, runner.ps.dp_size)
+                    == (1, 1, 1)
+                    or (
+                        runner.ps.tp_size == 2
+                        and runner.ps.tp_rank in (0, 1)
+                        and runner.ps.attn_tp_size == 2
+                        and runner.ps.attn_tp_rank == runner.ps.tp_rank
+                        and not spec.speculative_adaptive
+                        and (
+                            runner.ps.pp_size,
+                            runner.ps.dp_size,
+                            runner.ps.attn_dp_size,
+                            runner.ps.attn_cp_size,
+                            runner.ps.attn_dcp_size,
+                            runner.ps.moe_ep_size,
+                            runner.ps.moe_dp_size,
+                        )
+                        == (1, 1, 1, 1, 1, 1, 1)
+                    )
+                )
+                and runner.kv_cache_dtype_str == "fp8_e4m3"
+                and runner.kv_cache_dtype == torch.float8_e4m3fn
+            ):
+                target = get_model()
+                if (
+                    bool(model_config.model_path)
+                    and model_config.model_path == target.model_path
+                    and model_config.revision == target.revision
+                    and spec.speculative_draft_model_path == model_config.model_path
+                    and spec.speculative_draft_model_revision == model_config.revision
+                    and spec.speculative_num_draft_tokens == 4
+                    and str(getattr(runner, "device", "")).startswith("cuda")
+                    and is_sm120()
+                ):
+                    return provider()
+
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+            FlashInferMultiStepDraftBackend,
+        )
+
+        return (
+            FlashInferMultiStepDraftBackend,
+            FlashInferAttnBackend,
+        )
+
+    def _create_flashinfer_decode_backend(self):
+        if not self.draft_model_runner.use_mla_backend:
+            decode_cls, _ = self._flashinfer_draft_backend_classes
             return (
                 "flashinfer",
-                FlashInferMultiStepDraftBackend(
+                decode_cls(
                     self.draft_model_runner, self.topk, self.speculative_num_steps
                 ),
             )
@@ -458,13 +534,10 @@ class DraftBackendFactory:
 
     def _create_flashinfer_prefill_backend(self):
         if not self.draft_model_runner.use_mla_backend:
-            from sglang.srt.layers.attention.flashinfer_backend import (
-                FlashInferAttnBackend,
-            )
-
+            _, extend_cls = self._flashinfer_draft_backend_classes
             return (
                 "flashinfer",
-                FlashInferAttnBackend(self.draft_model_runner, skip_prefill=False),
+                extend_cls(self.draft_model_runner, skip_prefill=False),
             )
         else:
             from sglang.srt.layers.attention.flashinfer_mla_backend import (

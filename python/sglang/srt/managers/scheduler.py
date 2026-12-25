@@ -184,9 +184,14 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.multimodal_processor import (
+    get_mm_processor,
+    get_mm_processor_cls,
+    import_processors,
+)
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
+    decide_defer_seq_lens_host_copy,
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
     resolve_forward_inputs,
@@ -874,13 +879,31 @@ class Scheduler(
         ):
             try:
                 import_processors("sglang.srt.multimodal.processors")
-                self._mm_processor = get_mm_processor(
-                    self.model_config.hf_config,
-                    server_args,
-                    self.processor,
-                    "default",
-                    skip_mm_pool=True,
+                # Native Rust Mistral5 uses ordinary scalar positions, so
+                # its expected registry miss needs no Python M-RoPE fallback.
+                skip_mm_processor = (
+                    envs.SGLANG_RUST_SERVER.get()
+                    and not self.model_config.model_is_mrope
+                    and not envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+                    and getattr(self.model_config.hf_config, "model_type", None)
+                    == "mistral5"
+                    and getattr(self.model_config.hf_config, "architectures", None)
+                    == ["Mistral5ForConditionalGeneration"]
+                    and get_mm_processor_cls(
+                        self.model_config.hf_config,
+                        server_args,
+                        model_config=self.model_config,
+                    )
+                    is None
                 )
+                if not skip_mm_processor:
+                    self._mm_processor = get_mm_processor(
+                        self.model_config.hf_config,
+                        server_args,
+                        self.processor,
+                        "default",
+                        skip_mm_pool=True,
+                    )
             except Exception:
                 logger.warning(
                     "Failed to load multimodal processor in scheduler; "
@@ -1549,6 +1572,14 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+        # Cached once for the whole launch, on the Scheduler: an ineligible or
+        # foreign future map never sees the split API. The helper reaches the draft
+        # worker only after its own static checks, and non-overlap never defers.
+        self._defer_seq_lens_host_copy = False
+        if self.enable_overlap:
+            self._defer_seq_lens_host_copy = decide_defer_seq_lens_host_copy(
+                self.future_map, self.model_config, self.draft_worker
+            )
 
         self._confidence_budget_prepare = None
         if (
@@ -2895,14 +2926,26 @@ class Scheduler(
                     if tree_cache.hicache_storage_pass_prefix_keys
                     else None
                 )
-                tree_cache.prefetch_from_storage(
+                # On shared TP2 the request ID may be reused before an old
+                # transfer drains. Only the admitting request receives its ticket.
+                shared = (
+                    getattr(tree_cache, "_shared_host_pool_enabled", lambda: False)()
+                    is True
+                )
+                kwargs = {}
+                if shared:
+                    kwargs["request_namespace"] = (req.extra_key, req.cache_salt)
+                ticket = tree_cache.prefetch_from_storage(
                     req.rid,
                     last_host_node,
                     new_input_tokens,
                     tree_cache.get_last_hash_value(last_host_node),
                     prefix_keys,
                     matched_prefix_tokens=req.full_untruncated_fill_ids[:matched_len],
+                    **kwargs,
                 )
+                if shared:
+                    req.prefetch_reservation_id = ticket
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
         if not self._set_or_validate_priority(req):
@@ -2981,7 +3024,7 @@ class Scheduler(
             if abort_existing_req:
                 if self.enable_hicache_storage:
                     # Release prefetch events associated with the request
-                    self.tree_cache.release_aborted_request(candidate_req.rid)
+                    self._release_aborted_prefetch(candidate_req)
                 self.waiting_queue.pop(idx)
                 req_to_abort = candidate_req
                 message = "The request is aborted by a higher priority request."
@@ -3000,6 +3043,13 @@ class Scheduler(
         req_to_abort.time_stats.trace_ctx.abort(abort_info={"reason": message})
         return req_to_abort.rid == recv_req.rid
 
+    def _release_aborted_prefetch(self, req: Req) -> None:
+        ticket = getattr(req, "prefetch_reservation_id", None)
+        if ticket is None:
+            self.tree_cache.release_aborted_request(req.rid)
+        else:
+            self.tree_cache.release_aborted_request(req.rid, ticket)
+
     def _abort_on_waiting_timeout(self):
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) <= 0:
             return
@@ -3011,7 +3061,7 @@ class Scheduler(
             if 0 < entry_time < deadline:
                 if self.enable_hicache_storage:
                     # Release prefetch events associated with the request
-                    self.tree_cache.release_aborted_request(req.rid)
+                    self._release_aborted_prefetch(req)
                 self.ipc_channels.send_to_tokenizer.send_output(
                     _make_abort_req(
                         req,
@@ -3164,7 +3214,7 @@ class Scheduler(
             )
             req.pending_bootstrap = False
         if self.enable_hicache_storage:
-            self.tree_cache.release_aborted_request(req.rid)
+            self._release_aborted_prefetch(req)
         release_kv_cache(req, self.tree_cache, is_insert=False)
 
         self.chunked_req = None
@@ -3538,7 +3588,13 @@ class Scheduler(
                     break
 
             if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                ticket = getattr(req, "prefetch_reservation_id", None)
+                if ticket is None:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                else:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(
+                        req.rid, ticket
+                    )
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
                     continue
@@ -3940,88 +3996,110 @@ class Scheduler(
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
-                self.future_map.resolve_seq_lens_cpu(batch)
+                # Eligible native NEXTN decode starts the accepted-length mirror copy
+                # here and waits for it below, so the D2H overlaps the draft-extras
+                # enqueue; every other model, shape and platform resolves here.
+                deferred_seq_lens = False
+                if self._defer_seq_lens_host_copy:
+                    deferred_seq_lens = self.future_map.begin_seq_lens_host_copy(batch)
+                if not deferred_seq_lens:
+                    self.future_map.resolve_seq_lens_cpu(batch)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
-                with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
-                    # resolve consumes SB staging (prefill_input_ids_cpu /
-                    # mix_running_indices). Run OUTSIDE isolation so the
-                    # snapshot captures the post-consume state — restoring
-                    # post-forward must not un-consume staging.
-                    resolve_forward_inputs(batch, self.future_map)
+                try:
+                    with self.forward_stream_ctx:
+                        self.forward_stream.wait_stream(self.schedule_stream)
+                        # resolve consumes SB staging (prefill_input_ids_cpu /
+                        # mix_running_indices). Run OUTSIDE isolation so the
+                        # snapshot captures the post-consume state — restoring
+                        # post-forward must not un-consume staging.
+                        resolve_forward_inputs(batch, self.future_map)
+                        if deferred_seq_lens:
+                            deferred_seq_lens = False
+                            # Settled here so the snapshot, the forward and the
+                            # result queue all read a finished CPU mirror.
+                            self.future_map.finish_seq_lens_host_copy(batch)
 
-                    with self._forward_isolation(batch, overlap=True):
-                        future_indices = batch.req_pool_indices
+                        with self._forward_isolation(batch, overlap=True):
+                            future_indices = batch.req_pool_indices
 
-                        # Spec_v2 fires on_publish mid-worker (between verify and
-                        # draft_extend) so schedule prep can overlap with draft_extend.
-                        # Non-spec has no later work — scheduler publishes after return.
-                        fwd_kwargs = {}
-                        if not batch.spec_algorithm.is_none():
-                            fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
-                            )
-                            # Grammar-overlap-capable workers advance the grammar FSM
-                            # inside verify() before building the bitmask; hand them the
-                            # barrier that resolves the previous batch's committed
-                            # tokens (overlapping the target forward).
-                            if batch.spec_algorithm.supports_grammar_overlap():
-                                fwd_kwargs["grammar_barrier"] = (
-                                    self._advance_pending_grammar
+                            # Spec_v2 fires on_publish mid-worker (between verify and
+                            # draft_extend) so schedule prep can overlap with draft_extend.
+                            # Non-spec has no later work — scheduler publishes after return.
+                            fwd_kwargs = {}
+                            if not batch.spec_algorithm.is_none():
+                                fwd_kwargs["on_publish"] = partial(
+                                    self.future_map.publish, future_indices
                                 )
+                                # Grammar-overlap-capable workers advance the grammar FSM
+                                # inside verify() before building the bitmask; hand them the
+                                # barrier that resolves the previous batch's committed
+                                # tokens (overlapping the target forward).
+                                if batch.spec_algorithm.supports_grammar_overlap():
+                                    fwd_kwargs["grammar_barrier"] = (
+                                        self._advance_pending_grammar
+                                    )
 
-                        # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
-                            batch, **fwd_kwargs
-                        )
-                        if batch.spec_algorithm.is_none():
-                            self.future_map.publish(future_indices, batch.seq_lens + 1)
-                        # Park any refs the worker wants kept alive 2 iters
-                        # (cross-stream tensor lifetime; pinned in the same
-                        # ring slot as the SB attr snapshot).
-                        if batch_result.extra_keep_alive_refs:
-                            self.batch_record_buf[self.batch_record_ct].extend(
-                                batch_result.extra_keep_alive_refs
+                            # FIXME: pp is not compatible with overlap
+                            batch_result = self.model_worker.forward_batch_generation(
+                                batch, **fwd_kwargs
                             )
-                        if self.enable_unified_memory:
-                            # Record a `forward_done` event after the forward (before
-                            # copy_to_cpu); lazy-compaction `_flush` gates src reuse on
-                            # it. Only the unified pool's allocator exposes these hooks.
-                            allocator = self.token_to_kv_pool_allocator
-                            forward_done = self.device_module.Event()
-                            forward_done.record(stream=self.forward_stream)
-                            allocator.set_latest_forward_done_event(forward_done)
-                            # Write-set classification: hand the allocator this
-                            # forward's virtual out_cache_loc as a tensor ref (no GPU work).
-                            allocator.set_inflight_forward(
-                                forward_done,
-                                batch.out_cache_loc,
-                            )
-                        # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
-                        if batch_result.delay_sample_func is None:
-                            self._relay_forward_payload(future_indices, batch_result)
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
+                            if batch.spec_algorithm.is_none():
+                                self.future_map.publish(
+                                    future_indices, batch.seq_lens + 1
                                 )
-                            else:
-                                # Result D2H on copy_stream overlaps the next forward
-                                # instead of serializing on forward_stream; it's a leaf
-                                # gated by copy_done, so nothing on forward_stream waits.
-                                self.copy_stream.wait_stream(self.forward_stream)
-                                with self.copy_stream_ctx:
+                            # Park any refs the worker wants kept alive 2 iters
+                            # (cross-stream tensor lifetime; pinned in the same
+                            # ring slot as the SB attr snapshot).
+                            if batch_result.extra_keep_alive_refs:
+                                self.batch_record_buf[self.batch_record_ct].extend(
+                                    batch_result.extra_keep_alive_refs
+                                )
+                            if self.enable_unified_memory:
+                                # Record a `forward_done` event after the forward (before
+                                # copy_to_cpu); lazy-compaction `_flush` gates src reuse on
+                                # it. Only the unified pool's allocator exposes these hooks.
+                                allocator = self.token_to_kv_pool_allocator
+                                forward_done = self.device_module.Event()
+                                forward_done.record(stream=self.forward_stream)
+                                allocator.set_latest_forward_done_event(forward_done)
+                                # Write-set classification: hand the allocator this
+                                # forward's virtual out_cache_loc as a tensor ref (no GPU work).
+                                allocator.set_inflight_forward(
+                                    forward_done,
+                                    batch.out_cache_loc,
+                                )
+                            # FIXME(lsyin): maybe move this to forward_batch_generation
+                            batch_result.copy_done = self.device_module.Event()
+                            if batch_result.delay_sample_func is None:
+                                self._relay_forward_payload(
+                                    future_indices, batch_result
+                                )
+                                if _is_hip:
+                                    # Cross-stream sync costs more than the tiny D2H it
+                                    # overlaps.
                                     batch_result.copy_to_cpu(
                                         return_logprob=batch.return_logprob,
                                         return_hidden_states=batch.return_hidden_states,
                                     )
-                        else:
-                            batch_result.future_indices = future_indices
+                                else:
+                                    # Result D2H on copy_stream overlaps the next forward
+                                    # instead of serializing on forward_stream; it's a leaf
+                                    # gated by copy_done, so nothing on forward_stream waits.
+                                    self.copy_stream.wait_stream(self.forward_stream)
+                                    with self.copy_stream_ctx:
+                                        batch_result.copy_to_cpu(
+                                            return_logprob=batch.return_logprob,
+                                            return_hidden_states=batch.return_hidden_states,
+                                        )
+                            else:
+                                batch_result.future_indices = future_indices
+                finally:
+                    if deferred_seq_lens:
+                        # The copy is retired exactly once per issue and never past
+                        # this batch: covers a raising __enter__ or input relay.
+                        self.future_map.finish_seq_lens_host_copy(batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
@@ -4451,6 +4529,13 @@ class Scheduler(
                 idle &= len(tc.ongoing_load_back) == 0
                 if tc.enable_storage:
                     idle &= len(tc.ongoing_prefetch) == 0
+                    # A cancelled shared FILE read keeps its rows pinned until
+                    # both workers finish, even after its request ID is free.
+                    if (
+                        getattr(tc, "_shared_host_pool_enabled", lambda: False)()
+                        is True
+                    ):
+                        idle &= tc.cache_controller.prefetch_tokens_occupied == 0
                     idle &= len(tc.ongoing_backup) == 0
                     if self.server_args.hicache_host_memory_mode == "buffer_only":
                         # Queued writes, staged prefetches, and in-flight
@@ -4826,7 +4911,7 @@ class Scheduler(
             req = self.waiting_queue.pop(i)
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
-                self.tree_cache.release_aborted_request(req.rid)
+                self._release_aborted_prefetch(req)
             self.ipc_channels.send_to_tokenizer.send_output(_make_abort_req(req), req)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
@@ -5377,6 +5462,30 @@ def configure_scheduler_process(
     return dp_rank
 
 
+def _set_threaded_tqdm_lock_for_rust_worker() -> None:
+    """Use a process-local reentrant lock for the single Rust scheduler worker."""
+    import multiprocessing
+    import threading
+
+    if (
+        not envs.SGLANG_RUST_SERVER.get()
+        or multiprocessing.parent_process() is None
+        or multiprocessing.get_start_method(allow_none=True) != "spawn"
+    ):
+        return
+
+    parallel = get_parallel().config
+    if (parallel.tp_size, parallel.pp_size, parallel.dp_size) != (1, 1, 1):
+        return
+
+    from tqdm import tqdm
+
+    # Do not call get_lock(): it constructs the unwanted multiprocessing lock.
+    if hasattr(tqdm, "_lock"):
+        return
+    tqdm.set_lock(threading.RLock())
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -5396,6 +5505,7 @@ def run_scheduler_process(
     load_plugins()
     # Publish before anything in this process reads configuration.
     publish(server_args, role="scheduler")
+    _set_threaded_tqdm_lock_for_rust_worker()
     dp_rank = configure_scheduler_process(
         server_args,
         gpu_id,

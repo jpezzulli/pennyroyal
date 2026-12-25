@@ -296,12 +296,17 @@ class ModelConfig:
         model_config_parser: str = "auto",
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
+        draft_same_checkpoint: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
         self.revision = revision
         self.quantization = quantization
         self.is_draft_model = is_draft_model
+        # Whether this draft config was loaded from the target's own path; the
+        # bundled-MTP remapping needs it because the draft checkpoint may be an
+        # unrelated path that happens to share the target architecture.
+        self.draft_same_checkpoint = draft_same_checkpoint
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
         self.speculative_algorithm = speculative_algorithm
         self.model_impl = model_impl
@@ -592,6 +597,7 @@ class ModelConfig:
         from sglang.srt.arg_groups.overrides import resolving_view
 
         cfg = resolving_view(server_args)
+        draft_model_path = model_path or cfg.model_path
         quantization = (
             cfg.speculative_draft_model_quantization
             if is_draft_model
@@ -603,7 +609,7 @@ class ModelConfig:
             else cfg.decrypted_config_file
         )
         return ModelConfig(
-            model_path=model_path or cfg.model_path,
+            model_path=draft_model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
             context_length=(
@@ -631,6 +637,7 @@ class ModelConfig:
             language_model_only=cfg.language_model_only,
             encoder_only=cfg.encoder_only,
             is_draft_model=is_draft_model,
+            draft_same_checkpoint=draft_model_path == cfg.model_path,
             is_draft_quantization_explicit=(
                 is_draft_model and cfg._speculative_draft_quantization_explicitly_set
             ),
@@ -752,6 +759,47 @@ class ModelConfig:
             text_config.num_hidden_layers = 1
             text_config.layer_types = ["full_attention"]
             text_config.full_attention_interval = 1
+
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0]
+            in (
+                "Mistral5ForCausalLM",
+                "Mistral5ForConditionalGeneration",
+            )
+            # The NEXTN alias is already EAGLE by now; NEXTN is accepted for a
+            # config built straight from the request. EAGLE3 and STANDALONE
+            # keep the draft arch their checkpoint ships.
+            and self.speculative_algorithm in ("EAGLE", "NEXTN")
+            # The draft has to be the target's own checkpoint: a distinct
+            # Mistral5 path is a target-shaped model of its own, not the
+            # bundled MTP block, and keeps its shipped architecture.
+            and self.draft_same_checkpoint
+            # Only a checkpoint that declares a real MTP block can be the
+            # native draft; params.json without ``mtp`` yields 0, and the draft
+            # must not invent a layer the checkpoint cannot load.
+            and int(getattr(self.hf_text_config, "mtp_n_layers", 0) or 0) > 0
+        ):
+            # Mistral 5's MTP block is bundled in the target checkpoint
+            # (``mtp_layers.0.*``; sgl-project/sglang#59465), so the native
+            # draft is this same config with the draft arch selected. ``__init__``
+            # already copied the cached config off ``get_config``, so the target's
+            # own ModelConfig keeps its layout untouched.
+            text_config = self.hf_text_config
+            self.hf_config.architectures[0] = "Mistral5ForCausalLMMTP"
+            # ``configs/mistral5.py``'s linear-attention registration inspects
+            # the *unwrapped* text config, so the draft arch has to be visible
+            # there too; otherwise the draft enrolls in the GDP backend / Mamba
+            # pool through the target's 32-GDP layout it still carries.
+            text_config.architectures = list(self.hf_config.architectures)
+            # ``mtp.n_layers`` is the physical block count (Nano reuses one
+            # block across ``mtp.depth``), while the params.json adapter
+            # reports the depth in ``num_nextn_predict_layers``. The draft's
+            # layer setup counts physical blocks; the remaining target fields
+            # (pattern, ckpt_layer_ids, mtp_*) stay for the weight loader.
+            mtp_n_layers = int(text_config.mtp_n_layers)
+            self.hf_config.num_nextn_predict_layers = mtp_n_layers
+            text_config.num_nextn_predict_layers = mtp_n_layers
 
         if is_draft_model and self.hf_config.architectures[0] == "Qwen3MoeForCausalLM":
             self.hf_config.architectures[0] = "Qwen3MoeForCausalLMMTP"
@@ -1655,9 +1703,50 @@ class ModelConfig:
                     f"supported in ROCm."
                 )
             if self.quantization not in optimized_quantization_methods:
-                # Don't warn for MXFP4/MXFP8 on SM100 since they have optimized kernels
+                # Don't warn for MXFP4/MXFP8 on SM100 since they have optimized
+                # kernels. Native Mistral5 reports its actual expert routes instead.
+                native_arch = _hf_arch(self.hf_config)
+                native_module = (
+                    "mistral5_mtp"
+                    if native_arch == "Mistral5ForCausalLMMTP"
+                    else "mistral5"
+                )
+                native_mistral5 = (
+                    self.quantization == "mistral5_mxfp4"
+                    and native_arch
+                    in (
+                        "Mistral5ForCausalLM",
+                        "Mistral5ForConditionalGeneration",
+                        "Mistral5ForCausalLMMTP",
+                    )
+                    and getattr(self, "model_impl", None)
+                    in (ModelImpl.AUTO, ModelImpl.SGLANG)
+                    and getattr(self, "_resolved_model_impl", ModelImpl.SGLANG)
+                    in (ModelImpl.AUTO, ModelImpl.SGLANG)
+                    and not _hf_attr(self.hf_config, "auto_map")
+                    and native_module not in envs.SGLANG_DISABLED_MODEL_ARCHS.get()
+                    and not envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get()
+                )
+                if native_mistral5:
+                    # Config-only use must not initialize model discovery. If
+                    # the registry is active, require its exact built-in class.
+                    import sys
+
+                    registry = sys.modules.get("sglang.srt.models.registry")
+                    model_registry = getattr(registry, "ModelRegistry", None)
+                    if model_registry is not None:
+                        registered_cls = model_registry.models.get(native_arch)
+                        built_in_module = sys.modules.get(
+                            f"sglang.srt.models.{native_module}"
+                        )
+                        built_in_cls = getattr(built_in_module, native_arch, None)
+                        native_mistral5 = (
+                            registered_cls is not None
+                            and registered_cls is built_in_cls
+                        )
                 if not (
-                    self.quantization in ["mxfp4", "mxfp8"] and is_sm100_supported()
+                    (self.quantization in ["mxfp4", "mxfp8"] and is_sm100_supported())
+                    or native_mistral5
                 ):
                     logger.warning(
                         "%s quantization is not fully "
@@ -1705,10 +1794,8 @@ class ModelConfig:
 
     def get_default_sampling_params(self) -> dict[str, Any]:
         """
-        Get default sampling parameters from the model's generation config.
-
-        This method returns non-default sampling parameters from the model's
-        generation_config.json when sampling_defaults is set to "model".
+        Resolve model sampling defaults, preferring the checkpoint's
+        generation_config.json when present.
 
         Returns:
             A dictionary containing the non-default sampling parameters.
@@ -1717,6 +1804,17 @@ class ModelConfig:
             return {}
 
         if self.hf_generation_config is None:
+            # Nano Preview ships no generation_config.json. Supply the full
+            # model-card recommendation because Responses defaults to 0.7
+            # temperature while Chat and Messages default to 1.0.
+            # Only Nano uses shortcut MoE in the Mistral 5 draft.
+            if (
+                not self.is_draft_model
+                and _hf_arch(self.hf_config)
+                in ("Mistral5ForConditionalGeneration", "Mistral5ForCausalLM")
+                and _hf_attr(self.hf_text_config, "mtp_shortcut_moe") is True
+            ):
+                return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
             return {}
 
         config = self.hf_generation_config.to_dict()

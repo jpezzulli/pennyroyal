@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import threading
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
@@ -27,6 +29,11 @@ from sglang.srt.layers.quantization.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=None)
+def _nvfp4_quantize_supports_4over6(quantize: Callable) -> bool:
+    return "nvfp4_4over6" in inspect.signature(quantize).parameters
 
 
 class NvFp4OnlineConfig(ModelOptQuantConfig):
@@ -289,11 +296,19 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             weight_scale_2 = weight_scale_2.to(
                 device=weight.device, dtype=torch.float32
             )
+        quantize_kwargs = {}
+        if _nvfp4_quantize_supports_4over6(nvfp4_quantize):
+            from flashinfer.quantization.nvfp4_quantization_utils import (
+                current_nvfp4_4over6_config,
+            )
+
+            quantize_kwargs["nvfp4_4over6"] = current_nvfp4_4over6_config()
         fp4_weight, weight_sf = nvfp4_quantize(
             weight.contiguous(),
             1.0 / weight_scale_2,
             sfLayout=SfLayout.layout_linear,
             backend="cute-dsl",
+            **quantize_kwargs,
         )
         rows, cols = weight.shape
         weight_sf = weight_sf.view(torch.float8_e4m3fn).reshape(rows, cols // 16)

@@ -557,6 +557,7 @@ mod tests {
             response_buf: 8,
             server_args: Arc::new(ServerArgs::default()),
             chat_formatter: None,
+            mistral5: false,
             tokenizer: None,
             response_activity: Default::default(),
         })

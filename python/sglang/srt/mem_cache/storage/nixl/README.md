@@ -49,9 +49,9 @@ Consolidated utility classes:
 - **NixlFileManager** - Handles file system operations
 
 ### NixlRegistry (`nixl_registry.py`)
-Owns the `(agent, mem_type, file_manager)` triple and exposes `host(...)` and `storage(...)` context managers that register on entry, yield the NIXL `xfer_descs`, and deregister + close fds on exit. Internally composes two single-resource primitives (`_open_files` and `_registered`) so leak-freeness is verifiable per primitive.
+Owns the `(agent, mem_type, file_manager)` triple and exposes `storage(...)` as a context manager that registers on entry, yields the NIXL `xfer_descs`, and deregisters on exit. Internally uses `_registered` for per-transfer registration.
 
-The current implementation performs per-transfer registration for file / object targets and explicitly closes FILE descriptors after registration / transfer setup to avoid descriptor leaks.
+The current implementation performs per-transfer registration for file / object targets using FILE paths and OBJ keys.
 
 ### L3 Cleaner (`nixl_cleaner.py`)
 For FILE-backed plugins, TP rank 0 starts a best-effort background cleaner that scans the bucketed storage directories and deletes the oldest logical cache-key groups when disk usage exceeds the configured high watermark. Deleted files are handled by the cache layer as ordinary storage misses and can be recomputed.
@@ -443,7 +443,7 @@ The following keys are placed at the **top level** of the config file (not insid
 
 | Key              | Type    | Default  | Description |
 | ---------------- | ------- | -------- | ----------- |
-| `use_direct_io`  | boolean | `true`   | Open cache files with `O_DIRECT` to bypass the OS page cache. Reduces memory pressure and improves NVMe throughput. Falls back to buffered I/O with a warning if `O_DIRECT` is unavailable on the current OS. Can also be overridden via the `SGLANG_HICACHE_NIXL_USE_DIRECT_IO` environment variable. |
+| `use_direct_io`  | boolean | `true`   | Request direct I/O for FILE registrations. Reduces memory pressure and improves NVMe throughput. Can also be overridden via the `SGLANG_HICACHE_NIXL_USE_DIRECT_IO` environment variable. |
 | `l3_cleaner_enabled` | boolean | `true` | Enable the built-in background cleaner for FILE-backed L3 storage. Set to `false` when using an external cleaner. |
 | `l3_cleaner_high_watermark` | float | `80.0` | Start cleanup when the built-in cleaner is enabled and the filesystem containing a configured storage directory reaches this disk-usage percentage. |
 | `l3_cleaner_low_watermark` | float | `70.0` | Stop cleanup after hot filesystems drop below this disk-usage percentage. Must be lower than `l3_cleaner_high_watermark`. |
@@ -685,7 +685,6 @@ For example, the following inline configuration uses the CRT client for objects 
 This is v0 of the NIXL connector. The current implementation favors correctness and compatibility with the existing HiCache API:
 
 - file / object targets are registered per transfer
-- FILE descriptors are explicitly cleaned up after registration / transfer setup
 - MLA uses shared storage naming and backend-local write skipping on non-zero TP ranks
 - zero-copy is driven by HiCache host-memory layout rather than a separate NIXL flag
 

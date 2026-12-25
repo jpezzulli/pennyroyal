@@ -819,6 +819,7 @@ fn bare_state(senders: Senders) -> Arc<AppState> {
     });
     Arc::new(AppState {
         chat_formatter: openai::load_chat_support(&server_args),
+        mistral5: false,
         tokenizer: None,
         response_buf: 8,
         server_args,
@@ -868,6 +869,7 @@ fn state_with(
     });
     let state = Arc::new(AppState {
         chat_formatter: openai::load_chat_support(&server_args),
+        mistral5: false,
         tokenizer,
         response_buf: 8,
         server_args,
@@ -2312,17 +2314,27 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
         "DAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEB",
         "AREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
     );
+    // The two mimes the adapter's `media_type` check just widened to cover, as
+    // bytes the worker's decoder really takes (an animated GIF or WebP resolves
+    // to its first frame there, as in the Python `AnthropicServing` path).
+    let gif = "R0lGODdhAQABAIEAAHgoyAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==";
+    let webp = concat!(
+        "UklGRjoAAABXRUJQVlA4IC4AAACwAQCdASoBAAEAAUAm",
+        "JaACdLoABdQAAP7xTa/9lY/9Kx/6Vj9kj/cGZ9XX+AAA"
+    );
     let body = turn(&[(
         "messages",
         json!([
             {"role":"user","content":[
                 {"type":"text","text":"quoted <|image_pad|>"},
-                {"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":png}},
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":gif}}
             ]},
             {"role":"assistant","content":[{"type":"tool_use","name":"lookup","id":"t","input":{}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[
                 {"type":"text","text":"before"},
                 {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":jpeg}},
+                {"type":"image","source":{"type":"base64","media_type":"image/webp","data":webp}},
                 {"type":"text","text":"after <|image_pad|>"}
             ]}]}
         ]),
@@ -2353,6 +2365,8 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
     assert!(mock.intake.is_empty());
     // Each 1x1 image resizes to 8x8 with four merged vision tokens.
     let ctx = Arc::new(Context {
+        mistral5: None,
+        video_metadata: Default::default(),
         family: sglang_mm::registry::pipeline_from_spec(
             r#"{"family":"qwen_vl",
             "image_token_id":1,"patch_size":2,"merge_size":2,"temporal_patch_size":2,
@@ -2366,12 +2380,28 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
         cache: Some(sglang_mm::cache::MmPreprocessCache::new(16384)),
     });
     slot.set(Arc::downgrade(&ctx)).unwrap();
+    // A media type the decoder is not built with is still refused by the
+    // adapter, before a token is counted or a generation submitted.
+    let mut tiff = body.clone();
+    tiff["messages"][2]["content"][0]["content"][2]["source"]["media_type"] = json!("image/tiff");
+    let refused = post_json(router.clone(), "/v1/messages/count_tokens", tiff).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(refused).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GIF, PNG, JPEG or WEBP"),
+        "{error}"
+    );
+    assert!(mock.intake.is_empty(), "a refused count submits nothing");
     let count = post_json(router.clone(), "/v1/messages/count_tokens", body.clone()).await;
     let counted = body_json(count).await;
-    // The worker keeps the tokenizer's BOS, two quoted pads and four
-    // separators. Only the two real slots expand to four tokens apiece.
-    assert_eq!(counted["input_tokens"], 15, "{counted}");
-    assert_eq!(ctx.cache.as_ref().unwrap().len(), 2);
+    // The worker keeps the tokenizer's BOS, two quoted pads and six separators.
+    // Only the four real slots, the GIF and WebP beside the PNG and JPEG,
+    // expand to four tokens apiece.
+    assert_eq!(counted["input_tokens"], 25, "{counted}");
+    assert_eq!(ctx.cache.as_ref().unwrap().len(), 4);
     assert!(mock.intake.is_empty(), "counts cannot submit a generation");
 
     let served = post(router.clone(), body.clone()).await;
@@ -2384,19 +2414,23 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
     let mm = generated.mm.as_ref().unwrap();
     assert_eq!(
         mm.image_slots.as_deref().unwrap(),
-        [false, true, true, false]
+        [false, true, true, true, true, false]
     );
     let data = mm.image_data.as_ref().unwrap();
     let urls = data.as_array().unwrap();
-    assert_eq!(urls.len(), 2);
-    assert_eq!(
-        urls[0].as_str().unwrap(),
-        format!("data:image/png;base64,{png}")
-    );
-    assert_eq!(
-        urls[1].as_str().unwrap(),
-        format!("data:image/jpeg;base64,{jpeg}")
-    );
+    assert_eq!(urls.len(), 4);
+    for (url, mime, source) in [
+        (urls[0].as_str().unwrap(), "image/png", png),
+        (urls[1].as_str().unwrap(), "image/gif", gif),
+        (urls[2].as_str().unwrap(), "image/jpeg", jpeg),
+        (urls[3].as_str().unwrap(), "image/webp", webp),
+    ] {
+        assert_eq!(
+            url,
+            format!("data:{mime};base64,{source}"),
+            "an unmodified source"
+        );
+    }
     // Run the submitted request through the real worker using the same warm
     // processor. It alone parks features for the scheduler.
     let (tx, rx) = flume::unbounded();
@@ -2414,7 +2448,7 @@ async fn image_counts_match_the_worker_with_user_and_tool_images_and_quoted_pads
     assert_eq!(counted["input_tokens"], input_ids.len());
     assert_eq!(
         ctx.sidecar.take(rid.as_str()).unwrap().offsets,
-        [(3, 6), (8, 11)]
+        [(3, 6), (8, 11), (13, 16), (18, 21)]
     );
     drop(ctx);
     assert!(slot.get().unwrap().upgrade().is_none());

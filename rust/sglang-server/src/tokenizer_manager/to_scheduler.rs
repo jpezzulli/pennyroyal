@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 
 use crate::message::config::ServerArgs;
-use crate::message::detok::DetokMsg;
+use crate::message::detok::{DetokMsg, TekkenDecodeMode};
 use crate::message::ids::Rid;
 use crate::message::io_struct::{AbortReq, ControlRequest};
 use crate::message::request::{GenerateRequest, MmRequest, Request, RequestKind, SchedulerRequest};
@@ -361,22 +361,35 @@ impl Intake {
     /// Register the response sink with the owning detok shard (by id) so the response
     /// has a home. Carries the per-request detok flags — `return_text_in_logprobs`
     /// (decode logprob text on this shard) and `no_stop_trim` (keep the matched
-    /// stop in the output) — so the shard needs no back-reference to the request,
-    /// plus the submission clock and the client's own `stream` flag for the
-    /// request series the shard accounts.
+    /// stop in the output) — plus the Tekken output mode, the submission clock,
+    /// and the client's own `stream` flag for the request series the shard accounts.
     ///
     /// `streaming` is read from the request, not from the `stream` the handler
     /// passed to `submit`: that one only picks the error shape, and
     /// `/v1/responses`/`/v1/messages always send `false` there.
     /// Returns `false` if the shard is gone.
     fn register_detok(&self, req: &Request) -> bool {
-        let (decode_logprob_text, no_stop_trim, streaming) = match &req.kind {
+        let (decode_logprob_text, no_stop_trim, streaming, tekken_decode) = match &req.kind {
             RequestKind::Generate(g) => (
                 g.return_text_in_logprobs.unwrap_or(false),
                 g.sampling_params.no_stop_trim,
                 g.stream,
+                if g.tekken_output_controls {
+                    TekkenDecodeMode::Parser
+                } else {
+                    TekkenDecodeMode::Text {
+                        skip_special_tokens: g.sampling_params.skip_special_tokens,
+                    }
+                },
             ),
-            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (false, false, false),
+            RequestKind::Control(_) | RequestKind::Detokenize { .. } => (
+                false,
+                false,
+                false,
+                TekkenDecodeMode::Text {
+                    skip_special_tokens: true,
+                },
+            ),
         };
         self.senders
             .detok_for(&req.rid)
@@ -385,6 +398,7 @@ impl Intake {
                 sink: req.sink.clone(),
                 decode_logprob_text,
                 no_stop_trim,
+                tekken_decode,
                 start: req.start,
                 streaming,
             })
@@ -1145,6 +1159,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tekken_plain_generation_respects_skip_special_tokens() {
+        use std::sync::Arc;
+
+        use crate::message::finish_reason::FinishKind;
+        use crate::message::request::GenerateBody;
+        use crate::message::response::ChunkEvent;
+        use crate::tokenizer_manager::detokenizer::{DetokenizerBackend, DetokenizerWorker};
+        use crate::tokenizer_manager::tekken::{Tekkenizer, special, tests_fixture_for_detok};
+
+        let tekken = Arc::new(Tekkenizer::from_json(tests_fixture_for_detok()).unwrap());
+        let literal = "[TOOL_CALLS]🇯🇵\u{e000}T";
+        let byte = |b| tekken.num_special_tokens() as i32 + b;
+        let ids: Vec<_> = [
+            byte(0xC3),
+            special::BEGIN_THINK,
+            byte(0xB1),
+            special::END_THINK,
+            special::TOOL_CALLS,
+        ]
+        .into_iter()
+        .chain(tekken.encode_text(literal))
+        .chain([special::ARGS, special::END_INST])
+        .collect();
+        let skipped = format!("��{literal}");
+        let kept = format!("�[THINK]�[/THINK][TOOL_CALLS]{literal}[ARGS][/INST]");
+
+        for (sampling_params, expected) in [
+            (serde_json::json!({}), skipped.as_str()),
+            (
+                serde_json::json!({"skip_special_tokens": false}),
+                kept.as_str(),
+            ),
+        ] {
+            for stream in [false, true] {
+                let body: GenerateBody = serde_json::from_value(serde_json::json!({
+                    "input_ids": [1], "sampling_params": sampling_params, "stream": stream,
+                }))
+                .unwrap();
+                let (mut payloads, _) = body.into_requests().unwrap();
+                let payload = payloads.pop().unwrap();
+                let rid = payload.rid.clone();
+                let (mut intake, detok_rx, consumer, _, _) = make_intake();
+                let (tx, mut rx) = mpsc::channel(ids.len() + 1);
+                intake.drive(Request {
+                    rid: rid.clone(),
+                    state: RequestState::Received,
+                    sink: ResponseSink::Local(tx),
+                    start: std::time::Instant::now(),
+                    kind: RequestKind::Generate(Box::new(payload)),
+                });
+                assert_eq!(consumer.drain(8).headers.len(), 1);
+
+                // Deliver one token per scheduler frame, even in unary mode.
+                let chunks = ids.iter().enumerate().map(|(i, &id)| ChunkEvent {
+                    rid: rid.clone(),
+                    token_ids: vec![id],
+                    finish_reason: (i + 1 == ids.len()).then(|| {
+                        FinishKind::Length {
+                            length: Some(ids.len() as u64),
+                        }
+                        .into()
+                    }),
+                    ..Default::default()
+                });
+                intake
+                    .senders
+                    .detok_for(&rid)
+                    .send(DetokMsg::Chunks(chunks.collect()))
+                    .unwrap();
+                drop(intake);
+                DetokenizerWorker::new(
+                    0,
+                    detok_rx,
+                    DetokenizerBackend::Tekken(tekken.clone()),
+                    flume::unbounded().0,
+                    None,
+                )
+                .run();
+                let mut text = String::new();
+                let mut delivered_ids = Vec::new();
+                loop {
+                    let (chunk, done) = match rx.try_recv().unwrap() {
+                        ResponseItem::Frame(chunk) => (chunk, false),
+                        ResponseItem::Done(chunk) => (chunk, true),
+                        _ => panic!("expected a generation chunk"),
+                    };
+                    text.push_str(&chunk.text);
+                    delivered_ids.extend(chunk.token_ids);
+                    if done {
+                        break;
+                    }
+                }
+                assert_eq!(delivered_ids, ids);
+                assert_eq!(text, expected, "stream={stream}, options={sampling_params}");
+            }
+        }
+    }
+
     /// A `Detokenize` request terminates at the detok stage, and the shard must
     /// see its `Register` BEFORE its `Decode` — the shard delivers the result
     /// through the sink registered under that rid, so a `Decode` that arrives
@@ -1524,6 +1637,8 @@ mod tests {
                 grids: vec![],
                 hashes: vec![],
                 offsets: vec![],
+                image_sizes: vec![],
+                row_offsets: vec![],
                 mrope: vec![],
                 mrope_delta: 0,
             },

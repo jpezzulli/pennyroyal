@@ -1,0 +1,1953 @@
+{
+  "schema": "pennyroyal-qualification/3.5.0",
+  "release": "3.5.0",
+  "status": "native_pass_image_pending",
+  "candidate_at_review": "89b49877a94fa88b3561770e99c9be961df8723a",
+  "final_candidate_qualified": false,
+  "measurement_dates_local": [
+    "2026-12-24",
+    "2026-12-25"
+  ],
+  "timezone": "America/New_York",
+  "profiles_measured": "Flash-Next and official Nano measured separately on one GPU. The Nano recipe also supports Heretic.",
+  "revisions": [
+    {
+      "date": "2026-12-24",
+      "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+      "scope": "Flash-Next reasoning, tools, performance, media, RAM, Pi and Open WebUI. Earlier disk failure superseded."
+    },
+    {
+      "date": "2026-12-24",
+      "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1",
+      "scope": "Both FILE reruns and Nano suite including Pi, Open WebUI and prefill. Earlier page replay failure superseded."
+    },
+    {
+      "date": "2026-12-24",
+      "revision": "9352058317bcfdea67d4cf68504ec6fce61179fe",
+      "scope": "Previous native fix for standalone text page history. December 25 image checks supersede earlier Nano image limitations."
+    },
+    {
+      "date": "2026-12-25",
+      "revision": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
+      "scope": "Native Codex and Claude Code image history, replay and token counts after #431. Earlier Nano HTTP image limitations superseded."
+    },
+    {
+      "date": "2026-12-25",
+      "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "tree": "f9162e6a168609fc7a6308ff211bb95d7fc9046f",
+      "scope": "Native TP1 on both profiles. Final Nano coding map, sampling, 1M cold, generation, reasoning, tools and media. Both models’ four real clients, three API paths, image counts and RAM and FILE restores. Flash-Next performance, full reasoning and tools retain their December 24 sources."
+    }
+  ],
+  "pending": [
+    "Verify the local and hosted images on both profiles and promote the verified digest"
+  ],
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120",
+  "server": "Rust HTTP",
+  "gpu_count": 1,
+  "units": {
+    "rates": "tokens/second",
+    "durations": "seconds",
+    "host_cache": "decimal GB",
+    "context_and_gpu_kv": "tokens",
+    "reasoning_scores": "out of 100"
+  },
+  "configuration": {
+    "Flash-Next": {
+      "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+      "quantization": "ModelOpt NVFP4",
+      "expert_execution": "FlashInfer with packed scales",
+      "attention": "QSA",
+      "cache_tree": "Rust",
+      "max_context_tokens": 524288,
+      "request_slots": 7,
+      "device_mamba_slots": 36,
+      "host_mamba_slots": 193,
+      "gpu_kv_tokens": 1513408,
+      "host_cache_gb": 48,
+      "launcher_default_host_cache_gb": 32,
+      "nixl_file_enabled": true,
+      "nixl_file_default": true,
+      "prefill_chunk_tokens": 4096,
+      "static_fraction": 0.97,
+      "reasoning_effort": "xhigh",
+      "media_preprocessing": "CPU",
+      "kv": "FP8 E4M3",
+      "draft": "native NEXTN",
+      "verification_width": 4,
+      "draft_map_entries": 65536,
+      "map": "Flash-Next FR-Spec",
+      "captured_batch_sizes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "launcher_default_reasoning": "medium"
+    },
+    "Nano": {
+      "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "quantization": "MXFP4",
+      "expert_execution": "Packed experts with MXFP8 prefill",
+      "attention": "B12x",
+      "cache_tree": "Python UnifiedTreeCore (TP1)",
+      "max_context_tokens": 1048576,
+      "request_slots": 8,
+      "device_mamba_slots": 40,
+      "host_mamba_slots": 215,
+      "gpu_kv_tokens": 4453184,
+      "host_cache_gb": 48,
+      "launcher_default_host_cache_gb": 48,
+      "nixl_file_enabled": true,
+      "nixl_file_default": false,
+      "prefill_chunk_tokens": 5888,
+      "static_fraction": 0.95,
+      "reasoning_effort": "xhigh",
+      "media_preprocessing": "CPU",
+      "kv": "FP8 E4M3",
+      "draft": "native NEXTN",
+      "verification_width": 4,
+      "draft_map_entries": 65536,
+      "map": "coding (explicit)",
+      "captured_batch_sizes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "map_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+      "supported_examples": [
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic"
+      ],
+      "launcher_default_map": null,
+      "coding_map": {
+        "selection": "explicit --speculative-token-map",
+        "builder_variant": "coding",
+        "ordered_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+        "measured_in_these_runs": true,
+        "file_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "builder_option": "--variant coding",
+        "launcher_option": "--speculative-token-map",
+        "pr": 440
+      },
+      "launcher_default_reasoning": "xhigh",
+      "launcher_default_host_cache_gb_tp2_per_rank": 32,
+      "mapped_reasoning_effort": "max"
+    }
+  },
+  "generation": {
+    "method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate. Omit warmup, prefill, partial, fill and drain intervals. Count only intervals with all specified requests generating. TTFT is client time to first token including reasoning.",
+    "temperature": 1,
+    "max_tokens": 32768,
+    "rows": [
+      {
+        "model": "Flash-Next",
+        "active": 1,
+        "mean_tokens_per_second": 208.46,
+        "peak_tokens_per_second": 323.44,
+        "intervals": 197,
+        "median_client_ttft_seconds": 0.243,
+        "generated_tokens": 15884,
+        "natural_stops": 1,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Flash-Next",
+        "active": 4,
+        "mean_tokens_per_second": 548.77,
+        "peak_tokens_per_second": 681.96,
+        "intervals": 147,
+        "median_client_ttft_seconds": 0.768,
+        "generated_tokens": 67026,
+        "natural_stops": 4,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Flash-Next",
+        "active": 6,
+        "mean_tokens_per_second": 678.97,
+        "peak_tokens_per_second": 1077.52,
+        "intervals": 160,
+        "median_client_ttft_seconds": 0.876,
+        "generated_tokens": 91236,
+        "natural_stops": 6,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Flash-Next",
+        "active": 7,
+        "mean_tokens_per_second": 758.43,
+        "peak_tokens_per_second": 934.07,
+        "intervals": 130,
+        "median_client_ttft_seconds": 0.439,
+        "generated_tokens": 108870,
+        "natural_stops": 7,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Nano",
+        "active": 1,
+        "mean_tokens_per_second": 184.31,
+        "peak_tokens_per_second": 262.4,
+        "intervals": 159,
+        "median_client_ttft_seconds": 0.189,
+        "generated_tokens": 12663,
+        "natural_stops": 1,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+      },
+      {
+        "model": "Nano",
+        "active": 4,
+        "mean_tokens_per_second": 497.81,
+        "peak_tokens_per_second": 686.21,
+        "intervals": 162,
+        "median_client_ttft_seconds": 0.196,
+        "generated_tokens": 56530,
+        "natural_stops": 4,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+      },
+      {
+        "model": "Nano",
+        "active": 6,
+        "mean_tokens_per_second": 627.97,
+        "peak_tokens_per_second": 781.99,
+        "intervals": 143,
+        "median_client_ttft_seconds": 0.539,
+        "generated_tokens": 85302,
+        "natural_stops": 6,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+      },
+      {
+        "model": "Nano",
+        "active": 8,
+        "mean_tokens_per_second": 735.77,
+        "peak_tokens_per_second": 946.48,
+        "intervals": 170,
+        "median_client_ttft_seconds": 0.55,
+        "generated_tokens": 128937,
+        "natural_stops": 8,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+      }
+    ],
+    "sampling": {
+      "Flash-Next": {
+        "temperature": 1,
+        "top_p": 0.95
+      },
+      "Nano": {
+        "temperature": 1,
+        "top_p": 1,
+        "top_k": -1,
+        "min_p": 0.005
+      }
+    }
+  },
+  "prefill": {
+    "method": "Zero-hit prompts with warm kernels. Input tokens from HTTP usage divided by the change in the scheduler prefill_forward timer. LAN TTFT includes the rest of the request path.",
+    "rows": [
+      {
+        "model": "Flash-Next",
+        "input_tokens": 63906,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 5.222539,
+        "input_tokens_per_second": 12236.58,
+        "lan_ttft_seconds": 5.457,
+        "result": "Readiness marker",
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Flash-Next",
+        "input_tokens": 489921,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 38.936055,
+        "input_tokens_per_second": 12582.71,
+        "lan_ttft_seconds": 40.427,
+        "result": "3/3 keys",
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Nano",
+        "input_tokens": 63870,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 3.992038,
+        "input_tokens_per_second": 15999.35,
+        "lan_ttft_seconds": 4.133471,
+        "result": "Readiness marker",
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+        "server_ttft_seconds": 4.043571
+      },
+      {
+        "model": "Nano",
+        "input_tokens": 489874,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 33.983105,
+        "input_tokens_per_second": 14415.22,
+        "lan_ttft_seconds": 34.60164,
+        "result": "3/3 keys",
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+        "server_ttft_seconds": 34.25589
+      },
+      {
+        "model": "Nano",
+        "input_tokens": 994979,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 84.341433,
+        "input_tokens_per_second": 11797.04,
+        "lan_ttft_seconds": 85.501,
+        "result": "Exact key and arithmetic follow-up (Tekken adaptation)",
+        "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+      },
+      {
+        "model": "Nano",
+        "input_tokens": 1000000,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 82.976018,
+        "input_tokens_per_second": 12051.67,
+        "lan_ttft_seconds": 84.057603,
+        "result": "3/3 keys",
+        "server_ttft_seconds": 83.474543,
+        "output_tokens": 208,
+        "reasoning_tokens": 178,
+        "finish_reason": "stop",
+        "retrieval": {
+          "keys_present": 3,
+          "keys_found": 3
+        },
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+      }
+    ]
+  },
+  "reasoning": {
+    "method": "One run per model and schedule. Eight cases, nine measured turns including a follow-up correction. Elapsed time from first measured start to last end. Scores blinded to model identity, token count and time. Extended reasoning, repetition, alternative approaches, repeated derivations and rechecking incur no penalty. Genuine loops require concrete evidence. Length, token count and similarity alone do not establish a loop.",
+    "case_names": [
+      "Tunnel latency diagnosis",
+      "Authoritative event ordering",
+      "Production optimization",
+      "Constrained scheduling",
+      "Transaction implementation review",
+      "Release decision",
+      "Conditional probability",
+      "Multi-turn correction"
+    ],
+    "runs": [
+      {
+        "model": "Flash-Next",
+        "schedule": "sequential",
+        "score": 95.14,
+        "cases": {
+          "C1": 100,
+          "C2": 100,
+          "C3": 100,
+          "C4": 93.4783,
+          "C5": 86.9565,
+          "C6": 97.2826,
+          "C7": 96.7391,
+          "C8": 84.5
+        },
+        "generated_tokens": 179685,
+        "elapsed_seconds": 836.336,
+        "natural_stops": 9,
+        "confirmed_loops": 0,
+        "fatal_caps": 0,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "model": "Flash-Next",
+        "schedule": "three_user",
+        "score": 97.55,
+        "cases": {
+          "C1": 97.8261,
+          "C2": 97.2826,
+          "C3": 100,
+          "C4": 100,
+          "C5": 89.6739,
+          "C6": 100,
+          "C7": 100,
+          "C8": 96.5
+        },
+        "generated_tokens": 162419,
+        "elapsed_seconds": 619.883,
+        "natural_stops": 9,
+        "confirmed_loops": 0,
+        "fatal_caps": 0,
+        "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+      },
+      {
+        "schedule": "sequential",
+        "score": 98.335,
+        "qualitative_score": 98.335,
+        "cases": {
+          "C1": 98.0978,
+          "C2": 100,
+          "C3": 100,
+          "C4": 100,
+          "C5": 91.0326,
+          "C6": 100,
+          "C7": 100,
+          "C8": 99
+        },
+        "generated_tokens": 118259,
+        "elapsed_seconds": 558.842,
+        "natural_stops": 9,
+        "confirmed_loops": 0,
+        "fatal_caps": 0,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+        "model": "Nano"
+      },
+      {
+        "schedule": "three_user",
+        "score": 99.58,
+        "qualitative_score": 99.58,
+        "cases": {
+          "C1": 98.913,
+          "C2": 100,
+          "C3": 100,
+          "C4": 100,
+          "C5": 98.0978,
+          "C6": 100,
+          "C7": 100,
+          "C8": 100
+        },
+        "generated_tokens": 119989,
+        "elapsed_seconds": 418.767,
+        "natural_stops": 9,
+        "confirmed_loops": 0,
+        "fatal_caps": 0,
+        "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+        "model": "Nano"
+      }
+    ],
+    "phase_rates": [
+      {
+        "phase": "Sequential C1",
+        "Flash_Next": {
+          "mean": 215.54,
+          "peak": 368.34
+        },
+        "Nano": {
+          "mean": 212.32,
+          "peak": 346.04,
+          "intervals": 1354
+        }
+      },
+      {
+        "phase": "Three-user run, C3",
+        "Flash_Next": {
+          "mean": 454.6,
+          "peak": 638.75
+        },
+        "Nano": {
+          "mean": 467.49,
+          "peak": 612.25,
+          "intervals": null
+        }
+      },
+      {
+        "phase": "Three-user run, C2",
+        "Flash_Next": {
+          "mean": 365.41,
+          "peak": 517.45
+        },
+        "Nano": {
+          "mean": 368.65,
+          "peak": 472.49,
+          "intervals": null
+        }
+      },
+      {
+        "phase": "Three-user run, C1",
+        "Flash_Next": {
+          "mean": 214.58,
+          "peak": 373.32
+        },
+        "Nano": {
+          "mean": 210.64,
+          "peak": 322.9,
+          "intervals": null
+        }
+      }
+    ],
+    "scope": "Native phase rates, separate from fixed-concurrency tests. Interval counts unavailable outside the Nano sequential run in this summary.",
+    "findings": {
+      "Flash-Next": [
+        "Duplicate-transfer race",
+        "Assumptions about combining containment actions",
+        "Incomplete confidence estimates",
+        "Transaction handling and correction"
+      ],
+      "Nano": [
+        "Assumptions about TCP maximum segment size and the first response in the correction problem",
+        "Incomplete duplicate-transfer race analysis and representation of invalid transfer parameters"
+      ]
+    },
+    "comparison": {
+      "sequential": {
+        "elapsed_difference_seconds": 277.494,
+        "nano_elapsed_reduction_percent": 33.2
+      },
+      "three_user": {
+        "elapsed_difference_seconds": 201.116,
+        "nano_elapsed_reduction_percent": 32.4
+      },
+      "one_run_per_schedule": true
+    }
+  },
+  "tools": {
+    "Flash-Next": {
+      "total": 30,
+      "parseable": 30,
+      "automatic_passes": 25,
+      "exact_calls_and_arguments": 29,
+      "errors": 0,
+      "misses": [
+        "05_grounded_order",
+        "05_grounded_order",
+        "09_invalid_date",
+        "09_invalid_date",
+        "13_two_subagent_synthesis"
+      ],
+      "workflow": {
+        "model_turns": 6,
+        "tool_calls": 5,
+        "seconds": 16.322,
+        "passed": true
+      },
+      "natural_decode_control": {
+        "reported_output_tokens": 3072,
+        "response_token_ids_count": 3072,
+        "scorer_count": 0,
+        "automated_check_passed": false
+      },
+      "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+      "automatic_gate_passed": false
+    },
+    "Nano": {
+      "total": 30,
+      "parseable": 30,
+      "automatic_passes": 26,
+      "exact_calls_and_arguments": 29,
+      "errors": 0,
+      "misses": [
+        "05_grounded_order",
+        "05_grounded_order",
+        "09_invalid_date",
+        "13_two_subagent_synthesis"
+      ],
+      "workflow": {
+        "model_turns": 6,
+        "tool_calls": 5,
+        "seconds": 4.930105,
+        "passed": true,
+        "completion_tokens": 932
+      },
+      "natural_decode_control": {
+        "reported_output_tokens": 3072,
+        "response_token_ids_count": 3072,
+        "scorer_count": 0,
+        "automated_check_passed": false
+      },
+      "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "automatic_gate_passed": false
+    }
+  },
+  "cache": {
+    "Flash-Next": {
+      "cold": {
+        "ttft_seconds": 9.519,
+        "correct": true,
+        "input_tokens": 63911,
+        "source": "First 64K RAM test request before GPU replay, distinct from the FILE prime"
+      },
+      "gpu_replay": {
+        "ttft_seconds": 0.238,
+        "correct": true,
+        "device_hit_tokens": 63872
+      },
+      "restart": {
+        "ttft_seconds": 4.467,
+        "correct": true,
+        "disk_hit_tokens": 63872
+      },
+      "edited": {
+        "ttft_seconds": 3.964,
+        "correct": true,
+        "disk_hit_tokens": 28672,
+        "source": "file-restore-32k/edited-branch"
+      },
+      "original_branch": {
+        "ttft_seconds": 0.667,
+        "correct": true,
+        "disk_hit_tokens": 31936,
+        "source": "file-restore-32k/original-branch"
+      },
+      "read_alone": {
+        "ttft_seconds": 0.56,
+        "correct": true,
+        "disk_hit_tokens": 31872
+      },
+      "concurrent_read": {
+        "ttft_seconds": 2.266,
+        "correct": true
+      },
+      "concurrent_write": {
+        "ttft_seconds": 2.269,
+        "correct": true
+      },
+      "host_replay_observed": true,
+      "recurrent_state_recovered": true,
+      "timestamp_checks": {
+        "examined": 498,
+        "refreshed": 498
+      },
+      "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "host_hit_tokens": 63872,
+      "writer_alone_ttft_seconds": 7.224,
+      "ram_replay_ttft_seconds": 0.276
+    },
+    "Nano": {
+      "cold": {
+        "ttft_seconds": 4.156,
+        "correct": true,
+        "input_tokens": 63863,
+        "source": "First 64K RAM test request before GPU replay, distinct from the FILE prime"
+      },
+      "gpu_replay": {
+        "ttft_seconds": 0.28,
+        "correct": true,
+        "device_hit_tokens": 63808
+      },
+      "restart": {
+        "ttft_seconds": 1.673,
+        "correct": true,
+        "disk_hit_tokens": 63808,
+        "timestamps_refreshed": 997
+      },
+      "edited": {
+        "ttft_seconds": 2.699,
+        "correct": true,
+        "disk_hit_tokens": 29440,
+        "source": "file-restore-32k/edited-branch"
+      },
+      "original_branch": {
+        "ttft_seconds": 0.82,
+        "correct": true,
+        "disk_hit_tokens": 31936,
+        "source": "file-restore-32k/original-branch"
+      },
+      "read_alone": {
+        "ttft_seconds": 0.731,
+        "correct": true,
+        "disk_hit_tokens": 31872
+      },
+      "concurrent_read": {
+        "ttft_seconds": 2.499,
+        "correct": true
+      },
+      "concurrent_write": {
+        "ttft_seconds": 2.502,
+        "correct": true
+      },
+      "host_replay_observed": true,
+      "recurrent_state_recovered": true,
+      "timestamp_checks": {
+        "examined": 498,
+        "refreshed": 498
+      },
+      "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "host_hit_tokens": 63808,
+      "writer_alone_ttft_seconds": 3.907,
+      "repeat_concurrent": {
+        "read_ttft_s": 2.319,
+        "write_ttft_s": 2.316,
+        "read_MiB": 204.12,
+        "written_MiB": 388.95,
+        "elapsed_s": 8.74
+      },
+      "ram_replay_ttft_seconds": 0.275
+    }
+  },
+  "clients": {
+    "codex": {
+      "version": "0.180.0",
+      "passed": [
+        "stream",
+        "shell result",
+        "resume",
+        "standalone page and interleaved history",
+        "local image and standalone page image",
+        "Nano reversed tool replies with interleaved same-ID page, both image orders"
+      ]
+    },
+    "claude_code": {
+      "version": "2.1.353",
+      "passed": [
+        "text Read",
+        "thinking",
+        "resume",
+        "JPEG Read and deleted ticket recall on both models"
+      ]
+    },
+    "pi": {
+      "version": "1.8.0",
+      "proof": "Separate CLI Read with a fresh value on each model"
+    },
+    "open_webui": {
+      "version": "0.14.0",
+      "proof": "Streamed reply and dependent follow-up on each model"
+    },
+    "messages_counts": {
+      "date": "2026-12-25",
+      "cache_creation_tokens": 0,
+      "nano_cache_reporting": "--enable-cache-report for measurement",
+      "verified_device_hits": true,
+      "cases": [
+        {
+          "model": "Flash-Next",
+          "jpeg": "user",
+          "cold_input_tokens": 3366,
+          "replay_fresh": 38,
+          "replay_cached": 3328
+        },
+        {
+          "model": "Flash-Next",
+          "jpeg": "Read",
+          "cold_input_tokens": 3795,
+          "replay_fresh": 19,
+          "replay_cached": 3776
+        },
+        {
+          "model": "Nano",
+          "jpeg": "user",
+          "cold_input_tokens": 2610,
+          "replay_fresh": 50,
+          "replay_cached": 2560
+        },
+        {
+          "model": "Nano",
+          "jpeg": "Read",
+          "cold_input_tokens": 2692,
+          "replay_fresh": 4,
+          "replay_cached": 2688
+        }
+      ],
+      "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+    },
+    "nano_history": [
+      "Reversed real replies with an interleaved standalone page kept correct image pairing in both orders.",
+      "Missing, duplicate and wrong IDs for real replies returned HTTP 400.",
+      "Tekken v15 renders parallel result blocks without ID labels.",
+      "4,096 output tokens were insufficient in one five-marker replay. At 16,384 available the repeat used 4,038 tokens including 4,005 reasoning tokens and returned all five markers in order."
+    ],
+    "revision": "89b49877a94fa88b3561770e99c9be961df8723a"
+  },
+  "media": {
+    "image_checks_both": [
+      "spatial ordering",
+      "context and performance extraction",
+      "two images in both orders",
+      "tool-result image history"
+    ],
+    "video": "MP4 color sequence on Chat Completions. CPU preprocessing. Flash-Next sees frame pairs, Nano receives timestamped stills. Audio ignored."
+  },
+  "flash_next_prefill_comparison": {
+    "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+    "nixl_file": true,
+    "nixl_quota_gib": 96,
+    "scheduler_gap_comparison": {
+      "input_tokens": 489921,
+      "baseline": "50338b41558e54983a5a6aaf5753d603c460a5c0",
+      "baseline_nixl_file": false,
+      "total_extra_seconds": 6.09829,
+      "batch_gap_ranges_one_based_inclusive": [
+        [
+          14,
+          33
+        ],
+        [
+          111,
+          118
+        ]
+      ],
+      "extra_seconds_in_ranges": 5.293,
+      "seconds_between_range_starts": 30.13
+    },
+    "cached_tokens": 0,
+    "scheduler_seconds": {
+      "63906": 5.22254,
+      "489921": 38.93605
+    },
+    "scheduler_tokens_per_second": {
+      "63906": 12237,
+      "489921": 12583
+    },
+    "comparison": "RESULTS.md#flash-next-prefill-slowdown",
+    "disposition": "The same 489921-token text request took 4.84 to 6.10 seconds longer than in 3.3 qualification with FILE off. The 3.3.1 runs included slides. A positive FILE quota adds periodic scans even below the limit. The shipped zero quota skips the scan below 85% filesystem use. The quota varied with other settings. The slowdown remains open.",
+    "prior_runs": [
+      {
+        "source": "50338b41558",
+        "scheduler_seconds": 32.838,
+        "lan_ttft_seconds": 34.548,
+        "nixl_file": false
+      },
+      {
+        "source": "431d95e4669",
+        "scheduler_seconds": 34.095,
+        "lan_ttft_seconds": 35.96,
+        "nixl_file": false
+      }
+    ]
+  },
+  "known_limits": [
+    "TP1 on SM120 hardware. TP2 source and CPU checks with community hardware results tracked separately.",
+    "Nano v15 parallel result blocks have no ID labels in the rendered prompt. Video uses timestamped stills. Audio is ignored.",
+    "Automatic tool gates failed at 25/30 on Flash-Next and 26/30 on Nano. Each gave 30 parseable outputs and 29 exact calls with arguments.",
+    "Natural-decode scorer read token_ids and counted zero. response_token_ids contained 3072 entries on each model.",
+    "M4 reference mode mismatch and combined-process peak memory fixture remain. Same-mode and isolated controls passed. B12x layer checks used the bundled implementation.",
+    "The 994979-token Nano retrieval used a Tekken adaptation. The 1000000-token cold input was a separate run.",
+    "Nano five-marker text replay exhausted 4096 output tokens. A repeat with 16384 available returned all five in order and used 4038 tokens.",
+    "TP2 worker failures after pool setup can be asymmetric. Leave headroom for private recurrent state. Cold sidecar metadata reads remain. Ordinary DECODE graph capture is a separate hardware case from fixed W4 verification."
+  ],
+  "earlier_build_checks": {
+    "note": "Overlapping checks from the earlier qualification and packaging stages. These are not totals for the current candidate.",
+    "cpu_regression": {
+      "passed": 752,
+      "subtests": 567,
+      "skipped": 31
+    },
+    "rust_server": {
+      "passed": 587,
+      "ignored": 2
+    },
+    "rust_media": {
+      "passed": 91
+    },
+    "rust_cache": {
+      "passed": 21,
+      "subtests": 2
+    },
+    "matched_packed_expert_device_checks": 3,
+    "bundled_b12x_device_checks": 7,
+    "native_inventory": 232,
+    "unchanged_index_pins": 216,
+    "image_packages": 219,
+    "package_qa": 27,
+    "prior_setup": {
+      "passed": 261,
+      "subtests": 269,
+      "skipped": 3
+    },
+    "later_setup": {
+      "passed": 265,
+      "skips": 0,
+      "compose_version": "5.8.1",
+      "tests": "test_penny_setup, test_penny_config, test_penny_recipes"
+    },
+    "prior_documentation": {
+      "links": 492,
+      "shell_examples": 54
+    },
+    "flash_next_image": {
+      "revision": "3b36670555c868df08ce1a98d510366b7864423e",
+      "digest": "sha256:7208dc871ad1a634c08514812ac7f12ce34a5bcf284dfd04c2921ee9ec44a47f",
+      "platform": "linux/amd64",
+      "local_and_hosted_smoke": [
+        "automatic sizing 1513408 FP8 KV tokens",
+        "customer lookup",
+        "spatial images",
+        "VP9 WebM and H.264 MP4 color order",
+        "warm reuse of the loading plan and all 48 scale files",
+        "standalone page title in streamed Responses replay"
+      ],
+      "scope": "Earlier Flash-Next image. The final two-model image is pending."
+    }
+  },
+  "links": {
+    "report": "QUALIFICATION_3.5.0.md",
+    "measurement_history": "RESULTS.md#penny-royal-350",
+    "package_and_dependencies": "release-3.5.0.json",
+    "community": "COMMUNITY-RESULTS.md"
+  },
+  "measurement_sources": {
+    "generation": "Dec 24 Flash-Next and Dec 25 Nano native scheduler logs. Counts, output totals and TTFT use the same workloads.",
+    "prefill": "Per-request usage and scheduler stage metric deltas. The prefill_forward count increased by one per request.",
+    "reasoning": "Graded score files, measured model turns and QA's active-phase rate summary.",
+    "tools_and_cache": "Per-request results and QA's recorded outcomes.",
+    "follow_up": "Both profiles repeated client and cache checks on the final native revision."
+  },
+  "tool_observations": {
+    "automatic_misses": [
+      "C05 date format twice per model.",
+      "C09 rejected February 30 without the required word invalid twice on Flash-Next and once on Nano.",
+      "C13 returned budget data for a schedule request. The Nano coding-map run retried and completed. The older Nano run hit its response limit."
+    ],
+    "workflow": "Create, inspect, correct and recheck a release note. Both used distinct call IDs and matched tool replies.",
+    "natural_decode": "The scorer reads token_ids. The server returned 3,072 entries under response_token_ids on both models. The automated control remains failed."
+  },
+  "cache_notes": "Single observations. RAM hits use the scheduler before device readmission. Paired 31,872-token reads use FILE prefetch counters. Total device bytes include other I/O and settling time.",
+  "issues": [
+    {
+      "pr": 428,
+      "before": "Partial FILE restore could stop the scheduler on Flash-Next.",
+      "after": "Full restore and edited and original prefixes passed on both models.",
+      "verified_revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+    },
+    {
+      "pr": 429,
+      "before": "Nano rejected standalone page history on Responses.",
+      "after": "Text history and strict reply pairing passed.",
+      "verified_revision": "9352058317bcfdea67d4cf68504ec6fce61179fe"
+    },
+    {
+      "pr": 431,
+      "before": "Nano rejected image history outside Chat Completions.",
+      "after": "Claude Code JPEG, Codex page images, count_tokens and fresh plus cached input verified on both models.",
+      "verified_revision": "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a"
+    }
+  ],
+  "candidate_tree": "f9162e6a168609fc7a6308ff211bb95d7fc9046f",
+  "native_qualification_passed": true,
+  "previous_measurements": {
+    "note": "Dec 24 native TP1. Original Nano map and earlier sampling. Shared cache and image accounting checks have newer dated results.",
+    "nano_map": "68494c7325322801f3f33ec8c59c0bc9acf0ab948cd693edbdda8673b26884a0",
+    "generation": {
+      "method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate. Omit warmup, prefill, partial, fill and drain intervals. Count only intervals with all specified requests generating. TTFT is client time to first token including reasoning.",
+      "temperature": 1,
+      "top_p": 0.95,
+      "max_tokens": 32768,
+      "rows": [
+        {
+          "model": "Flash-Next",
+          "active": 1,
+          "mean_tokens_per_second": 208.46,
+          "peak_tokens_per_second": 323.44,
+          "intervals": 197,
+          "median_client_ttft_seconds": 0.243,
+          "generated_tokens": 15884,
+          "natural_stops": 1,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Flash-Next",
+          "active": 4,
+          "mean_tokens_per_second": 548.77,
+          "peak_tokens_per_second": 681.96,
+          "intervals": 147,
+          "median_client_ttft_seconds": 0.768,
+          "generated_tokens": 67026,
+          "natural_stops": 4,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Flash-Next",
+          "active": 6,
+          "mean_tokens_per_second": 678.97,
+          "peak_tokens_per_second": 1077.52,
+          "intervals": 160,
+          "median_client_ttft_seconds": 0.876,
+          "generated_tokens": 91236,
+          "natural_stops": 6,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Flash-Next",
+          "active": 7,
+          "mean_tokens_per_second": 758.43,
+          "peak_tokens_per_second": 934.07,
+          "intervals": 130,
+          "median_client_ttft_seconds": 0.439,
+          "generated_tokens": 108870,
+          "natural_stops": 7,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Nano",
+          "active": 1,
+          "mean_tokens_per_second": 181.27,
+          "peak_tokens_per_second": 264.08,
+          "intervals": 191,
+          "median_client_ttft_seconds": 0.196,
+          "generated_tokens": 14981,
+          "natural_stops": 1,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "active": 4,
+          "mean_tokens_per_second": 502.47,
+          "peak_tokens_per_second": 626.71,
+          "intervals": 148,
+          "median_client_ttft_seconds": 0.37,
+          "generated_tokens": 50894,
+          "natural_stops": 4,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "active": 6,
+          "mean_tokens_per_second": 647.76,
+          "peak_tokens_per_second": 786.81,
+          "intervals": 151,
+          "median_client_ttft_seconds": 1.001,
+          "generated_tokens": 83028,
+          "natural_stops": 6,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "active": 8,
+          "mean_tokens_per_second": 735.39,
+          "peak_tokens_per_second": 877.46,
+          "intervals": 147,
+          "median_client_ttft_seconds": 0.556,
+          "generated_tokens": 131945,
+          "natural_stops": 8,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        }
+      ]
+    },
+    "prefill": {
+      "method": "Zero-hit prompts with warm kernels. Input tokens from HTTP usage divided by the change in the scheduler prefill_forward timer. LAN TTFT includes the rest of the request path.",
+      "rows": [
+        {
+          "model": "Flash-Next",
+          "input_tokens": 63906,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 5.222539,
+          "input_tokens_per_second": 12236.58,
+          "lan_ttft_seconds": 5.457,
+          "result": "Readiness marker",
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Flash-Next",
+          "input_tokens": 489921,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 38.936055,
+          "input_tokens_per_second": 12582.71,
+          "lan_ttft_seconds": 40.427,
+          "result": "3/3 keys",
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 63870,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 4.038073,
+          "input_tokens_per_second": 15816.95,
+          "lan_ttft_seconds": 4.184,
+          "result": "Readiness marker",
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 489874,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 34.221092,
+          "input_tokens_per_second": 14314.97,
+          "lan_ttft_seconds": 34.845,
+          "result": "3/3 keys",
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 994979,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 84.341433,
+          "input_tokens_per_second": 11797.04,
+          "lan_ttft_seconds": 85.501,
+          "result": "Exact key and arithmetic follow-up (Tekken adaptation)",
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 1000000,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 84.088462,
+          "input_tokens_per_second": 11892.24,
+          "lan_ttft_seconds": 85.298,
+          "result": "3/3 keys",
+          "server_ttft_seconds": 84.702,
+          "output_tokens": 242,
+          "reasoning_tokens": 212,
+          "finish_reason": "stop",
+          "retrieval": {
+            "keys_present": 3,
+            "keys_found": 3
+          },
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        }
+      ]
+    },
+    "reasoning": {
+      "method": "One run per model and schedule. Eight cases, nine measured turns including a follow-up correction. Elapsed time from first measured start to last end. Scores blinded to model identity, token count and time. Extended reasoning, repetition, alternative approaches, repeated derivations and rechecking incur no penalty. Genuine loops require concrete evidence. Length, token count and similarity alone do not establish a loop.",
+      "case_names": [
+        "Tunnel latency diagnosis",
+        "Authoritative event ordering",
+        "Production optimization",
+        "Constrained scheduling",
+        "Transaction implementation review",
+        "Release decision",
+        "Conditional probability",
+        "Multi-turn correction"
+      ],
+      "runs": [
+        {
+          "model": "Flash-Next",
+          "schedule": "sequential",
+          "score": 95.14,
+          "cases": {
+            "C1": 100,
+            "C2": 100,
+            "C3": 100,
+            "C4": 93.4783,
+            "C5": 86.9565,
+            "C6": 97.2826,
+            "C7": 96.7391,
+            "C8": 84.5
+          },
+          "generated_tokens": 179685,
+          "elapsed_seconds": 836.336,
+          "natural_stops": 9,
+          "confirmed_loops": 0,
+          "fatal_caps": 0,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Flash-Next",
+          "schedule": "three_user",
+          "score": 97.55,
+          "cases": {
+            "C1": 97.8261,
+            "C2": 97.2826,
+            "C3": 100,
+            "C4": 100,
+            "C5": 89.6739,
+            "C6": 100,
+            "C7": 100,
+            "C8": 96.5
+          },
+          "generated_tokens": 162419,
+          "elapsed_seconds": 619.883,
+          "natural_stops": 9,
+          "confirmed_loops": 0,
+          "fatal_caps": 0,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85"
+        },
+        {
+          "model": "Nano",
+          "schedule": "sequential",
+          "score": 98.62,
+          "cases": {
+            "C1": 100,
+            "C2": 100,
+            "C3": 100,
+            "C4": 92.3913,
+            "C5": 97.2826,
+            "C6": 100,
+            "C7": 100,
+            "C8": 100
+          },
+          "generated_tokens": 120316,
+          "elapsed_seconds": 596.418,
+          "natural_stops": 9,
+          "confirmed_loops": 0,
+          "fatal_caps": 0,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        },
+        {
+          "model": "Nano",
+          "schedule": "three_user",
+          "score": 98.95,
+          "cases": {
+            "C1": 100,
+            "C2": 100,
+            "C3": 100,
+            "C4": 96.1957,
+            "C5": 96.1957,
+            "C6": 100,
+            "C7": 100,
+            "C8": 100
+          },
+          "generated_tokens": 110287,
+          "elapsed_seconds": 378.932,
+          "natural_stops": 9,
+          "confirmed_loops": 0,
+          "fatal_caps": 0,
+          "revision": "aa1461069eab5dd1cdbc8cd055964cfe0eed62b1"
+        }
+      ],
+      "phase_rates": [
+        {
+          "phase": "Sequential C1",
+          "Flash_Next": {
+            "mean": 215.54,
+            "peak": 368.34
+          },
+          "Nano": {
+            "mean": 202.48,
+            "peak": 339.16
+          },
+          "interval_count": null
+        },
+        {
+          "phase": "Three-user run, C3",
+          "Flash_Next": {
+            "mean": 454.6,
+            "peak": 638.75
+          },
+          "Nano": {
+            "mean": 454.73,
+            "peak": 615.84
+          },
+          "interval_count": null
+        },
+        {
+          "phase": "Three-user run, C2",
+          "Flash_Next": {
+            "mean": 365.41,
+            "peak": 517.45
+          },
+          "Nano": {
+            "mean": 355.74,
+            "peak": 446.02
+          },
+          "interval_count": null
+        },
+        {
+          "phase": "Three-user run, C1",
+          "Flash_Next": {
+            "mean": 214.58,
+            "peak": 373.32
+          },
+          "Nano": {
+            "mean": 201.96,
+            "peak": 299.57
+          },
+          "interval_count": null
+        }
+      ],
+      "scope": "C1, C2 and C3 in phase labels count simultaneous generating requests. Phase interval counts were not supplied in the QA summary. These are separate from the fixed-concurrency generation measurements.",
+      "findings": {
+        "Flash-Next": [
+          "Duplicate-transfer race",
+          "Assumptions about combining containment actions",
+          "Incomplete confidence estimates",
+          "Transaction handling and correction"
+        ],
+        "Nano": [
+          "Missing scheduling lower bound and incorrect uniqueness claim",
+          "Incomplete duplicate-transfer analysis",
+          "Missing durable rejection condition"
+        ],
+        "both": "Full revision-quality credit on the correction turn."
+      }
+    },
+    "tools": {
+      "Flash-Next": {
+        "total": 30,
+        "parseable": 30,
+        "automatic_passes": 25,
+        "exact_calls_and_arguments": 29,
+        "errors": 0,
+        "misses": [
+          "05_grounded_order",
+          "05_grounded_order",
+          "09_invalid_date",
+          "09_invalid_date",
+          "13_two_subagent_synthesis"
+        ],
+        "workflow": {
+          "model_turns": 6,
+          "tool_calls": 5,
+          "seconds": 16.322,
+          "passed": true
+        },
+        "natural_decode_control": {
+          "reported_output_tokens": 3072,
+          "response_token_ids_count": 3072,
+          "scorer_count": 0,
+          "automated_check_passed": false
+        }
+      },
+      "Nano": {
+        "total": 30,
+        "parseable": 30,
+        "automatic_passes": 25,
+        "exact_calls_and_arguments": 29,
+        "errors": 0,
+        "misses": [
+          "05_grounded_order",
+          "05_grounded_order",
+          "09_invalid_date",
+          "09_invalid_date",
+          "13_two_subagent_synthesis"
+        ],
+        "workflow": {
+          "model_turns": 6,
+          "tool_calls": 5,
+          "seconds": 6.937,
+          "passed": true
+        },
+        "natural_decode_control": {
+          "reported_output_tokens": 3072,
+          "response_token_ids_count": 3072,
+          "scorer_count": 0,
+          "automated_check_passed": false
+        }
+      }
+    },
+    "tool_observations": {
+      "automatic_misses": [
+        "C05 twice per model. August 3, 2026 instead of the expected ISO spelling.",
+        "C09 twice per model. Correctly refused February 30 without the expected word invalid.",
+        "C13 once per model. The simulated subagent returned budget data twice. Flash-Next identified the missing schedule. Nano retried and hit the 1,024-token cap with incomplete tool markup."
+      ],
+      "workflow": "Create, inspect, correct and recheck a release note. Both used distinct call IDs and matched tool replies.",
+      "natural_decode": "The scorer reads token_ids. The server returned 3,072 entries under response_token_ids on both models. The automated control remains failed."
+    },
+    "cache": {
+      "Flash-Next": {
+        "cold": {
+          "ttft_seconds": 5.257,
+          "correct": true,
+          "input_tokens": 63911
+        },
+        "gpu_replay": {
+          "ttft_seconds": 0.181,
+          "correct": true,
+          "device_hit_tokens": 63872
+        },
+        "restart": {
+          "ttft_seconds": 5.416,
+          "correct": true,
+          "disk_hit_tokens": 63872
+        },
+        "edited": {
+          "ttft_seconds": 4.286,
+          "correct": true,
+          "disk_hit_tokens": 28672
+        },
+        "original_branch": {
+          "ttft_seconds": 0.658,
+          "correct": true,
+          "disk_hit_tokens": 31936
+        },
+        "read_alone": {
+          "ttft_seconds": 0.529,
+          "correct": true,
+          "disk_hit_tokens": 31872
+        },
+        "concurrent_read": {
+          "ttft_seconds": 2.399,
+          "correct": true
+        },
+        "concurrent_write": {
+          "ttft_seconds": 2.396,
+          "correct": true
+        },
+        "host_replay_observed": true,
+        "recurrent_state_recovered": true,
+        "timestamp_checks": {
+          "refreshed": 498,
+          "examined": 498
+        }
+      },
+      "Nano": {
+        "cold": {
+          "ttft_seconds": 4.295,
+          "correct": true,
+          "input_tokens": 63863
+        },
+        "gpu_replay": {
+          "ttft_seconds": 0.345,
+          "correct": true,
+          "device_hit_tokens": 63808
+        },
+        "restart": {
+          "ttft_seconds": 2.879,
+          "correct": true,
+          "disk_hit_tokens": 63808
+        },
+        "edited": {
+          "ttft_seconds": 2.744,
+          "correct": true,
+          "disk_hit_tokens": 29440
+        },
+        "original_branch": {
+          "ttft_seconds": 0.785,
+          "correct": true,
+          "disk_hit_tokens": 31936
+        },
+        "read_alone": {
+          "ttft_seconds": 2.227,
+          "correct": true,
+          "disk_hit_tokens": 31872
+        },
+        "concurrent_read": {
+          "ttft_seconds": 2.726,
+          "correct": true
+        },
+        "concurrent_write": {
+          "ttft_seconds": 2.724,
+          "correct": true
+        },
+        "host_replay_observed": true,
+        "recurrent_state_recovered": true,
+        "timestamp_checks": {
+          "refreshed": 498,
+          "examined": 498
+        }
+      }
+    },
+    "cache_notes": "Cold and GPU replay used an archive prompt. Disk restart and branching used the corrected candidate. The 31,872-token read and concurrent write observations are separate runs. The Nano post-eviction replay also had disk activity. No isolated RAM performance or timestamp-refresh cost is inferred.",
+    "image_counts_1d84dc23786c": {
+      "date": "2026-12-25",
+      "cache_creation_tokens": 0,
+      "nano_cache_reporting": "--enable-cache-report for measurement",
+      "verified_device_hits": true,
+      "cases": [
+        {
+          "model": "Flash-Next",
+          "jpeg": "user",
+          "cold_input_tokens": 3364,
+          "replay_fresh": 36,
+          "replay_cached": 3328
+        },
+        {
+          "model": "Flash-Next",
+          "jpeg": "Read",
+          "cold_input_tokens": 3795,
+          "replay_fresh": 3731,
+          "replay_cached": 64
+        },
+        {
+          "model": "Flash-Next",
+          "jpeg": "Read, second history",
+          "cold_input_tokens": 3795,
+          "replay_fresh": 19,
+          "replay_cached": 3776
+        },
+        {
+          "model": "Nano",
+          "jpeg": "user",
+          "cold_input_tokens": 2609,
+          "replay_fresh": 49,
+          "replay_cached": 2560
+        },
+        {
+          "model": "Nano",
+          "jpeg": "Read",
+          "cold_input_tokens": 2694,
+          "replay_fresh": 6,
+          "replay_cached": 2688
+        }
+      ]
+    }
+  },
+  "coverage": {
+    "native_tp1": {
+      "Flash-Next": "Passed on one SM120 with 48 GB HiCache and Rust TreeCore",
+      "Nano": "Passed on one SM120 with 48 GB HiCache and the explicit coding map"
+    },
+    "tp2": {
+      "Flash-Next": "CPU launcher checks and existing separate community reports",
+      "Nano": "CPU and source checks for two ranks including Rust TreeCore and shared host cache",
+      "hardware_verified_in_this_run": false
+    },
+    "image": "pending"
+  },
+  "sampling": {
+    "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+    "order": [
+      "C",
+      "A",
+      "B"
+    ],
+    "matched_inputs_per_arm": 90,
+    "sequential_cases": 8,
+    "measured_turns_per_schedule": 9,
+    "reasoning_effort": "xhigh",
+    "comparison": "Explicit sampling. Same coding map, prompts and seeds. Earlier assistant outputs excluded from input matching. One quality run per schedule. Each arm used the coding map.",
+    "arms": {
+      "A": {
+        "temperature": 1,
+        "top_p": 0.95,
+        "top_k": -1,
+        "min_p": 0,
+        "automatic_passes": 26,
+        "exact_calls_and_arguments": 30,
+        "parseable": 30,
+        "total": 30,
+        "errors": 0,
+        "automatic_gate_passed": false,
+        "sequential_rate": {
+          "mean": 216.09,
+          "peak": 341.36,
+          "intervals": 1430
+        },
+        "reasoning": [
+          {
+            "schedule": "sequential",
+            "score": 99.8,
+            "qualitative_score": 99.8,
+            "cases": {
+              "C1": 100,
+              "C2": 100,
+              "C3": 100,
+              "C4": 100,
+              "C5": 98.6413,
+              "C6": 100,
+              "C7": 100,
+              "C8": 100
+            },
+            "generated_tokens": 127885,
+            "elapsed_seconds": 594.166,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 0
+          },
+          {
+            "schedule": "three_user",
+            "score": 35,
+            "qualitative_score": 96.8,
+            "cases": {
+              "C1": 100,
+              "C2": 100,
+              "C3": 100,
+              "C4": 100,
+              "C5": 78.2609,
+              "C6": 100,
+              "C7": 100,
+              "C8": 100
+            },
+            "generated_tokens": 172414,
+            "elapsed_seconds": 617.355,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 1,
+            "cap_reason": "C5 rejected invalid input before recording its request ID, allowing a retry to reuse the ID with a changed amount. The 35 ceiling applies to the grade. The answer ended naturally."
+          }
+        ]
+      },
+      "B": {
+        "temperature": 1,
+        "top_p": 1,
+        "top_k": -1,
+        "min_p": 0,
+        "automatic_passes": 25,
+        "exact_calls_and_arguments": 29,
+        "parseable": 30,
+        "total": 30,
+        "errors": 0,
+        "automatic_gate_passed": false,
+        "sequential_rate": {
+          "mean": 211.52,
+          "peak": 357.17,
+          "intervals": 1456
+        },
+        "reasoning": [
+          {
+            "schedule": "sequential",
+            "score": 99.6,
+            "qualitative_score": 99.6,
+            "cases": {
+              "C1": 100,
+              "C2": 100,
+              "C3": 100,
+              "C4": 100,
+              "C5": 97.2826,
+              "C6": 100,
+              "C7": 100,
+              "C8": 100
+            },
+            "generated_tokens": 126099,
+            "elapsed_seconds": 597.608,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 0
+          },
+          {
+            "schedule": "three_user",
+            "score": 99.73,
+            "qualitative_score": 99.73,
+            "cases": {
+              "C1": 100,
+              "C2": 100,
+              "C3": 100,
+              "C4": 99.4565,
+              "C5": 98.6413,
+              "C6": 100,
+              "C7": 100,
+              "C8": 100
+            },
+            "generated_tokens": 126816,
+            "elapsed_seconds": 436.587,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 0
+          }
+        ]
+      },
+      "C": {
+        "temperature": 1,
+        "top_p": 1,
+        "top_k": -1,
+        "min_p": 0.005,
+        "automatic_passes": 26,
+        "exact_calls_and_arguments": 29,
+        "parseable": 30,
+        "total": 30,
+        "errors": 0,
+        "automatic_gate_passed": false,
+        "sequential_rate": {
+          "mean": 212.32,
+          "peak": 346.04,
+          "intervals": 1354
+        },
+        "reasoning": [
+          {
+            "schedule": "sequential",
+            "score": 98.335,
+            "qualitative_score": 98.335,
+            "cases": {
+              "C1": 98.0978,
+              "C2": 100,
+              "C3": 100,
+              "C4": 100,
+              "C5": 91.0326,
+              "C6": 100,
+              "C7": 100,
+              "C8": 99
+            },
+            "generated_tokens": 118259,
+            "elapsed_seconds": 558.842,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 0
+          },
+          {
+            "schedule": "three_user",
+            "score": 99.58,
+            "qualitative_score": 99.58,
+            "cases": {
+              "C1": 98.913,
+              "C2": 100,
+              "C3": 100,
+              "C4": 100,
+              "C5": 98.0978,
+              "C6": 100,
+              "C7": 100,
+              "C8": 100
+            },
+            "generated_tokens": 119989,
+            "elapsed_seconds": 418.767,
+            "natural_stops": 9,
+            "confirmed_loops": 0,
+            "fatal_caps": 0
+          }
+        ]
+      }
+    },
+    "coding": {
+      "description": "Warm shared prefix, about 98K tokens. Two tasks per concurrency. Each stream capped at 8192 tokens for C1 and 2048 otherwise. Native aggregate tok/s. Estimates of round execution from rounded scheduler samples.",
+      "rows": [
+        {
+          "active": 1,
+          "A": {
+            "mean": 226.09,
+            "peak": 345.4,
+            "intervals": 165,
+            "accepted_draft_fraction": 0.476,
+            "emitted_per_round": 2.426,
+            "ms_per_round": 10.73
+          },
+          "B": {
+            "mean": 225.17,
+            "peak": 337.5,
+            "intervals": 162,
+            "accepted_draft_fraction": 0.479,
+            "emitted_per_round": 2.437,
+            "ms_per_round": 10.83
+          },
+          "C": {
+            "mean": 227.69,
+            "peak": 350.24,
+            "intervals": 157,
+            "accepted_draft_fraction": 0.478,
+            "emitted_per_round": 2.435,
+            "ms_per_round": 10.7
+          }
+        },
+        {
+          "active": 2,
+          "A": {
+            "mean": 392.99,
+            "peak": 467.8,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.505,
+            "emitted_per_round": 2.517,
+            "ms_per_round": 12.81
+          },
+          "B": {
+            "mean": 380.77,
+            "peak": 493.3,
+            "intervals": 40,
+            "accepted_draft_fraction": 0.465,
+            "emitted_per_round": 2.397,
+            "ms_per_round": 12.59
+          },
+          "C": {
+            "mean": 385.68,
+            "peak": 543.46,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.481,
+            "emitted_per_round": 2.442,
+            "ms_per_round": 12.66
+          }
+        },
+        {
+          "active": 3,
+          "A": {
+            "mean": 507.85,
+            "peak": 599.2,
+            "intervals": 39,
+            "accepted_draft_fraction": 0.488,
+            "emitted_per_round": 2.464,
+            "ms_per_round": 14.55
+          },
+          "B": {
+            "mean": 500.38,
+            "peak": 654.9,
+            "intervals": 39,
+            "accepted_draft_fraction": 0.468,
+            "emitted_per_round": 2.403,
+            "ms_per_round": 14.41
+          },
+          "C": {
+            "mean": 488.87,
+            "peak": 619.91,
+            "intervals": 37,
+            "accepted_draft_fraction": 0.466,
+            "emitted_per_round": 2.4,
+            "ms_per_round": 14.73
+          }
+        },
+        {
+          "active": 4,
+          "A": {
+            "mean": 609.46,
+            "peak": 713.3,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.488,
+            "emitted_per_round": 2.465,
+            "ms_per_round": 16.18
+          },
+          "B": {
+            "mean": 591.16,
+            "peak": 740.3,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.455,
+            "emitted_per_round": 2.363,
+            "ms_per_round": 15.99
+          },
+          "C": {
+            "mean": 600.91,
+            "peak": 688.84,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.469,
+            "emitted_per_round": 2.405,
+            "ms_per_round": 16.01
+          }
+        },
+        {
+          "active": 5,
+          "A": {
+            "mean": 702.05,
+            "peak": 788.3,
+            "intervals": 39,
+            "accepted_draft_fraction": 0.489,
+            "emitted_per_round": 2.469,
+            "ms_per_round": 17.59
+          },
+          "B": {
+            "mean": 698.61,
+            "peak": 786.7,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.479,
+            "emitted_per_round": 2.435,
+            "ms_per_round": 17.43
+          },
+          "C": {
+            "mean": 680.34,
+            "peak": 809.3,
+            "intervals": 40,
+            "accepted_draft_fraction": 0.463,
+            "emitted_per_round": 2.392,
+            "ms_per_round": 17.57
+          }
+        },
+        {
+          "active": 6,
+          "A": {
+            "mean": 771.6,
+            "peak": 926.6,
+            "intervals": 39,
+            "accepted_draft_fraction": 0.485,
+            "emitted_per_round": 2.456,
+            "ms_per_round": 19.1
+          },
+          "B": {
+            "mean": 779.51,
+            "peak": 915.6,
+            "intervals": 37,
+            "accepted_draft_fraction": 0.487,
+            "emitted_per_round": 2.458,
+            "ms_per_round": 18.92
+          },
+          "C": {
+            "mean": 760.31,
+            "peak": 846.97,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.466,
+            "emitted_per_round": 2.397,
+            "ms_per_round": 18.91
+          }
+        },
+        {
+          "active": 7,
+          "A": {
+            "mean": 827.79,
+            "peak": 940.6,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.467,
+            "emitted_per_round": 2.402,
+            "ms_per_round": 20.3
+          },
+          "B": {
+            "mean": 813.56,
+            "peak": 924.8,
+            "intervals": 39,
+            "accepted_draft_fraction": 0.447,
+            "emitted_per_round": 2.343,
+            "ms_per_round": 20.16
+          },
+          "C": {
+            "mean": 833.72,
+            "peak": 923.78,
+            "intervals": 40,
+            "accepted_draft_fraction": 0.471,
+            "emitted_per_round": 2.411,
+            "ms_per_round": 20.25
+          }
+        },
+        {
+          "active": 8,
+          "A": {
+            "mean": 905.96,
+            "peak": 1032.4,
+            "intervals": 37,
+            "accepted_draft_fraction": 0.483,
+            "emitted_per_round": 2.451,
+            "ms_per_round": 21.64
+          },
+          "B": {
+            "mean": 898.67,
+            "peak": 1058.7,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.468,
+            "emitted_per_round": 2.404,
+            "ms_per_round": 21.41
+          },
+          "C": {
+            "mean": 891.32,
+            "peak": 1004.31,
+            "intervals": 38,
+            "accepted_draft_fraction": 0.467,
+            "emitted_per_round": 2.399,
+            "ms_per_round": 21.54
+          }
+        }
+      ],
+      "c1_first_task_wall_seconds": [
+        36.91,
+        35.29,
+        33.55
+      ],
+      "c8_mean_median_ttft_seconds": [
+        0.912,
+        1.008,
+        0.88
+      ],
+      "aggregate_order": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    "route_checks": {
+      "profiles": [
+        "Flash-Next",
+        "Nano"
+      ],
+      "apis": [
+        "Chat Completions",
+        "Responses",
+        "Messages"
+      ],
+      "modes": [
+        "unary",
+        "stream"
+      ],
+      "requests_per_profile": 36,
+      "cases": [
+        "omitted",
+        "null min_p",
+        "explicit 0.005",
+        "explicit 0",
+        "custom 0.375/0.625/0.25",
+        "malformed min_p"
+      ],
+      "bad_min_p_status": 400,
+      "passed": true,
+      "method": "HTTP and stream behavior verified live. Resolved tuples checked separately on CPU."
+    },
+    "shipped_model_defaults": "C"
+  },
+  "engineering_checks": {
+    "native_inventory": 232,
+    "unchanged_dependencies": 231,
+    "launcher": {
+      "passed": 135,
+      "subtests": 186
+    },
+    "rust_cache_parity": {
+      "passed": 21,
+      "subtests": 2
+    },
+    "shared_cache_cpu": {
+      "passed": 291,
+      "subtests": 60
+    },
+    "rust_sampling_route_cases": 390,
+    "rust_sampling_tests": 211,
+    "live_sampling_http": 72,
+    "nano_sampling_turns": 54,
+    "nano_sampling_tool_cases": 90,
+    "coding_requests": 216,
+    "setup_and_package": {
+      "passed": 408,
+      "subtests": 406,
+      "compose_skips": 3,
+      "compose_separate_passed": 3,
+      "compose_cli": "5.8.1"
+    }
+  },
+  "source_release": "pennyroyal-v3.5.0"
+}

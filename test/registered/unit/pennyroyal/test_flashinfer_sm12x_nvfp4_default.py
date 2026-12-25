@@ -128,33 +128,24 @@ def test_the_runtime_modules_are_importable():
 
 
 def test_the_qfn_recipe_selects_the_backend_without_widening_the_interface():
-    """3.2 is Flash-Next only, so the recipe names the kernel and stays closed.
-
-    Static by design: the launch line is the mechanism, and the recipe must not
-    grow an argument interface of its own.  Extra invocation arguments would be
-    applied after this script had already derived its NIXL FILE namespace, chunk
-    size and device list from the original values, so the same-version CUTLASS
-    control selects the runner through PENNY_MOE_RUNNER_BACKEND, which the shared
-    helper honors over any topology default.  (The recipe hands that line to its
-    launcher in place of an external SGLang wrapper: one interpreter counts the
-    GPUs, derives the namespace and serves.)
-    """
+    """Resolve the validated runner before handing the command to sglang serve."""
     recipes = REPO / "configs" / "pennyroyal"
     qfn = (recipes / "serve-flash-next-frspec.sh").read_text()
+    setup = (recipes / "flash-next-setup.sh").read_text()
     # The recipe uses the shared FR-Spec topology policy. The policy
     # defaults the packed scales on TP1 and keeps the operator's explicit name.
     assert '--moe-runner-backend "$PENNY_MOE_RUNNER_BACKEND"' in qfn, qfn
     assert (
-        'pennyroyal_frspec_moe_runner "$TP_SIZE" frspec' in qfn
+        'pennyroyal_frspec_moe_runner "$TP_SIZE" frspec' in setup
     ), "the recipe must select the runner through the shared helper"
     selector = (recipes / "qfn-execution.sh").read_text()
     assert "${requested:-flashinfer_sm12x_nvfp4_penny}" in selector
     assert "flashinfer_sm12x_nvfp4" in selector and "flashinfer_cutlass" in selector
-    assert 'launch_args+=("$@")' not in qfn, "$@ was added to the launcher interface"
-    assert (
-        'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" -- "${launch_args[@]}"'
-        in qfn
-    ), "the launch line must still reach the server through one interpreter"
+    options = qfn.index('pennyroyal_launch_options native "$@"')
+    select = qfn.index('source "$SCRIPT_DIR/flash-next-setup.sh"')
+    launch = qfn.index('exec "$SGLANG_EXE" serve')
+    assert options < select < launch
+    assert '"$@"' not in qfn[launch:]
 
 
 @needs_runtime

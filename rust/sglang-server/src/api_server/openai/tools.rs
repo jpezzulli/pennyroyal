@@ -35,12 +35,14 @@ use dynamo_protocols::types::{
     ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCall,
     ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     ChatCompletionToolChoiceOption, CreateChatCompletionStreamResponse,
-    FinishReason as OpenAIFinishReason, FunctionCall, FunctionType, Role,
+    FinishReason as OpenAIFinishReason, FunctionCall, FunctionCallStream, FunctionType, Role,
 };
 use futures::{Stream, StreamExt, stream};
 
 use crate::message::response::ChunkEvent;
 use crate::message::sampling::SamplingParams;
+
+use super::mistral5;
 
 /// Canonicalize a tool-call parser name onto the dynamo-parsers registry keys.
 ///
@@ -54,6 +56,13 @@ pub(super) fn dynamo_parser_name(parser: &str) -> &str {
         other => other,
     }
 }
+
+/// Internal sentinel parser name the chat route substitutes for the CLI
+/// `--tool-call-parser mistral` when the active server is a Nano-v15 (a bare
+/// tekken v15 tokenizer + native formatter). It selects the in-Rust v15 path
+/// without changing the operator-facing flag and without hijacking older
+/// (v7/v11/v13) Mistrals, which keep the Dynamo `mistral` parser.
+pub(in crate::api_server) const MISTRAL5_PARSER: &str = "mistral5";
 
 /// Map the OpenAI wire `tool_choice` onto the Dynamo choice. A missing/auto
 /// choice reads as `Auto`.
@@ -104,8 +113,26 @@ pub(super) fn apply_tool_constraint(
     }
 
     let Some(parser) = parser else {
-        return Ok(()); // validation only
+        return Ok(());
     };
+    if parser == MISTRAL5_PARSER {
+        if let Some(tag) = mistral5::tool_grammar(tool_choice, tools, parallel_tool_calls)? {
+            // An output grammar takes precedence in the scheduler. Never
+            // silently discard the client's strict tool schema.
+            if sampling.json_schema.is_some()
+                || sampling.ebnf.is_some()
+                || sampling.regex.is_some()
+                || sampling.structural_tag.is_some()
+            {
+                return Err(
+                    "Cannot combine a second output constraint with constrained Mistral5 tools."
+                        .into(),
+                );
+            }
+            sampling.structural_tag = Some(tag);
+        }
+        return Ok(());
+    }
     let parser = dynamo_parser_name(parser);
     let config = get_tool_parser_map()
         .get(parser)
@@ -212,10 +239,16 @@ pub(super) fn apply_tool_calling_jail<S>(
     tools: Option<Vec<ToolDefinition>>,
     structural_tag: bool,
     stream: S,
+    parallel_tool_calls: bool,
 ) -> impl Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send
 where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
+    if parser.as_deref() == Some(MISTRAL5_PARSER) {
+        // Native v15 streaming tool-call parsing; Dynamo's `mistral` parser is
+        // the older JSON-array form and does not match `[TOOL_CALLS]name[ARGS]`.
+        return apply_mistral5_tool_jail(choice, tools, parallel_tool_calls, stream).boxed();
+    }
     let (parser_tools, xml) = if parser.as_deref() == Some("qwen3_coder") {
         (tools.as_deref().map(qwen_xml::parser_tools), tools)
     } else {
@@ -284,8 +317,8 @@ where
         }
         stream::iter(std::iter::once(item).chain(continuation))
     });
-    jail::apply_tool_calling_jail(parser, choice, parser_tools, structural_tag, stream).map(
-        move |mut item| {
+    jail::apply_tool_calling_jail(parser, choice, parser_tools, structural_tag, stream)
+        .map(move |mut item| {
             if qwen && let Some(data) = &mut item.data {
                 for choice in &mut data.choices {
                     if let Some(ChatCompletionMessageContent::Text(text)) =
@@ -296,8 +329,89 @@ where
                 }
             }
             item
-        },
-    )
+        })
+        .boxed()
+}
+
+/// Streaming v15 tool-call jail: rewrite content deltas into `tool_calls` deltas
+/// per choice and set `finish_reason: tool_calls` when a call completed. Uses
+/// the native `StreamToolParser` (marker/args split across frames, truncated call
+/// → content, advertised-name + parallel/none/named choices honoured).
+fn apply_mistral5_tool_jail<S>(
+    choice: Option<ChatCompletionToolChoiceOption>,
+    tools: Option<Vec<ToolDefinition>>,
+    parallel: bool,
+    stream: S,
+) -> impl Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send
+where
+    S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
+{
+    use ChatCompletionToolChoiceOption as Choice;
+    // Which names may EXECUTE. `none` executes nothing (the prompt omitted the
+    // declarations; any call the model hallucinates re-enters content as its
+    // literal text). A `named` choice (rejected before scheduling on v15
+    // today) restricts to that one name. Otherwise the advertised tool names —
+    // an unadvertised name is never executable. The parser still runs with an
+    // empty list so control markers are always normalized away for the client.
+    let allowed: Vec<String> = match (&choice, &tools) {
+        (Some(Choice::None), _) => Vec::new(),
+        (Some(Choice::Named(n)), _) => vec![n.function.name.clone()],
+        (_, Some(ts)) => ts.iter().map(|t| t.name.clone()).collect(),
+        (_, None) => Vec::new(),
+    };
+    let allowed = Some(allowed);
+    let parsers: std::cell::RefCell<std::collections::HashMap<u32, mistral5::StreamToolParser>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    stream
+        .map(move |mut item| {
+            if let Some(data) = item.data.as_mut() {
+                let mut parsers = parsers.borrow_mut();
+                for c in &mut data.choices {
+                    let text = match c.delta.content.take() {
+                        Some(ChatCompletionMessageContent::Text(t)) => t,
+                        _ => String::new(),
+                    };
+                    let entry = parsers.entry(c.index).or_insert_with(|| {
+                        mistral5::StreamToolParser::new(allowed.clone(), parallel)
+                    });
+                    let (content, calls) = entry.feed(&text);
+                    let (tail, tail_calls) = if c.finish_reason.is_some() {
+                        entry.finish()
+                    } else {
+                        (String::new(), Vec::new())
+                    };
+                    let content = format!("{content}{tail}");
+                    let all_calls = calls.into_iter().chain(tail_calls).collect::<Vec<_>>();
+                    if !content.is_empty() {
+                        c.delta.content = Some(ChatCompletionMessageContent::Text(content));
+                    }
+                    if !all_calls.is_empty() {
+                        c.delta.tool_calls = Some(
+                            all_calls
+                                .into_iter()
+                                .map(|call| ChatCompletionMessageToolCallChunk {
+                                    index: call.index as u32,
+                                    id: Some(call.id),
+                                    r#type: Some(FunctionType::Function),
+                                    function: Some(FunctionCallStream {
+                                        name: Some(call.name),
+                                        arguments: Some(call.arguments),
+                                    }),
+                                })
+                                .collect(),
+                        );
+                    }
+                    // NO finish-reason promotion here (review #3): the mapped
+                    // OpenAI reason has already collapsed a graceful abort and
+                    // the unknown fallback onto `Stop`, so only the wire loop
+                    // — which still has the scheduler's native kind and the
+                    // choice's call state — may promote to `tool_calls`, on a
+                    // native stop only (unary parity).
+                }
+            }
+            item
+        })
+        .boxed()
 }
 
 /// Parse tool calls out of a completed (unary) generation's content.
@@ -315,6 +429,34 @@ pub(super) async fn parse_chat_tool_calls(
     let Some(parser) = parser else {
         return (content, None);
     };
+    // Native Mistral5 v15 unary parse (`[TOOL_CALLS]<name>[ARGS]<json>`, in
+    // emission order). Dynamo's `mistral` parser is the older JSON-array form and
+    // does not match v15, so this is handled here rather than routed to Dynamo.
+    if parser == MISTRAL5_PARSER {
+        // An advertised name executes; with no advertised tools nothing is
+        // executable and the text is merely normalized (markers released as
+        // literal call text, escapes unfolded) rather than passed through raw.
+        let allowed: Vec<String> = tools
+            .map(|ts| ts.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        let (normal, calls) =
+            super::mistral5::parse_output(&content, parallel_tool_calls, Some(&allowed));
+        if calls.is_empty() {
+            return (normal, None);
+        }
+        let calls = calls
+            .into_iter()
+            .map(|call| ChatCompletionMessageToolCall {
+                id: call.id,
+                r#type: FunctionType::Function,
+                function: FunctionCall {
+                    name: call.name,
+                    arguments: call.arguments,
+                },
+            })
+            .collect();
+        return (normal, Some(calls));
+    }
     let parser = dynamo_parser_name(parser);
     if parser == "qwen3_coder" && !content.contains(qwen_xml::OUTER_OPEN) {
         return (content, None);
@@ -486,6 +628,7 @@ mod tests {
             None,
             false,
             stream::iter(items),
+            true,
         )
         .collect()
         .await
@@ -928,6 +1071,295 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn mistral5_unconstrained_auto_and_disabled_tools() {
+        let mut sampling = SamplingParams::default();
+        for (choice, strict) in [
+            (DynamoToolChoice::Auto, false),
+            (DynamoToolChoice::None, true),
+        ] {
+            apply_tool_constraint(
+                &mut sampling,
+                Some("mistral5"),
+                &choice,
+                &[tool("weather", strict)],
+                None,
+            )
+            .unwrap();
+            assert!(sampling.json_schema.is_none() && sampling.structural_tag.is_none());
+        }
+        // A required choice with no tools is still rejected before submission.
+        apply_tool_constraint(
+            &mut sampling,
+            Some("mistral5"),
+            &DynamoToolChoice::Required,
+            &[],
+            None,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn v15_mixed_inventory_uses_only_the_requested_schemas() {
+        let mut sampling = SamplingParams::default();
+        let tools = [tool("weather", true), tool("lookup", false)];
+        for choice in [
+            DynamoToolChoice::Auto,
+            DynamoToolChoice::Named("weather".into()),
+        ] {
+            apply_tool_constraint(
+                &mut sampling,
+                Some("mistral5"),
+                &choice,
+                &tools,
+                Some(false),
+            )
+            .unwrap();
+            let tag: serde_json::Value =
+                serde_json::from_str(&sampling.structural_tag.take().unwrap()).unwrap();
+            let auto = choice == DynamoToolChoice::Auto;
+            let format = if auto {
+                &tag["format"]
+            } else {
+                &tag["format"]["elements"][1]
+            };
+            let calls = format["tags"][0]["content"]["elements"].as_array().unwrap();
+            assert_eq!(calls.len(), if auto { 2 } else { 1 });
+            assert_eq!(calls[0]["elements"][0]["value"], "weather");
+            assert_eq!(
+                calls[0]["elements"][2]["json_schema"]["required"][0],
+                "city"
+            );
+            if auto {
+                assert_eq!(
+                    calls[1]["elements"][2]["json_schema"],
+                    serde_json::json!({"type":"object","additionalProperties":true})
+                );
+            }
+        }
+        for choice in [
+            DynamoToolChoice::Auto,
+            DynamoToolChoice::Named("absent".into()),
+        ] {
+            assert!(
+                apply_tool_constraint(
+                    &mut sampling,
+                    Some("mistral5"),
+                    &choice,
+                    &[tool("a", true), tool("a", false)],
+                    None
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn v15_strict_calls_require_an_object_root() {
+        for parameters in [
+            serde_json::json!({"type":"array"}),
+            serde_json::json!({"type":"object","anyOf":[{"type":"object"},{"type":"null"}]}),
+            serde_json::json!({"$ref":"#/$defs/args","$defs":{"args":{"type":"null"}}}),
+        ] {
+            let mut declaration = tool("weather", true);
+            declaration.parameters = Some(parameters);
+            let error = apply_tool_constraint(
+                &mut SamplingParams::default(),
+                Some("mistral5"),
+                &DynamoToolChoice::Auto,
+                &[declaration],
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("object schema"));
+        }
+    }
+
+    /// `[TOOL_CALLS]`/`[ARGS]` control pairs (what the tekken detokenizer
+    /// emits for the structural ids), spelled as introducer + marker byte.
+    const CT: &str = "\u{E000}T";
+    const CA: &str = "\u{E000}A";
+
+    #[tokio::test]
+    async fn mistral5_unary_tool_call_parses_to_openai_shape_in_order() {
+        let advertised = vec![tool("summarize", false), tool("notify", false)];
+        let (content, calls) = parse_chat_tool_calls(
+            format!("Summaries: {CT}summarize{CA}{{\"text\": \"café\"}} then {CT}notify{CA}{{\"to\":\"ops\"}}"),
+            Some("mistral5"),
+            Some(&advertised),
+            true,
+        )
+        .await;
+        let calls = calls.expect("two calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "summarize");
+        assert_eq!(calls[0].function.arguments, "{\"text\": \"café\"}");
+        assert_eq!(calls[1].function.name, "notify");
+        assert_eq!(content, "Summaries:  then ");
+        // parallel disabled -> the first executes; the second re-enters content
+        // (exactly what the streaming jail does — one machine, both paths).
+        let (content, calls) = parse_chat_tool_calls(
+            format!("{CT}summarize{CA}{{}}{CT}notify{CA}{{}}"),
+            Some("mistral5"),
+            Some(&advertised),
+            false,
+        )
+        .await;
+        assert_eq!(calls.expect("one").len(), 1);
+        assert_eq!(content, "[TOOL_CALLS]notify[ARGS]{}");
+    }
+
+    #[tokio::test]
+    async fn mistral5_ordinary_response_passes_through() {
+        let (content, calls) = parse_chat_tool_calls(
+            "A plain answer with no calls.".into(),
+            Some("mistral5"),
+            None,
+            true,
+        )
+        .await;
+        assert!(calls.is_none());
+        assert_eq!(content, "A plain answer with no calls.");
+    }
+
+    /// Streaming v15 tool calls become structured OpenAI deltas with
+    /// `finish_reason: tool_calls`, split across frames, against an advertised
+    /// tool. (`--tool-call-parser mistral` → internal `mistral5` sentinel.)
+    #[tokio::test]
+    async fn mistral5_streaming_tool_call_jail() {
+        use futures::stream;
+        let items = vec![
+            stream_item("Sum: \u{E000}Tget_weather\u{E000}A{", None),
+            stream_item("\"city\": \"Paris\"}", Some(OpenAIFinishReason::Stop)),
+        ];
+        let out: Vec<_> = apply_tool_calling_jail(
+            Some("mistral5".to_string()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            Some(vec![tool("get_weather", false)]),
+            false,
+            stream::iter(items),
+            true,
+        )
+        .collect()
+        .await;
+        // A tool-call delta appeared. The jail itself does NOT rewrite the
+        // finish reason (review #3): the terminal frame keeps the mapped
+        // `stop`; only the wire loop — which still knows the scheduler's
+        // native kind — may promote to tool_calls (route tests pin that).
+        let terminal = out
+            .iter()
+            .find(|i| choice(i).finish_reason.is_some())
+            .expect("terminal");
+        assert_eq!(
+            choice(terminal).finish_reason,
+            Some(OpenAIFinishReason::Stop)
+        );
+        let calls = out
+            .iter()
+            .find_map(|i| choice(i).delta.tool_calls.clone())
+            .expect("tool call chunk");
+        assert_eq!(
+            calls[0].function.as_ref().unwrap().name,
+            Some("get_weather".into())
+        );
+        assert_eq!(
+            calls[0].function.as_ref().unwrap().arguments.as_deref(),
+            Some("{\"city\": \"Paris\"}")
+        );
+        let id = calls[0].id.as_deref().expect("tool call ID");
+        let simple = id.strip_prefix("call_").expect("call_ prefix");
+        assert_eq!(simple.len(), 32);
+        uuid::Uuid::parse_str(simple).expect("simple UUID");
+        assert_eq!(calls[0].index, 0);
+    }
+
+    /// A truncated streaming call (marker + args, never a complete JSON value)
+    /// is released as ordinary content, not an executable call.
+    #[tokio::test]
+    async fn mistral5_streaming_truncated_call_is_content() {
+        use futures::stream;
+        let items = vec![stream_item(
+            "\u{E000}Tfoo\u{E000}A{",
+            Some(OpenAIFinishReason::Stop),
+        )];
+        let out: Vec<_> = apply_tool_calling_jail(
+            Some("mistral5".to_string()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            Some(vec![tool("foo", false)]),
+            false,
+            stream::iter(items),
+            true,
+        )
+        .collect()
+        .await;
+        assert!(out.iter().all(|i| choice(i).delta.tool_calls.is_none()));
+        assert_eq!(
+            choice(&out[0]).finish_reason,
+            Some(OpenAIFinishReason::Stop),
+            "an invalid call must not promote to tool_calls"
+        );
+        assert!(matches!(
+            choice(&out[0]).delta.content.as_ref(),
+            Some(ChatCompletionMessageContent::Text(t)) if t.contains("[TOOL_CALLS]foo[ARGS]{")
+        ));
+    }
+
+    /// A completed call followed by `length` truncation keeps `length`: only a
+    /// native stop promotes to `tool_calls` (unary parity, review #2).
+    #[tokio::test]
+    async fn mistral5_streaming_length_finish_is_not_promoted() {
+        use futures::stream;
+        let items = vec![stream_item(
+            "\u{E000}Tfoo\u{E000}A{}",
+            Some(OpenAIFinishReason::Length),
+        )];
+        let out: Vec<_> = apply_tool_calling_jail(
+            Some("mistral5".to_string()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            Some(vec![tool("foo", false)]),
+            false,
+            stream::iter(items),
+            true,
+        )
+        .collect()
+        .await;
+        assert_eq!(
+            choice(&out[0]).finish_reason,
+            Some(OpenAIFinishReason::Length),
+            "a call does not rewrite a non-stop finish reason"
+        );
+    }
+
+    /// `tool_choice: none` executes nothing and leaks no control encoding: the
+    /// model's call markers come back as ordinary literal text.
+    #[tokio::test]
+    async fn mistral5_streaming_none_choice_literalizes_without_executing() {
+        use futures::stream;
+        let items = vec![stream_item(
+            "answer \u{E000}Tfoo\u{E000}A{}",
+            Some(OpenAIFinishReason::Stop),
+        )];
+        let out: Vec<_> = apply_tool_calling_jail(
+            Some("mistral5".to_string()),
+            Some(ChatCompletionToolChoiceOption::None),
+            Some(vec![tool("foo", false)]),
+            false,
+            stream::iter(items),
+            true,
+        )
+        .collect()
+        .await;
+        assert!(out.iter().all(|i| choice(i).delta.tool_calls.is_none()));
+        assert_eq!(
+            choice(&out[0]).finish_reason,
+            Some(OpenAIFinishReason::Stop)
+        );
+        assert!(matches!(
+            choice(&out[0]).delta.content.as_ref(),
+            Some(ChatCompletionMessageContent::Text(t)) if t == "answer [TOOL_CALLS]foo[ARGS]{}"
+        ));
     }
 
     #[test]

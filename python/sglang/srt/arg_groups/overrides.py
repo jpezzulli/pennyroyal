@@ -1836,7 +1836,8 @@ _MAMBA_RADIX_CACHE_ARCHS = frozenset(
     }
 )
 
-# Architectures that support the extra_buffer mamba radix cache strategy.
+# Built-in architectures with static extra_buffer support. Mistral5
+# declares its snapshot capability in the linear-attention registry.
 # Single source of truth: ServerArgs._support_mamba_cache_extra_buffer
 # delegates here.
 _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
@@ -1870,7 +1871,24 @@ def supports_mamba_cache_extra_buffer(view: Any, model_arch: str) -> bool:
     configured linear-attention backend (pure read)."""
     if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS:
         return view.linear_attn_backend == "triton"
-    return False
+
+    # Read the live registration in both auto resolution and validation.
+    # Only the Mistral5 targets opt in here. Keep the separate lazy strategy
+    # and the MTP draft outside this change.
+    if model_arch not in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"):
+        return False
+    from sglang.srt.configs.linear_attn_model_registry import (
+        get_linear_attn_spec_by_arch,
+    )
+
+    spec = get_linear_attn_spec_by_arch(model_arch)
+    return (
+        spec is not None
+        and spec.uses_mamba_radix_cache
+        and spec.support_mamba_cache_extra_buffer
+        and view.linear_attn_backend == "triton"
+        and getattr(view, "mamba_radix_cache_strategy", "auto") != "extra_buffer_lazy"
+    )
 
 
 @register_post_process

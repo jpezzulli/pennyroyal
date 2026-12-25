@@ -16,8 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).parent / "dependency_parity.py"
@@ -144,6 +148,39 @@ class DependencyParityTests(unittest.TestCase):
 
     def test_qualified_baseline_is_parity_clean(self):
         self.assertEqual(self.problems(qualified_environment()), [])
+
+    def test_mistral_common_matches_native_install_and_image(self):
+        project = tomllib.loads((ROOT / "python/pyproject.toml").read_text())["project"]
+        target = {
+            "sys_platform": "linux",
+            "platform_machine": "x86_64",
+            "python_version": "3.12",
+        }
+        requirements = [
+            req
+            for req in map(Requirement, project["dependencies"])
+            if canonicalize_name(req.name) == "mistral-common"
+        ]
+
+        def native(**overrides):
+            return [
+                str(req.specifier)
+                for req in requirements
+                if not req.marker or req.marker.evaluate(target | overrides)
+            ]
+
+        self.assertEqual(native(), ["==1.13.0"])
+        self.assertEqual(native(python_version="3.10"), [">=1.11.5"])
+        self.assertEqual(native(platform_machine="aarch64"), [">=1.11.5"])
+        self.assertEqual(native(sys_platform="darwin"), [">=1.11.5"])
+        self.assertIn(
+            "mistral-common===1.13.0",
+            MODULE.requirements(MANIFEST, MODULE.DEFAULT_INDEX),
+        )
+        self.assertEqual(
+            self.problems(qualified_environment(**{"mistral-common": "1.11.7"})),
+            ["mistral-common is 1.11.7, the baseline pins 1.13.0"],
+        )
 
     def test_shared_dependency_version_drift_fails(self):
         self.assertEqual(
@@ -435,16 +472,16 @@ class DependencyParityTests(unittest.TestCase):
         self.assertNotIn("flashinfer-cubin", MANIFEST["packages"])
         self.assertNotIn("https://flashinfer.ai/whl", MODULE.indexes(MANIFEST))
         self.assertEqual(self.problems(qualified_environment()), [])
-        # The stale editable metadata is provenance of the actual observation, not
-        # a runtime source: check judges the checkout-derived version instead.
+        # Record the qualified editable version here. The image check derives
+        # its expected package version from the image source revision.
         self.assertEqual(
-            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev885+gda294e3b3"
+            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev1447+g1d84dc237"
         )
         self.assertEqual(MANIFEST["qualified"]["environment"], ".venv")
         self.assertEqual(MANIFEST["qualified"]["interpreter"], ".venv/bin/python")
         self.assertEqual(
             MANIFEST["qualified"]["sglang_source"],
-            "332aa244c55cc3bd11829b664323d7673b53c2bd",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         additions = sum(
             1
@@ -592,17 +629,16 @@ class DependencyParityTests(unittest.TestCase):
             MANIFEST["packages"]["fastsafetensors"]["sha256"],
             "cf8085203d83abbf2ea37edfb4b007cf1de521ab1cd29b46935f611d68c80d7d",
         )
-        # The capture names the real qualified interpreter and imported source, not
-        # the earlier editable origin's stale metadata; the recorded paths are
-        # portable relative to the native install root of the manifest.
-        self.assertEqual(QUALIFIED["inspected"], "2026-12-19")
+        # The capture identifies the qualified interpreter and source. Paths
+        # are relative to the native install root.
+        self.assertEqual(QUALIFIED["inspected"], "2026-12-25")
         self.assertEqual(
             QUALIFIED["package_list_sha256"],
-            "b24f8b6f3d8b98953ea9478042b1ac03bf9751f1184f759b79780524130ebf22",
+            "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
         )
         self.assertEqual(
             QUALIFIED["sglang_source"],
-            "332aa244c55cc3bd11829b664323d7673b53c2bd",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

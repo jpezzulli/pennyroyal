@@ -50,6 +50,13 @@ class HostPoolGroup:
         self.device = self.anchor_entry.host_pool.device
         self.size = self.anchor_entry.host_pool.size
         self.logical_size = self.anchor_entry.host_pool.logical_size
+        allocator = getattr(self.anchor_entry.host_pool, "allocator", None)
+        self.shared_across_ranks = (
+            getattr(allocator, "shared_across_ranks", False) is True
+        )
+        if self.shared_across_ranks:
+            for entry in self.entries:
+                entry.host_pool.shared_deferred_release = True
         self._refresh_transfer_capabilities()
 
     def _refresh_transfer_capabilities(self) -> None:
@@ -74,6 +81,21 @@ class HostPoolGroup:
     def get_pool(self, name: PoolName):
         return self.get_entry(name).host_pool
 
+    @property
+    def shared_follower(self) -> bool:
+        if (
+            not getattr(self, "shared_across_ranks", False)
+            or not torch.distributed.is_initialized()
+        ):
+            return False
+        group = getattr(self, "shared_group", None)
+        if group is not None:
+            return torch.distributed.get_rank(group=group) != 0
+        return torch.distributed.get_rank() != 0
+
+    def _anchor_selected(self, pool: PoolName | None) -> bool:
+        return pool is None or self.get_entry(pool) is self.anchor_entry
+
     def alloc(
         self,
         need_size: int,
@@ -82,8 +104,14 @@ class HostPoolGroup:
         reclaim: Callable[[int], Any] | None = None,
     ) -> torch.Tensor | None:
         """Allocate from one pool, optionally reclaiming once before retrying."""
+        if self.shared_follower and self._anchor_selected(pool):
+            return None
         host_pool = self.get_entry(pool).host_pool
         indices = host_pool.alloc(need_size)
+        if getattr(self, "shared_across_ranks", False) and reclaim is not None:
+            # The scheduler has already coordinated reclaim. A local retry
+            # here could evict a different checkpoint on just one rank.
+            return indices
         if indices is None and reclaim is not None:
             shortfall = need_size - host_pool.available_size()
             if shortfall > 0:
@@ -92,7 +120,26 @@ class HostPoolGroup:
         return indices
 
     def free(self, indices: torch.Tensor, *, pool: PoolName | None = None) -> int:
+        if self.shared_follower and self._anchor_selected(pool):
+            return self.get_entry(pool).host_pool.unpin(indices)
         return self.get_entry(pool).host_pool.free(indices)
+
+    def pin(self, indices: torch.Tensor) -> bool:
+        if not self.shared_follower:
+            return False
+        return self.anchor_entry.host_pool.pin(indices)
+
+    def unpin(self, indices: torch.Tensor) -> int:
+        return self.anchor_entry.host_pool.unpin(indices)
+
+    def commit_shared_releases(
+        self, indices: torch.Tensor, *, pool: PoolName | None = None
+    ) -> None:
+        if not getattr(self, "shared_across_ranks", False):
+            return
+        if pool is None and self.shared_follower:
+            return
+        self.get_entry(pool).host_pool.commit_releases(indices)
 
     def resolve_host_transfers(
         self,
@@ -100,6 +147,7 @@ class HostPoolGroup:
         *,
         primary_device_indices: torch.Tensor | None = None,
         primary_host_indices: torch.Tensor | None = None,
+        allocated_out: list[tuple[PoolTransfer, torch.Tensor]] | None = None,
     ) -> list[PoolTransfer] | None:
         """Allocate unresolved side-pool host indices atomically.
 
@@ -111,11 +159,18 @@ class HostPoolGroup:
 
         allocated: list[tuple[PoolTransfer, torch.Tensor]] = []
         derived_transfers: list[PoolTransfer] = []
+        original_transfers = [
+            (transfer, transfer.host_indices, transfer.device_indices)
+            for transfer in transfers
+        ]
 
         def rollback() -> None:
             for transfer, indices in allocated:
                 self.free(indices, pool=transfer.name)
-                transfer.host_indices = None
+                self.commit_shared_releases(indices, pool=transfer.name)
+            for transfer, host_indices, device_indices in original_transfers:
+                transfer.host_indices = host_indices
+                transfer.device_indices = device_indices
 
         for transfer in transfers:
             if transfer.indices_from_pool is not None:
@@ -157,6 +212,8 @@ class HostPoolGroup:
                 return None
             transfer.host_indices = source.host_indices
             transfer.device_indices = source.device_indices
+        if allocated_out is not None:
+            allocated_out.extend(allocated)
         return transfers
 
     def release_transfers(self, transfers: list[PoolTransfer] | None) -> int:
@@ -169,7 +226,9 @@ class HostPoolGroup:
         for transfer in transfers or []:
             if transfer.indices_from_pool is not None or transfer.host_indices is None:
                 continue
-            released += self.free(transfer.host_indices, pool=transfer.name)
+            indices = transfer.host_indices
+            released += self.free(indices, pool=transfer.name)
+            self.commit_shared_releases(indices, pool=transfer.name)
         return released
 
     @property
@@ -186,3 +245,6 @@ class HostPoolGroup:
 
     def available_size(self, pool: PoolName | None = None):
         return self.get_entry(pool).host_pool.available_size()
+
+    def usable_size(self, pool: PoolName | None = None) -> int:
+        return self.get_entry(pool).host_pool.usable_size()

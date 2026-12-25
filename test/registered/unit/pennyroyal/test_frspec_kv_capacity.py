@@ -14,6 +14,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -72,27 +73,46 @@ CONTROLLED = (
 
 
 def launch_argv(launcher: Path, **env_updates: str) -> subprocess.CompletedProcess[str]:
-    """Build one launcher's real launch argv against a recording server.
+    """Run the native recipe or the mounted block with a recording server."""
+    if launcher == FRSPEC_RECIPE:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in (
+                "config.json",
+                "model.safetensors.index.json",
+                "tokenizer.json",
+            ):
+                (root / name).touch()
+            recorder = root / "record-argv"
+            recorder.write_text(
+                '#!/bin/bash\nprintf \'%s\\0\' "$@" > "$CACHE_BASE/argv"\n'
+            )
+            recorder.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(launcher)],
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": directory,
+                    "CACHE_BASE": directory,
+                    "TARGET_MODEL": directory,
+                    "SGLANG_EXE": str(recorder),
+                    "NIXL": "off",
+                    **env_updates,
+                },
+            )
+            if result.returncode == 0:
+                result.stdout = (root / "argv").read_text()
+            return result
 
-    The preamble ahead of the launch block needs a real checkpoint and a working
-    import of the runtime, none of which exist on a CPU runner, so the block is
-    executed on its own: the shared capacity, reasoning
-    and PLE helpers are sourced for real, the launcher's own
-    configure_max_total_tokens call runs verbatim, and the exec records argv
-    instead of booting a server.
-    """
+    # The mounted block needs the image's precomputed scalars.
     source = launcher.read_text().splitlines()
     cap_call = next(s for s in source if s.startswith("configure_max_total_tokens"))
     start = next(i for i, s in enumerate(source) if s.startswith("launch_args=(serve"))
     source_block = "\n".join(source[start:])
     block = source_block.replace(
         'exec "$SGLANG_EXE" "${launch_args[@]}"',
-        """printf '%s\\0' "${launch_args[@]}\"""",
-    ).replace(
-        # The FR-Spec recipe execs its launcher, whose own flags (pinned in
-        # scripts/pennyroyal/test_frspec_launch.py) precede this same array.
-        'exec "$PYTHON" "$FRSPEC_LAUNCHER" "${LAUNCHER_ARGS[@]}" '
-        '-- "${launch_args[@]}"',
         """printf '%s\\0' "${launch_args[@]}\"""",
     )
     assert block != source_block, launcher
@@ -101,7 +121,6 @@ def launch_argv(launcher: Path, **env_updates: str) -> subprocess.CompletedProce
         # The summary reads argv; the argv itself is the subject here.
         "pennyroyal_startup_summary() { :; }",
         "HICACHE_STORAGE_ARGS=()",
-        "LAUNCHER_ARGS=()",
         *[f"{name}={shlex.quote(value)}" for name, value in BLOCK_SCALARS.items()],
         'SCRIPT_DIR="$REPO_ROOT/configs/pennyroyal"',
         # The width policy is sourced for real, so the extracted block carries the

@@ -3,7 +3,7 @@
 //!
 //! The request is translated into the chat-completions request this same
 //! server would answer (`plan`), then runs through the *same* pipeline the
-//! chat route uses: [`prepare_chat_with_media`] for the template render, the
+//! chat route uses: [`prepare_chat_with_context`] for the template render, the
 //! shared [`chat_sampling`] resolution (tool-choice constraint included), one
 //! [`submit_generation`] per turn, and the chat route's own pieces after that —
 //! [`chat_event_stream`] (tool-call jail included) for a stream, and for a
@@ -47,7 +47,8 @@
 //! outputs, and unary or streamed text / reasoning / function-call /
 //! custom-tool-input output with usage — with the scheduler's own termination as
 //! `completed` / `incomplete` / `failed`. User and tool turns can carry inline
-//! PNG/JPEG images and http(s) image URLs, which the route fetches once it is
+//! GIF/PNG/JPEG/WEBP images and http(s) image URLs, which the route fetches once
+//! it is
 //! certain the request will run. The route refuses other media,
 //! other `include` values, logprobs, hosted tools and multiple outputs.
 
@@ -76,8 +77,8 @@ use self::tools::{
     decode_custom_tool_input_prefix, encode_custom_tool_input, replayed_identities,
 };
 use super::chat::{
-    SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, prepare_chat_with_media,
-    reasoning_for_prompt,
+    SamplingDefaults, body_lax_float, chat_event_stream, chat_parser, chat_sampling, chat_tools,
+    prepare_chat_with_context,
 };
 use super::reasoning::split_reasoning_unary;
 use super::tools::{dynamo_tool_choice, parse_chat_tool_calls};
@@ -96,7 +97,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 /// Accept Codex's `client_metadata` without forwarding it to chat or copying
 /// it into the response. The regular `metadata` field is echoed as usual.
-const SUPPORTED: [&str; 26] = [
+const SUPPORTED: [&str; 27] = [
     "background",
     "client_metadata",
     "include",
@@ -104,6 +105,7 @@ const SUPPORTED: [&str; 26] = [
     "instructions",
     "max_output_tokens",
     "metadata",
+    "min_p",
     "model",
     "parallel_tool_calls",
     "previous_response_id",
@@ -157,6 +159,11 @@ impl Failure {
 #[derive(Clone)]
 struct Plan {
     chat: CreateChatCompletionRequest,
+    /// The raw sampling value, which the typed chat request drops.
+    min_p: Option<f64>,
+    // The typed chat format requires an ID even for a standalone observation.
+    // Preserve its origin by tool turn, since item IDs can equal real call IDs.
+    standalone_outputs: Vec<bool>,
     // Inline declarations render at their original turns. Only the initial
     // inventory belongs in the template header, even when it was empty.
     initial_tools: Option<Value>,
@@ -218,25 +225,27 @@ async fn create_response(
 async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response {
     let mut chat = std::mem::take(&mut plan.chat);
     chat.stream = Some(stream);
-    let tools = chat_tools(&chat);
     let tool_choice = dynamo_tool_choice(&chat.tool_choice);
-    let tools_enabled = tools.as_ref().is_some_and(|tools| !tools.is_empty())
+    let tools_enabled = chat.tools.as_ref().is_some_and(|tools| !tools.is_empty())
         && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
-        .then(|| state.server_args.tool_call_parser.clone())
-        .flatten();
-    if tools_enabled && parser.is_none() {
-        return Failure::bad("tool calls require --tool-call-parser", Some("tools")).respond();
-    }
+    let parser = match chat_parser(&state, tools_enabled) {
+        Ok(parser) => parser,
+        Err(message) => return Failure::bad(message, Some("tools")).respond(),
+    };
+    let (chat, prompt, mut mm) = match prepare_chat_with_context(
+        &state,
+        chat,
+        None,
+        plan.initial_tools.take(),
+        &plan.standalone_outputs,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    let tools = chat_tools(&chat);
     let tools_slice = tools.as_deref().unwrap_or_default();
-
-    let (chat, prompt, mut mm) =
-        match prepare_chat_with_media(&state, chat, None, plan.initial_tools.take()) {
-            Ok(prepared) => prepared,
-            Err(response) => return response,
-        };
     let (reasoning_parser, require_reasoning) =
-        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+        prompt.reasoning(state.server_args.reasoning_parser.as_deref());
     let sampling = match chat_sampling(
         &chat,
         SamplingDefaults::RESPONSES,
@@ -245,6 +254,7 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
         tools_slice,
         chat.parallel_tool_calls,
         None,
+        plan.min_p,
         &state.server_args,
     ) {
         Ok(sampling) => sampling,
@@ -266,9 +276,12 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
     // One turn, one request: Responses has no `n`, and the store-free
     // sequence has nothing to fan out over.
     let rid = Rid::from_client(&format!("{}-0", plan.response_id));
+    let (text, input_ids) = prompt.into_inputs();
     let native = GenerateRequest {
         rid: rid.clone(),
-        text: Some(prompt),
+        text,
+        input_ids,
+        tekken_output_controls: state.mistral5,
         mm,
         // The rendered template owns its special tokens (chat's rule).
         skip_special_tokens: true,
@@ -397,6 +410,8 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
             ));
         }
     }
+    let min_p = body_lax_float(request, "min_p")
+        .map_err(|()| Failure::bad("min_p must be a number", Some("min_p")))?;
     let model = match request.get("model") {
         None | Some(Value::Null) => state.server_args.served_model_name.clone(),
         Some(Value::String(model)) if model.is_empty() => {
@@ -519,14 +534,37 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         }
     }
     let identities = ToolIdentities::new(&declarations, replayed_identities(request.get("input")));
+    let chat_tools = Value::Array(identities.chat_tools(&declarations));
     let initial_tools = if has_updates {
         Some(Value::Array(
             identities.chat_tools(&declared_tools(request.get("tools"))?),
         ))
+    } else if state.mistral5 && !declarations.is_empty() {
+        // Tekken renders the native inventory directly, without the text
+        // template's fallback to the typed request.
+        Some(chat_tools.clone())
     } else {
         None
     };
-    let messages = chat_messages(request, &identities)?;
+    // Inline inventories were already validated above. Do not synthesize
+    // system messages advertising tools the native prompt must omit.
+    let include_inline_tools = !(state.mistral5 && request["tool_choice"] == "none");
+    let messages = chat_messages(request, &identities, include_inline_tools)?;
+    // chat_messages has validated the outputs. Only assistant and system
+    // turns can merge or move, so tool positions survive normalization.
+    let mut standalone_outputs = Vec::new();
+    if state.mistral5
+        && let Some(items) = request["input"].as_array()
+    {
+        for item in items {
+            if matches!(
+                item["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            ) {
+                standalone_outputs.push(item.as_object().and_then(standalone_context_id).is_some());
+            }
+        }
+    }
     let max_output_tokens = match request.get("max_output_tokens") {
         None | Some(Value::Null) => None,
         Some(Value::Number(limit)) => match limit.as_u64() {
@@ -667,7 +705,6 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
         text = json!({"format": format});
     }
 
-    let chat_tools = Value::Array(identities.chat_tools(&declarations));
     let mut tool_choice = json!("auto");
     let mut echoed_tool_choice = json!("auto");
     if filled(request, "tool_choice") {
@@ -730,6 +767,8 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     });
     Ok(Plan {
         chat,
+        min_p,
+        standalone_outputs,
         initial_tools,
         response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
         created: unix_seconds_u32(),
@@ -766,7 +805,11 @@ fn inline_tools(inventory: Option<&Value>) -> Result<Vec<tools::Declaration>, Fa
 }
 
 /// Replay declarations where they appeared so the earlier prefix remains stable.
-fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Value>, Failure> {
+fn chat_messages(
+    request: &Value,
+    identities: &ToolIdentities,
+    include_inline_tools: bool,
+) -> Result<Vec<Value>, Failure> {
     let mut messages = Vec::new();
     match request.get("instructions") {
         None | Some(Value::Null) => {}
@@ -794,6 +837,9 @@ fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Val
         }
         Some(Value::Array(items)) => {
             for item in items {
+                if !include_inline_tools && item["type"] == "additional_tools" {
+                    continue;
+                }
                 messages.extend(input_item(item, identities)?);
             }
         }
@@ -808,7 +854,7 @@ fn chat_messages(request: &Value, identities: &ToolIdentities) -> Result<Vec<Val
         return Err(Failure::bad("input cannot be empty", Some("input")));
     }
     let mut turns = merge_assistant_turns(messages);
-    if inline_inventories(request).next().is_some() {
+    if include_inline_tools && inline_inventories(request).next().is_some() {
         if filled(request, "tools") && turns.first().is_some_and(|m| m.get("tools").is_some()) {
             turns.insert(0, json!({"role":"system","content":""}));
         }
@@ -1105,7 +1151,7 @@ fn chat_content(content: Option<&Value>, images_allowed: bool) -> Result<Value, 
                             })
                             .ok_or_else(|| {
                                 Failure::bad(
-                                    "images require inline PNG or JPEG data URLs or http(s) URLs",
+                                    "images require inline GIF, PNG, JPEG or WEBP data URLs or http(s) URLs",
                                     Some("input"),
                                 )
                             })?;

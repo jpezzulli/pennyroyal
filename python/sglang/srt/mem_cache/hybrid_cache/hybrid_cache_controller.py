@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -158,6 +159,7 @@ class HybridCacheController(BaseHiCacheController):
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
     ):
+        kv_scales_profile = self._has_kv_scales_profile()
         super().attach_storage_backend(
             storage_backend=storage_backend,
             prefetch_threshold=prefetch_threshold,
@@ -165,8 +167,12 @@ class HybridCacheController(BaseHiCacheController):
             storage_backend_extra_config=storage_backend_extra_config,
         )
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        # The base attach registers profile pools inside its rollback.
+        if not kv_scales_profile:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
 
     def register_host_pool_entry(self, entry: PoolEntry) -> None:
         if not isinstance(self.mem_pool_host, HostPoolGroup):
@@ -306,6 +312,105 @@ class HybridCacheController(BaseHiCacheController):
                 release_queue.queue.clear()
             self.prefetch_tokens_occupied = 0
 
+    def reserve_write(
+        self,
+        device_indices: torch.Tensor,
+        priority: Optional[int] = None,
+        node_id: int = -1,
+        extra_pools: Optional[list[PoolTransfer]] = None,
+        *,
+        shared_host_indices: torch.Tensor | None = None,
+        reservation_id: int | None = None,
+        reservation_span: int | None = None,
+        reservation_prefix: tuple[int, int] | None = None,
+    ) -> Optional[CacheOperation]:
+        """Claim this rank's rows, but do not submit the write."""
+        shared = getattr(self.mem_pool_host, "shared_across_ranks", False) is True
+        if shared_host_indices is None:
+            host_indices = self.mem_pool_host.alloc(len(device_indices))
+        else:
+            if not self.mem_pool_host.pin(shared_host_indices):
+                return None
+            host_indices = shared_host_indices
+        if host_indices is None:
+            return None
+        owned_transfers: list[tuple[PoolTransfer, torch.Tensor]] = []
+        if shared:
+            pool_transfers = self.mem_pool_host.resolve_host_transfers(
+                extra_pools,
+                primary_device_indices=device_indices,
+                primary_host_indices=host_indices,
+                allocated_out=owned_transfers,
+            )
+        else:
+            pool_transfers = self.mem_pool_host.resolve_host_transfers(
+                extra_pools,
+                primary_device_indices=device_indices,
+                primary_host_indices=host_indices,
+            )
+        if pool_transfers is None and extra_pools:
+            self.mem_pool_host.free(host_indices)
+            if shared:
+                self.mem_pool_host.commit_shared_releases(host_indices)
+            return None
+        if shared:
+            operation = CacheOperation(
+                host_indices,
+                device_indices,
+                node_id,
+                priority,
+                pool_transfers=pool_transfers or None,
+                reservation_id=reservation_id,
+                reservation_span=reservation_span,
+                reservation_prefix=reservation_prefix,
+            )
+            operation.reservation_owned_transfers = owned_transfers
+        else:
+            operation = CacheOperation(
+                host_indices,
+                device_indices,
+                node_id,
+                priority,
+                pool_transfers=pool_transfers or None,
+            )
+        return operation
+
+    def queue_write(self, operation: CacheOperation) -> torch.Tensor:
+        self.write_queue.append(operation)
+        self.start_writing()
+        return operation.host_indices
+
+    def discard_load(self, operation: CacheOperation) -> None:
+        """Release only device resources allocated for this load operation."""
+        full_allocator = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
+        )
+        if operation.device_indices.numel() > 0:
+            full_allocator.free(operation.device_indices)
+        for pool, free_fn, indices in getattr(
+            operation, "reservation_owned_device_transfers", []
+        ):
+            free_fn(indices)
+            pool.device_indices = None
+
+    def discard_write(self, operation: CacheOperation) -> None:
+        self.mem_pool_host.free(operation.host_indices)
+        owned_transfers = getattr(operation, "reservation_owned_transfers", None)
+        if owned_transfers is None:
+            self.mem_pool_host.release_transfers(operation.pool_transfers)
+        else:
+            for transfer, indices in owned_transfers:
+                if transfer.host_indices is indices:
+                    self.mem_pool_host.free(indices, pool=transfer.name)
+                    self.mem_pool_host.commit_shared_releases(
+                        indices, pool=transfer.name
+                    )
+                    transfer.host_indices = None
+        if getattr(self.mem_pool_host, "shared_across_ranks", False):
+            self.mem_pool_host.commit_shared_releases(operation.host_indices)
+
     def write(
         self,
         device_indices: torch.Tensor,
@@ -313,29 +418,10 @@ class HybridCacheController(BaseHiCacheController):
         node_id: int = -1,
         extra_pools: Optional[list[PoolTransfer]] = None,
     ) -> Optional[torch.Tensor]:
-        host_indices = self.mem_pool_host.alloc(len(device_indices))
-        if host_indices is None:
+        operation = self.reserve_write(device_indices, priority, node_id, extra_pools)
+        if operation is None:
             return None
-        pool_transfers = self.mem_pool_host.resolve_host_transfers(
-            extra_pools,
-            primary_device_indices=device_indices,
-            primary_host_indices=host_indices,
-        )
-        if pool_transfers is None and extra_pools:
-            self.mem_pool_host.free(host_indices)
-            return None
-
-        self.write_queue.append(
-            CacheOperation(
-                host_indices,
-                device_indices,
-                node_id,
-                priority,
-                pool_transfers=pool_transfers or None,
-            )
-        )
-        self.start_writing()
-        return host_indices
+        return self.queue_write(operation)
 
     def _move_op_indices(
         self, op: CacheOperation
@@ -346,18 +432,110 @@ class HybridCacheController(BaseHiCacheController):
         self, op: CacheOperation
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[list[PoolTransfer]]]:
         host_group = self.mem_pool_host
-        if self.io_backend != "kernel" or host_group.layout != "page_first":
+        anchor_host_pool = host_group.anchor_entry.host_pool
+        shared_write = getattr(
+            getattr(anchor_host_pool, "allocator", None), "shared_across_ranks", False
+        )
+        stream = getattr(
+            getattr(self, "l2_transfer_engine", None),
+            "device_to_host_stream",
+            None,
+        )
+        if shared_write:
+            # Select once while host indices are still on the CPU.  Anchor-derived
+            # sidecars reuse this exact pair; private GDP/Mamba indices are untouched.
+            # A shallow copy preserves the tree-owned, unfiltered operation.
+            from sglang.srt.mem_cache.pool_host.shared import owner_filter
+
+            filtered_op = copy.copy(op)
+
+            def select_owned(host_pool, host_indices, device_indices):
+                if device_indices.is_cuda:
+                    if stream is None:
+                        raise RuntimeError(
+                            "Shared page selection requires the L2 device-to-host stream"
+                        )
+                    # Issue the asynchronous gather on the same stream as the
+                    # subsequent backup, and retain the unfiltered source storage.
+                    previous_stream = torch.cuda.current_stream(device_indices.device)
+                    with torch.cuda.stream(stream):
+                        if previous_stream != stream:
+                            stream.wait_stream(previous_stream)
+                        return owner_filter(host_pool, host_indices, device_indices)
+                return owner_filter(host_pool, host_indices, device_indices)
+
+            filtered_host, filtered_device = select_owned(
+                anchor_host_pool, op.host_indices, op.device_indices
+            )
+            filtered_op.host_indices = filtered_host
+            filtered_op.device_indices = filtered_device
+
+            filtered_transfers = []
+            for transfer in op.pool_transfers or []:
+                entry = host_group.entry_map[transfer.name]
+                shared_entry = transfer.name in (
+                    PoolName.INDEXER,
+                    PoolName.KV_SCALES,
+                ) or getattr(
+                    getattr(entry.host_pool, "allocator", None),
+                    "shared_across_ranks",
+                    False,
+                )
+                if shared_entry:
+                    if transfer.indices_from_pool == host_group.anchor_entry.name:
+                        transfer_host = filtered_host
+                        transfer_device = filtered_device
+                    else:
+                        transfer_host, transfer_device = select_owned(
+                            entry.host_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                        )
+                    transfer = replace(
+                        transfer,
+                        host_indices=transfer_host,
+                        device_indices=transfer_device,
+                    )
+                filtered_transfers.append(transfer)
+            filtered_op.pool_transfers = filtered_transfers or None
+            op = filtered_op
+
+        def move_hybrid():
+            if shared_write and stream is not None and op.device_indices.is_cuda:
+                previous_stream = torch.cuda.current_stream(op.device_indices.device)
+                with torch.cuda.stream(stream):
+                    if previous_stream != stream:
+                        stream.wait_stream(previous_stream)
+                    return self.move_hybrid_indices(op)
             return self.move_hybrid_indices(op)
+
+        if self.io_backend != "kernel" or host_group.layout != "page_first":
+            return move_hybrid()
         if not getattr(host_group, "supports_per_pool_backup_indices", False):
             if not getattr(host_group, "can_use_write_back_jit", False):
-                return self.move_hybrid_indices(op)
+                return move_hybrid()
             return op.host_indices, op.device_indices, op.pool_transfers
 
         def move_for_pool(host_pool, host_indices, device_indices):
+            shared_host = getattr(
+                getattr(host_pool, "allocator", None), "shared_across_ranks", False
+            )
+            if shared_host and host_indices.is_cuda:
+                raise RuntimeError(
+                    "Shared host indices must remain on CPU for write-back"
+                )
             if getattr(host_pool, "can_use_write_back_jit", False):
                 if host_indices.is_cuda:
                     host_indices = host_indices.cpu()
                 return host_indices, device_indices
+            if (
+                shared_host
+                and stream is not None
+                and device_indices.is_cuda
+                and not host_indices.is_cuda
+            ):
+                with torch.cuda.stream(stream):
+                    return self.move_indices(host_indices, device_indices)
             return self.move_indices(host_indices, device_indices)
 
         host_indices, device_indices = move_for_pool(
@@ -503,7 +681,12 @@ class HybridCacheController(BaseHiCacheController):
         priority: Optional[int] = None,
         node_id: int = -1,
         extra_pools: Optional[list[PoolTransfer]] = None,
-    ) -> Optional[torch.Tensor]:
+        *,
+        reservation_id: int | None = None,
+        reservation_span: int | None = None,
+        reservation_prefix: tuple[int, int] | None = None,
+        enqueue: bool = True,
+    ) -> Optional[torch.Tensor | CacheOperation]:
         need_load_kv = host_indices.numel() > 0
 
         full_allocator = getattr(
@@ -518,26 +701,43 @@ class HybridCacheController(BaseHiCacheController):
             if device_indices is None:
                 return None
 
+        owned_device_transfers = []
+        shared = getattr(self.mem_pool_host, "shared_across_ranks", False)
         pool_transfers = self._resolve_device_transfers(
             extra_pools,
             kv_device_indices=device_indices,
             kv_host_indices=host_indices,
+            allocated_out=owned_device_transfers if shared else None,
         )
         if pool_transfers is None and extra_pools:
             if need_load_kv:
                 full_allocator.free(device_indices)
             return None
 
-        self.load_queue.append(
-            CacheOperation(
+        if shared:
+            operation = CacheOperation(
+                host_indices,
+                device_indices,
+                node_id,
+                priority,
+                pool_transfers=pool_transfers or None,
+                reservation_id=reservation_id,
+                reservation_span=reservation_span,
+                reservation_prefix=reservation_prefix,
+            )
+            operation.reservation_owned_device_transfers = owned_device_transfers
+        else:
+            operation = CacheOperation(
                 host_indices,
                 device_indices,
                 node_id,
                 priority,
                 pool_transfers=pool_transfers or None,
             )
-        )
-        return device_indices
+        if enqueue:
+            self.load_queue.append(operation)
+            return device_indices
+        return operation
 
     def prefetch(
         self,
@@ -546,6 +746,8 @@ class HybridCacheController(BaseHiCacheController):
         last_hash: Optional[str] = None,
         prefix_keys: Optional[List[str]] = None,
         extra_pools: Optional[list[PoolTransfer]] = None,
+        *,
+        enqueue: bool = True,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             request_id,
@@ -554,7 +756,8 @@ class HybridCacheController(BaseHiCacheController):
             prefix_keys=prefix_keys,
             pool_transfers=extra_pools,
         )
-        self.prefetch_queue.put(operation)
+        if enqueue:
+            self.prefetch_queue.put(operation)
         return operation
 
     def write_storage(
@@ -890,17 +1093,23 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]],
         kv_device_indices: Optional[torch.Tensor] = None,
         kv_host_indices: Optional[torch.Tensor] = None,
+        allocated_out: list[tuple[PoolTransfer, Callable, torch.Tensor]] | None = None,
     ) -> Optional[list[PoolTransfer]]:
         """Allocate unresolved side-pool device indices atomically."""
         if not extra_pools:
             return None
         newly_allocated: list[tuple[PoolTransfer, Callable, torch.Tensor]] = []
         derived_transfers: list[PoolTransfer] = []
+        original_transfers = [
+            (pool, pool.host_indices, pool.device_indices) for pool in extra_pools
+        ]
 
         def rollback_allocated() -> None:
             for prev_pool, prev_free_fn, prev_indices in newly_allocated:
                 prev_free_fn(prev_indices)
-                prev_pool.device_indices = None
+            for pool, host_indices, device_indices in original_transfers:
+                pool.host_indices = host_indices
+                pool.device_indices = device_indices
 
         for pool in extra_pools:
             if pool.indices_from_pool is not None:
@@ -927,7 +1136,10 @@ class HybridCacheController(BaseHiCacheController):
                 rollback_allocated()
                 return None
             pool.device_indices = indices
-            newly_allocated.append((pool, free_fn, indices))
+            allocated = (pool, free_fn, indices)
+            newly_allocated.append(allocated)
+            if allocated_out is not None:
+                allocated_out.append(allocated)
 
         # Assign indices to deferred pools from their source.
         for pool in derived_transfers:
@@ -971,3 +1183,30 @@ class HybridCacheController(BaseHiCacheController):
             )
             for i, pool in enumerate(PoolName):
                 ack.pool_hits[pool.value] = packed[i].item()
+
+            nonkv_transfers = [
+                transfer
+                for transfer in ack.operation.pool_transfers or []
+                if transfer.indices_from_pool != PoolName.KV
+            ]
+            all_sidecars_complete = all(
+                ack.pool_hits.get(transfer.name.value, 0) == len(transfer.keys or [])
+                for transfer in nonkv_transfers
+            )
+            trailing_mamba_complete = any(
+                transfer.name == PoolName.MAMBA
+                and transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+                and len(transfer.keys or []) == 1
+                and ack.pool_hits.get(PoolName.MAMBA.value, 0) == 1
+                for transfer in nonkv_transfers
+            )
+            if all_sidecars_complete and trailing_mamba_complete:
+                # _page_transfer_sidecar reads only after local KV and
+                # KV-derived pools complete. A peer that did not complete them
+                # publishes zero sidecar hits, so the MIN above vetoes this
+                # refresh; checking every sidecar also rejects short SWA/etc.
+                # This is the actual restore completion signal, independent of
+                # scheduler completed_tokens or later tree deduplication.
+                refresh = getattr(self.storage_backend, "refresh_l3_mtime", None)
+                if refresh is not None:
+                    refresh(ack.operation.hash_value)

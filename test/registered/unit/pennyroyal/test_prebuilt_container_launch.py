@@ -8,7 +8,9 @@ No GPU, no container runtime, no registry and no model: docker is a capturing
 stub and the server binary is a capturing script that records its argv.
 """
 
+import contextlib
 import csv
+import io
 import itertools
 import json
 import os
@@ -18,7 +20,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+import pytest
 import yaml
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -96,6 +100,17 @@ CONTROLLED = (
     "PENNY_MOE_RUNNER_BACKEND",
     "PENNY_MEM_FRACTION_STATIC",
     "TILELANG_CACHE_DIR",
+    "PENNY_REASONING_EFFORT",
+    "SGLANG_SM120_ONLINE_MXFP8",
+    "SGLANG_FORWARD_UNKNOWN_TOOLS",
+    "SGL_MM_RS_CACHE_BYTES",
+    "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+    "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
+    "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
+    "SGLANG_AUTO_NUMA_BIND",
+    "SGLANG_QSA_STALL_DIAGNOSTICS",
+    "PENNY_GRAFANA_LIVE_URL",
+    "PENNY_GRAFANA_LIVE_TOKEN_FILE",
     "PYTORCH_CUDA_ALLOC_CONF",
     "PENNYROYAL_LAUNCH_CUDA_ALLOC_CONF",
     "PYTORCH_ALLOC_CONF",
@@ -281,6 +296,10 @@ def test_next_defaults_the_accepted_gdn_mode(tmp_path):
             assert result.returncode == 0, (startup, result.stderr)
             assert env["gdn_fp16_accum_mma"] == value, env
             modes[label] = env["namespace"]
+            manifest = Path(env["namespace"]) / "namespace-identity.json"
+            fields = json.loads(manifest.read_text())["identity"]["fields"]
+            assert fields["gdn_fp16_accum_mma"] == ("on" if value == "1" else "off")
+            assert fields["gdn_mtp_cache_mode"] == "none"
         # Only the literal 1 enables the kernels, and only the resolved mode is
         # cache identity: a value that does not enable must not fork the root.
         assert modes["explicit on"] == modes["default"] != modes["off"], modes
@@ -1748,7 +1767,9 @@ def test_launcher_refuses_missing_or_unreadable_inputs(tmp_path):
 
 def make_checkpoint(path: Path, marker: str) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    (path / "config.json").write_text(json.dumps({"marker": marker}))
+    (path / "config.json").write_text(
+        json.dumps({"marker": marker, "model_type": "qwen4_exp"})
+    )
     (path / "tokenizer.json").write_text(json.dumps({"marker": marker}))
     weights = path / "model.safetensors"
     if not weights.is_file():
@@ -1784,12 +1805,13 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
     fake_python.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        # The FR-Spec launch is one interpreter, so the recipe execs this
-        # stand-in on the launcher itself and the stand-in plays that part.
-        'if [[ "${1:-}" == *frspec_launch.py ]]; then\n'
-        '  exec bash "$REPO_ROOT/.venv/bin/frspec-launch-stand-in" "$@"\n'
-        "fi\n"
         'code="${*}"\n'
+        'if [[ "$code" == *launch_precision* ]]; then\n'
+        "  precision=rowwise_fp8\n"
+        '  if [[ "${SGLANG_SM120_ONLINE_MXFP8:-}" == false ]]; then precision=false; fi\n'
+        '  printf "2.9.0\\n%s\\n" "$precision"\n'
+        "  exit 0\n"
+        "fi\n"
         'if [[ "$code" != *device_count* ]]; then\n'
         "  printf 2.9.0\n"
         "  exit 0\n"
@@ -1811,96 +1833,33 @@ def image_root(tmp_path: Path) -> tuple[Path, Path, Path]:
         "fi\n"
     )
     fake_python.chmod(0o755)
-    # The launcher part, in the same image root: the recipe hands this stand-in
-    # the flags it builds, so the count check, the namespace derivation and the
-    # exec all happen where the real launcher does them, in the one interpreter
-    # the recipe starts. The device answer follows the same
-    # CUDA_VISIBLE_DEVICES/FAKE_CUDA_DEVICES rule as the -c probe above, and the
-    # namespace comes from the real helper, so a root is only shared or split for
-    # the reasons the real launch shares or splits one.
-    (root / ".venv" / "bin" / "frspec-launch-stand-in").write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-shift  # the launcher script the recipe named, which this stand-in answers for
-tp=1; base=; slug=; repo=; map=; target=; count=0
-fields=(); server=()
-expect=
-while [[ $# -gt 0 ]]; do
-  argument="$1"; shift
-  if [[ -n "$expect" ]]; then
-    case "$expect" in
-      tp) tp="$argument" ;;
-      base) base="$argument" ;;
-      slug) slug="$argument" ;;
-      repo) repo="$argument" ;;
-      map) map="$argument" ;;
-      field) fields+=(--field "$argument") ;;
-      model) target="${argument#target=}" ;;
-    esac
-    expect=
-    continue
-  fi
-  case "$argument" in
-    --) server=("$@"); break ;;
-    --tp-size) expect=tp ;;
-    --base-root) expect=base ;;
-    --slug) expect=slug ;;
-    --git-repo) expect=repo ;;
-    --token-map) expect=map ;;
-    --field) expect=field ;;
-    --model) expect=model ;;
-    *) echo "stand-in launcher: unexpected argument $argument" >&2; exit 7 ;;
-  esac
-done
-required="$tp"
-case "${SGLANG_MM_PREPROCESS_DEVICE:-cpu}" in
-  cuda:*)
-    index="${SGLANG_MM_PREPROCESS_DEVICE#cuda:}"
-    if [[ "$index" =~ ^[0-9]+$ ]] && (( index >= tp )); then required=$(( index + 1 )); fi
-    ;;
-esac
-if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
-  IFS=, read -r -a visible <<< "$CUDA_VISIBLE_DEVICES"
-  count="${#visible[@]}"
-else
-  count="${FAKE_CUDA_DEVICES:-1}"
-fi
-# Like torch, only the intersection is countable.
-granted="${FAKE_CUDA_DEVICES:-1}"
-(( count > granted )) && count="$granted"
-if (( count < required )); then
-  echo "TP_SIZE=$tp needs at least $required visible CUDA device(s), but only $count is visible (CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES:-}', SGLANG_MM_PREPROCESS_DEVICE=${SGLANG_MM_PREPROCESS_DEVICE:-cpu})." >&2
-  echo "TP_SIZE does not grant GPU access." >&2
-  exit 1
-fi
-if [[ -n "$base" ]]; then
-  # The three fields the launcher adds beside the recipe's: the map as it ships,
-  # the precision this install resolves, and the version it reports.
-  map_sha="$(sha256sum "$map" | cut -d' ' -f1)"
-  namespace="$(python3 "$REPO_ROOT/scripts/pennyroyal/derive_namespace.py" \
-    --base-root "$base" --slug "$slug" --git-repo "$repo" \
-    --model "target=$target" \
-    ${fields[@]+"${fields[@]}"} \
-    --field "draft_token_map_sha256=$map_sha" \
-    --field "online_mxfp8=false" \
-    --field "torch_version=2.9.0")"
-  export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR="$namespace"
-  echo "NIXL FILE namespace: $namespace"
-fi
-exec "$REPO_ROOT/.venv/bin/sglang" "${server[@]}"
-"""
-    )
-    (root / ".venv" / "bin" / "frspec-launch-stand-in").chmod(0o755)
     sglang = root / ".venv" / "bin" / "sglang"
     sglang.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        'if [[ -n "${PENNYROYAL_NATIVE_ROOT:-}" ]]; then\n'
+        "  for key in PENNYROYAL_NATIVE_ROOT TP_SIZE CUDA_VISIBLE_DEVICES FAKE_CUDA_DEVICES "
+        "SGLANG_MM_PREPROCESS_DEVICE SGLANG_MAMBA_CONV_DTYPE NIXL_STORAGE_BASE "
+        "SGLANG_SM120_ONLINE_MXFP8 FLASHINFER_GDN_FP16_ACCUM_MMA PENNY_PLE_BACKEND "
+        "PLE_MANIFEST_SHA SGL_MM_RS_CACHE_BYTES SGLANG_MM_RS_CACHE_BYTES "
+        "SGLANG_HICACHE_MAMBA_EXTRA_GB SGLANG_HICACHE_TORCH_PINNED_ALLOC "
+        "SGLANG_HICACHE_NIXL_MAX_CACHE_GB PENNY_GRAFANA_LIVE_URL PENNY_GRAFANA_LIVE_TOKEN_FILE "
+        "SGLANG_QSA_STALL_DIAGNOSTICS SGLANG_AUTO_NUMA_BIND; do\n"
+        '    if [[ -v "$key" ]]; then printf "%s=%s\\0" "$key" "${!key}"; fi\n'
+        '  done > "$SGLANG_CAPTURE.native"\n'
+        "fi\n"
         ': > "$SGLANG_CAPTURE"\n'
         ': > "$SGLANG_ENV_CAPTURE"\n'
         'for argument in "$@"; do printf "%s\\n" "$argument" >> "$SGLANG_CAPTURE"; done\n'
         'printf "namespace=%s\\n" "${SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "cache=%s\\n" "${SGLANG_CACHE_DIR:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         'printf "tilelang=%s\\n" "${TILELANG_CACHE_DIR:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        "for key in SGL_MM_RS_CACHE_BYTES SGLANG_HICACHE_MAMBA_EXTRA_GB "
+        "SGLANG_HICACHE_TORCH_PINNED_ALLOC SGLANG_HICACHE_NIXL_MAX_CACHE_GB "
+        "SGLANG_AUTO_NUMA_BIND SGLANG_QSA_STALL_DIAGNOSTICS "
+        "PENNY_GRAFANA_LIVE_URL PENNY_GRAFANA_LIVE_TOKEN_FILE; do\n"
+        '  printf "%s=%s\\n" "$key" "${!key:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
+        "done\n"
         'printf "cuda=%s\\n" "${CUDA_VISIBLE_DEVICES:-unset}" >> "$SGLANG_ENV_CAPTURE"\n'
         # The settings the launcher can forward with -e, recorded as the server
         # actually receives them: a mounted script that exports a fixed value
@@ -2069,6 +2028,224 @@ def prepared_config(
     return directory
 
 
+@pytest.fixture(autouse=True)
+def checkout_imports(monkeypatch):
+    # The CI runner executes this file directly. Native setup makes the same
+    # checkout importable before the CLI imports scripts.pennyroyal.
+    monkeypatch.syspath_prepend(str(REPO))
+
+
+@contextlib.contextmanager
+def native_args(argv, environment):
+    """Parse the recorded exec with the actual CLI and a simulated device grant."""
+    import torch
+
+    from sglang.srt.server_args import prepare_server_args
+
+    assert argv[0] == "serve"
+    count = min(
+        int(environment.get("FAKE_CUDA_DEVICES", 1)),
+        len(environment["CUDA_VISIBLE_DEVICES"].split(",")),
+    )
+    with (
+        patch.dict(os.environ, environment, clear=True),
+        patch("logging.basicConfig"),  # Parsing normally replaces all root handlers.
+        patch.object(torch.cuda, "device_count", return_value=count),
+        patch.object(torch.cuda, "is_available", return_value=count > 0),
+        patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+    ):
+        yield prepare_server_args(argv[1:])
+
+
+def run_native_to_http(args):
+    """Run the real native hook with the model and both HTTP entry points intercepted."""
+    from sglang import launch_server
+    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+
+    architecture = (
+        "Mistral5ForConditionalGeneration"
+        if args.model_config_parser == "mistral"
+        else "Qwen4ExpForConditionalGeneration"
+    )
+
+    class AtHttpDispatch(Exception):
+        pass
+
+    rust, python = Mock(), Mock()
+    # A real server blocks here. No setup after dispatch may satisfy a check.
+    rust.launch_rust_server.side_effect = AtHttpDispatch
+    with (
+        pytest.MonkeyPatch.context() as modules,
+        patch.object(args, "get_model_config") as model,
+        # Run the actual NEXTN resolver, excluding unrelated hardware discovery.
+        patch.object(
+            args,
+            "_run_resolution_pipeline",
+            side_effect=lambda: handle_speculative_decoding(args),
+        ),
+    ):
+        model.return_value.hf_config.architectures = [architecture]
+        model.return_value.hf_text_config.mtp_n_layers = 1
+        model.return_value.context_len = 8192
+        modules.setitem(sys.modules, "sglang.srt.entrypoints.rust_launch", rust)
+        modules.setitem(sys.modules, "sglang.srt.entrypoints.http_server", python)
+        with pytest.raises(AtHttpDispatch):
+            launch_server.run_server(args)
+        rust.launch_rust_server.assert_called_once_with(args)
+        python.launch_server.assert_not_called()
+        assert launch_server.envs.SGLANG_RUST_BUILD_MODE.get() == "never"
+        assert resolving_view(args).speculative_draft_model_path == args.model_path
+
+
+def native_startup(argv, environment):
+    from scripts.pennyroyal import frspec_launch
+
+    with (
+        native_args(argv, environment) as args,
+        patch("torch.__version__", "2.9.0"),
+    ):
+        run_native_to_http(args)
+        return os.environ.get(frspec_launch.NIXL_STORAGE_DIR_ENV, "unset")
+
+
+def lechonk_launch(tmp_path, *options, **settings):
+    from scripts.pennyroyal.test_lechonk_recipe import LechonkRecipeLaunchTest
+
+    run, recorded, argv, probes = LechonkRecipeLaunchTest()._launch(
+        tmp_path, presets=settings, args=options
+    )
+    assert run.returncode == 0 and not probes, run.stderr
+    return argv, {k: v for k, v in recorded.items() if v != "__absent__"}
+
+
+def test_lechonk_native_cli_and_startup_report(tmp_path, capsys):
+    for overrides in (False, True):
+        options = (
+            (
+                "--context-length",
+                "32768",
+                "--mem-fraction-static",
+                "0.9",
+                "--chunked-prefill-size",
+                "4096",
+                "--max-total-tokens",
+                "65536",
+            )
+            if overrides
+            else ()
+        )
+        settings = (
+            {"CONTEXT_LENGTH": "4096", "PREFILL_CHUNK_SIZE": "1024"}
+            if overrides
+            else {}
+        )
+        argv, env = lechonk_launch(tmp_path, *options, **settings)
+        with native_args(argv, env) as args:
+            assert args.model_config_parser == "mistral"
+            assert args.speculative_algorithm == "NEXTN"
+            assert args.context_length == (32768 if overrides else None)
+            assert args.max_total_tokens == (65536 if overrides else None)
+            assert args.mem_fraction_static == (0.9 if overrides else 0.95)
+            assert args.chunked_prefill_size == (4096 if overrides else 5888)
+            assert not args.language_model_only
+            run_native_to_http(args)
+            report = capsys.readouterr().out
+            assert "Penny Royal LeChonk Nano" in report
+            assert f"Context: {32768 if overrides else 8192}" in report
+            assert (
+                f"KV cap: {65536 if overrides else 'automatic'} | KV: fp8_e4m3"
+                in report
+            )
+            assert "Requests: 8 | Mamba slots: 40" in report
+            assert "Host tier: 48 GB" in report and "NIXL FILE: off" in report
+            assert "NEXTN: 3 steps, 4 tokens | FR-Spec: off" in report
+            assert len(report.splitlines()) <= 20
+            assert "consolidated.00.00.pt" not in report
+            assert "HF_HOME" not in report
+
+
+def test_lechonk_file_cache_uses_the_bundled_draft_and_resolved_context(tmp_path):
+    root, _, _ = image_root(tmp_path)
+    disk = tmp_path / "beta disk"
+    argv, env = lechonk_launch(
+        tmp_path, "--nixl", "on", "--nixl-storage-base", str(disk), REPO_ROOT=str(root)
+    )
+    namespace = Path(native_startup(argv, env))
+    assert namespace.parent == disk
+    manifest = json.loads((namespace / "namespace-identity.json").read_text())
+    fields = manifest["identity"]["fields"]
+    assert fields["cache_layout"] == "packed_kv_gdp_index_scales_v1"
+    assert fields["target_kv_dtype"] == fields["draft_kv_dtype"] == "fp8_e4m3"
+    assert fields["context_length"] == "8192"
+    assert Path(native_startup(argv + ["--context-length", "4096"], env)) != namespace
+
+
+def test_lechonk_native_preflight_rejects_invalid_limits(tmp_path, capsys):
+    from sglang import launch_server
+
+    for settings, options, reason in (
+        ({"MAX_TOTAL_TOKENS": "0"}, (), "whole pages"),
+        ({"MAX_TOTAL_TOKENS": "-131072"}, (), "whole pages"),
+        ({"MAX_TOTAL_TOKENS": "1048600"}, (), "whole pages"),
+        (
+            {"MAX_TOTAL_TOKENS": "524288", "CONTEXT_LENGTH": "1048576"},
+            (),
+            "requested context",
+        ),
+        ({"SGLANG_MAMBA_CONV_DTYPE": "float8"}, (), "SGLANG_MAMBA_CONV_DTYPE"),
+        ({}, ("--max-running-requests", "0"), "capacities"),
+        ({}, ("--chunked-prefill-size", "2049"), "multiples of 64"),
+        ({}, ("--mem-fraction-static", "1"), "mem-fraction-static"),
+        ({}, ("--kv-cache-dtype", "fp8_e5m2"), "kv-cache-dtype"),
+    ):
+        argv, env = lechonk_launch(tmp_path, *options, **settings)
+        with (
+            native_args(argv, env) as args,
+            patch.object(
+                args,
+                "resolve_once",
+                side_effect=AssertionError("invalid launch reached model resolution"),
+            ),
+            pytest.raises(SystemExit, match=reason),
+        ):
+            launch_server.run_server(args)
+    for name, value, option in (
+        ("CONTEXT_LENGTH", "abc", "--context-length"),
+        ("WATCHDOG_TIMEOUT", "soon", "--watchdog-timeout"),
+        ("MAX_TOTAL_TOKENS", "bad", "--max-total-tokens"),
+    ):
+        argv, env = lechonk_launch(tmp_path, **{name: value})
+        with pytest.raises(SystemExit) as error, native_args(argv, env):
+            pytest.fail("invalid argument reached native preflight")
+        assert error.value.code == 2
+        assert option in capsys.readouterr().err
+
+
+def test_lechonk_native_preflight_requires_the_four_released_shards(tmp_path):
+    from scripts.pennyroyal import frspec_launch
+    from scripts.pennyroyal.test_lechonk_recipe import LECHONK_SHARDS
+
+    argv, env = lechonk_launch(tmp_path)
+    with native_args(argv, env) as args:
+        index = Path(args.model_path) / "consolidated.safetensors.index.json"
+        frspec_launch.check_native_inputs(args)
+        for broken in ("{}", '{"weight_map":'):
+            index.write_text(broken)
+            with pytest.raises(SystemExit, match="Cannot read the consolidated index"):
+                frspec_launch.check_native_inputs(args)
+        for files in (
+            (),
+            LECHONK_SHARDS[:-1],
+            (*LECHONK_SHARDS[:-1], "extra.safetensors"),
+            (*LECHONK_SHARDS, None),
+            (*LECHONK_SHARDS, "fifth.safetensors"),
+        ):
+            index.write_text(json.dumps({"weight_map": dict(enumerate(files))}))
+            with pytest.raises(SystemExit, match="four released shards"):
+                frspec_launch.check_native_inputs(args)
+
+
 def launch(
     tmp_path: Path,
     startup: Path | None,
@@ -2079,10 +2256,13 @@ def launch(
     env: dict | None = None,
     profile: str | tuple[str, ...] | None = None,
     entrypoint: Path | None = None,
+    recipe_args: tuple[str, ...] = (),
 ):
     root, capture, env_capture = image_root(tmp_path)
     capture.unlink(missing_ok=True)
     env_capture.unlink(missing_ok=True)
+    native = capture.with_suffix(".native")
+    native.unlink(missing_ok=True)
     cache = tmp_path / "cache root"
     cache.mkdir(exist_ok=True)
     nixl = tmp_path / "nixl root"
@@ -2100,6 +2280,7 @@ def launch(
         command = ["bash", str(ENTRYPOINT), "exec", "bash", str(startup)]
     else:
         command = ["bash", str(startup)]
+    command.extend(recipe_args)
     result = subprocess.run(
         command,
         env=clean_env(
@@ -2126,13 +2307,379 @@ def launch(
     argv = capture.read_text().splitlines() if capture.exists() else None
     recorded = env_capture.read_text().splitlines() if env_capture.exists() else []
     server_env = dict(line.split("=", 1) for line in recorded)
+    if native.exists():
+        environment = dict(
+            pair.split("=", 1) for pair in native.read_text().split("\0") if pair
+        )
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                server_env["namespace"] = native_startup(argv, environment)
+        except SystemExit as exc:
+            result.returncode = 1
+            result.stderr += str(exc)
+            argv = None
+        result.stdout += output.getvalue()
     return result, argv, server_env, (root, cache, nixl)
+
+
+def flash_next_routes(tmp_path):
+    name = "start-flash-next-frspec.sh"
+    config = prepared_config(tmp_path, name)
+    return (
+        dict(startup=RECIPES / "serve-flash-next-frspec.sh", through_entrypoint=False),
+        dict(startup=None, profile="next"),
+        dict(startup=config / name),
+    )
+
+
+def test_flash_next_switches_override_saved_inputs_before_launch(tmp_path):
+    target = make_checkpoint(tmp_path / "other model", "other")
+    cache = tmp_path / "other cache"
+    cache.mkdir()
+    url = "ws://localhost:3300/subpath/api/live/push/test"
+    token_file = str(tmp_path / "private credential")
+    Path(token_file).write_text("placeholder-token")
+    options = (
+        "--model-path",
+        str(target),
+        "--cache-base",
+        str(cache),
+        "--served-model-name",
+        "my next",
+        "--tp-size=1",
+        "--max-running-requests",
+        "5",
+        "--max-mamba-cache-size",
+        "28",
+        "--reasoning-effort",
+        "xhigh",
+        "--mtp-policy",
+        "fixed-w4",
+        "--ple-backend",
+        "ram",
+        "--hicache-size",
+        "48",
+        "--hicache-mamba-extra-gb",
+        "6.77",
+        "--nixl",
+        "off",
+        "--mm-preprocess-cache-size-mb",
+        "128",
+        "--rust-mm-cache-size-mb",
+        "3072",
+        "--mm-preprocess-device",
+        "cpu",
+        "--auto-numa-bind",
+        "off",
+        "--qsa-stall-diagnostics",
+        "on",
+        "--grafana-live-url",
+        url,
+        "--grafana-live-token-file",
+        token_file,
+    )
+    env = qualified_env(
+        tmp_path,
+        TP_SIZE="2",
+        MAX_RUNNING_REQUESTS="4",
+        MAX_MAMBA_CACHE_SIZE="24",
+        SERVED_MODEL_NAME="other",
+        PENNY_REASONING_EFFORT="low",
+        PENNY_MTP_POLICY="tiered",
+        PENNY_HICACHE_SIZE_GB="12",
+        PENNY_PLE_BACKEND="nvme",
+        SGLANG_AUTO_NUMA_BIND="true",
+        SGLANG_MM_PREPROCESS_DEVICE="cuda:1",
+        SGL_MM_RS_CACHE_BYTES="5",
+        PENNY_MM_PREPROCESS_CACHE_SIZE_MB="55",
+        SGLANG_HICACHE_MAMBA_EXTRA_GB="1",
+        SGLANG_QSA_STALL_DIAGNOSTICS="0",
+        NIXL="on",
+    )
+    for route in flash_next_routes(tmp_path):
+        result, argv, server, _ = launch(
+            tmp_path,
+            **route,
+            env=env,
+            recipe_args=options,
+            nixl_root=tmp_path / "no disk mount",
+        )
+        assert result.returncode == 0, (route, result.stderr)
+        for flag, value in {
+            "--model-path": str(target),
+            "--served-model-name": "my next",
+            "--tp": "1",
+            "--max-running-requests": "5",
+            "--max-mamba-cache-size": "28",
+            "--hicache-size": "48",
+            "--mem-fraction-static": "0.97",
+            "--mm-preprocess-cache-size-mb": "128",
+            "--image-processor-backend": "pil",
+        }.items():
+            assert values_after(argv, flag) == [value], (route, flag, argv)
+        assert "--max-total-tokens" not in argv
+        assert "--hicache-storage-backend" not in argv
+        assert "--ple-offload-embedding" in argv
+        kwargs = json.loads(argv_after(argv, "--default-chat-template-kwargs"))
+        assert kwargs["reasoning_effort"] == "xhigh"
+        assert server["tilelang"] == str(cache / "tilelang")
+        assert server["cache"] == str(cache / "sglang")
+        assert server["SGL_MM_RS_CACHE_BYTES"] == "3221225472"
+        assert server["SGLANG_HICACHE_MAMBA_EXTRA_GB"] == "6.77"
+        assert server["SGLANG_AUTO_NUMA_BIND"] == "false"
+        assert server["SGLANG_QSA_STALL_DIAGNOSTICS"] == "true"
+        assert server["PENNY_GRAFANA_LIVE_URL"] == url
+        assert server["PENNY_GRAFANA_LIVE_TOKEN_FILE"] == token_file
+        for private in (url, token_file, "placeholder-token"):
+            assert private not in result.stdout + result.stderr
+            assert private not in argv
+        for setting in (
+            "Served name: my next",
+            "Reasoning effort: xhigh",
+            "KV cap: automatic",
+            "Static memory fraction: 0.97",
+            "Host tier: 48 GB",
+            "Storage backend: none",
+            "Extra Mamba share within host budget: 6.77 GB",
+            "Grafana Live: configured",
+            "Rust image cache: 3221225472 bytes",
+            "QSA stall diagnostics: true",
+        ):
+            assert setting in result.stdout, (route, setting, result.stdout)
+
+
+def test_flash_next_cap_topology_and_storage_switches(tmp_path):
+    storage = tmp_path / "other disk"
+    storage.mkdir()
+    config = RECIPES / "nixl-posix-frspec.toml"
+    cache = tmp_path / "explicit tilelang"
+    options = (
+        "--tp",
+        "2",
+        "--max-total-tokens",
+        "1048576",
+        "--online-fp8",
+        "off",
+        "--forward-unknown-tools",
+        "off",
+        "--moe-runner-backend",
+        "flashinfer_sm12x_nvfp4",
+        "--hicache-torch-pinned-alloc",
+        "on",
+        "--nixl",
+        "on",
+        "--nixl-storage-base",
+        str(storage),
+        "--nixl-config",
+        str(config),
+        "--nixl-max-cache-gb=12.5",
+        "--cache-base",
+        str(tmp_path / "cache root"),
+    )
+    env = qualified_env(
+        tmp_path,
+        MAX_TOTAL_TOKENS="64",
+        NIXL="off",
+        SGLANG_SM120_ONLINE_MXFP8="true",
+        TP_SIZE="1",
+        TILELANG_CACHE_DIR=str(cache),
+        PENNY_MOE_RUNNER_BACKEND="flashinfer_cutlass",
+    )
+    for route in flash_next_routes(tmp_path):
+        result, argv, server, _ = launch(
+            tmp_path,
+            **route,
+            recipe_args=options,
+            env=env,
+        )
+        assert result.returncode == 0, (route, result.stderr)
+        assert values_after(argv, "--max-total-tokens") == ["1048576"]
+        assert argv_after(argv, "--tp") == "2"
+        assert argv_after(argv, "--max-running-requests") == "4"
+        assert argv_after(argv, "--max-mamba-cache-size") == "24"
+        assert argv_after(argv, "--mem-fraction-static") == "0.94"
+        assert argv_after(argv, "--moe-runner-backend") == "flashinfer_sm12x_nvfp4"
+        assert (
+            argv_after(argv, "--hicache-storage-backend-extra-config") == f"@{config}"
+        )
+        assert Path(server["namespace"]).is_relative_to(storage)
+        manifest = Path(server["namespace"]) / "namespace-identity.json"
+        fields = json.loads(manifest.read_text())["identity"]["fields"]
+        for field in ("max_running_requests", "max_mamba_cache_size", "context_length"):
+            assert fields[field] == argv_after(argv, "--" + field.replace("_", "-"))
+        assert server["tilelang"] == str(cache)
+        assert server["forward_unknown_tools"] == "false"
+        expected = (
+            "Online FP8: off (explicit opt-out)"
+            if route.get("through_entrypoint", True) and route["startup"]
+            else "Online FP8 precision: false"
+        )
+        assert expected in result.stdout
+        assert server["SGLANG_HICACHE_TORCH_PINNED_ALLOC"] == "true"
+        assert server["SGLANG_HICACHE_NIXL_MAX_CACHE_GB"] == "12.5"
+        assert "KV cap: 1048576" in result.stdout
+
+
+def test_flash_next_help_and_bad_arguments_do_not_start_the_server(tmp_path):
+    fifo = tmp_path / "not a config"
+    os.mkfifo(fifo)
+    grafana = (
+        "--grafana-live-url",
+        "ws://localhost/api/live/push/test",
+        "--grafana-live-token-file",
+    )
+    for route in flash_next_routes(tmp_path):
+        result, argv, _, _ = launch(tmp_path, **route, recipe_args=("--help",))
+        assert result.returncode == 0 and argv is None, result.stderr
+        assert "--max-total-tokens" in result.stdout and "automatic" in result.stdout
+        for args in (
+            ("--unknown", "value"),
+            ("bad",),
+            ("--model-path", "--nixl", "off"),
+            ("--tp", "1", "--tp-size=2"),
+            ("--max-running-requests", "0"),
+            ("--max-total-tokens", "65"),
+            ("--max-total-tokens", str(2**64 + 64)),
+            ("--max-total-tokens=",),
+            ("--hicache-size", "0"),
+            ("--hicache-mamba-extra-gb", "inf"),
+            ("--rust-mm-cache-size-mb", "8796093022208"),
+            ("--auto-numa-bind", "typo"),
+            ("--mm-preprocess-device", "cuda:"),
+            ("--nixl", "maybe"),
+            ("--nixl-config", str(tmp_path)),
+            ("--nixl-config", str(fifo)),
+            ("--moe-runner-backend", "unknown"),
+            ("--grafana-live-token-file", "/secret"),
+            (*grafana, str(tmp_path / "absent secret")),
+            (*grafana, str(tmp_path)),
+            ("--grafana-live-url", "ws://user:secret@host/api/live/push/x"),
+            ("--grafana-live-token=secret",),
+            ("--reasoning-effort",),
+        ):
+            result, argv, _, _ = launch(
+                tmp_path,
+                **route,
+                recipe_args=args,
+                env=qualified_env(tmp_path),
+            )
+            assert result.returncode != 0 and argv is None, (route, args)
+            assert "secret" not in result.stdout + result.stderr
+            assert "unbound variable" not in result.stderr
+
+
+def test_flash_next_example_is_an_executable_command(tmp_path):
+    example = (RECIPES / "flash-next.sh.example").read_text()
+    target = target_checkpoint(tmp_path)
+    script = tmp_path / "everyday.sh"
+    script.write_text(
+        example.replace("/models/RadixArk-Qwen3.8-Flash-Next-NVFP4", f'"{target}"')
+    )
+    result, argv, _, _ = launch(
+        tmp_path,
+        script,
+        through_entrypoint=False,
+        env=qualified_env(tmp_path, MAX_TOTAL_TOKENS="64"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert argv_after(argv, "--model-path") == str(target)
+    assert argv_after(argv, "--hicache-size") == "32"
+    assert argv_after(argv, "--max-total-tokens") == "64"
+    assert "KV cap: 64" in result.stdout
+
+
+def test_flash_next_mounted_switches_require_an_image_that_reads_them(tmp_path):
+    image_root_without(tmp_path, "flash-next-options.sh")
+    route = flash_next_routes(tmp_path)[-1]
+    env = qualified_env(tmp_path)
+    result, argv, _, _ = launch(tmp_path, **route, env=env)
+    assert result.returncode == 0 and argv is not None, result.stderr
+    result, argv, _, _ = launch(
+        tmp_path, **route, env=env, recipe_args=("--nixl", "off")
+    )
+    assert result.returncode != 0 and argv is None
+    assert "matching image" in result.stderr
+
+
+def test_flash_next_host_recipe_help_needs_no_mounts_or_devices(tmp_path):
+    for flag in ("-h", "--help"):
+        result, argv = run_launcher(
+            tmp_path,
+            "--models",
+            str(tmp_path / "absent"),
+            "--image",
+            "test-image",
+            "--",
+            flag,
+        )
+        assert result.returncode == 0, result.stderr
+        assert argv[-3:] == ["test-image", "next", "--help"]
+        assert not {"--gpus", "--volume", "--publish"}.intersection(argv)
+
+
+def test_flash_next_host_passes_one_quoted_recipe_command(tmp_path):
+    models, cache, _ = host_dirs(tmp_path)
+    host = ("--models", str(models), "--cache", str(cache), "--no-nixl")
+    recipe = ("--model-path", "/models/other model", "--nixl", "off")
+    result, argv = run_launcher(tmp_path, *host, "--", *recipe)
+    assert result.returncode == 0, result.stderr
+    assert argv[-len(recipe) :] == list(recipe)
+    assert argv[-len(recipe) - 1] == "/config/start-flash-next-frspec.sh"
+    old = tmp_path / "previous.sh"
+    old.write_text("#!/bin/bash\nexit 0\n")
+    result, argv = run_launcher(tmp_path, *host, "--startup", str(old), "--", *recipe)
+    assert result.returncode != 0 and argv is None
+    assert "matching startup" in result.stderr
+
+
+def test_launcher_selects_nano_startup_and_forwards_recipe_overrides(tmp_path):
+    models, cache, nixl = host_dirs(tmp_path)
+    startup = CONFIGS / "start-lechonk.sh"
+
+    for host_options, expected in (
+        (("--nixl-root", str(nixl)), "on"),
+        (("--no-nixl",), "off"),
+    ):
+        # Keep the Nano-only override and match the recipe disk tier to the host.
+        recipe = ("--dsa-indexer", "auto", "--nixl", expected)
+        result, argv = run_launcher(
+            tmp_path,
+            "--startup",
+            str(startup),
+            "--models",
+            str(models),
+            "--cache",
+            str(cache),
+            *host_options,
+            "--",
+            *recipe,
+        )
+
+        assert result.returncode == 0, (expected, result.stderr)
+        assert argv is not None
+        assert argv[-len(recipe) - 3 :] == [
+            "exec",
+            "bash",
+            "/config/start-lechonk.sh",
+            *recipe,
+        ]
+        assert f"{CONFIGS}:/config:ro" in values_after(argv, "--volume")
+        assert nixl_volumes(argv) == ([f"{nixl}:/nixl"] if expected == "on" else [])
+        markers = [
+            item
+            for item in values_after(argv, "-e")
+            if item.startswith("PENNYROYAL_LAUNCH_NIXL=")
+        ]
+        assert markers == [f"PENNYROYAL_LAUNCH_NIXL={expected}"]
+        assert "/config/start-flash-next-frspec.sh" not in argv
 
 
 def test_examples_are_editable_startup_files_with_container_paths(tmp_path):
     assert (LAUNCH / "run.sh").is_file()
     assert sorted(path.name for path in CONFIGS.glob("start-*.sh")) == [
-        "start-flash-next-frspec.sh"
+        "start-flash-next-frspec.sh",
+        "start-lechonk.sh",
     ]
     for name in ("start-flash-next-frspec.sh",):
         text = (CONFIGS / name).read_text()
@@ -2146,7 +2693,7 @@ def test_examples_are_editable_startup_files_with_container_paths(tmp_path):
         assert "NIXL=on\n" in text, name
         assert "HICACHE_STORAGE_ARGS=()" in text, name
         gate = '--hicache-mem-layout page_first "${HICACHE_STORAGE_ARGS[@]}"'
-        assert gate in text, name
+        assert gate in " ".join(text.replace("\\\n", " ").split()), name
     assert (CONFIGS / "nixl-posix.toml").is_file()
     assert (CONFIGS / "nixl-posix-frspec.toml").is_file()
 
@@ -2396,10 +2943,10 @@ def test_mounted_recipe_launches_exactly_like_the_image_recipe(tmp_path):
         nixl_config = config / "nixl.toml"
         nixl_config.write_text((CONFIGS / "nixl-posix-frspec.toml").read_text())
         env = qualified_env(tmp_path, NIXL_CONFIG=str(nixl_config))
-        mounted_result, mounted_argv, _, (root, _, _) = launch(
+        mounted_result, mounted_argv, mounted_env, (root, _, _) = launch(
             tmp_path, config / startup, env=env
         )
-        recipe_result, recipe_argv, _, _ = launch(
+        recipe_result, recipe_argv, recipe_env, _ = launch(
             tmp_path,
             recipe,
             through_entrypoint=False,
@@ -2416,6 +2963,12 @@ def test_mounted_recipe_launches_exactly_like_the_image_recipe(tmp_path):
             for item in mounted_argv
         ]
         assert normalised == recipe_argv, recipe
+        assert recipe_env["namespace"] == mounted_env["namespace"] != "unset"
+        manifest = Path(recipe_env["namespace"]) / "namespace-identity.json"
+        assert (
+            json.loads(manifest.read_text())["identity"]["fields"]["online_mxfp8"]
+            == "rowwise_fp8"
+        )
 
 
 STORAGE_FLAGS = (
@@ -2775,8 +3328,12 @@ def test_the_mtp_policy_selection_reaches_the_real_launch_argv(tmp_path):
                 env=qualified_env(tmp_path, **env),
             )
             assert result.returncode == 0, (value, startup, result.stderr)
-            # The startup report names the same selection the argv carries.
-            assert f"MTP width policy: {resolved}" in result.stdout, value
+            report = (
+                f"MTP width policy: {resolved}"
+                if via_entrypoint
+                else f"NEXTN: {steps} steps, {draft_tokens} tokens"
+            )
+            assert report in result.stdout, value
             assert argv_after(argv, "--speculative-num-steps") == steps, value
             assert argv_after(argv, "--speculative-eagle-topk") == "1", value
             assert (
@@ -2788,9 +3345,15 @@ def test_the_mtp_policy_selection_reaches_the_real_launch_argv(tmp_path):
             assert "--speculative-adaptive" in argv, value
             # The selection is cache identity, so no policy can be served out of
             # another one's persisted namespace.
-            identities[value or "unset"] = server_env["namespace"]
-    assert identities["unset"] == identities["fixed-w4"], identities
-    assert len(set(identities.values())) == 3, identities
+            identities[via_entrypoint, value or "unset"] = server_env["namespace"]
+    for mounted_route in (False, True):
+        assert (
+            identities[mounted_route, "unset"] == identities[mounted_route, "fixed-w4"]
+        )
+        assert (
+            len({v for (route, _), v in identities.items() if route == mounted_route})
+            == 3
+        )
 
     # A value exported in front of the mounted startup script changes nothing:
     # the settings block decides there, exactly as it decides TP_SIZE and the
@@ -3068,9 +3631,12 @@ def test_the_image_cache_pair_reaches_the_real_argv_on_every_launch_path(tmp_pat
                 tmp_path, startup, through_entrypoint=via_entrypoint, env=env
             )
             assert result.returncode == 0, (startup, result.stderr, result.stdout)
-            assert f"Image preprocessing cache: shared at {directory} | 3072 MiB" in (
-                result.stdout
-            ), (startup, result.stdout)
+            report = (
+                f"Image preprocessing cache: shared at {directory} | 3072 MiB"
+                if via_entrypoint
+                else f"Processor cache: {directory}, 3072 MiB"
+            )
+            assert report in result.stdout, (startup, result.stdout)
             assert argv_after(argv, "--mm-preprocess-cache-dir") == directory, startup
             assert argv_after(argv, "--mm-preprocess-cache-size-mb") == "3072", startup
 
@@ -3155,7 +3721,7 @@ def test_the_built_in_image_profile_takes_the_same_pair(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "--mm-preprocess-cache-dir" not in argv
     assert "--mm-preprocess-cache-size-mb" not in argv
-    assert "Image preprocessing cache: off" in result.stdout, result.stdout
+    assert "Processor cache: per-worker, 0 MiB" in result.stdout, result.stdout
 
     # An explicit blank, which is what saving `none` writes into a settings file:
     # Compose forwards it as an empty passthrough and the entrypoint has to read
@@ -3175,7 +3741,7 @@ def test_the_built_in_image_profile_takes_the_same_pair(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "--mm-preprocess-cache-dir" not in argv
     assert "--mm-preprocess-cache-size-mb" not in argv
-    assert "Image preprocessing cache: off" in result.stdout, result.stdout
+    assert "Processor cache: per-worker, 0 MiB" in result.stdout, result.stdout
 
 
 def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
@@ -3212,10 +3778,12 @@ def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
             assert result.returncode == 0, (budget, target, result.stderr)
             assert argv_after(argv, "--mm-preprocess-cache-size-mb") == budget
             assert "--mm-preprocess-cache-dir" not in argv
-            assert (
+            report = (
                 f"Image preprocessing cache: no shared directory | {budget} MiB"
-                in result.stdout
-            ), result.stdout
+                if via_entrypoint
+                else f"Processor cache: per-worker, {budget} MiB"
+            )
+            assert report in result.stdout, result.stdout
 
     # Neither setting at all: no flag, and the report says the cache is off. That
     # is the launch every existing saved file and startup script still has.
@@ -3228,7 +3796,7 @@ def test_a_budget_without_a_directory_is_still_the_per_worker_cache(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "--mm-preprocess-cache-size-mb" not in argv
     assert "--mm-preprocess-cache-dir" not in argv
-    assert "Image preprocessing cache: off" in result.stdout, result.stdout
+    assert "Processor cache: per-worker, 0 MiB" in result.stdout, result.stdout
 
 
 def test_a_directory_without_a_positive_budget_stops_the_launch(tmp_path):
@@ -3448,12 +4016,5 @@ def test_native_frspec_disk_tier_off_needs_no_nixl_root(tmp_path):
     assert not (tmp_path / "no nixl root here").exists()
 
 
-if __name__ == "__main__":  # pytest is the real driver; this is a smoke check
-    import inspect
-    import tempfile
-
-    for name, case in sorted(globals().items()):
-        if name.startswith("test_") and inspect.isfunction(case):
-            with tempfile.TemporaryDirectory() as temp:
-                case(Path(temp))
-            print(f"{name} ok")
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

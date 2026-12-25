@@ -7,7 +7,7 @@ COPY docker/pennyroyal/cuda-fedora44.repo /etc/yum.repos.d/cuda-fedora44.repo
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs \
       ca-certificates curl-minimal git gcc15 gcc15-c++ make ninja-build \
       libaio-devel liburing-devel numactl libibverbs \
-      libsndfile ffmpeg-free \
+      libsndfile ffmpeg-free-8.1.4-1.fc44 \
       cuda-nvcc-13-4-13.4.92-1 cuda-libraries-devel-13-4-13.4.3-1 cuda-driver-devel-13-4-13.4.92-1 \
       shadow-utils \
     && dnf clean all \
@@ -38,9 +38,14 @@ ARG SOURCE_REPOSITORY=https://github.com/jpezzulli/pennyroyal.git
 # pkg-config for the NIXL/PLE source builds, Rust and Cargo for the Rust
 # wheels and reader, uv to create the venv below, the protobuf compiler and
 # findutils. OpenSSL headers are also needed in the runtime for HiCache JIT.
+# Without the FFmpeg headers the Rust server builds with video disabled.
+# The decoder loads the matching library majors from the base at request time.
 RUN dnf install -y --setopt=install_weak_deps=False --nodocs \
-      cmake meson pkgconf-pkg-config openssl-devel protobuf-compiler \
+      cmake meson nasm pkgconf-pkg-config openssl-devel protobuf-compiler \
+      libavformat-free-devel-8.1.4-1.fc44 libavcodec-free-devel-8.1.4-1.fc44 \
+      libavutil-free-devel-8.1.4-1.fc44 libswscale-free-devel-8.1.4-1.fc44 \
       rust cargo uv findutils \
+    && pkg-config --modversion libavformat libavcodec libavutil libswscale \
     && dnf clean all
 # The checkout precedes the install so the pins come from the source being built.
 # WORKDIR creates the directory `git init` needs - nothing else makes it, and the

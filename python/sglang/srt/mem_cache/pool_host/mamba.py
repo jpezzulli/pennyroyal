@@ -173,9 +173,9 @@ class MambaPoolHost(HostKVCache):
 
         if self.size <= device_pool.size:
             logger.warning(
-                "HiCache host KV pool (%d tokens) is smaller than the device pool (%d tokens);"
-                "L2 cache effectiveness is reduced."
-                "Consider increasing --hicache-ratio (or --hicache-size) for higher L2 cache hit rate.",
+                "HiCache host Mamba pool (%d slots) is no larger than the GPU Mamba "
+                "pool (%d slots). A full host pool can block checkpoint writes. "
+                "See CONFIGURATION.md for host Mamba sizing.",
                 self.size,
                 device_pool.size,
             )
@@ -212,10 +212,25 @@ class MambaPoolHost(HostKVCache):
             for conv_state in device_pool.mamba_cache.conv
         ]
 
-        self.kv_buffer = self.init_kv_buffer()
-        self._init_write_back_staging_buffers()
-        self.lock = threading.RLock()
-        self.clear()
+        try:
+            self.kv_buffer = self.init_kv_buffer()
+            self._init_write_back_staging_buffers()
+            self.lock = threading.RLock()
+            self.clear()
+        except BaseException:
+            self.kv_buffer = getattr(self, "_allocated_host_buffers", [])
+            try:
+                self.destroy()
+            except Exception:
+                logger.exception("Failed to roll back partial Mamba host pool")
+            self.kv_buffer = None
+            self.temporal_buffer = None
+            self.conv_buffer = []
+            for spec in self.slot_sibling_specs:
+                spec.host_buffer = None
+            self._allocated_host_buffers = []
+            raise
+        self._allocated_host_buffers = []
 
     @staticmethod
     def _collect_slot_sibling_specs(device_pool) -> list[_SlotSiblingHostSpec]:
@@ -250,6 +265,7 @@ class MambaPoolHost(HostKVCache):
         return specs
 
     def init_kv_buffer(self):
+        self._allocated_host_buffers = []
         _host_alloc = ALLOC_MEMORY_FUNCS[self.device_pool.device]
 
         def alloc_func(dims, *, dtype, device, pin_memory, allocator):
@@ -257,13 +273,16 @@ class MambaPoolHost(HostKVCache):
             # 0-element temporal buffer, so hand back a plain empty tensor.
             if np.prod(dims) == 0:
                 return torch.empty(dims, dtype=dtype, device=device)
-            return _host_alloc(
+            buffer = _host_alloc(
                 dims,
                 dtype=dtype,
                 device=device,
                 pin_memory=pin_memory,
                 allocator=allocator,
             )
+            if buffer.numel() > 0:
+                self._allocated_host_buffers.append(buffer)
+            return buffer
 
         if self.layout in ["page_first", "page_first_direct"]:
             # page-first: (page_num, num_layers, 1, *shape) — per-page data is contiguous
@@ -681,6 +700,8 @@ class MambaPoolHost(HostKVCache):
                         host_indices,
                         io_backend,
                     )
+        if not self.slot_sibling_specs:
+            return
         host_slots = host_indices.to("cpu").tolist()
         device_slots = device_indices.to("cpu").tolist()
         for spec in self.slot_sibling_specs:

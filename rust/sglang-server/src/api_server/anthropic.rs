@@ -13,19 +13,18 @@
 //! An Anthropic turn becomes the OpenAI chat request this same server would
 //! answer, and then runs the chat route's own pieces — nothing is a second copy:
 //! [`prepare_chat_with_media`] renders it (template, stops, reasoning
-//! kwargs, tool declarations), [`reasoning_for_prompt`] picks the parser
+//! kwargs, tool declarations), [`ChatPrompt::reasoning`] picks the parser
 //! the *rendered* prompt asks for, [`chat_sampling`] resolves sampling including
 //! the tool-choice constraint, one [`submit_generation`] carries the
 //! [`AbortGuard`] so a dropped client aborts like a dropped chat stream,
 //! [`unary_chat`] folds a unary turn (reasoning split, tool parser, usage) and
 //! [`chat_event_stream`] produces the streamed deltas (tool-call jail included).
 //! What lives here is the translation in both directions, plus `count_tokens`,
-//! which renders the same prompt and asks the shared tokenizer for its ids
-//! instead of generating.
+//! which counts the same rendered input, including any native prompt IDs.
 //!
 //! # Coverage
 //!
-//! Text, inline PNG/JPEG (user or tool result), prior thinking, custom tools
+//! Text, inline GIF/PNG/JPEG/WEBP (user or tool result), prior thinking, custom tools
 //! including deferred references, and constrained JSON all use the shared
 //! renderer and sampler. Provider-side tools, redacted thinking and external
 //! media sources are refused before the typed read can discard information.
@@ -70,8 +69,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use super::app::AppState;
 use super::guard::AbortGuard;
 use super::openai::{
-    SamplingDefaults, chat_event_stream, chat_sampling, chat_tools, dynamo_tool_choice,
-    prepare_chat_with_media, reasoning_for_prompt, submit_generation, unary_chat, unix_seconds_u32,
+    ChatPrompt, SamplingDefaults, body_lax_float, chat_event_stream, chat_parser, chat_sampling,
+    chat_tools, dynamo_tool_choice, prepare_chat_with_media, submit_generation, unary_chat,
+    unix_seconds_u32,
 };
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
@@ -790,6 +790,13 @@ fn thinking_kwargs(
                     "thinking.budget_tokens is not allowed when thinking.type is 'disabled'",
                 ));
             }
+            // Native v15 has no reasoning-off prompt. Reject before either
+            // Messages or count_tokens silently renders the default effort.
+            if state.mistral5 {
+                return Err(Failure::invalid(
+                    "thinking.type 'disabled' is not supported by Mistral5 (NemoChonk): reasoning is always on",
+                ));
+            }
             false
         }
         other => {
@@ -917,11 +924,14 @@ fn image_part(source: &AnthropicImageSource) -> Result<Value, Failure> {
         return Ok(json!({"type":"image_url", "image_url":{"url":source.data}}));
     }
     if source.source_type != "base64"
-        || !matches!(source.media_type.as_str(), "image/png" | "image/jpeg")
+        || !matches!(
+            source.media_type.as_str(),
+            "image/gif" | "image/png" | "image/jpeg" | "image/webp"
+        )
         || source.data.is_empty()
     {
         return Err(Failure::invalid(
-            "image requires inline base64 PNG or JPEG data",
+            "image requires inline base64 GIF, PNG, JPEG or WEBP data",
         ));
     }
     Ok(json!({"type":"image_url", "image_url":{
@@ -1181,6 +1191,8 @@ struct Turn {
 
 /// Render and submit the turn, exactly as the chat route does for `n = 1`.
 async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, Failure> {
+    let min_p = body_lax_float(&decoded.raw, "min_p")
+        .map_err(|()| Failure::invalid("min_p must be a number"))?;
     if state.chat_formatter.is_none() {
         return Err(Failure::invalid("this model has no usable chat template"));
     }
@@ -1198,16 +1210,11 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
     // Read after the render: the template layer decides which reasoning parser a
     // composed prompt asks for (the chat route's own rule).
     let (reasoning_parser, require_reasoning) =
-        reasoning_for_prompt(state.server_args.reasoning_parser.as_deref(), &prompt);
+        prompt.reasoning(state.server_args.reasoning_parser.as_deref());
     let tools = chat_tools(&chat);
     let tool_choice = dynamo_tool_choice(&chat.tool_choice);
     let tools_enabled = tools.is_some() && tool_choice != DynamoToolChoice::None;
-    let parser = tools_enabled
-        .then(|| state.server_args.tool_call_parser.clone())
-        .flatten();
-    if tools_enabled && parser.is_none() {
-        return Err(Failure::invalid("tool calls require --tool-call-parser"));
-    }
+    let parser = chat_parser(state, tools_enabled).map_err(Failure::invalid)?;
     let sampling = chat_sampling(
         &chat,
         SamplingDefaults::CHAT,
@@ -1216,6 +1223,7 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
         tools.as_deref().unwrap_or_default(),
         chat.parallel_tool_calls,
         top_k,
+        min_p,
         &state.server_args,
     )
     .map_err(Failure::invalid)?;
@@ -1239,9 +1247,12 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
     let model = chat.model.clone();
     let id = message_id();
     let rid = Rid::from_client(&format!("{id}-0"));
+    let (text, input_ids) = prompt.into_inputs();
     let native = GenerateRequest {
         rid: rid.clone(),
-        text: Some(prompt),
+        text,
+        input_ids,
+        tekken_output_controls: state.mistral5,
         mm,
         // The rendered template owns its special tokens (the chat rule).
         skip_special_tokens: true,
@@ -1524,7 +1535,7 @@ fn tool_input(name: &str, arguments: &str) -> Value {
 /// The rendered prompt's token count, without generating: the same translation,
 /// the same render, and the same tokenizer the tokenizer pool would encode with.
 async fn count(
-    state: &AppState,
+    state: &Arc<AppState>,
     counts: &Arc<Semaphore>,
     decoded: &Decoded,
     mm_context: Option<ContextSlot>,
@@ -1553,11 +1564,37 @@ async fn count(
         .acquire_owned()
         .await
         .expect("the count semaphore is never closed");
-    let prepared = prepare_chat_with_media(state, chat, kwargs, raw_tools);
+    // Native rendering does the encode itself. Keep that CPU work under
+    // the same blocking-pool and cancellation rules as text tokenization.
+    let (permit, prepared) = if state.mistral5 {
+        let state = Arc::clone(state);
+        tokio::task::spawn_blocking(move || {
+            (
+                permit,
+                prepare_chat_with_media(&state, chat, kwargs, raw_tools),
+            )
+        })
+        .await
+        .map_err(|_| Failure::from_status(StatusCode::INTERNAL_SERVER_ERROR, "count failed"))?
+    } else {
+        (
+            permit,
+            prepare_chat_with_media(state, chat, kwargs, raw_tools),
+        )
+    };
     let (_chat, prompt, mut mm) = match prepared {
         Ok(prepared) => prepared,
         Err(response) => return Err(Failure::from_openai(response).await),
     };
+    // The native sequence includes its own BOS. Submission bypasses the
+    // text tokenizer and never strips that prefix.
+    if mm.is_none()
+        && let ChatPrompt::NativeIds(ids) = &prompt
+    {
+        return Ok(AnthropicCountTokensResponse {
+            input_tokens: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+        });
+    }
     // Images count only against a ready processor, and it is taken before any
     // network I/O so a doomed request never fetches. Text requests never
     // touch it. The permit stays held across the fetch and the blocking
@@ -1586,9 +1623,11 @@ async fn count(
             // The adapter accepts inline and prefetched images. The worker's
             // output is already the final token sequence, including any
             // automatic prefix.
+            let (text, input_ids) = prompt.into_inputs();
             let output = context
                 .preprocess(MmWorkItem {
-                    text: Some(prompt),
+                    text,
+                    input_ids,
                     image_data: mm.image_data,
                     image_slots: mm.image_slots,
                     prefetched: mm.prefetched,
@@ -1599,6 +1638,9 @@ async fn count(
                 input_tokens: u32::try_from(output.input_ids.len()).unwrap_or(u32::MAX),
             });
         }
+        let ChatPrompt::Text(prompt) = prompt else {
+            unreachable!("native prompts were counted before text tokenization");
+        };
         let ids = tokenizer.encode(&prompt).map_err(|error| {
             let status =
                 StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST);

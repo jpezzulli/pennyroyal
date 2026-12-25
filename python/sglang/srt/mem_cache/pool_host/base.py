@@ -114,6 +114,7 @@ def synchronized(func):
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
+    _pinned_rows = 0
 
     def __init__(
         self,
@@ -145,6 +146,7 @@ class HostKVCache(abc.ABC):
         self.pin_memory = pin_memory
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.shared_deferred_release = False
         self.can_use_write_back_jit = False
 
         self.dtype = device_pool.store_dtype
@@ -171,10 +173,13 @@ class HostKVCache(abc.ABC):
                 device_pool.size,
             )
 
-        # Verify there is enough available host memory.
+        # Shared mappings are admitted together by the assembler after both
+        # private GDP allocations.  Do not raise independently before the
+        # collective mapping sequence.  Other allocators retain their local check.
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes()
-        if requested_bytes > available_bytes:
+        shared = getattr(self.allocator, "shared_across_ranks", False)
+        available_bytes = None if shared else host_memory_budget_bytes()
+        if not shared and requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
                 f"{requested_bytes / 1e9:.2f} GB but only have "
@@ -222,9 +227,20 @@ class HostKVCache(abc.ABC):
             return
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)
+        allocator = getattr(self, "allocator", None)
+        if getattr(allocator, "shared_across_ranks", False):
+            # The shared allocator owns the collective registration lifetime and
+            # also drops allocator-held mappings.  Clear subclass views below so
+            # they cannot keep the memfd alive after destroy().
+            release = getattr(allocator, "release", None)
+            if release is not None:
+                release()
+            clear_refs = getattr(self, "_clear_shared_buffer_references", None)
+            if clear_refs is not None:
+                clear_refs()
         # torch cudaHostAlloc'd buffers are unpinned by torch's pinned-memory
         # pool; cudaHostUnregister on them would only log spurious failures.
-        if (
+        elif (
             buffers is not None
             and self.pin_memory
             and (_is_cuda or _is_hip)
@@ -236,6 +252,9 @@ class HostKVCache(abc.ABC):
                 if buf is not None:
                     _cuda_host_unregister(buf)
         self.kv_buffer = None
+
+    def _clear_shared_buffer_references(self) -> None:
+        """Drop host views which would otherwise retain a shared mapping."""
 
     @abc.abstractmethod
     def get_size_per_token(self):
@@ -353,9 +372,44 @@ class HostKVCache(abc.ABC):
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
         self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
+        self._pinned_rows = 0
 
     def available_size(self):
-        return len(self.free_slots) + self.num_release_slots
+        pending = (
+            0
+            if getattr(self, "shared_deferred_release", False)
+            else self.num_release_slots
+        )
+        return self.usable_size() + pending
+
+    def usable_size(self) -> int:
+        """Rank zero allocates. A follower only tracks occupancy of its mapping."""
+        return len(self.free_slots) - self._pinned_rows
+
+    @synchronized
+    def commit_releases(self, indices: torch.Tensor):
+        if not getattr(self, "shared_deferred_release", False) or indices.numel() == 0:
+            return
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        committed = []
+        remaining = []
+        for release in self.release_slots:
+            mask = torch.isin(release, indices_cpu)
+            if not mask.any():
+                remaining.append(release)
+                continue
+            committed.append(release[mask])
+            if (~mask).any():
+                remaining.append(release[~mask])
+        self.release_slots = remaining
+        self.num_release_slots = sum(len(release) for release in remaining)
+        if committed:
+            addition = torch.cat(committed)
+            self.free_slots = (
+                addition
+                if self.free_slots.numel() == 0
+                else torch.cat([self.free_slots, addition])
+            )
 
     def _merge_release_slots(self):
         if self.num_release_slots == 0:
@@ -413,6 +467,41 @@ class HostKVCache(abc.ABC):
         self.slot_used[select_index] = True
 
         return select_index
+
+    @synchronized
+    def pin(self, indices: torch.Tensor) -> bool:
+        """Mark only the rows selected by the owner, without scanning the pool."""
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        if indices_cpu.numel() == 0:
+            return True
+        if torch.unique(indices_cpu).numel() != indices_cpu.numel():
+            return False
+        if (
+            (indices_cpu < 0).any()
+            or (indices_cpu >= self.logical_size).any()
+            or self.slot_used[indices_cpu].any()
+        ):
+            return False
+        self.slot_used[indices_cpu] = True
+        self._pinned_rows += indices_cpu.numel()
+        return True
+
+    @synchronized
+    def unpin(self, indices: torch.Tensor) -> int:
+        """Drop the follower pin. Only rank zero can put these rows back in use."""
+        indices_cpu = indices.detach().to(device="cpu", dtype=torch.int64).contiguous()
+        if indices_cpu.numel() == 0:
+            return 0
+        if (
+            torch.unique(indices_cpu).numel() != indices_cpu.numel()
+            or (indices_cpu < 0).any()
+            or (indices_cpu >= self.logical_size).any()
+            or not self.slot_used[indices_cpu].all()
+        ):
+            return 0
+        self.slot_used[indices_cpu] = False
+        self._pinned_rows -= indices_cpu.numel()
+        return indices_cpu.numel()
 
     @synchronized
     def free(self, indices: torch.Tensor) -> int:

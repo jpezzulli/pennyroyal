@@ -1,6 +1,24 @@
-# Flash-Next backends on RTX PRO 6000
+# Penny Royal backends on RTX PRO 6000
 
-Penny Royal 3.3 serves Qwen3.8 Flash-Next NVFP4 with its native NEXTN prediction head. Requests arrive over the embedded Rust HTTP frontend and the prefix cache runs on the Rust cache tree; the model work stays on the GPU kernels below. The target and the prediction head use different expert weights and kernels. The table shows what each launch selects on SM120.
+Penny Royal 3.5.0 serves both models through the Rust HTTP frontend.
+Flash-Next uses the Rust cache tree. The opt-in [LeChonk Nano](configs/pennyroyal/LECHONK.md)
+uses UnifiedTreeCore with its own Mamba state, sparse index and FP8 scales.
+The recipes select different GPU kernels and use separate cache namespaces.
+
+<a id="lechonk-nano-beta"></a>
+
+## LeChonk Nano
+
+The one- and two-GPU launchers select MXFP4 experts, MXFP8 expert prefill, FP8
+target and draft KV, and the bundled B12x sparse indexer. The checkpoint
+supplies its own NEXTN draft. With four physical verification rows, the
+indexer gives each query an independent group. Larger batches retain the
+shared layout. On TP1, tied zero scores at the boundary can change which
+IDs are selected. On TP2, grouped decode, W4 verification and fused prefill
+break ties by keeping higher logical positions first. Each rank maps those
+positions to its own cache slots. The host cache uses Python TreeCore at
+TP1 and Rust TreeCore at TP2. The [B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
+describe the bundled code and upstream credits.
 
 ## Qwen3.8 Flash-Next
 
@@ -22,7 +40,7 @@ the tiered width at four requests and 24 slots, and a 0.94 static memory
 fraction. You can also select CUTLASS. [Community members](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
 tested `3.2.0-tp2-test` and 3.2.1 on two GPUs, and that remains the GPU
 evidence for this path. For 3.2.2 we checked the two-GPU launch settings on
-CPU and tested serving on one GPU; 3.3 repeats those CPU-side checks.
+CPU and tested serving on one GPU; 3.5.0 checks launch settings on CPU as well.
 [Launch selection](configs/pennyroyal/qfn-execution.sh) · [3.3 results](RESULTS.md#penny-royal-33) · [3.2.2 results](RESULTS.md#penny-royal-322) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 ## Serving path (Rust)
@@ -109,7 +127,7 @@ the configurator does not offer it, and no measurement here covers it.
 These single-GPU FR-Spec runs used different settings.
 [December 18 results](RESULTS.md#penny-royal-33) · [December 11 results](RESULTS.md#penny-royal-322) · [December 3 results](RESULTS.md#penny-royal-32-december-3-2026)
 
-| Setting | Public default in 3.3.1 | December 11, 3.2.2 | December 3, 3.2.0 |
+| Setting | Public default in 3.5.0 | December 11, 3.2.2 | December 3, 3.2.0 |
 |---|---|---|---|
 | Expert scales | Packed | Packed | Model’s default scales |
 | Width policy | Fixed W4 | Adaptive | Adaptive |

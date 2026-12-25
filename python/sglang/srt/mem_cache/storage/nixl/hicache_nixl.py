@@ -45,6 +45,8 @@ except ImportError as e:
 
 logger = logging.getLogger(__name__)
 
+_SHARED_TP2_LAYOUT = "shared_tp2_v2"
+
 
 def _parse_storage_dirs(raw: Optional[str]) -> List[str]:
     """Split NIXL FILE storage directory config into ordered unique paths."""
@@ -160,6 +162,23 @@ class HiCacheNixl(HiCacheStorage):
         if not self.backend_selector.create_backend(self.agent):
             raise RuntimeError("Failed to create NIXL backend")
 
+        self.shared_across_ranks = bool(
+            getattr(storage_config, "shared_across_ranks", False)
+            and tp_size == 2
+            and not self.is_mla_model
+        )
+        if self.shared_across_ranks and self.backend_selector.mem_type == "FILE":
+            # Both ranks address rank zero's common files.  MAMBA retains its
+            # rank-local suffix; the cleaner groups both with the common page.
+            self._shared_model_suffix = f"_{model_name}_{_SHARED_TP2_LAYOUT}"
+            self.config_suffix = f"{self._shared_model_suffix}_0_{tp_size}"
+            self._rank_config_suffix = (
+                f"{self._shared_model_suffix}_{tp_rank}_{tp_size}"
+            )
+        else:
+            self.shared_across_ranks = False
+            self._rank_config_suffix = self.config_suffix
+
         self.registry = NixlRegistry(
             self.agent,
             self.backend_selector.mem_type,
@@ -199,6 +218,7 @@ class HiCacheNixl(HiCacheStorage):
                 high_watermark=cleaner_config["high_watermark"],
                 low_watermark=cleaner_config["low_watermark"],
                 max_cache_bytes=cleaner_config["max_cache_gb"] * GIBIBYTE,
+                file_manager=self.file_manager,
             )
             if (
                 cleanup_dirs
@@ -210,20 +230,70 @@ class HiCacheNixl(HiCacheStorage):
         if self._l3_cleaner is not None:
             self._l3_cleaner.start()
 
-    def _get_suffixed_key(self, key: str) -> str:
-        return key + self.config_suffix
+    def _get_suffixed_key(
+        self,
+        key: str,
+        pool_name: Optional[PoolName] = None,
+        tp_rank: Optional[int] = None,
+    ) -> str:
+        suffix = self.config_suffix
+        if self.shared_across_ranks and pool_name == PoolName.MAMBA:
+            if tp_rank is None:
+                suffix = self._rank_config_suffix
+            else:
+                suffix = (
+                    f"{self._shared_model_suffix}_{tp_rank}_"
+                    f"{self.storage_config.tp_size}"
+                )
+        return key + suffix
+
+    def _shared_tp2_file(self) -> bool:
+        return (
+            getattr(self, "shared_across_ranks", False)
+            and self.backend_selector.mem_type == "FILE"
+        )
+
+    def _skip_shared_io(self, pool_name: PoolName = PoolName.KV) -> bool:
+        """Rank 1 is neutral only for common data proved by rank 0."""
+        return (
+            self._shared_tp2_file()
+            and self.storage_config.tp_rank != 0
+            and pool_name != PoolName.MAMBA
+        )
+
+    def refresh_l3_mtime(self, keys: List[str]) -> None:
+        """Enqueue best-effort mtime refreshes for existing KV files."""
+        if (
+            self._l3_cleaner is None
+            or self.storage_config.tp_rank != 0
+            or self.backend_selector.mem_type != "FILE"
+            or self.file_manager is None
+        ):
+            return
+        self._l3_cleaner.enqueue_refresh(
+            tuple(keys), self.config_suffix, self.is_zero_copy
+        )
 
     def _get_component_key(
-        self, key: str, component_name: Optional[PoolName] = None
+        self,
+        key: str,
+        component_name: Optional[PoolName] = None,
+        tp_rank: Optional[int] = None,
     ) -> str:
         if component_name in (None, PoolName.KV):
-            return self._get_suffixed_key(key)
-        return f"{self._get_suffixed_key(key)}_{component_name}"
+            return self._get_suffixed_key(key, component_name, tp_rank)
+        return (
+            f"{self._get_suffixed_key(key, component_name, tp_rank)}_"
+            f"{component_name}"
+        )
 
     def _get_component_keys(
-        self, keys: List[str], pool_name: Optional[PoolName] = None
+        self,
+        keys: List[str],
+        pool_name: Optional[PoolName] = None,
+        tp_rank: Optional[int] = None,
     ) -> List[str]:
-        return [self._get_component_key(key, pool_name) for key in keys]
+        return [self._get_component_key(key, pool_name, tp_rank) for key in keys]
 
     def _get_hybrid_component_keys(
         self,
@@ -231,9 +301,10 @@ class HiCacheNixl(HiCacheStorage):
         pool_name: PoolName,
         key_multiplier: int,
         component_names: Optional[List[str]] = None,
+        tp_rank: Optional[int] = None,
     ) -> List[str]:
         if key_multiplier == 1:
-            return self._get_component_keys(keys, pool_name)
+            return self._get_component_keys(keys, pool_name, tp_rank)
 
         if component_names is not None:
             if len(component_names) != key_multiplier:
@@ -252,7 +323,7 @@ class HiCacheNixl(HiCacheStorage):
             suffixes = [f"_{pool_name}_{i}" for i in range(key_multiplier)]
 
         return [
-            f"{self._get_suffixed_key(key)}{suffix}"
+            f"{self._get_suffixed_key(key, pool_name, tp_rank)}{suffix}"
             for key in keys
             for suffix in suffixes
         ]
@@ -263,15 +334,18 @@ class HiCacheNixl(HiCacheStorage):
             return (0, 0, 0, self.file_manager.get_file_path(key))
         return (0, 0, 0, key)
 
-    def _query_keys_exist(self, keys: List[str]) -> List[bool]:
+    def _query_key_metadata(self, keys: List[str]) -> List[Any]:
         if not keys:
             return []
         tuples = [self._create_query_tuple(key) for key in keys]
-        query_res = self.agent.query_memory(
+        return self.agent.query_memory(
             tuples,
             self.backend_selector.backend_name,
             mem_type=self.backend_selector.mem_type,
         )
+
+    def _query_keys_exist(self, keys: List[str]) -> List[bool]:
+        query_res = self._query_key_metadata(keys)
         if self.backend_selector.mem_type == "FILE":
             # Failed writes can leave empty files behind after registration.
             # Ported from upstream sgl-project/sglang#46131 (head b6056684).
@@ -279,6 +353,163 @@ class HiCacheNixl(HiCacheStorage):
                 res is not None and int(res.get("size", 0)) > 0 for res in query_res
             ]
         return [res is not None for res in query_res]
+
+    def _shared_page_validity(
+        self,
+        keys: List[str],
+        pool_name: Optional[PoolName] = None,
+        ctx: Optional[_HybridPoolContext] = None,
+        tp_rank: Optional[int] = None,
+    ) -> Optional[List[bool]]:
+        if not keys:
+            return []
+        # Real transfer descriptors provide exact sizes, including bounce padding.
+        if ctx is None:
+            page_size = self.mem_pool_host.page_size
+            sample_keys, sample_buffers = self._batch_preprocess(
+                keys[:1], torch.zeros(page_size, dtype=torch.int64), "get"
+            )
+            if not sample_keys or not sample_buffers:
+                return None
+            multiplier = len(sample_buffers)
+            expected = [size for _, size in sample_buffers]
+            component_keys = (
+                self._get_key_list_from_meta(keys)
+                if self.is_zero_copy
+                else [self._get_suffixed_key(key) for key in keys]
+            )
+        else:
+            page_size = getattr(ctx.host_pool, "page_size", 1) or 1
+            sample = PoolTransfer(
+                name=pool_name,
+                keys=keys[:1],
+                host_indices=torch.zeros(page_size, dtype=torch.int64),
+            )
+            _, sample_keys, sample_buffers, _, multiplier = self._prepare_pool_transfer(
+                sample, for_write=False
+            )
+            if not sample_keys or not sample_buffers:
+                return None
+            expected = [size for _, size in sample_buffers]
+            if ctx.is_zero_copy:
+                component_names = (
+                    ctx.host_pool.get_storage_component_names()
+                    if hasattr(ctx.host_pool, "get_storage_component_names")
+                    else None
+                )
+                component_keys = self._get_hybrid_component_keys(
+                    keys,
+                    pool_name,
+                    multiplier,
+                    component_names,
+                    tp_rank=tp_rank,
+                )
+            else:
+                component_keys = self._get_component_keys(keys, pool_name, tp_rank)
+
+        if (
+            expected is None
+            or len(sample_keys) != multiplier
+            or len(expected) != multiplier
+            or multiplier <= 0
+            or len(component_keys) != len(keys) * multiplier
+            or any(size is None or size <= 0 for size in expected)
+        ):
+            return None
+        metadata = self._query_key_metadata(component_keys)
+        if len(metadata) != len(component_keys):
+            return None
+        sizes = []
+        for res in metadata:
+            try:
+                size = int(res.get("size", 0)) if res is not None else 0
+            except (AttributeError, TypeError, ValueError):
+                size = 0
+            sizes.append(size)
+        return [
+            all(
+                sizes[page * multiplier + component] == expected[component]
+                for component in range(multiplier)
+            )
+            for page in range(len(keys))
+        ]
+
+    @staticmethod
+    def _shared_prefix(valid: List[bool]) -> int:
+        return valid.index(False) if False in valid else len(valid)
+
+    def _shared_tp2_lookup(
+        self, keys: List[str], pool_transfers: List[PoolTransfer]
+    ) -> PoolTransferResult:
+        """Choose the last fully sized checkpoint in the common prefix."""
+        kv_valid = self._shared_page_validity(keys)
+        if kv_valid is None:
+            return PoolTransferResult(0, {})
+
+        validity = {PoolName.KV: kv_valid}
+        prefix_lengths = {PoolName.KV: self._shared_prefix(kv_valid)}
+        common_prefix = prefix_lengths[PoolName.KV]
+        for transfer in pool_transfers:
+            ctx = self._hybrid_pool_ctx.get(transfer.name)
+            if ctx is None or transfer.name not in self.registered_pools:
+                return PoolTransferResult(0, {})
+            if transfer.name == PoolName.MAMBA:
+                # Nano TP2 has matched shard geometry. Rank zero probes both
+                # physical namespaces so one rank cannot hide the other's hole.
+                rank0 = self._shared_page_validity(keys, transfer.name, ctx, tp_rank=0)
+                rank1 = self._shared_page_validity(keys, transfer.name, ctx, tp_rank=1)
+                if rank0 is None or rank1 is None:
+                    return PoolTransferResult(0, {})
+                valid = [a and b for a, b in zip(rank0, rank1)]
+            else:
+                valid = self._shared_page_validity(keys, transfer.name, ctx)
+                if valid is None:
+                    return PoolTransferResult(0, {})
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    common_prefix = min(common_prefix, self._shared_prefix(valid))
+            validity[transfer.name] = valid
+            prefix_lengths[transfer.name] = self._shared_prefix(valid)
+
+        selected = 0
+        for prefix in range(common_prefix, 0, -1):
+            for transfer in pool_transfers:
+                valid = validity[transfer.name]
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    if prefix > prefix_lengths[transfer.name]:
+                        break
+                else:
+                    trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                    if not all(valid[max(0, prefix - trailing) : prefix]):
+                        break
+            else:
+                selected = prefix
+                break
+
+        kv_prefix = prefix_lengths[PoolName.KV]
+        hit_count = {PoolName.KV: kv_prefix} if kv_prefix else {}
+        if selected:
+            for transfer in pool_transfers:
+                hit_count[transfer.name] = selected
+        return PoolTransferResult(selected, hit_count)
+
+    def _shared_tp2_result(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+    ) -> PoolTransferResult:
+        if not keys:
+            return PoolTransferResult(0, {})
+        if self.storage_config.tp_rank != 0:
+            pages = len(keys)
+            hit_count = {PoolName.KV: pages}
+            for transfer in pool_transfers or []:
+                hit_count[transfer.name] = pages
+            return PoolTransferResult(pages, hit_count)
+        try:
+            return self._shared_tp2_lookup(keys, pool_transfers or [])
+        except Exception:
+            logger.exception("HiCacheNixl: shared TP2 FILE lookup failed")
+            return PoolTransferResult(0, {})
 
     def _xfer_and_wait(
         self,
@@ -348,8 +579,14 @@ class HiCacheNixl(HiCacheStorage):
                     self.backend_selector.backend_name,
                     mem_type="FILE",
                 )
+                exact_size = self._shared_tp2_file()
                 if len(query_res) != len(host_buffers) or any(
-                    res is None or int(res.get("size", 0)) < size
+                    res is None
+                    or (
+                        int(res.get("size", 0)) != size
+                        if exact_size
+                        else int(res.get("size", 0)) < size
+                    )
                     for res, (_, size) in zip(query_res, host_buffers)
                 ):
                     return False
@@ -621,7 +858,7 @@ class HiCacheNixl(HiCacheStorage):
         return key_strs, list(zip(ptr_list, size_list)), key_multiplier
 
     def _prepare_pool_transfer(
-        self, transfer: PoolTransfer, for_write: bool
+        self, transfer: PoolTransfer, for_write: bool, stage: bool = True
     ) -> tuple[Optional[HostKVCache], List[str], List[tuple], List[int], int]:
         ctx = self._hybrid_pool_ctx.get(transfer.name)
         if ctx is None:
@@ -668,21 +905,24 @@ class HiCacheNixl(HiCacheStorage):
             )
             return host_pool, [], [], [], 0
 
+        # With stage=False, validate sizes but skip the common bounce copy.
         if for_write:
             for i, page_offset in enumerate(page_offsets):
                 src = host_pool.get_data_page(page_offset, flat=True)
-                src_bytes = src.contiguous().view(torch.uint8).reshape(-1)
-                if src_bytes.numel() != ctx.bounce_payload_bytes:
+                payload_bytes = src.numel() * src.element_size()
+                if payload_bytes != ctx.bounce_payload_bytes:
                     logger.error(
                         "HiCacheNixl: hybrid pool %s payload size changed: "
                         "expected %s bytes, got %s",
                         transfer.name,
                         ctx.bounce_payload_bytes,
-                        src_bytes.numel(),
+                        payload_bytes,
                     )
                     return host_pool, [], [], [], 0
-                bounce[i].zero_()
-                bounce[i, : ctx.bounce_payload_bytes].copy_(src_bytes)
+                if stage:
+                    src_bytes = src.contiguous().view(torch.uint8).reshape(-1)
+                    bounce[i].zero_()
+                    bounce[i, : ctx.bounce_payload_bytes].copy_(src_bytes)
 
         host_buffers = self._get_bounce_slot_buffers(
             bounce, ctx.bounce_page_bytes, len(page_offsets)
@@ -784,6 +1024,8 @@ class HiCacheNixl(HiCacheStorage):
         keys: List[str],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> int:
+        if self._shared_tp2_file():
+            return self._shared_tp2_result(keys).kv_hit_pages
         if self.is_zero_copy:
             key_list = self._get_key_list_from_meta(keys)
             key_denominator = (
@@ -838,7 +1080,13 @@ class HiCacheNixl(HiCacheStorage):
             for i in range(page_num)
         ]
 
-    def _batch_preprocess(self, keys: List[str], host_indices: torch.Tensor, op: str):
+    def _batch_preprocess(
+        self,
+        keys: List[str],
+        host_indices: torch.Tensor,
+        op: str,
+        stage: bool = True,
+    ):
         """Build (key_list, host_buffers) for the v1 path.
 
         For zero-copy: ``host_buffers`` are ``(addr, size)`` tuples inside the
@@ -872,7 +1120,7 @@ class HiCacheNixl(HiCacheStorage):
             return [], []
 
         bounce = self._bounce_set if op == "set" else self._bounce_get
-        if op == "set":
+        if op == "set" and stage:
             if self._logical_anchor:
                 bounce[:page_num].fill_(1)
             else:
@@ -885,6 +1133,123 @@ class HiCacheNixl(HiCacheStorage):
         host_buffers = self._bounce_slot_buffers(bounce, page_num)
         key_list = [self._get_suffixed_key(key) for key in keys]
         return key_list, host_buffers
+
+    def _shared_write_files(
+        self, final_paths: List[str], host_buffers: List[tuple]
+    ) -> List[bool]:
+        """Write missing shared files without replacing immutable winners."""
+        results = [False] * len(final_paths)
+        missing: List[int] = []
+        staging_paths: dict[int, str] = {}
+        try:
+            if (
+                len(final_paths) != len(host_buffers)
+                or len(set(final_paths)) != len(final_paths)
+                or any(size is None or size <= 0 for _, size in host_buffers)
+            ):
+                return results
+            for i, (path, (_, expected)) in enumerate(zip(final_paths, host_buffers)):
+                try:
+                    os.stat(path)
+                except FileNotFoundError:
+                    if os.path.islink(path):
+                        return results
+                    missing.append(i)
+                    continue
+                except OSError:
+                    return results
+                if os.path.islink(path) or not os.path.isfile(path):
+                    return results
+                if os.stat(path).st_size != expected:
+                    return results
+                results[i] = True
+
+            if not missing:
+                return results
+
+            for i in missing:
+                staging_path = f"{final_paths[i]}.tmp.{uuid.uuid4().hex}"
+                fd = os.open(
+                    staging_path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o666,
+                )
+                staging_paths[i] = staging_path
+                os.close(fd)
+
+            if not self._xfer_pre_registered(
+                [host_buffers[i] for i in missing],
+                [staging_paths[i] for i in missing],
+                "WRITE",
+            ):
+                return results
+
+            # No staged file is published until every descriptor is complete.
+            for i in missing:
+                staging_path = staging_paths[i]
+                if (
+                    os.path.islink(staging_path)
+                    or not os.path.isfile(staging_path)
+                    or os.stat(staging_path).st_size != host_buffers[i][1]
+                ):
+                    return results
+
+            for i in missing:
+                final_path = final_paths[i]
+                staging_path = staging_paths[i]
+                expected = host_buffers[i][1]
+                try:
+                    os.link(staging_path, final_path, follow_symlinks=False)
+                except FileExistsError:
+                    # A racing winner is reusable only after independent checks.
+                    if (
+                        os.path.islink(final_path)
+                        or not os.path.isfile(final_path)
+                        or os.stat(final_path).st_size != expected
+                    ):
+                        return results
+                except OSError:
+                    return results
+                else:
+                    if (
+                        os.path.islink(final_path)
+                        or not os.path.samefile(staging_path, final_path)
+                        or os.stat(final_path).st_size != expected
+                    ):
+                        return results
+                results[i] = True
+                try:
+                    os.unlink(staging_path)
+                except FileNotFoundError:
+                    pass
+            for i, path in enumerate(final_paths):
+                if not results[i]:
+                    continue
+                try:
+                    if (
+                        os.path.islink(path)
+                        or not os.path.isfile(path)
+                        or os.stat(path).st_size != host_buffers[i][1]
+                    ):
+                        results[i] = False
+                except OSError:
+                    results[i] = False
+            return results
+        except Exception:
+            logger.exception("HiCacheNixl: shared FILE staging failed")
+            return results
+        finally:
+            for staging_path in staging_paths.values():
+                try:
+                    os.unlink(staging_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logger.debug(
+                        "Failed to remove shared FILE staging %s: %s",
+                        staging_path,
+                        e,
+                    )
 
     def _batch_xfer(
         self,
@@ -905,6 +1270,19 @@ class HiCacheNixl(HiCacheStorage):
 
         if self.backend_selector.mem_type == "FILE":
             file_paths = [self.file_manager.get_file_path(key) for key in key_strs]
+            if direction == "WRITE" and self._shared_tp2_file():
+                if len(keys) != len(key_strs) and (
+                    not keys or len(key_strs) % len(keys)
+                ):
+                    return [False] * len(keys)
+                file_results = self._shared_write_files(file_paths, host_buffers)
+                if len(keys) == len(key_strs):
+                    return file_results
+                multiplier = len(key_strs) // len(keys)
+                return [
+                    all(file_results[i * multiplier : (i + 1) * multiplier])
+                    for i in range(len(keys))
+                ]
             success = self._xfer_pre_registered(host_buffers, file_paths, direction)
         else:  # mem_type == "OBJ"
             success = self._xfer_pre_registered(host_buffers, key_strs, direction)
@@ -973,6 +1351,8 @@ class HiCacheNixl(HiCacheStorage):
         key_strs, host_buffers = self._batch_preprocess(keys, host_indices, "get")
         if not key_strs or not host_buffers:
             return [False] * len(keys)
+        if self._skip_shared_io():
+            return [True] * len(keys)
 
         start_time = time.perf_counter()
         results = self._batch_xfer(keys, key_strs, host_buffers, "READ")
@@ -1006,9 +1386,14 @@ class HiCacheNixl(HiCacheStorage):
             )
             return [False] * len(keys)
 
-        key_strs, host_buffers = self._batch_preprocess(keys, host_indices, "set")
+        skip_shared = self._skip_shared_io()
+        key_strs, host_buffers = self._batch_preprocess(
+            keys, host_indices, "set", stage=not skip_shared
+        )
         if not key_strs or not host_buffers:
             return [False] * len(keys)
+        if skip_shared:
+            return [True] * len(keys)
 
         start_time = time.perf_counter()
         results = self._batch_xfer(keys, key_strs, host_buffers, "WRITE")
@@ -1029,6 +1414,8 @@ class HiCacheNixl(HiCacheStorage):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
+        if self._shared_tp2_file():
+            return self._shared_tp2_result(keys, pool_transfers)
         kv_pages = self.batch_exists(keys, extra_info)
         hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
         final_pages = kv_pages
@@ -1148,6 +1535,9 @@ class HiCacheNixl(HiCacheStorage):
                 if host_pool is None or not key_strs:
                     pool_results.extend([False] * batch_pages)
                     break
+                if self._skip_shared_io(transfer.name):
+                    pool_results.extend([True] * batch_pages)
+                    continue
 
                 start_time = time.perf_counter()
                 transfer_results = self._batch_xfer(
@@ -1198,13 +1588,19 @@ class HiCacheNixl(HiCacheStorage):
             pool_results: List[bool] = []
             total_pages = len(transfer.keys or [])
             for bounded in self._iter_bounded_pool_transfers(transfer):
+                skip_shared = self._skip_shared_io(transfer.name)
                 _, key_strs, host_buffers, _, key_multiplier = (
-                    self._prepare_pool_transfer(bounded, for_write=True)
+                    self._prepare_pool_transfer(
+                        bounded, for_write=True, stage=not skip_shared
+                    )
                 )
                 batch_pages = len(bounded.keys or [])
                 if not key_strs:
                     pool_results.extend([False] * batch_pages)
                     break
+                if skip_shared:
+                    pool_results.extend([True] * batch_pages)
+                    continue
 
                 start_time = time.perf_counter()
                 transfer_results = self._batch_xfer(

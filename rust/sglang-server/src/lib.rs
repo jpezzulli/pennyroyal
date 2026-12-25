@@ -39,20 +39,19 @@ fn value_error(context: &str, err: impl std::fmt::Display) -> PyErr {
 /// `MultimodalProcessorOutput`.
 #[pyclass(frozen, get_all)]
 struct MmEncodeResult {
-    /// *Generic.* All items' `pixel_values` concatenated, flat `f32` of logical
-    /// shape `[sum(t*h*w), feature_dim]`; `Some` on the inline (single-rank) path.
+    /// All items' flat `f32` features in input order on the inline path.
     features: Option<Py<numpy::PyArray1<f32>>>,
-    /// *Generic.* Per-item POSIX shm segment name holding that item's features
-    /// (`[t*h*w, feature_dim]` f32); `Some` on the TP-broadcast path.
+    /// Per-item POSIX shm segment names on the TP-broadcast path.
     shm_names: Option<Vec<String>>,
     /// *Generic.* Per-item content hash of the raw source bytes (or the caller's
     /// `mm_hashes` override), precomputed so the drain never re-hashes.
     hashes: Vec<u64>,
-    /// *Generic.* Per-item inclusive `(start, end)` placeholder-token span in the
-    /// expanded `input_ids`.
+    /// Qwen's contiguous inclusive token span per item.
     offsets: Vec<(u32, u32)>,
-    /// *Qwen-VL specific.* Per-item `image_grid_thw` `(t, h, w)` in patch units;
-    /// `t*h*w` is also the item's row count in `features`.
+    /// Mistral5's original dimensions and inclusive rows excluding separators.
+    image_sizes: Vec<(u32, u32)>,
+    row_offsets: Vec<Vec<(u32, u32)>>,
+    /// Qwen patch grid (T,H,W) or Mistral5 pixel shape (C,H,W).
     grids: Vec<(u32, u32, u32)>,
     /// *Qwen-VL specific.* M-RoPE position ids, flat `i64` of row-major shape
     /// `[3, seq_len]` (temporal, height, width rows).
@@ -261,12 +260,26 @@ impl Server {
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely
     /// in Rust and parked for [`Server::take_mm`]; anything the pipeline cannot
     /// serve is rejected back to the client — there is no Python fallback.
-    fn start_mm_workers(&self, spec: MmSpec, workers: usize) -> PyResult<()> {
-        let ctx = multi_modality::worker::Context::new(
-            spec,
-            self.rt.tokenizer.clone(),
-            self.rt.mm_sidecar.clone(),
-        )
+    #[pyo3(signature = (spec, workers, image_cuda_device = None))]
+    fn start_mm_workers(
+        &self,
+        spec: MmSpec,
+        workers: usize,
+        image_cuda_device: Option<u32>,
+    ) -> PyResult<()> {
+        let ctx = match image_cuda_device {
+            Some(device) => multi_modality::worker::Context::new_cuda(
+                spec,
+                self.rt.tokenizer.clone(),
+                self.rt.mm_sidecar.clone(),
+                device,
+            ),
+            None => multi_modality::worker::Context::new(
+                spec,
+                self.rt.tokenizer.clone(),
+                self.rt.mm_sidecar.clone(),
+            ),
+        }
         .map_err(|e| value_error("mm spec", e))?;
         self.rt.spawn_mm_pool(workers, std::sync::Arc::new(ctx));
         Ok(())
@@ -301,6 +314,8 @@ impl Server {
             grids: res.grids.iter().map(|g| (g[0], g[1], g[2])).collect(),
             hashes: res.hashes,
             offsets: res.offsets,
+            image_sizes: res.image_sizes,
+            row_offsets: res.row_offsets,
             mrope: res.mrope.into_pyarray(py).unbind(),
             mrope_delta: res.mrope_delta,
         })

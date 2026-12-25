@@ -14,7 +14,7 @@ off NIXL leaves the embedding table, startup caches and RAM tier in place.
 ## Planning a single-GPU installation
 
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
-native NEXTN and FR-Spec, in Penny Royal 3.3.1. The conversation cache runs on
+native NEXTN and FR-Spec, in Penny Royal 3.5.0. The conversation cache runs on
 the Rust cache tree; a buffer-only host tier is not supported there and stops
 startup before any pool is mounted.
 
@@ -163,6 +163,16 @@ can also cause a miss. Slashes in the name become hyphens, so `team/model` and
 
 ### Disk cleanup
 
+In 3.5.0, a complete NIXL FILE restore refreshes the age of each recovered
+page group. This helps a frequently reused system prompt survive when
+newer, one-use requests compete for space. A RAM or GPU hit leaves the disk
+timestamp unchanged. Rank zero queues updates after all ranks have the
+required data and matching Mamba state.
+
+Refresh is best effort. A full queue can drop an update and cleanup already
+due can evict the page first. Shutdown allows up to 90 seconds for pending
+refreshes. A filesystem call already in progress can finish later.
+
 Two limits can trigger cleanup. The supplied [FR-Spec configuration](configs/pennyroyal/nixl-posix-frspec.toml)
 starts cleanup at **85%** filesystem use and targets **80%**.
 Other files on the same filesystem count
@@ -175,9 +185,17 @@ the byte limit and leaves filesystem thresholds active. Neither mechanism
 cleans up inactive namespaces. Before retiring one, check which directory
 each running server uses. [Disk budget settings](RUN.md#limit-nixl-disk-use)
 
+With the default zero budget, the cleaner skips the full scan while filesystem
+usage stays below 85% with the supplied settings. A positive budget makes it
+scan the active namespace and sort page groups by age on every cleanup check,
+even under budget. That work can compete with serving as the file count grows.
+See the [Flash-Next prefill measurements](RESULTS.md#flash-next-prefill-slowdown).
+
 ## Restart evidence
 
-Both releases recorded a cold retrieval and a separate restore. In 3.3,
+[3.5.0 restore tests](RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.
+
+In 3.3,
 the December 18 run at `50338b41558` cold-retrieved all three keys in
 **489,921 tokens**, and a separate
 fresh-process check at `7e32f9f4b5f` restored **31,936 of 31,940 tokens**

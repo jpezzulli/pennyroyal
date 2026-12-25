@@ -459,6 +459,24 @@ pub trait TreeComponent<K: ChildKeyType> {
     ) {
     }
 
+    /// Return one logical host victim without mutating the tree.
+    /// Rank zero uses this; followers validate the returned node directly.
+    fn next_host_eviction_candidate(&self, _tree_core: &UnifiedTreeCore<K>) -> Option<NodeIdx_> {
+        None
+    }
+
+    /// Execute a previously validated host victim.
+    fn evict_host_victim(
+        &self,
+        _tree_core: &mut UnifiedTreeCore<K>,
+        _node_id: NodeIdx_,
+        _tracker: &mut HashMap<ComponentType, usize>,
+        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) {
+        unimplemented!("host victim eviction is component-specific")
+    }
+
     /// Evict from this component's host-side resources.
     /// Called by HostPoolGroup when the host pool is full.
     /// Default no-op for components without host storage.
