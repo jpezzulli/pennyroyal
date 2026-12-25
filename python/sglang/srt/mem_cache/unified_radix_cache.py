@@ -2197,8 +2197,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 if operation is not None:
                     self.cache_controller.discard_load(operation)
                 return False
+            # The scheduler submits the whole batch and passes its event index
+            # to the layer consumers. Submitting here loses that dependency.
             self.cache_controller.load_queue.append(operation)
-            self.cache_controller.start_loading()
             device_indices = operation.device_indices
             reservation_records = tuple(operation.reservation_records)
         else:
@@ -2482,8 +2483,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 # A fetch (or an unconsumed hold) already exists for this rid;
                 # overwriting would leak its staging slots.
                 return
-        if shared and not self._prepare_shared_capacity(0, gdp_need):
-            return
 
         # Buffer mode holds no tree state during the fetch: buffers are
         # operation-owned, so the anchor needs no pin.
@@ -2494,6 +2493,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if shared:
             shared_operation.anchor_lock_params = anchor_lock_params
+            # GDP reclaim can evict the entire matched leaf. Hold its pin
+            # across victim selection and release it on a paired refusal.
+            if not self._prepare_shared_capacity(0, gdp_need):
+                self._settle_shared_prefetch_failure(shared_operation)
+                return
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
         alloc_failed = False
         for ct in self.tree_components:
