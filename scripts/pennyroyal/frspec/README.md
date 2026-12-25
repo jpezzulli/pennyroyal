@@ -1,4 +1,4 @@
-# LeChonk 64K FR-Spec map
+# LeChonk 64K FR-Spec maps
 
 This offline tool reproduces the draft vocabulary used for the LeChonk Nano
 beta. It needs PyTorch, the local model's `params.json` and `tekken.json`,
@@ -35,3 +35,37 @@ The result is sorted by token ID. The SHA-256 of the ordered IDs encoded
 as a compact JSON array is `68494c7325322801f3f33ec8c59c0bc9acf0ab948cd693edbdda8673b26884a0`.
 Use this digest to compare maps across PyTorch versions, which can
 serialize the same list differently.
+
+## Coding candidate for 3.5
+
+The proposed map gives more draft slots to tokens that recur in source code.
+The command above still builds the map used for the 3.5 measurements.
+We propose recommending the coding map if it improves coding performance
+while preserving throughput and answer quality on mixed workloads.
+
+Use the same checkpoint and seed with a separate output filename.
+
+```bash
+python scripts/pennyroyal/frspec/build_lechonk_token_map.py \
+  --model "$MODEL" \
+  --seed-map frspec-hot-32k.pt \
+  --variant coding \
+  --output lechonk-coding-64k.pt
+```
+
+Check `ids_sha256` in `lechonk-coding-64k.manifest.json` against
+`9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb`.
+To try this map, pass `--speculative-token-map /path/to/lechonk-coding-64k.pt`.
+To switch back, use the original `lechonk-64k.pt` path. Neither map changes
+the 262,144-token vocabulary available to the target model.
+
+The [pinned exchanges](lechonk-coding-64k-v1.json) replace 1,877 of the
+original rank-filled IDs while retaining the entire seed and all 1,110
+short numeric tokens. The builder applies these exchanges offline. It
+doesn't need a source checkout history or any conversation data.
+
+The selection used 469,590 token occurrences from distinct lines added
+to Penny Royal's production source. It preserved every baseline ID seen
+in those lines and added missing IDs seen at least three times. The
+remaining 30,429 slots follow Tekken rank. Examples of added tokens include
+`_kernel`, `_scale` and `torch`.
