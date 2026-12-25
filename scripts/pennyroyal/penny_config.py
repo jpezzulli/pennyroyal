@@ -72,7 +72,7 @@ CONTAINER_NIXL_TOML = "nixl-posix-frspec.toml"
 # host pool sizes itself at host_size * 1e9 bytes), not GiB.
 PROFILE_HICACHE_SIZE_GB = "32"
 CONTAINER_MODELS_TARGET = "/models"
-DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1"
+DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # The accepted manual container path: an ordinary host run.sh plus a mounted,
 # user-editable directory of SGLang startup scripts and NIXL TOMLs. The beta
