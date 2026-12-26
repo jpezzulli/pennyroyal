@@ -26,6 +26,15 @@ prepare Docker/NVIDIA support and model/cache directories as described in the
 includes the Flash-Next wizard. The updated wizard uses the same native
 installation and Docker image.
 
+You can [download the updated source with both profiles](https://github.com/jpezzulli/pennyroyal/archive/032292f523ce1dd4842e0184d7cbee132f963bfa.zip)
+or switch a clean Git checkout to the same revision.
+
+```bash
+git fetch origin 032292f523ce1dd4842e0184d7cbee132f963bfa
+git switch --detach 032292f523ce1dd4842e0184d7cbee132f963bfa
+./configure-penny --help
+```
+
 If you have the source archive, run the wizard from the extracted directory.
 For an existing native install,
 use that directory as the Penny Royal folder and point `VENV_PATH` at your
