@@ -13,7 +13,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one or two NV
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
 
-**Penny Royal 3.5.0** · [Install natively](BUILD.md#fresh-install) · [Upgrade from 3.3.1](BUILD.md#update-an-existing-install) · [Run either model in Docker](docker/pennyroyal/README.md) · [Get the image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578)
+**Penny Royal 3.5.0** · [Install natively](BUILD.md#fresh-install) · [Upgrade from 3.3.1](BUILD.md#update-an-existing-install) · [Guided setup](CONFIGURE.md) · [Run either model in Docker](docker/pennyroyal/README.md) · [Get the image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578)
 
 **New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
 
@@ -150,7 +150,7 @@ Flash-Next is the default. For a launcher you can edit, start with the [Flash-Ne
 |---|---|
 | Prebuilt container | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
 | Native | [Build the runtime](BUILD.md) once, then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec) or [start LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options). |
-| Guided setup | [Use the configurator](CONFIGURE.md) for Flash-Next on native or Docker. For Nano and Heretic use the launchers above. |
+| Guided setup | [Run the configurator](CONFIGURE.md) for native or Docker. Choose Flash-Next or LeChonk, then point it at your checkpoint. Mistral’s Nano and Heretic use the same LeChonk settings. |
 
 ### Qwen3.8 Flash-Next
 

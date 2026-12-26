@@ -213,8 +213,10 @@ _DEFAULT_OFF_KEYS = (
     pc.MM_CACHE_SIZE_KEY,
     pc.GRAFANA_LIVE_URL_KEY,
     pc.GRAFANA_LIVE_TOKEN_FILE_KEY,
+    "SPECULATIVE_TOKEN_MAP",
 )
 _CLEAR_ANSWERS = frozenset({"none", "off", "clear"})
+_LECHONK_OPTIONAL_ADVANCED_KEYS = frozenset({"NIXL_PREFIX", "SGLANG_EXE", "PYTHON"})
 _ALWAYS_REQUIRED = (
     "TARGET_MODEL",
     "REPO_ROOT",
@@ -248,11 +250,10 @@ _EXPLANATIONS = {
     "PENNYROYAL_IMAGE": "which container image to start; change it only to pin "
     "a different published tag",
     "PENNYROYAL_PORT": "the port on this machine the API listens on",
-    "NIXL": "the persistent disk cache tier (the NIXL FILE backend). on is the "
-    "qualified default; off simply drops the disk tier: the GPU radix "
-    "cache, the RAM cache, the model and the speculation settings all "
-    "stay as they are, and nothing on disk is deleted. A 0 budget below "
-    "is an uncapped cache, not this switch",
+    "NIXL": "the persistent disk cache tier (the NIXL FILE backend). The "
+    "selected profile's recipe default applies when blank; off drops only "
+    "the disk tier and deletes nothing. A 0 budget below is an uncapped "
+    "cache, not this switch",
     "TP_SIZE": "how many GPUs one model is split across; blank keeps the "
     "recipe's qualified TP1 (TP2 also needs both cards named in "
     "the device question below, e.g. 0,1)",
@@ -341,17 +342,45 @@ _ADVANCED_NOTE = (
 )
 
 
-def _explain(prompt: Prompt, name: str, extra: str = "") -> None:
+def _default_for(name, saved, environ, spec, profile, gpu_config=None):
+    """Offer saved or inherited choices without overriding explicit blanks."""
+    if name == "GPU" and gpu_config is not None and gpu_config.mode == "native":
+        return pc.resolve(gpu_config, environ, "GPU").value
+    if name in saved:
+        return saved[name]
+    if (
+        name in ("GPU", "NVIDIA_GPU")
+        and gpu_config is not None
+        and (gpu_config.mode == "native" or profile == pc.LECHONK_PROFILE)
+    ):
+        return pc.resolve(gpu_config, environ, "GPU").value
+    if profile == pc.LECHONK_PROFILE:
+        ambient = environ.get(name, "")
+        if ambient != "":
+            return ambient
+    return ""
+
+
+def _explain(
+    prompt: Prompt, name: str, extra: str = "", profile: str = pc.PROFILE
+) -> None:
     """Print the human explanation of a question before asking it."""
     text = _EXPLANATIONS.get(name, "")
+    if profile == pc.LECHONK_PROFILE and name == "PENNY_HICACHE_SIZE_GB":
+        text = (
+            "how much system RAM the KV cache's RAM tier may use per rank, "
+            "in decimal GB; the selected profile and TP size determine the default"
+        )
     if extra:
         text = f"{text} — {extra}" if text else extra
     if text:
         prompt.say(f"  {text}")
 
 
-def ordered_names(mode: str, advanced: bool = False) -> list[str]:
-    specs = pc.specs_for(mode)
+def ordered_names(
+    mode: str, advanced: bool = False, profile: str = pc.PROFILE
+) -> list[str]:
+    specs = pc.specs_for(mode, profile)
     order = _ADVANCED_ORDER if advanced else _BASIC_ORDER
     names = [
         name
@@ -545,8 +574,13 @@ def _prompt_gpu(
     default: str,
     gpus: list[pc.Gpu],
     note: str,
+    saved_blank: bool = False,
+    allow_empty: bool = False,
 ) -> None:
     _explain(prompt, name, extra=f"variable {name}")
+    if saved_blank:
+        default = ""
+        prompt.say("  Enter keeps the legacy automatic CUDA range.")
     # A saved file may hold anything under this key (age, hand edits), so the
     # shared validator decides whether the saved value may act as the menu's
     # Enter default or be assigned from it at all. An invalid one is named and
@@ -576,7 +610,7 @@ def _prompt_gpu(
         answer = prompt.choose(
             "GPU index or UUID to use",
             [(gpu.index, f"GPU index {gpu.index} — {gpu.name}") for gpu in gpus],
-            default=default or "0",  # the documented default is GPU 0
+            default=default if saved_blank else default or "0",
             manual=(_MANUAL, "type another index or UUID, or a list of them"),
         )
         if answer != _MANUAL:
@@ -593,7 +627,12 @@ def _prompt_gpu(
         if note:
             prompt.say(f"  {note}")
         label = "GPU index or UUID, or a comma-separated list (manual entry)"
-    answers[name] = prompt.ask_validated(label, spec, default=default or "0")
+    answers[name] = prompt.ask_validated(
+        label,
+        spec,
+        default=default if saved_blank else default or "0",
+        allow_empty=allow_empty,
+    )
 
 
 def run_session(
@@ -603,7 +642,9 @@ def run_session(
     prompt: Prompt,
     repo_root: Optional[Path] = None,
     home: Optional[Path] = None,
+    profile: Optional[str] = None,
 ) -> int:
+    requested_profile = profile
     repo_root = repo_root or pc.discover_repo_root()
     home = home or Path.home()
     # Resolve the chosen path once: the save target, the review messages, and
@@ -616,23 +657,10 @@ def run_session(
     if config_path.is_file():
         try:
             saved = pc.read_env_file(config_path)
-            # The two Grafana Live names are checked here, at the read, and not
-            # with the rest of the proposal: an unanswered question copies its
-            # saved value straight into the review listing, and the value an
-            # operator edited in by hand is likely to be the secret where the path
-            # belongs. Refused by name, without the value, before a default or a
-            # review line can repeat it, and with nothing written.
-            live_specs = pc.specs_for(mode)
-            for key, value in saved.items():
-                if key in pc.GRAFANA_LIVE_KEYS and value:
-                    pc.validate_value(live_specs[key], value, "the saved file")
         except pc.ConfigError as exc:
             prompt.say(f"Cannot read {config_path}: {exc}")
             return 2
         existing_profile = saved.pop(pc.PROFILE_KEY, "")
-        specs = pc.specs_for(mode)
-        preserved = {key: value for key, value in saved.items() if key not in specs}
-        saved = {key: value for key, value in saved.items() if key in specs}
         prompt.say(f"Existing configuration: {config_path}")
     else:
         prompt.say(f"No saved configuration yet: {config_path}")
@@ -645,33 +673,91 @@ def run_session(
     )
     prompt.say("It will not download, install, start, or delete anything.")
     prompt.say(
-        "The PLE embedding table has its own placement, chosen in the "
-        "advanced section; it is separate from the RAM (HiCache) cache "
-        "size asked below, and from the compiled-cache folders."
-    )
-    prompt.say(
         "Typing 'q' (or end of input) cancels; nothing is written until " "you confirm."
     )
 
-    specs = pc.specs_for(mode)
-    # One model recipe, so there is no menu to pick from -- but the profile this
-    # save writes is resolved with the loader's own precedence: a nonempty saved
-    # line, else an exported PENNYROYAL_PROFILE, else next. A retired or corrupt
-    # request from either source stops the session with the correction instead of
-    # being switched to next behind the operator's back, and nothing is written
-    # on the way out. (configure-penny has no --profile: a wizard run starts from
-    # what the file and the environment already say.)
-    requested_profile = existing_profile or environ.get(pc.PROFILE_KEY, "").strip()
-    if requested_profile:
-        source = "saved file" if existing_profile else f"{pc.PROFILE_KEY} environment"
-        try:
+    # Resolve the selector before interpreting model-specific saved values.
+    # A saved name is validated first (including retired names), then an
+    # explicit --profile outranks it; otherwise saved > environment > next.
+    source = (
+        "saved file"
+        if existing_profile
+        else (
+            "--profile"
+            if requested_profile is not None
+            else f"{pc.PROFILE_KEY} environment"
+        )
+    )
+    try:
+        saved_profile = (
+            pc.validate_profile(existing_profile, mode)
+            if existing_profile
+            else pc.PROFILE
+        )
+        if requested_profile is not None:
             profile = pc.validate_profile(requested_profile, mode)
-        except pc.ConfigError as exc:
-            prompt.say(f"Profile from the {source} is unusable: {exc}")
-            return 2
-    else:
-        profile = pc.PROFILE
-    prompt.say(f"Model profile: {profile} — {pc.PROFILE_LABEL}")
+            source = "--profile"
+        elif existing_profile:
+            profile = saved_profile
+            source = "saved file"
+        elif environ.get(pc.PROFILE_KEY, "").strip():
+            source = f"{pc.PROFILE_KEY} environment"
+            profile = pc.validate_profile(environ[pc.PROFILE_KEY], mode)
+        else:
+            profile = pc.PROFILE
+            source = "default"
+    except pc.ConfigError as exc:
+        prompt.say(f"Profile from the {source} is unusable: {exc}")
+        return 2
+    # Real terminals get a visible choice.  Piped/scripted sessions keep the
+    # old answer stream and use the explicit selector or saved precedence.
+    try:
+        interactive = prompt.stdin.isatty()
+    except (AttributeError, OSError):
+        interactive = False
+    if requested_profile is None and interactive:
+        profile = prompt.choose(
+            "Model profile",
+            [
+                (pc.PROFILE, "next — Flash-Next NVFP4 + FR-Spec"),
+                (pc.LECHONK_PROFILE, "lechonk — LeChonk Nano/Heretic"),
+            ],
+            default=profile,
+        )
+    specs = pc.specs_for(mode, profile)
+    preserved = {
+        key: value
+        for key, value in saved.items()
+        if key not in specs and not pc.is_stale_profile_key(key, profile)
+    }
+    saved = {key: value for key, value in saved.items() if key in specs}
+    gpu_config = pc.Config(mode=mode, profile=profile, values=saved, unknown=preserved)
+    native_gpu_blank = (
+        mode == "native" and pc.resolve(gpu_config, environ, "GPU").saved_blank
+    )
+    # Secret-bearing values are checked by name, never repeated in a refusal.
+    try:
+        for key in pc.GRAFANA_LIVE_KEYS:
+            if key in saved and saved[key]:
+                pc.validate_value(specs[key], saved[key], "the saved file")
+    except pc.ConfigError as exc:
+        prompt.say(f"Cannot read {config_path}: {exc}")
+        return 2
+    prompt.say(f"Model profile: {profile} — {pc.PROFILE_LABELS[profile]}")
+    if profile == pc.PROFILE:
+        prompt.say(
+            "The PLE embedding table has its own placement, chosen in the "
+            "advanced section; it is separate from the RAM (HiCache) cache "
+            "size asked below, and from the compiled-cache folders."
+        )
+    advanced_note = (
+        "the paths of the sglang and python programs, the container image, "
+        "the runtime user and group, the NIXL install prefix, and the "
+        "first-start compile jobs, plus optional Grafana Live push and "
+        "LeChonk capacity knobs"
+        if profile == pc.LECHONK_PROFILE
+        else _ADVANCED_NOTE
+    )
 
     gpus, gpu_note = pc.discover_gpus()
     answers: dict[str, str] = {}
@@ -689,26 +775,47 @@ def run_session(
         "graphics card, and the API port — is offered with that value "
         "already typed in; press Enter to keep it. A value already in "
         "this file wins over the suggestion. The remaining plumbing "
-        f"stays in the advanced section: {_ADVANCED_NOTE}."
+        f"stays in the advanced section: {advanced_note}."
     )
-    for name in ordered_names(mode):
+    for name in ordered_names(mode, profile=profile):
         spec = specs[name]
         if spec.kind in ("bool", "choice", "mm-device"):
             answers[name] = _ask_fixed(
-                prompt, spec, saved.get(name, "") or spec.default
+                prompt,
+                spec,
+                _default_for(name, saved, environ, spec, profile, gpu_config=gpu_config)
+                or spec.default,
             )
             continue
-        default = saved.get(name, "")
+        default = _default_for(
+            name, saved, environ, spec, profile, gpu_config=gpu_config
+        )
         if name in ("HOST_NIXL_STORAGE_BASE", "NIXL_STORAGE_BASE"):
             # The disk tier is off, so this root is neither mounted nor
             # written: never make an operator name a path nothing uses.
-            if answers.get("NIXL", "on") == "off" and not default:
+            default_nixl = "off" if profile == pc.LECHONK_PROFILE else "on"
+            if answers.get("NIXL", default_nixl) == "off" and not default:
                 continue
         if name in ("GPU", "NVIDIA_GPU"):
-            _prompt_gpu(prompt, answers, name, spec, default, gpus, gpu_note)
+            _prompt_gpu(
+                prompt,
+                answers,
+                name,
+                spec,
+                default,
+                gpus,
+                gpu_note,
+                saved_blank=native_gpu_blank,
+                allow_empty=(mode == "native"),
+            )
             continue
         if name == "TARGET_MODEL" and not default:
-            default = pc.CONTAINER_DEFAULT_TARGET if mode == "container" else ""
+            if mode == "container":
+                default = (
+                    pc.LECHONK_CONTAINER_DEFAULT_TARGET
+                    if profile == pc.LECHONK_PROFILE
+                    else pc.CONTAINER_DEFAULT_TARGET
+                )
         if name == "REPO_ROOT" and not default:
             default = str(repo_root)
         if name == "VENV_PATH" and not default:
@@ -724,36 +831,62 @@ def run_session(
         label = spec.prompt or f"{name} ({spec.description})"
         extra = ""
         if name == "PENNY_HICACHE_SIZE_GB":
-            extra = (
-                "blank keeps the qualified default "
-                f"{pc.PROFILE_HICACHE_SIZE_GB} GB; anything from "
-                f"1 GB up is honored"
-            )
-        _explain(prompt, name, extra=f"variable {name}{'; ' + extra if extra else ''}")
+            if profile == pc.LECHONK_PROFILE:
+                extra = "blank keeps 48 GB at TP1 or 32 GB per rank at TP2"
+            else:
+                extra = (
+                    "blank keeps the qualified default "
+                    f"{pc.PROFILE_HICACHE_SIZE_GB} GB; anything from "
+                    f"1 GB up is honored"
+                )
+        _explain(
+            prompt,
+            name,
+            extra=f"variable {name}{'; ' + extra if extra else ''}",
+            profile=profile,
+        )
         default = default or spec.default
         allow_empty = bool(default) or name not in _ALWAYS_REQUIRED
         answers[name] = prompt.ask_validated(
             label, spec, default=default, allow_empty=allow_empty
         )
 
+    advanced_title = (
+        "capacity, runtime identity, installation overrides"
+        if profile == pc.LECHONK_PROFILE
+        else "capacity, PLE placement, runtime identity, installation overrides"
+    )
+    advanced_knobs = (
+        "LeChonk capacity knobs"
+        if profile == pc.LECHONK_PROFILE
+        else "capacity and PLE knobs"
+    )
     if prompt.confirm(
-        "\nConfigure the advanced section (capacity, PLE placement, runtime "
-        "identity, installation overrides)?",
-        default=False,
+        f"\nConfigure the advanced section ({advanced_title})?", default=False
     ):
         prompt.say(
-            f"  The advanced section covers {_ADVANCED_NOTE}, plus the "
-            "capacity and PLE knobs. Your saved overrides for "
+            f"  The advanced section covers {advanced_note}, plus the "
+            f"{advanced_knobs}. Your saved overrides for "
             "them are offered as defaults, so Enter keeps what you "
             "already chose."
         )
-        for name in ordered_names(mode, advanced=True):
+        for name in ordered_names(mode, advanced=True, profile=profile):
             if name in answers:
                 continue
             spec = specs[name]
-            default = saved.get(name, "") or spec.default
+            default = (
+                _default_for(name, saved, environ, spec, profile, gpu_config=gpu_config)
+                or spec.default
+            )
             live_url = answers.get(
-                pc.GRAFANA_LIVE_URL_KEY, saved.get(pc.GRAFANA_LIVE_URL_KEY, "")
+                pc.GRAFANA_LIVE_URL_KEY,
+                _default_for(
+                    pc.GRAFANA_LIVE_URL_KEY,
+                    saved,
+                    environ,
+                    specs[pc.GRAFANA_LIVE_URL_KEY],
+                    profile,
+                ),
             )
             if name == pc.GRAFANA_LIVE_TOKEN_FILE_KEY and not live_url:
                 # Nothing to push to, so no credential path to name: the pair is
@@ -767,12 +900,20 @@ def run_session(
             if name in _DEFAULT_OFF_KEYS:
                 answers[name] = _ask_default_off(prompt, spec, default, cleared)
                 continue
-            _explain(prompt, name, extra=f"variable {name}")
+            _explain(prompt, name, extra=f"variable {name}", profile=profile)
             answers[name] = prompt.ask_validated(
                 label,
                 spec,
                 default=default,
-                allow_empty=bool(default) or spec.kind == "positive-int",
+                allow_empty=bool(default)
+                or spec.kind == "positive-int"
+                or (
+                    profile == pc.LECHONK_PROFILE
+                    and (
+                        name in pc.LECHONK_OPTIONAL_KEYS
+                        or name in _LECHONK_OPTIONAL_ADVANCED_KEYS
+                    )
+                ),
             )
 
     # Keys the wizard never asked about (the declined advanced section) stay
@@ -781,6 +922,54 @@ def run_session(
     for name, value in saved.items():
         if name not in asked:
             answers[name] = value
+
+    if profile == pc.LECHONK_PROFILE:
+        blank_keys = (
+            set(pc.LECHONK_ADOPT_KEYS)
+            | {
+                "PENNY_HICACHE_SIZE_GB",
+                "MAX_RUNNING_REQUESTS",
+                "MAX_MAMBA_CACHE_SIZE",
+                "MAX_TOTAL_TOKENS",
+            }
+            | set(pc.MM_CACHE_KEYS)
+            | set(pc.GRAFANA_LIVE_KEYS)
+        )
+        for name in blank_keys:
+            if (
+                name in asked
+                and not answers.get(name)
+                and name not in saved
+                and environ.get(name, "")
+            ):
+                cleared.add(name)
+
+    if profile == pc.LECHONK_PROFILE:
+        # Native has no generated launch folder to carry inherited answers.
+        # Save the effective LeChonk values so a clean-shell next command does
+        # not silently fall back to a different recipe default.  Explicit clears
+        # and known Next-only ambient MoE selectors remain suppressed.
+        names = set(specs) | set(pc.LECHONK_ADOPT_KEYS) | {"NIXL_CONFIG"}
+        if mode == "container":
+            names |= set(pc._container_passthrough_keys(profile))
+        for name in sorted(names):
+            # The native GPU question already resolved this choice, including
+            # an intentional blank; do not replace it with a shell export.
+            if mode == "native" and name == "GPU":
+                continue
+            if name in saved or name in preserved or name in cleared:
+                continue
+            if (
+                name in ("NIXL_STORAGE_BASE", "HOST_NIXL_STORAGE_BASE")
+                and answers.get("NIXL", "off") == "off"
+            ):
+                continue
+            ambient = environ.get(name, "")
+            if not ambient:
+                continue
+            if name in answers and answers[name] != "":
+                continue
+            answers[name] = ambient
 
     # The image preprocessing cache pair is resolved once, here, from the sources
     # this save owns - this session's answer, else the file's value, else what the
@@ -816,34 +1005,101 @@ def run_session(
     # keeps inheriting, exactly as the documented precedence says.
     clear_grafana_live(answers, cleared)
 
+    def canonical_device_entries(answer_values, preserved_values):
+        """Return one native device entry without mutating the proposal."""
+        if mode != "native":
+            return answer_values, preserved_values
+        values = dict(answer_values)
+        kept = dict(preserved_values)
+        if "GPU" in values:
+            device = values["GPU"]
+        elif "CUDA_VISIBLE_DEVICES" in values:
+            device = values["CUDA_VISIBLE_DEVICES"]
+        elif "NVIDIA_GPU" in values:
+            device = values["NVIDIA_GPU"]
+        elif "CUDA_VISIBLE_DEVICES" in kept:
+            device = kept["CUDA_VISIBLE_DEVICES"]
+        elif "NVIDIA_GPU" in kept:
+            device = kept["NVIDIA_GPU"]
+        else:
+            device = pc.resolve(gpu_config, environ, "GPU").value
+        for name in ("GPU", "NVIDIA_GPU", "CUDA_VISIBLE_DEVICES"):
+            values.pop(name, None)
+            kept.pop(name, None)
+        if device == "":
+            kept["CUDA_VISIBLE_DEVICES"] = ""
+        else:
+            values["GPU"] = device
+        return values, kept
+
+    def effective_issues() -> list[pc.Issue]:
+        issues: list[pc.Issue] = []
+        issue_answers, issue_preserved = canonical_device_entries(answers, preserved)
+        for name, spec in specs.items():
+            source = "effective settings"
+            if name in issue_answers and (
+                issue_answers[name] or name in cleared or name in saved
+            ):
+                value = issue_answers[name]
+            elif name in saved and not (
+                mode == "native"
+                and name == "GPU"
+                and "CUDA_VISIBLE_DEVICES" in issue_preserved
+            ):
+                value = saved[name]
+                source = "saved file"
+            elif spec.default:
+                continue
+            else:
+                value = environ.get(name, "")
+                source = "inherited environment"
+            if not value:
+                continue
+            try:
+                pc.validate_value(spec, value, source)
+            except pc.ConfigError as exc:
+                issues.append(pc.Issue("error", str(exc), key=name, overridable=False))
+        return issues
+
+    initial_issues = effective_issues()
+    review_answers, review_preserved = canonical_device_entries(answers, preserved)
+    for issue in initial_issues:
+        if issue.key in pc.GRAFANA_LIVE_KEYS:
+            review_answers[issue.key] = "<invalid>"
+
     changed = {
-        name: value for name, value in answers.items() if saved.get(name, "") != value
+        name: value
+        for name, value in review_answers.items()
+        if saved.get(name, "") != value
     }
     prompt.say("")
     prompt.say("Review")
-    for name in sorted(answers):
+    for name in sorted(review_answers):
         marker = "*" if name in changed else " "
-        prompt.say(f"  {marker} {name}={pc.quote_value(answers[name])}")
-    for name, value in sorted(preserved.items()):
+        prompt.say(f"  {marker} {name}={pc.quote_value(review_answers[name])}")
+    for name, value in sorted(review_preserved.items()):
         prompt.say(f"    {name}={pc.quote_value(value)}  (unrecognized key kept)")
     prompt.say(
-        f"  {len(answers) - len(changed)} value(s) unchanged; 'q' "
+        f"  {len(review_answers) - len(changed)} value(s) unchanged; 'q' "
         "cancels without writing."
     )
 
     # Validate the proposal in memory before touching anything: an invalid path
     # must not overwrite a good file or claim success. The user may correct the
     # named key, cancel, or explicitly save a not-ready-but-valid state.
-    def entries(names: list[str]) -> list[tuple[str, str]]:
+    def entries(
+        names: list[str], values: dict[str, str] | None = None
+    ) -> list[tuple[str, str]]:
         # A blank that was either saved before or cleared in this session is a
         # deliberate suppression and is written as an explicit empty line; a new
         # optional blank that was never in the file stays omitted, so absence
         # keeps meaning 'inherited'.
+        values = answers if values is None else values
         intentional = saved.keys() | cleared
         return [
-            (name, answers[name])
+            (name, values[name])
             for name in names
-            if name in answers and (answers[name] != "" or name in intentional)
+            if name in values and (values[name] != "" or name in intentional)
         ]
 
     def proposed_text() -> str:
@@ -854,14 +1110,26 @@ def run_session(
         generated launch and the saved file: what the wizard validated, what it
         generated and what run-penny later reloads cannot drift apart.
         """
+        answer_values, preserved_values = canonical_device_entries(answers, preserved)
         sections = [
             (
                 "basic",
                 entries(
-                    [name for name in ordered_names(mode) if not specs[name].advanced]
+                    [
+                        name
+                        for name in ordered_names(mode, profile=profile)
+                        if not specs[name].advanced
+                    ],
+                    answer_values,
                 ),
             ),
-            ("advanced (optional)", entries(ordered_names(mode, advanced=True))),
+            (
+                "advanced (optional)",
+                entries(
+                    ordered_names(mode, advanced=True, profile=profile),
+                    answer_values,
+                ),
+            ),
         ]
         # Saved private kernel-path escape hatches (never asked: default
         # selection owns those paths) re-save verbatim through this pass, the
@@ -870,12 +1138,15 @@ def run_session(
             name for name, _ in sections[1][1]
         }
         private = entries(
-            [name for name in sorted(answers) if name not in asked_anywhere]
+            [name for name in sorted(answer_values) if name not in asked_anywhere],
+            answer_values,
         )
         if private:
             sections.append(("private overrides (kept as saved)", private))
-        if preserved:
-            sections.append(("kept from the previous file", sorted(preserved.items())))
+        if preserved_values:
+            sections.append(
+                ("kept from the previous file", sorted(preserved_values.items()))
+            )
         header = (
             "# Pennyroyal saved configuration "
             f"({mode}); written by ./configure-penny.",
@@ -890,6 +1161,7 @@ def run_session(
     body = ""
     while True:
         body = proposed_text()
+        pre_issues = effective_issues()
         # Validate before the line-oriented file roundtrip can normalize a
         # value or turn an embedded newline into a different setting.
         raw_pair = {
@@ -902,9 +1174,11 @@ def run_session(
             for name in pc.MM_CACHE_KEYS
         }
         problems = pc.mm_cache_pair_problems(raw_pair)
-        if problems:
+        if pre_issues or problems:
             plan = None
-            issues = [pc.Issue("error", message, key=key) for key, message in problems]
+            issues = pre_issues or [
+                pc.Issue("error", message, key=key) for key, message in problems
+            ]
         else:
             try:
                 config = pc.config_from_text(
@@ -912,9 +1186,9 @@ def run_session(
                 )
             except pc.ConfigError as exc:
                 key = _key_named_by(str(exc), specs)
-                if key not in pc.MM_CACHE_KEYS:
-                    raise
-                plan, issues = None, [pc.Issue("error", str(exc), key=key)]
+                plan, issues = None, [
+                    pc.Issue("error", str(exc), key=key, overridable=False)
+                ]
             else:
                 # This save creates a new folder. Inspect its actual startup after
                 # writing, not the old folder the operator is regenerating.
@@ -948,7 +1222,10 @@ def run_session(
             if issue.key
             and issue.key in specs
             and (
-                not issue.overridable or issue.key in answers or issue.key in preserved
+                not issue.overridable
+                or issue.key in answers
+                or issue.key in preserved
+                or issue.key in environ
             )
         ]
         choices = sorted({issue.key for issue in correctable})
@@ -1004,6 +1281,13 @@ def run_session(
             return 3
         spec = specs[choice]
         current = answers.get(choice, preserved.get(choice, environ.get(choice, "")))
+        if (
+            (mode == "native" or profile == pc.LECHONK_PROFILE)
+            and choice in ("GPU", "NVIDIA_GPU")
+            and choice not in answers
+            and choice not in preserved
+        ):
+            current = pc.resolve(gpu_config, environ, "GPU").value
         if spec.kind in ("bool", "choice", "mm-device"):
             answers[choice] = _ask_fixed(prompt, spec, current)
         elif choice in _DEFAULT_OFF_KEYS:
@@ -1013,7 +1297,14 @@ def run_session(
                 f"  new value for {choice}",
                 spec,
                 default=current,
-                allow_empty=spec.kind == "positive-int",
+                allow_empty=spec.kind == "positive-int"
+                or (
+                    mode == "native"
+                    and choice in ("GPU", "NVIDIA_GPU", "CUDA_VISIBLE_DEVICES")
+                )
+                or (
+                    profile == pc.LECHONK_PROFILE and choice in pc.LECHONK_OPTIONAL_KEYS
+                ),
             )
         # A destination cleared at this menu clears the credential with it, the
         # way clearing it at its own question does, or the inherited path this
@@ -1163,6 +1454,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="explicit config path instead of the default one",
     )
     parser.add_argument(
+        "--profile",
+        default=None,
+        help=f"select {pc.PROFILE} (default) or {pc.LECHONK_PROFILE} for scripted setup",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="accept the save confirmation (scripted runs)",
@@ -1200,6 +1496,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         argv = ["--mode", args.mode]
         if args.config is not None:
             argv += ["--config", str(args.config)]
+        if args.profile is not None:
+            argv += ["--profile", args.profile]
         return pc.main(argv + report)
     repo_root = pc.discover_repo_root()
     config_path = (
@@ -1213,7 +1511,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     home = Path(environ.get("PENNYROYAL_TEST_HOME") or Path.home())
     try:
         return run_session(
-            args.mode, config_path, environ, prompt, repo_root, home=home
+            args.mode,
+            config_path,
+            environ,
+            prompt,
+            repo_root,
+            home=home,
+            profile=args.profile,
         )
     except Cancelled:
         prompt.say("\nCancelled; nothing was written.")

@@ -59,7 +59,9 @@ docker pull ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0
 
 ### Switching to Nano
 
-Stop Flash-Next. Guided setup covers Flash-Next only. Use
+Stop Flash-Next. The [updated configurator](CONFIGURE.md#before-you-start)
+adds a LeChonk choice for both Mistral’s Nano and Heretic. If you use the
+original 3.5.0 tag, run the recipe directly. Use
 [Nano’s four original shards](configs/pennyroyal/LECHONK.md#what-you-need)
 with the [native launcher](README.md#lechonk-nano) or select
 `--startup config/start-lechonk.sh` in [Docker](docker/pennyroyal/README.md#lechonk-nano).

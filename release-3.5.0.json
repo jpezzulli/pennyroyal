@@ -98,7 +98,19 @@
       }
     },
     "guided_setup": {
-      "supported_models": ["Flash-Next"],
+      "supported_models": ["Flash-Next", "LeChonk Nano"],
+      "profiles": {
+        "next": "Qwen3.8 Flash-Next ModelOpt NVFP4",
+        "lechonk": "Mistral 5 Nano native MXFP4, including Heretic"
+      },
+      "original_tag_profiles": ["next"],
+      "setup_revision": "032292f523ce1dd4842e0184d7cbee132f963bfa",
+      "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/032292f523ce1dd4842e0184d7cbee132f963bfa.zip",
+      "default_profile": "next",
+      "checkpoint_selection": "model path",
+      "setup_native": "./configure-penny --profile PROFILE",
+      "setup_docker": "./configure-penny --container --profile PROFILE",
+      "check_docker": "./configure-penny --container --config PATH --check",
       "saved_next_files_compatible": true,
       "check_native": "./run-penny --config PATH --check",
       "run_penny_forwards_recipe_switches": false,

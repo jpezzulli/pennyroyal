@@ -1,15 +1,18 @@
-# Penny Royal beta configurator
+# Guided setup for Penny Royal
 
-`./configure-penny` prepares **Flash-Next** native settings or a Docker launch folder.
-It is **optional and open for testing**. The manual
-[native instructions](RUN.md) and [container instructions](docker/pennyroyal/README.md)
-work without it. Please [report problems](https://github.com/jpezzulli/pennyroyal/issues)
-if you try it.
+Run `./configure-penny` for a native installation or
+`./configure-penny --container` for Docker. Choose the model family, then
+point setup at the directory containing your weights.
 
-Setup asks for the checkpoint path, GPUs and cache settings. It shows your
-choices before saving and prints the command to run. It does not download models,
-install packages or start a server. Generated files work best with the matching
-runtime or image.
+| Choose | Checkpoint | Disk cache default |
+|---|---|---|
+| Flash-Next (`next`) | [Qwen3.8 Flash-Next ModelOpt NVFP4](BUILD.md#reference-and-measured-checkpoints) | On |
+| LeChonk (`lechonk`) | [Mistral 5 Nano in the native MXFP4 layout](configs/pennyroyal/LECHONK.md#what-you-need), including Heretic | Off |
+
+Setup asks about GPUs and cache space, shows your choices, then prints
+the command to start Penny. You can save separate files for as many
+checkpoints as you like. The wizard is optional and in beta.
+[Report a setup problem](https://github.com/jpezzulli/pennyroyal/issues)
 
 ## Before you start
 
@@ -18,11 +21,24 @@ Have Python 3 and a Penny Royal checkout. For native use, finish the
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
-The 3.5.0 configurator prepares the `next` profile for Flash-Next ModelOpt NVFP4
-with the model’s native NEXTN head and FR-Spec on one or two RTX PRO 6000
-Blackwell GPUs. Setup shows the profile and goes straight to its settings.
-For Nano, use the [native launcher](configs/pennyroyal/LECHONK.md) or
-[select the Nano startup file](docker/pennyroyal/README.md#lechonk-nano) with `run.sh`.
+**Already on 3.5.0?** Guided LeChonk setup arrived after the
+`pennyroyal-v3.5.0` tag. The original tag supports both launchers and
+includes the Flash-Next wizard. The updated wizard uses the same native
+installation and Docker image.
+
+You can [download the updated source with both profiles](https://github.com/jpezzulli/pennyroyal/archive/032292f523ce1dd4842e0184d7cbee132f963bfa.zip)
+or switch a clean Git checkout to the same revision.
+
+```bash
+git fetch origin 032292f523ce1dd4842e0184d7cbee132f963bfa
+git switch --detach 032292f523ce1dd4842e0184d7cbee132f963bfa
+./configure-penny --help
+```
+
+If you have the source archive, run the wizard from the extracted directory.
+For an existing native install,
+use that directory as the Penny Royal folder and point `VENV_PATH` at your
+existing Python environment. This keeps `configure-penny` and `run-penny` together.
 
 ## Upgrading from 3.3.1
 
@@ -33,9 +49,10 @@ For Nano, use the [native launcher](configs/pennyroyal/LECHONK.md) or
 | Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
 | Docker folder you maintain | Download the [3.5.0 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
 
-On native installs, `run-penny` reads the saved file. Use the
-[Flash-Next recipe](RUN.md#launch-flash-next-with-fr-spec) directly for
-switches such as `--model-path` and `--hicache-size`.
+On native installs, `run-penny` reads the saved file. To pass switches
+such as `--model-path` and `--hicache-size` directly, use the
+[Flash-Next recipe](RUN.md#launch-flash-next-with-fr-spec) or
+[LeChonk recipe](configs/pennyroyal/LECHONK.md#launch-options).
 
 ## Native setup
 
@@ -44,6 +61,10 @@ Run this from the checkout.
 ```bash
 ./configure-penny
 ```
+
+To go straight to LeChonk, run `./configure-penny --profile lechonk`.
+For either Nano or Heretic, enter the directory with `params.json`,
+`tekken.json`, the index and all four weight shards.
 
 Review the choices and save. Each save creates a **new timestamped configuration**
 and prints a launch command. Use the printed path in both commands below.
@@ -70,7 +91,8 @@ The checkout's `.venv` is the default.
 ./configure-penny --container
 ```
 
-The default is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. To pin a specific build, enter its full [image reference](docker/pennyroyal/README.md#start-and-verify) under **Advanced** (`PENNYROYAL_IMAGE`).
+To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
+Both profiles use `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. To pin a specific build, enter its full [image reference](docker/pennyroyal/README.md#start-and-verify) under **Advanced** (`PENNYROYAL_IMAGE`).
 
 Saving writes a new timestamped settings file alongside the selected file.
 Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`
@@ -80,12 +102,23 @@ with Docker. Keep the settings file for `--check` and future edits.
 
 From that folder, use `./run.sh --help` for host options and
 `./run.sh -- --help` for the image's recipe options. For example,
-`./run.sh --port 9000 -- --reasoning-effort high` publishes port 9000
-and overrides the saved reasoning effort for this run. The files stay unchanged.
+`./run.sh --port 9000 -- --hicache-size 40` publishes port 9000
+and uses 40 GB of RAM per rank for HiCache for this run. The files stay unchanged.
 
-Host model paths and container model paths differ: if `/srv/models` is mounted
-at `/models`, `/srv/models/MyCheckpoint` is `/models/MyCheckpoint` inside the
-container. The configurator asks for the appropriate paths.
+If your model lives at `/srv/models/Heretic` and you mount `/srv/models`
+at `/models`, the checkpoint path inside Docker is `/models/Heretic`.
+The LeChonk loader checks the path it sees inside the container. The host
+folder can contain brackets, for example `/srv/models[archive]`. Keep
+`*`, `?`, `[` and `]` out of the checkpoint path inside Docker and out
+of native checkpoint paths.
+
+**Changing LeChonk context length.** Rerun the wizard with your saved
+file and set the context and token cap together in **Advanced**.
+Leave the cap blank for automatic sizing. An explicit cap must be a
+multiple of 64 and cover the full context. A saved `--context-length`
+in `run.sh` takes precedence over `CONTEXT_LENGTH` in
+`config/start-lechonk.sh`. Editing just the startup file can leave the
+old context in effect.
 
 ## Changing an existing configuration
 
@@ -94,11 +127,43 @@ container. The configurator asks for the appropriate paths.
 ```
 
 For a container configuration, include `--container`. The selected file supplies
-starting values. Saving writes a new timestamped output; it does not overwrite,
-rename or back up the old one. Choose the new printed launch command, or rename
-and manage the files yourself. Restart the server to apply changed settings.
+starting values. Saving writes a new timestamped copy. Keep the old file for
+rollback and use the new printed command when you restart Penny.
+
+Some older native files contain both `GPU` and `CUDA_VISIBLE_DEVICES`.
+The saved `CUDA_VISIBLE_DEVICES` list takes precedence, including its order.
+For example, `1,0` puts the first rank on GPU 1. A blank list lets the
+recipe choose the devices. Press Enter to keep the current selection or
+choose a different one. The new copy saves a single device setting.
 
 ## What the settings mean
+
+HiCache uses decimal GB of system RAM. For two GPUs, check their IDs with
+`nvidia-smi -L`. Choose manual GPU entry, type both IDs (for example,
+`0,1`), then select **Advanced** and set `TP_SIZE` to `2`. Both profiles
+default to 32 GB per rank on two GPUs, or 64 GB total.
+Leave `MAX_TOTAL_TOKENS` blank for automatic GPU cache sizing.
+
+### LeChonk
+
+| Setting | One GPU | Two GPUs |
+|---|---|---|
+| Verification policy | Fixed W4 | Fixed W4 |
+| Active requests / device Mamba slots | 8 / 40 | 8 / 40 |
+| Host cache | 48 GB | 32 GB per rank, 64 GB total |
+
+The checkpoint includes its own NEXTN prediction head. To use the
+[65,536-entry coding map](configs/pennyroyal/LECHONK.md#lechonk-64k-map),
+open **Advanced** and enter its path at `SPECULATIVE_TOKEN_MAP`.
+For Docker, a file at `/srv/models/lechonk-coding-64k.pt` under the
+example mount above becomes `/models/lechonk-coding-64k.pt`.
+Leave the field blank on first setup to use the full vocabulary.
+When editing a saved file, Enter keeps the map and `none` clears it.
+
+To reuse cached prefixes after a restart, turn on NIXL and choose a
+writable directory. Keep conversation history in your client.
+
+### Flash-Next
 
 | Setting | One GPU | Two GPUs |
 |---|---|---|
@@ -108,17 +173,15 @@ and manage the files yourself. Restart the server to apply changed settings.
 | Active requests / device Mamba slots | 7 / 36 | 4 / 24 |
 | Host cache | 32 GB | 32 GB per rank, 64 GB total |
 
-Check the GPU IDs with `nvidia-smi -L`. For two GPUs, clear any saved
-`PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny` selection. Packed
+For two GPUs, clear any saved `PENNY_MOE_RUNNER_BACKEND=flashinfer_sm12x_nvfp4_penny` selection. Packed
 scales require one GPU. Strict thinking stays on across both GPU counts
 and all [width policies](CONFIGURATION.md#speculation-width-policy).
 
-- Leave `MAX_TOTAL_TOKENS` blank for automatic GPU cache sizing. A manual
-  cap must be a positive multiple of 64.
-- HiCache uses decimal GB of **system RAM**. The RAM-backed PLE embedding
-  table uses about 48 GiB more. You can move [PLE to NVMe](NVME-PLE.md)
+- A manual GPU token cap must be a positive multiple of 64.
+- The RAM-backed PLE embedding table uses about 48 GiB more.
+  You can move [PLE to NVMe](NVME-PLE.md)
   independently of the conversation cache.
-- NIXL saves conversation state to disk by default. Its optional budget
+- NIXL caches prefixes on disk by default. Its optional budget
   uses GiB. Zero removes the byte cap. Choose `NIXL=off` to disable disk
   caching and keep the GPU and RAM tiers.
 - [Grafana Live](configs/pennyroyal/GRAFANA-LIVE.md) is optional. In
@@ -135,12 +198,12 @@ override rules and cache effects.
 
 ## Updating the setup files
 
-Use the [3.5.0 checkout](BUILD.md#update-an-existing-install) and the
+Use the [updated checkout](#before-you-start) and the
 [matching container files](docker/pennyroyal/README.md#get-the-launch-files).
 Existing `next` and `container:next` settings are accepted. Enter keeps
-each displayed answer, including an old override. To adopt the new GPU
-count's defaults, use a copy of the saved file and set these entries to
-empty values before running setup with `--config`.
+each displayed answer, including an old override. If you change the number
+of GPUs on Flash-Next, you can restore its defaults by clearing these
+entries in a copy of the file before running setup with `--config`.
 
 ```dotenv
 PENNY_MTP_POLICY=
@@ -161,7 +224,7 @@ Regenerate before using `--check` so the host mounts agree with the script.
 
 If your file selects `27b`, `next-dflash2` or `next-plain`, setup stops
 and leaves the file untouched. Start a fresh setup with a supported
-Flash-Next checkpoint or keep the [3.2.2 release](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.2.2)
+checkpoint or keep the [3.2.2 release](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.2.2)
 and its matching files. Check for an exported `PENNYROYAL_PROFILE` if a
 retired name appears when no profile is saved.
 

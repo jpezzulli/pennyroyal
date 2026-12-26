@@ -30,9 +30,12 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## Launch options
 
-For a native install, run this from the repository root. The script uses
-the checkout's `.venv` and starts `sglang serve`. The guided configurator
-covers Flash-Next. For Nano, save this command in your own script.
+For [guided setup](../../CONFIGURE.md#before-you-start), choose **LeChonk**
+and enter the directory containing the four shards. To keep both Mistral’s
+original and Heretic handy, save one configuration for each checkpoint.
+
+To run the native recipe directly, use this command from the repository
+root. The script uses the checkout's `.venv` and starts `sglang serve`.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh \

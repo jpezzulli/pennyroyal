@@ -16,7 +16,7 @@ and the [container example](docker/pennyroyal/README.md#lechonk-nano).
 | Native Nano | Pass [Nano switches](configs/pennyroyal/LECHONK.md#launch-options) to `serve-lechonk.sh` for either the official or Heretic checkpoint. |
 | Docker | Use [run.sh](docker/pennyroyal/launch/run.sh) with host options before `--` and [recipe switches](docker/pennyroyal/README.md#recipe-switches) after it. `--startup` selects the [Flash-Next](docker/pennyroyal/launch/config/start-flash-next-frspec.sh) or [Nano](docker/pennyroyal/launch/config/start-lechonk.sh) startup file on the host. |
 | Compose (Flash-Next) | Edit `.env` next to [compose.yaml](docker/pennyroyal/compose.yaml). Shell exports take precedence over that file. |
-| Configurator (Flash-Next) | Run `./configure-penny` or `./configure-penny --container`. Each save creates a timestamped file or folder and prints its launch command. |
+| [Guided setup](CONFIGURE.md) | Run `./configure-penny` or `./configure-penny --container`. Choose `next` or `lechonk` and enter the checkpoint path. Each save creates a timestamped file or folder and prints its launch command. |
 
 Moving from 3.3.1? See the [launcher migration](RUN.md#upgrading-your-launcher).
 The native recipes accept `--option value` or `--option=value`. An explicit
@@ -109,7 +109,7 @@ W4 sampler and cache reporting are specific to the single-GPU packed
 |---|---|---|
 | `TARGET_MODEL` | required | Use an absolute path for the direct recipe. Native setup also accepts paths relative to `REPO_ROOT`. For Docker, use the path inside `/models`. |
 | `SERVED_MODEL_NAME` | `pennyroyal` | Export an alias before starting the launcher, or set it in Compose. Use that ID in API requests. Avoid a leading dash or colon. Requested by @partizanna in [#169](https://github.com/jpezzulli/pennyroyal/issues/169). |
-| `PENNYROYAL_PROFILE` | `next` | Flash-Next profile for guided setup. An explicit `--profile next` overrides an inherited selection. Reconfigure a retired saved file first. |
+| `PENNYROYAL_PROFILE` | `next` | Use `next` for Flash-Next or `lechonk` for Mistral 5 Nano. The checkpoint path selects the weights. An explicit `--profile` overrides an inherited selection. |
 | `REPO_ROOT` / `VENV_PATH` | Checkout and its `.venv` | Native setup uses these to locate the recipe and environment. |
 | `PYTHON` | `$REPO_ROOT/.venv/bin/python` | With only this override, the native launcher selects `sglang` from the same directory. |
 | `SGLANG_EXE` | `$REPO_ROOT/.venv/bin/sglang` | An explicit path selects the CLI. Keep the Python interpreter in the same environment. |
