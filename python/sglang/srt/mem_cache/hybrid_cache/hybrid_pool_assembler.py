@@ -240,8 +240,9 @@ def _page_round_bytes(nbytes: int) -> int:
     return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
 
 
-def _shared_mapping_bytes(tokens: int, widths: tuple[int, ...]) -> int:
-    return sum(_page_round_bytes(tokens * width) for width in widths)
+def _mapped_bytes(rows: int, widths: tuple[int, ...]) -> int:
+    # Each buffer has its own mapping, for both KV tokens and private GDP slots.
+    return sum(_page_round_bytes(rows * width) for width in widths)
 
 
 def _shared_bytes_for_floor(
@@ -252,7 +253,7 @@ def _shared_bytes_for_floor(
     row_bytes = sum(widths)
     tokens = -(-floor_bytes // row_bytes)
     tokens = -(-tokens // page_size) * page_size
-    return _shared_mapping_bytes(tokens, widths)
+    return _mapped_bytes(tokens, widths)
 
 
 def _mamba_host_mapping_widths(mamba_pool: Any, layout: str) -> tuple[int, ...]:
@@ -277,10 +278,6 @@ def _mamba_host_mapping_widths(mamba_pool: Any, layout: str) -> tuple[int, ...]:
     return tuple(
         width for width in (temporal_width, *conv_widths, *sibling_widths) if width > 0
     )
-
-
-def _private_bytes_for_slots(slot_count: int, mapping_widths: tuple[int, ...]) -> int:
-    return sum(_page_round_bytes(slot_count * width) for width in mapping_widths)
 
 
 def _check_shared_host_memory(share_group, mapping_lengths: list[int]) -> None:
@@ -337,8 +334,12 @@ def _mistral5_fixed_host_pools(
     from sglang.srt.mem_cache.pool_host.mistral5 import Mistral5PagePoolHost
 
     def device_bytes(pool) -> int:
+        # Native pools can return NumPy scalars. The budget × weight product
+        # exceeds int64 even at 32 GB, so widen before any arithmetic.
         size_bytes = pool.get_kv_size_bytes()
-        return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+        if isinstance(size_bytes, tuple):
+            return sum(map(int, size_bytes))
+        return int(size_bytes)
 
     def row_geometry() -> tuple[int, int, int, int]:
         # These are the actual standard MHA host rows, including the packed
@@ -365,7 +366,6 @@ def _mistral5_fixed_host_pools(
             row_bytes,
         )
 
-    configured_bytes = 0
     sizing_error = None
     mamba_host_size = 0
     kv_bytes_per_token = index_bytes_per_token = scale_bytes_per_token = row_bytes = 0
@@ -430,8 +430,7 @@ def _mistral5_fixed_host_pools(
             local["available"] = (
                 psutil.virtual_memory().available - HICACHE_HOST_MEMORY_RESERVE_BYTES
             )
-            configured_bytes = int(hicache_size * 1e9)
-            local["budget"] = configured_bytes
+            local["budget"] = int(hicache_size * 1e9)
             layout = get_memory().hicache_mem_layout
             # The target and packed draft are common to the TP ranks.  Price
             # them once; only the private GDP shards are summed below.
@@ -553,7 +552,7 @@ def _mistral5_fixed_host_pools(
                 return 0
             host_size = total_gdp_gb * weight / total_weight
             slots = int(host_size * 1e9 // sum(widths)) + 1
-            return _private_bytes_for_slots(slots, widths)
+            return _mapped_bytes(slots, widths)
 
         def private_bytes_for_total(total_gdp_gb, weights, mappings):
             total_weight = sum(weights)
@@ -573,11 +572,7 @@ def _mistral5_fixed_host_pools(
                 raise ValueError(
                     "Mistral5 HiCache fixed size leaves no recurrent pool budget"
                 )
-            initial_bytes = (
-                max(1, int(machine_bytes * total_gdp_weight / total_device_weight))
-                if machine_bytes > 0
-                else 0
-            )
+            initial_bytes = machine_bytes * total_gdp_weight // total_device_weight
             if initial_bytes <= 0:
                 raise ValueError(
                     "Mistral5 HiCache fixed size leaves no recurrent pool budget"
@@ -621,11 +616,8 @@ def _mistral5_fixed_host_pools(
             else:
                 effective_bytes = requested_bytes
 
-            projected_total_bytes = sum(
-                private_bytes_for_rank(
-                    effective_bytes / 1e9, weight, widths, total_gdp_weight
-                )
-                for weight, widths in zip(weights, mappings)
+            projected_total_bytes = private_bytes_for_total(
+                effective_bytes / 1e9, weights, mappings
             )
             common_available_bytes = min(
                 report["available"] for report in sizing_reports
@@ -681,9 +673,7 @@ def _mistral5_fixed_host_pools(
             )
             mamba_bytes = mamba_host_pool.size * mamba_host_pool.size_per_token
             if share_group is not None:
-                mamba_bytes = _private_bytes_for_slots(
-                    mamba_host_pool.size, private_mappings
-                )
+                mamba_bytes = _mapped_bytes(mamba_host_pool.size, private_mappings)
         except Exception as exc:
             if share_group is None:
                 raise
@@ -773,7 +763,7 @@ def _mistral5_fixed_host_pools(
                     rounded_tokens * index_bytes_per_token,
                     rounded_tokens * scale_bytes_per_token,
                 ]
-                mapped_bytes = _shared_mapping_bytes(rounded_tokens, shared_widths)
+                mapped_bytes = _mapped_bytes(rounded_tokens, shared_widths)
                 if mapped_bytes <= remaining_kv_bytes:
                     break
                 rounded_tokens -= page_size
