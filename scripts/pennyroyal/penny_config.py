@@ -35,7 +35,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Optional
@@ -46,11 +46,13 @@ from typing import Mapping, Optional
 
 PROFILE_KEY = "PENNYROYAL_PROFILE"
 MODES = ("native", "container")
-# 3.3 ships one profile: Flash-Next NVFP4 on the native NEXTN MTP recipe under
-# FR-Spec, at TP1 and TP2. The profiles retired in 3.3 stay named here so a
-# saved file, an exported PENNYROYAL_PROFILE or a --profile argument that asks
-# for one is refused with the correction rather than silently served by next.
+# next remains the default Flash-Next profile; lechonk selects the shipped
+# Nano/Heretic recipe. The profiles retired in 3.3 stay named here so a saved
+# file, an exported PENNYROYAL_PROFILE or a --profile argument that asks for one
+# is refused with the correction rather than silently served by another profile.
 PROFILE = "next"
+LECHONK_PROFILE = "lechonk"
+PROFILES = (PROFILE, LECHONK_PROFILE)
 RETIRED_PROFILES = ("next-plain", "next-dflash2", "27b")
 # The startup files those profiles' generated folders were written to mount, so a
 # folder left behind by 3.2 can be named rather than only noticed as a missing
@@ -60,13 +62,28 @@ RETIRED_STARTUPS = (
     "start-flash-next-dflash2.sh",
     "start-27b-dflash2.sh",
 )
-PROFILE_LABEL = "Flash-Next NVFP4 + FR-Spec/native NEXTN MTP"
-ONLY_PROFILE_RULE = f"{PROFILE} is the only profile; use {PROFILE}"
-# The one recipe, and the one startup script and NIXL TOML a container save
-# copies out of the shipped docker/pennyroyal/launch examples.
-NATIVE_RECIPE = "serve-flash-next-frspec.sh"
-CONTAINER_STARTUP = "start-flash-next-frspec.sh"
-CONTAINER_NIXL_TOML = "nixl-posix-frspec.toml"
+PROFILE_LABELS = {
+    PROFILE: "Flash-Next NVFP4 + FR-Spec/native NEXTN MTP",
+    LECHONK_PROFILE: "LeChonk Nano/Heretic + bundled NEXTN",
+}
+ONLY_PROFILE_RULE = f"use {PROFILE} or {LECHONK_PROFILE}"
+# Each profile uses its shipped recipe; the aliases remain the next defaults
+# used by older callers and fixtures.
+NATIVE_RECIPES = {
+    PROFILE: "serve-flash-next-frspec.sh",
+    LECHONK_PROFILE: "serve-lechonk.sh",
+}
+CONTAINER_STARTUPS = {
+    PROFILE: "start-flash-next-frspec.sh",
+    LECHONK_PROFILE: "start-lechonk.sh",
+}
+CONTAINER_NIXL_TOMLS = {
+    PROFILE: "nixl-posix-frspec.toml",
+    LECHONK_PROFILE: "nixl-posix-frspec.toml",
+}
+NATIVE_RECIPE = NATIVE_RECIPES[PROFILE]
+CONTAINER_STARTUP = CONTAINER_STARTUPS[PROFILE]
+CONTAINER_NIXL_TOML = CONTAINER_NIXL_TOMLS[PROFILE]
 # The --hicache-size literal the recipe passes when the operator chose nothing.
 # --hicache-size counts decimal GB (server_args.hicache_size is an INT and the
 # host pool sizes itself at host_size * 1e9 bytes), not GiB.
@@ -205,6 +222,36 @@ TRUE_VALUES = ("1", "true", "yes", "y", "on")
 FALSE_VALUES = ("0", "false", "no", "n", "off")
 JSON_BEGIN = "=== PENNYROYAL_CONFIG_JSON ==="
 JSON_END = "=== PENNYROYAL_CONFIG_END ==="
+
+LECHONK_CONTAINER_DEFAULT_TARGET = "/models/NemoChonk-Nano-95B-A7B-Preview"
+# Options which the shipped LeChonk recipe accepts only as explicit serve
+# switches (rather than reading these names from its environment).
+LECHONK_CLI_KEYS = (
+    ("PENNY_HICACHE_SIZE_GB", "--hicache-size"),
+    ("CONTEXT_LENGTH", "--context-length"),
+    ("PREFILL_CHUNK_SIZE", "--chunked-prefill-size"),
+    ("KV_CACHE_DTYPE", "--kv-cache-dtype"),
+    ("MEM_FRACTION_STATIC", "--mem-fraction-static"),
+    ("DSA_INDEXER", "--dsa-indexer"),
+    ("MOE_PREFILL_BACKEND", "--moe-prefill-backend"),
+    ("SPECULATIVE_TOKEN_MAP", "--speculative-token-map"),
+    ("WATCHDOG_TIMEOUT", "--watchdog-timeout"),
+    (MM_CACHE_DIR_KEY, "--mm-preprocess-cache-dir"),
+    (MM_CACHE_SIZE_KEY, "--mm-preprocess-cache-size-mb"),
+)
+LECHONK_ADOPT_KEYS = (
+    "CONTEXT_LENGTH",
+    "PREFILL_CHUNK_SIZE",
+    "KV_CACHE_DTYPE",
+    "MEM_FRACTION_STATIC",
+    "DSA_INDEXER",
+    "MOE_PREFILL_BACKEND",
+    "SPECULATIVE_TOKEN_MAP",
+    "SERVED_MODEL_NAME",
+    "SGLANG_MAMBA_CONV_DTYPE",
+    "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+    "WATCHDOG_TIMEOUT",
+)
 
 # Best-effort Next sanity signal using the metadata the qualified checkpoints
 # actually ship (architectures plus top-level and text_config model_type). The
@@ -548,15 +595,177 @@ CONTAINER_KEYS: tuple[KeySpec, ...] = (
 SHELL_ONLY_KEYS = ("COMPOSE_FILE", "GPU", "VENV_PATH", "LAUNCH_DIR")
 KEY_SPECS = {spec.name: spec for spec in SHARED_KEYS}
 
+# These keys belong to Flash-Next, not to the LeChonk recipe.  Keeping the
+# distinction here prevents a saved Next answer from being exported into a
+# LeChonk launch when the operator changes profiles.
+NEXT_ONLY_KEYS = frozenset(
+    {
+        "PENNY_PLE_BACKEND",
+        "PENNY_PLE_NVME_MODEL",
+        "SGLANG_SM120_ONLINE_MXFP8",
+        "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
+        MTP_POLICY_KEY,
+    }
+)
+NEXT_ONLY_UNKNOWN_KEYS = frozenset(
+    {
+        "PENNY_REASONING_EFFORT",
+        "PENNY_MEM_FRACTION_STATIC",
+        "PENNY_MOE_RUNNER_BACKEND",
+        "QWEN_J_WIDE_FP8LIN",
+        "QWEN_EP_HC_WIDE",
+        "QWEN_I_WIDE_LMHEAD",
+        "QWEN_A_MQA_DEC_GRP",
+    }
+)
+# These names were already accepted as unmanaged passthrough keys by Next.
+# LeChonk gives them real validators; Next must continue preserving them.
+COMMON_UNKNOWN_KEYS = frozenset(
+    {
+        "SERVED_MODEL_NAME",
+        "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+        "SGLANG_MAMBA_CONV_DTYPE",
+    }
+)
 
-def specs_for(mode: str) -> dict[str, KeySpec]:
-    """Managed keys for a mode: shared keys plus the mode's own keys."""
+LECHONK_KEY_SPECS: dict[str, KeySpec] = {
+    "NIXL": replace(
+        KEY_SPECS["NIXL"],
+        description="persistent NIXL disk cache tier (off by default for LeChonk)",
+        default="off",
+        prompt="Disk cache tier via NIXL (off or on; LeChonk defaults to off)",
+    ),
+    "PENNY_HICACHE_SIZE_GB": replace(
+        KEY_SPECS["PENNY_HICACHE_SIZE_GB"],
+        description="host-RAM HiCache tier in decimal GB per rank (blank = 48 GB at TP1, 32 GB at TP2)",
+        prompt="RAM (HiCache) cache size in GB per rank (blank = recipe default: 48 GB at TP1 or 32 GB at TP2).",
+    ),
+}
+for _spec in (
+    KeySpec(
+        "CONTEXT_LENGTH",
+        "context length (blank = checkpoint context)",
+        "positive-int",
+        advanced=True,
+        prompt="Context length (blank = checkpoint context)",
+    ),
+    KeySpec(
+        "PREFILL_CHUNK_SIZE",
+        "prefill chunk size (blank = recipe default 5888)",
+        "positive-int",
+        advanced=True,
+        prompt="Prefill chunk size (blank = recipe default)",
+    ),
+    KeySpec(
+        "KV_CACHE_DTYPE",
+        "KV cache dtype (blank = recipe default fp8_e4m3)",
+        "choice",
+        ("fp8_e4m3", "auto"),
+        advanced=True,
+        prompt="KV cache dtype (blank = recipe default)",
+    ),
+    KeySpec(
+        "MEM_FRACTION_STATIC",
+        "static memory fraction (blank = recipe default 0.95)",
+        "fraction",
+        advanced=True,
+        prompt="Static memory fraction (blank = recipe default)",
+    ),
+    KeySpec(
+        "DSA_INDEXER",
+        "sparse indexer override (blank = recipe default b12x)",
+        "choice",
+        ("b12x", "auto"),
+        advanced=True,
+        prompt="Sparse indexer (blank = recipe default)",
+    ),
+    KeySpec(
+        "MOE_PREFILL_BACKEND",
+        "MoE prefill backend (blank = recipe default mxfp8)",
+        "choice",
+        ("mxfp8", "triton"),
+        advanced=True,
+        prompt="MoE prefill backend (blank = recipe default)",
+    ),
+    KeySpec(
+        "SPECULATIVE_TOKEN_MAP",
+        "optional matching LeChonk speculative token map",
+        "path",
+        advanced=True,
+        prompt="Matching speculative token map (blank = no map)",
+    ),
+    KeySpec(
+        "SERVED_MODEL_NAME",
+        "client model name (blank = recipe default pennyroyal)",
+        "str",
+        advanced=True,
+        prompt="Served model name (blank = recipe default)",
+    ),
+    KeySpec(
+        "SGLANG_MAMBA_CONV_DTYPE",
+        "Mamba convolution dtype (blank = recipe default bfloat16)",
+        "choice",
+        ("bfloat16", "float16", "float32"),
+        advanced=True,
+        prompt="Mamba convolution dtype (blank = recipe default)",
+    ),
+    KeySpec(
+        "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+        "share of the host HiCache budget reserved for Mamba (blank = recipe default)",
+        "nonneg-number",
+        advanced=True,
+        prompt="Mamba host-cache share in GB (blank = recipe default)",
+    ),
+    KeySpec(
+        "WATCHDOG_TIMEOUT",
+        "watchdog timeout in seconds (blank = recipe default 1800)",
+        "positive-int",
+        advanced=True,
+        prompt="Watchdog timeout (blank = recipe default)",
+    ),
+):
+    LECHONK_KEY_SPECS[_spec.name] = _spec
+LECHONK_ONLY_KEYS = frozenset(LECHONK_KEY_SPECS) - set(KEY_SPECS) - COMMON_UNKNOWN_KEYS
+LECHONK_OPTIONAL_KEYS = LECHONK_ONLY_KEYS | {
+    "SERVED_MODEL_NAME",
+    "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+    "SGLANG_MAMBA_CONV_DTYPE",
+}
+
+
+def specs_for(mode: str, profile: str = PROFILE) -> dict[str, KeySpec]:
+    """Managed keys for a mode and model profile."""
     if mode not in MODES:
         raise ConfigError(f"unknown mode: {mode}")
-    specs = dict(KEY_SPECS)
+    profile = profile.strip().removeprefix("container:")
+    if profile not in PROFILES:
+        raise ConfigError(f"unknown profile {profile!r}")
+    if profile == LECHONK_PROFILE:
+        specs = {
+            name: spec for name, spec in KEY_SPECS.items() if name not in NEXT_ONLY_KEYS
+        }
+        specs.update(LECHONK_KEY_SPECS)
+    else:
+        specs = dict(KEY_SPECS)
     for spec in (NATIVE_KEYS if mode == "native" else CONTAINER_KEYS):
         specs[spec.name] = spec
     return specs
+
+
+def is_stale_profile_key(name: str, profile: str) -> bool:
+    """Whether a saved key belongs to the other model profile."""
+    if name in COMMON_UNKNOWN_KEYS:
+        return False
+    if profile == LECHONK_PROFILE:
+        return name in NEXT_ONLY_KEYS or name in NEXT_ONLY_UNKNOWN_KEYS
+    return name in LECHONK_ONLY_KEYS
+
+
+def profile_stale_names(profile: str) -> frozenset[str]:
+    """Ambient names which must not cross into the selected recipe."""
+    if profile == LECHONK_PROFILE:
+        return NEXT_ONLY_KEYS | NEXT_ONLY_UNKNOWN_KEYS
+    return LECHONK_ONLY_KEYS
 
 
 # --------------------------------------------------------------------------
@@ -862,6 +1071,13 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
                 f"{source}: {spec.name} must be a number >= 0, " f"got {value!r}"
             )
         return value
+    if kind == "fraction":
+        if not _NUMBER_RE.match(value) or not 0 < float(value) < 1:
+            raise ConfigError(
+                f"{source}: {spec.name} must be greater than 0 and less than 1, "
+                f"got {value!r}"
+            )
+        return value
     if kind == "port":
         if not _POSITIVE_INT_RE.match(value) or not 1 <= int(value) <= 65535:
             raise ConfigError(
@@ -902,7 +1118,7 @@ def validate_profile(profile: str, mode: str = "native") -> str:
     to launch nothing or say the new name itself.
     """
     name = profile.strip().removeprefix("container:")
-    if name == PROFILE:
+    if name in PROFILES:
         return name
     retired = f" ({name} is retired in 3.3)" if name in RETIRED_PROFILES else ""
     raise ConfigError(
@@ -931,6 +1147,9 @@ class Config:
     profile: str
     values: dict[str, str] = field(default_factory=dict)
     unknown: dict[str, str] = field(default_factory=dict)
+    # Known settings belonging to the other profile are retained for diagnostics
+    # but never exported into this launch.
+    stale: dict[str, str] = field(default_factory=dict)
     path: Optional[Path] = None
     source: str = "built-in defaults"
     # Profile as written in the file, so an inherited environment value is only
@@ -967,7 +1186,11 @@ def discover_config_path(
 
 
 def config_from_text(
-    mode: str, text: str, path: Optional[Path] = None, source: str = "saved file"
+    mode: str,
+    text: str,
+    path: Optional[Path] = None,
+    source: str = "saved file",
+    profile: Optional[str] = None,
 ) -> Config:
     """Validate one KEY=value body into a Config, the way a saved file is read.
 
@@ -977,23 +1200,36 @@ def config_from_text(
     are one resolution of the same text: a knob the body omits is omitted in the
     generated launch too, never rendered from a half-answered wizard value.
     """
-    specs = specs_for(mode)
+    profile_override = profile
     values: dict[str, str] = {}
     unknown: dict[str, str] = {}
+    stale: dict[str, str] = {}
     saved = parse_env_text(text, source)
-    profile = saved.pop(PROFILE_KEY, "")
-    file_profile = profile
+    file_profile = saved.pop(PROFILE_KEY, "")
+    # A retired or unknown name in the file is always refused, even when a CLI
+    # selection is present.  The effective profile controls value validation.
+    saved_profile = validate_profile(file_profile or PROFILE, mode)
+    profile = (
+        validate_profile(profile_override, mode)
+        if profile_override is not None
+        else saved_profile
+    )
+    specs = specs_for(mode, profile)
     for name, value in saved.items():
         spec = specs.get(name)
         if spec is None:
-            unknown[name] = value
+            if is_stale_profile_key(name, profile):
+                stale[name] = value
+            else:
+                unknown[name] = value
             continue
         values[name] = validate_value(spec, value, source)
     return Config(
         mode=mode,
-        profile=validate_profile(profile or PROFILE, mode),
+        profile=profile,
         values=values,
         unknown=unknown,
+        stale=stale,
         path=path,
         source=source,
         file_profile=file_profile,
@@ -1017,7 +1253,8 @@ def load_config(
     """
     used: Optional[Path] = None
     if path is None:
-        config = config_from_text(mode, "", None, "built-in defaults")
+        text = ""
+        source = "built-in defaults"
     else:
         # Resolve once, at load: relative --config and PENNYROYAL_CONFIG values
         # stay meaningful from any directory, and the paths we print and hand to
@@ -1026,17 +1263,29 @@ def load_config(
         if used.exists() and not used.is_file():
             raise ConfigError(f"config path is not a file: {used}")
         if used.is_file():
-            config = config_from_text(mode, used.read_text(), used, str(used))
+            text = used.read_text()
+            source = str(used)
         else:
-            config = config_from_text(
-                mode, "", used, f"built-in defaults ({used} does not exist yet)"
-            )
-    if not config.file_profile and cli_profile is None:
+            text = ""
+            source = f"built-in defaults ({used} does not exist yet)"
+    # Select before validating values: an ambient LeChonk selection must parse
+    # LeChonk keys, while a saved profile still outranks the ambient selector.
+    file_profile = parse_env_text(text, source).get(PROFILE_KEY, "")
+    saved_profile = validate_profile(file_profile or PROFILE, mode)
+    if cli_profile is not None:
+        selected = validate_profile(cli_profile, mode)
+    elif file_profile:
+        selected = saved_profile
+    else:
         ambient = environ.get(PROFILE_KEY, "").strip()
-        if ambient:
-            config.profile = validate_profile(ambient, mode)
-            config.profile_origin = f"{PROFILE_KEY} environment"
-            config.source = f"{config.source} + {PROFILE_KEY} environment"
+        selected = validate_profile(ambient, mode) if ambient else PROFILE
+    config = config_from_text(mode, text, used, source, profile=selected)
+    config.file_profile = file_profile
+    if cli_profile is not None:
+        config.profile_origin = "--profile"
+    elif not file_profile and selected != PROFILE:
+        config.profile_origin = f"{PROFILE_KEY} environment"
+        config.source = f"{config.source} + {PROFILE_KEY} environment"
     return config
 
 
@@ -1044,6 +1293,7 @@ def load_config(
 class Resolved:
     value: str
     origin: str  # "saved file", "inherited environment", or "utility default"
+    saved_blank: bool = False
 
 
 def resolve(config: Config, environ: dict[str, str], name: str) -> Resolved:
@@ -1060,17 +1310,50 @@ def resolve(config: Config, environ: dict[str, str], name: str) -> Resolved:
     inherited value. config.values keeps the raw blank either way.
 
     """
+    if name == "GPU":
+        # Native recipes accept the legacy GPU spelling as well as the
+        # container and CUDA aliases. An explicitly saved CUDA list is the
+        # legacy operator's choice and outranks GPU, including when it is blank.
+        if config.mode == "native":
+            for source in (config.values, config.unknown):
+                if "CUDA_VISIBLE_DEVICES" in source:
+                    saved = source["CUDA_VISIBLE_DEVICES"]
+                    if saved:
+                        return Resolved(saved, "saved file (CUDA_VISIBLE_DEVICES)")
+                    return Resolved(
+                        "",
+                        "saved file (CUDA_VISIBLE_DEVICES) "
+                        "(blank: inherited value suppressed)",
+                        saved_blank=True,
+                    )
+        # Other saved aliases retain their established order. Only an entirely
+        # unsaved selection consults the environment below.
+        for alias in ("GPU", "NVIDIA_GPU", "CUDA_VISIBLE_DEVICES"):
+            if alias in config.values:
+                name = alias
+                break
+            if alias in config.unknown:
+                saved = config.unknown[alias]
+                if saved:
+                    return Resolved(saved, f"saved file ({alias})")
+                return Resolved(
+                    "",
+                    f"saved file ({alias}) (blank: inherited value suppressed)",
+                    saved_blank=True,
+                )
     if name in config.values:
         saved = config.values[name]
         if saved != "":
             return Resolved(saved, "saved file")
-        blank_spec = specs_for(config.mode).get(name)
+        blank_spec = specs_for(config.mode, config.profile).get(name)
         if blank_spec is not None and blank_spec.default:
             return Resolved(
                 blank_spec.default,
                 f"saved blank: reset to documented default " f"{blank_spec.default!r}",
             )
-        return Resolved("", "saved file (blank: inherited value suppressed)")
+        return Resolved(
+            "", "saved file (blank: inherited value suppressed)", saved_blank=True
+        )
     if name == "GPU":
         # The native recipes take CUDA_VISIBLE_DEVICES; accept either spelling
         # so an existing shell export keeps working without saving it twice.
@@ -1082,7 +1365,7 @@ def resolve(config: Config, environ: dict[str, str], name: str) -> Resolved:
         ambient = environ.get(name, "").strip()
         if ambient:
             return Resolved(ambient, "inherited environment")
-    spec = specs_for(config.mode).get(name)
+    spec = specs_for(config.mode, config.profile).get(name)
     if spec is not None and spec.default:
         return Resolved(spec.default, "utility default")
     return Resolved("", "not set")
@@ -1276,6 +1559,9 @@ def inspect_architecture(path: Path) -> tuple[tuple[str, ...], Optional[str]]:
 
 def architecture_issue(path: Path) -> Optional[Issue]:
     """Name a target checkpoint whose own metadata says it is not the Next one."""
+    consolidated = next_checkpoint_issue(path)
+    if consolidated is not None:
+        return consolidated
     names, note = inspect_architecture(path)
     if note:
         return Issue("warn", f"target {path}: {note}", key="TARGET_MODEL")
@@ -1340,6 +1626,7 @@ def build_plan(
     *,
     check_mounted_cache: bool = True,
     adopt_generated: bool = True,
+    require_generated: bool = False,
 ) -> Plan:
     """One plan over the settings a launch will use.
 
@@ -1353,12 +1640,17 @@ def build_plan(
     if mode == "native":
         return _plan_native(config, environ, repo_root)
     return _plan_container(
-        config, environ, repo_root, check_mounted_cache, adopt_generated
+        config,
+        environ,
+        repo_root,
+        check_mounted_cache,
+        adopt_generated,
+        require_generated,
     )
 
 
 def _profile_line(config: Config) -> str:
-    line = f"profile: {config.profile} ({PROFILE_LABEL})"
+    line = f"profile: {config.profile} ({PROFILE_LABELS[config.profile]})"
     if config.profile_origin in (f"{PROFILE_KEY} environment", "utility default"):
         line += f" [from {config.profile_origin}]"
     return line
@@ -1372,7 +1664,7 @@ def _plan_native(
     plan.origins["REPO_ROOT"] = root_value.origin
     root = Path(_expand(root_value.value or str(discover_repo_root()), Path.cwd()))
     plan.repo_root = root
-    recipe = root / RECIPE_DIR_RELPATH / NATIVE_RECIPE
+    recipe = root / RECIPE_DIR_RELPATH / NATIVE_RECIPES[config.profile]
 
     venv = _adopt(plan, config, environ, "VENV_PATH", expand=root)
     sglang_exe = _expand(resolve(config, environ, "SGLANG_EXE").value, root)
@@ -1403,10 +1695,7 @@ def _plan_native(
     # No external draft is passed for next: the NEXTN draft is inside the target
     # checkpoint, so a DRAFT_MODEL line an older file still carries is kept in the
     # file and left out of the launch.
-    for name in (
-        "PENNY_PLE_BACKEND",
-        "PENNY_PLE_NVME_MODEL",
-        "SGLANG_SM120_ONLINE_MXFP8",
+    adopt_names = [
         "SGLANG_MM_PREPROCESS_DEVICE",
         "SGLANG_FORWARD_UNKNOWN_TOOLS",
         MM_CACHE_DIR_KEY,
@@ -1416,20 +1705,44 @@ def _plan_native(
         "MAX_TOTAL_TOKENS",
         "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
         "PENNY_HICACHE_SIZE_GB",
-        "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
         "PENNY_BUILD_JOBS",
         "NIXL_PREFIX",
         "NIXL",
         "TP_SIZE",
-        MTP_POLICY_KEY,
         GRAFANA_LIVE_URL_KEY,
         GRAFANA_LIVE_TOKEN_FILE_KEY,
-    ):
+    ]
+    if config.profile == PROFILE:
+        adopt_names += [
+            "PENNY_PLE_BACKEND",
+            "PENNY_PLE_NVME_MODEL",
+            "SGLANG_SM120_ONLINE_MXFP8",
+            "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
+            MTP_POLICY_KEY,
+        ]
+    else:
+        adopt_names += list(LECHONK_ADOPT_KEYS)
+    for name in adopt_names:
         _adopt(plan, config, environ, name)
-    gpu = _adopt(plan, config, environ, "GPU") or "0"
-    plan.env["CUDA_VISIBLE_DEVICES"] = gpu
+    gpu_resolution = resolve(config, environ, "GPU")
+    gpu = gpu_resolution.value
+    plan.origins["GPU"] = gpu_resolution.origin
+    if not gpu and not gpu_resolution.saved_blank:
+        gpu = "0"
     for name, value in config.unknown.items():
         plan.env[name] = value
+    plan.env["CUDA_VISIBLE_DEVICES"] = gpu
+
+    if config.profile == LECHONK_PROFILE:
+        if "NIXL_CONFIG" not in config.unknown:
+            _adopt(plan, config, environ, "NIXL_CONFIG")
+        for name in ("NIXL_CONFIG", "SPECULATIVE_TOKEN_MAP"):
+            if plan.env.get(name):
+                plan.env[name] = _expand(plan.env[name], root)
+
+    recipe_args = (
+        _lechonk_recipe_args(plan) if config.profile == LECHONK_PROFILE else []
+    )
 
     if not root.is_dir():
         plan.issues.append(
@@ -1465,12 +1778,19 @@ def _plan_native(
             )
         )
     else:
-        issue = architecture_issue(Path(target))
+        issue = (
+            lechonk_layout_issue(Path(target))
+            if config.profile == LECHONK_PROFILE
+            else architecture_issue(Path(target))
+        )
         if issue:
             plan.issues.append(issue)
     # Use the resolved values, not raw sources: a saved blank suppression must
     # count as empty here too, exactly as it does for the recipe environment.
-    if plan.env.get("PENNY_PLE_BACKEND", "").strip() == "nvme":
+    if (
+        config.profile == PROFILE
+        and plan.env.get("PENNY_PLE_BACKEND", "").strip() == "nvme"
+    ):
         if not plan.env.get("PENNY_PLE_NVME_MODEL", "").strip():
             plan.issues.append(
                 Issue(
@@ -1486,7 +1806,41 @@ def _plan_native(
         writable=True,
         runtime_identity=_runtime_identity(plan),
     )
-    disk_tier = plan.env.get("NIXL", "on")
+    disk_tier = plan.env.get(
+        "NIXL", "off" if config.profile == LECHONK_PROFILE else "on"
+    )
+    if config.profile == LECHONK_PROFILE and disk_tier == "off":
+        plan.env.pop("NIXL_STORAGE_BASE", None)
+    if config.profile == LECHONK_PROFILE and plan.env.get("SPECULATIVE_TOKEN_MAP"):
+        token_map = Path(plan.env["SPECULATIVE_TOKEN_MAP"])
+        if not token_map.is_file() or not os.access(token_map, os.R_OK):
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"SPECULATIVE_TOKEN_MAP must be a readable regular file: {token_map}",
+                    key="SPECULATIVE_TOKEN_MAP",
+                    overridable=False,
+                )
+            )
+    if (
+        config.profile == LECHONK_PROFILE
+        and disk_tier == "on"
+        and plan.env.get("NIXL_CONFIG")
+        and (
+            not Path(plan.env["NIXL_CONFIG"]).is_file()
+            or not os.access(plan.env["NIXL_CONFIG"], os.R_OK)
+        )
+    ):
+        plan.issues.append(
+            Issue(
+                "error",
+                f"NIXL_CONFIG is missing or unreadable: {plan.env['NIXL_CONFIG']}",
+                key="NIXL_CONFIG",
+                overridable=False,
+            )
+        )
+    if config.profile == LECHONK_PROFILE:
+        _lechonk_value_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
     _grafana_live_issues(plan)
@@ -1501,7 +1855,7 @@ def _plan_native(
             runtime_identity=_runtime_identity(plan),
         )
 
-    plan.argv = [str(recipe)]
+    plan.argv = [str(recipe), *recipe_args]
     plan.summary = [
         "mode: native",
         _profile_line(config),
@@ -1513,19 +1867,26 @@ def _plan_native(
         f"cache root: {cache_base}",
         _disk_tier_line(disk_tier, nixl_base),
         f"GPU: {gpu}",
-        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", "")),
+        _hicache_size_line(
+            plan.env.get("PENNY_HICACHE_SIZE_GB", ""),
+            config.profile,
+            _tp_ranks(plan)[1],
+        ),
         _mm_preprocess_cache_line(plan),
         _grafana_live_line(plan),
     ]
+    if config.profile == LECHONK_PROFILE:
+        plan.summary.extend(_lechonk_summary_lines(plan))
     # What a policy nobody chose resolves to is the default for the ranks this
     # launch names.
-    policy_line = _mtp_policy_line(
-        plan.env.get(MTP_POLICY_KEY, ""),
-        plan.origins.get(MTP_POLICY_KEY, ""),
-        _tp_ranks(plan)[1],
-    )
-    if policy_line:
-        plan.summary.append(policy_line)
+    if config.profile == PROFILE:
+        policy_line = _mtp_policy_line(
+            plan.env.get(MTP_POLICY_KEY, ""),
+            plan.origins.get(MTP_POLICY_KEY, ""),
+            _tp_ranks(plan)[1],
+        )
+        if policy_line:
+            plan.summary.append(policy_line)
     # A budget says nothing about a tier that is switched off.
     if disk_tier == "on":
         plan.summary.append(
@@ -1540,6 +1901,10 @@ def _plan_native(
         args += ["--config", str(config.path)]
     if config.cli_profile:
         args += ["--profile", config.cli_profile]
+    elif config.profile == LECHONK_PROFILE:
+        # An ambient selector is not stored in an older config file.  Keep the
+        # printed command self-contained so a clean shell reloads this plan.
+        args += ["--profile", LECHONK_PROFILE]
     plan.next_command = " ".join(quote_command_arg(arg) for arg in args)
     return plan
 
@@ -1558,6 +1923,184 @@ def _disk_tier_line(nixl: str, root: str) -> str:
             "HiCache stay on)"
         )
     return f"NIXL disk tier: on ({root})"
+
+
+LECHONK_SHARDS = tuple(
+    f"consolidated-{index:05d}-of-00004.safetensors" for index in range(1, 5)
+)
+
+
+def consolidated_index_matches(path: Path) -> bool:
+    """Whether an index names exactly the released LeChonk shard set."""
+    try:
+        payload = json.loads((path / "consolidated.safetensors.index.json").read_text())
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("weight_map"), dict
+        ):
+            return False
+        return set(payload["weight_map"].values()) == set(LECHONK_SHARDS)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def next_checkpoint_issue(path: Path) -> Optional[Issue]:
+    if consolidated_index_matches(path):
+        return Issue(
+            "error",
+            f"target {path} is a consolidated LeChonk checkpoint; "
+            "select --profile lechonk instead of next",
+            key="TARGET_MODEL",
+        )
+    return None
+
+
+def lechonk_layout_issue(path: Path) -> Optional[Issue]:
+    """Check the consolidated Mistral layout without loading any weights."""
+    if any(char in str(path) for char in "*?[]"):
+        return Issue(
+            "error",
+            f"LeChonk TARGET_MODEL cannot contain glob characters: {path}",
+            key="TARGET_MODEL",
+        )
+    required = (
+        "params.json",
+        "tekken.json",
+        "consolidated.safetensors.index.json",
+        *LECHONK_SHARDS,
+    )
+    missing = [name for name in required if not (path / name).is_file()]
+    if missing:
+        return Issue(
+            "error",
+            f"LeChonk checkpoint {path} is missing required file(s): "
+            f"{', '.join(missing)}",
+            key="TARGET_MODEL",
+        )
+    if (path / "tokenizer.json").exists():
+        return Issue(
+            "error",
+            f"LeChonk checkpoint {path} must use tekken.json without tokenizer.json",
+            key="TARGET_MODEL",
+        )
+    try:
+        index = json.loads((path / "consolidated.safetensors.index.json").read_text())
+        if not isinstance(index, dict):
+            raise ValueError("index is not an object")
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict):
+            raise ValueError("weight_map is not an object")
+        referenced = set(weight_map.values())
+    except (OSError, ValueError, TypeError) as exc:
+        return Issue(
+            "error",
+            f"LeChonk checkpoint index is unreadable: {path}: {exc}",
+            key="TARGET_MODEL",
+        )
+    if referenced != set(LECHONK_SHARDS):
+        return Issue(
+            "error",
+            f"LeChonk checkpoint index must reference exactly the four consolidated "
+            f"shards under {path}",
+            key="TARGET_MODEL",
+        )
+    return None
+
+
+def _lechonk_recipe_args(plan: Plan) -> list[str]:
+    """Explicit serve switches for settings the shipped recipe cannot read."""
+    args: list[str] = []
+    for name, flag in LECHONK_CLI_KEYS:
+        value = plan.env.get(name, "")
+        if not value:
+            continue
+        if name == "SPECULATIVE_TOKEN_MAP" and plan.config.mode == "native":
+            value = _expand(value, plan.repo_root or Path.cwd())
+        args.extend((flag, value))
+    return args
+
+
+def _lechonk_value_issues(plan: Plan) -> None:
+    """Validate effective LeChonk values from every allowed source."""
+    specs = specs_for(plan.config.mode, plan.config.profile)
+    for name in (
+        "NIXL",
+        "PENNY_HICACHE_SIZE_GB",
+        "SGLANG_MM_PREPROCESS_DEVICE",
+        "MAX_RUNNING_REQUESTS",
+        "MAX_MAMBA_CACHE_SIZE",
+        "MAX_TOTAL_TOKENS",
+        "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
+        *LECHONK_ADOPT_KEYS,
+    ):
+        value = plan.env.get(name, "")
+        if not value:
+            continue
+        try:
+            validate_value(
+                specs[name], value, plan.origins.get(name, "the launch settings")
+            )
+        except ConfigError as exc:
+            plan.issues.append(Issue("error", str(exc), key=name, overridable=False))
+    chunk = plan.env.get("PREFILL_CHUNK_SIZE", "")
+    cap = plan.env.get("MAX_TOTAL_TOKENS", "")
+    context = plan.env.get("CONTEXT_LENGTH", "")
+    if chunk and _POSITIVE_INT_RE.match(chunk) and int(chunk) % 64:
+        plan.issues.append(
+            Issue(
+                "error",
+                "PREFILL_CHUNK_SIZE must be a positive multiple of 64",
+                key="PREFILL_CHUNK_SIZE",
+                overridable=False,
+            )
+        )
+    if cap and _POSITIVE_INT_RE.match(cap):
+        if int(cap) % 64:
+            plan.issues.append(
+                Issue(
+                    "error",
+                    "MAX_TOTAL_TOKENS must be a positive multiple of 64",
+                    key="MAX_TOTAL_TOKENS",
+                    overridable=False,
+                )
+            )
+        if context and _POSITIVE_INT_RE.match(context) and int(cap) < int(context):
+            plan.issues.append(
+                Issue(
+                    "error",
+                    "MAX_TOTAL_TOKENS must cover CONTEXT_LENGTH in whole 64-token pages",
+                    key="MAX_TOTAL_TOKENS",
+                    overridable=False,
+                )
+            )
+
+
+def _lechonk_summary_lines(plan: Plan) -> list[str]:
+    """Show the effective LeChonk recipe choices, including its defaults."""
+    tp = _tp_ranks(plan)[1] or 1
+    context = plan.env.get("CONTEXT_LENGTH", "")
+    kv_cap = plan.env.get("MAX_TOTAL_TOKENS", "")
+    requests = plan.env.get("MAX_RUNNING_REQUESTS", "") or "8"
+    mamba = plan.env.get("MAX_MAMBA_CACHE_SIZE", "") or "40"
+    token_map = plan.env.get("SPECULATIVE_TOKEN_MAP", "")
+    lines = [
+        f"tensor parallel: {tp} (recipe default is TP1; TP2 needs two GPU grants)",
+        f"context: {context or 'checkpoint default (automatic)'}",
+        f"KV ceiling: {kv_cap or 'automatic sizing'}",
+        f"requests: {requests}{' (recipe default)' if not plan.env.get('MAX_RUNNING_REQUESTS', '') else ''}",
+        f"Mamba slots: {mamba}{' (recipe default)' if not plan.env.get('MAX_MAMBA_CACHE_SIZE', '') else ''}",
+        f"speculative token map: {token_map or 'none (no map supplied)'}",
+    ]
+    for name, label in (
+        ("DSA_INDEXER", "sparse indexer"),
+        ("MOE_PREFILL_BACKEND", "MoE prefill"),
+        ("KV_CACHE_DTYPE", "KV dtype"),
+        ("MEM_FRACTION_STATIC", "static memory fraction"),
+        ("PREFILL_CHUNK_SIZE", "prefill chunk"),
+    ):
+        value = plan.env.get(name, "")
+        if value:
+            lines.append(f"{label}: {value} (explicit override)")
+    return lines
 
 
 # A device selection is the list the launchers themselves take: CUDA device
@@ -1748,7 +2291,9 @@ def _tp_ranks(plan: Plan) -> tuple[str, int]:
     try:
         return wanted, int(
             validate_value(
-                specs_for(plan.config.mode)["TP_SIZE"], wanted, "launch settings"
+                specs_for(plan.config.mode, plan.config.profile)["TP_SIZE"],
+                wanted,
+                "launch settings",
             )
         )
     except (ConfigError, ValueError):
@@ -1772,6 +2317,16 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
             Issue(
                 "error",
                 f"Invalid TP_SIZE={wanted!r}. Enter a positive integer such as 1 or 2.",
+                key="TP_SIZE",
+                overridable=False,
+            )
+        )
+        return
+    if plan.config.profile == LECHONK_PROFILE and tp not in (1, 2):
+        plan.issues.append(
+            Issue(
+                "error",
+                f"LeChonk requires TP_SIZE=1 or 2, got {wanted!r}",
                 key="TP_SIZE",
                 overridable=False,
             )
@@ -1805,10 +2360,10 @@ def _topology_issues(plan: Plan, environ: dict[str, str]) -> None:
             )
     else:
         _device_count_issue(plan, key, listed, native, tp, required, sidecar)
-    _packed_scales_issue(plan, environ, tp)
+    if plan.config.profile == PROFILE:
+        _packed_scales_issue(plan, environ, tp)
 
 
-_FROZEN_GPU_RE = re.compile(r"^GPU=([^$\n]*)$", re.MULTILINE)
 # The startup file one generated run.sh was written to mount, in the only shape
 # this configurator emits. A line naming another file was written for a profile
 # 3.3 does not serve; any other shape (the shipped example's default, an edit
@@ -1816,19 +2371,6 @@ _FROZEN_GPU_RE = re.compile(r"^GPU=([^$\n]*)$", re.MULTILINE)
 _FROZEN_STARTUP_RE = re.compile(
     r'^STARTUP="\$SCRIPT_DIR/config/([^"\n]*)"$', re.MULTILINE
 )
-_FROZEN_STARTUP_RES = {
-    "TP_SIZE": re.compile(r"^[ \t]*(?:export[ \t]+)?TP_SIZE=([^$\n]*)$", re.MULTILINE),
-    "SGLANG_MM_PREPROCESS_DEVICE": re.compile(
-        r"^[ \t]*export[ \t]+SGLANG_MM_PREPROCESS_DEVICE=([^$\n]*)$", re.MULTILINE
-    ),
-    # The width policy is a settings-block line like the rank count beside it, so
-    # it is read the same way: the container sees only this file. A folder that
-    # froze a policy keeps it however the settings file was edited afterwards; a
-    # blank line asks the recipe (see the refusal below for a frozen typo).
-    MTP_POLICY_KEY: re.compile(
-        rf"^[ \t]*(?:export[ \t]+)?{MTP_POLICY_KEY}=([^$\n]*)$", re.MULTILINE
-    ),
-}
 _FROZEN_SELECTOR_RE = re.compile(
     r"^[ \t]*-e PENNY_MOE_RUNNER_BACKEND=([^\s]*)$", re.MULTILINE
 )
@@ -1866,8 +2408,87 @@ def _launch_file_text(path: Path) -> str:
         return ""
 
 
+_HOST_SETTINGS_RE = re.compile(
+    r"(?ms)^# --- Your host settings[^\n]*\n(.*?)^# -{10,}[ \t]*$"
+)
+_LECHONK_INCOMPATIBLE_IMAGE_TAGS = frozenset({"v3.3.0", "v3.3.1"})
+_LECHONK_IMAGE_TAG_RE = re.compile(
+    r"(?:^|/)ghcr\.io/jpezzulli/sglang-rtxpro6000:" r"(v[0-9]+\.[0-9]+\.[0-9]+)(?:@|$)"
+)
+
+
+def _generated_host_settings(text: str) -> Optional[dict[str, str]]:
+    """Read only literal assignments in run.sh's generated host block."""
+    match = _HOST_SETTINGS_RE.search(text)
+    if match is None:
+        return None
+    values: dict[str, str] = {}
+    for name in (
+        "IMAGE",
+        "STARTUP",
+        "NIXL_CONFIG",
+        "HOST_MODELS_ROOT",
+        "HOST_CACHE_BASE",
+        "HOST_NIXL_STORAGE_BASE",
+        "PORT",
+        "GPU",
+        "RUN_AS",
+        "NIXL",
+        "NVME_PLE",
+    ):
+        present, value = _startup_cache_assignment(match.group(1), name)
+        if present and value is not None:
+            values[name] = value
+    return values
+
+
+def _generated_env_values(text: str) -> dict[str, str]:
+    """Read literal `-e NAME=value` arguments emitted by the configurator."""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.startswith("  -e "):
+            continue
+        raw = line.strip()[3:]
+        try:
+            words = shlex.split(raw)
+        except ValueError:
+            continue
+        if len(words) != 1:
+            continue
+        name, sep, value = words[0].partition("=")
+        if not sep or not _KEY_RE.match(name):
+            continue
+        # A dollar in a double-quoted/unquoted argument is a shell expansion,
+        # not a saved literal. shlex.quote() uses single quotes for the latter.
+        if "$" in value and not (raw.startswith("'") and raw.endswith("'")):
+            continue
+        values[name] = value
+    return values
+
+
+def _lechonk_image_issue(image: str) -> Optional[Issue]:
+    # A digest is an explicit immutable pin; do not infer compatibility from
+    # a tag or from digits elsewhere in the digest without a registry check.
+    if "@" in image:
+        return None
+    match = _LECHONK_IMAGE_TAG_RE.search(image)
+    if match is None or match.group(1) not in _LECHONK_INCOMPATIBLE_IMAGE_TAGS:
+        return None
+    return Issue(
+        "error",
+        f"image {image} uses known-incompatible {match.group(1)} for LeChonk; "
+        "choose a LeChonk-compatible project image pin or digest "
+        f"(for example {DEFAULT_IMAGE}). No registry check was performed",
+        key="PENNYROYAL_IMAGE",
+        overridable=False,
+    )
+
+
 def _adopt_generated_launch_settings(
-    plan: Plan, startup_name: str, environ: dict[str, str]
+    plan: Plan,
+    startup_name: str,
+    environ: dict[str, str],
+    require_missing: bool = False,
 ) -> None:
     """Let an existing generated folder say what it will actually launch.
 
@@ -1887,8 +2508,19 @@ def _adopt_generated_launch_settings(
     directory = plan.launch_dir
     if directory is None:
         return
-    run_text = _launch_file_text(Path(directory) / "run.sh")
+    run_path = Path(directory) / "run.sh"
+    run_text = _launch_file_text(run_path)
     if not run_text:
+        if require_missing:
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"existing launch {directory} has no readable run.sh; "
+                    "regenerate it with ./configure-penny --container",
+                    key=PROFILE_KEY,
+                    overridable=False,
+                )
+            )
         return
     # What this folder mounts is decided before anything else can be skipped: a
     # plain ./run.sh reads its own STARTUP line, and the command this check
@@ -1924,35 +2556,152 @@ def _adopt_generated_launch_settings(
             )
         )
         return
-    gpu = _frozen_assignment(run_text, _FROZEN_GPU_RE)
-    if gpu is None:
+    host_settings = _generated_host_settings(run_text)
+    if host_settings is None or "GPU" not in host_settings:
         return  # no generated launch here, or not the narrow emitted form
-    # run.sh forwards the selector only when its own arguments do not state it,
-    # and then from the caller's environment: a value somebody has since written
-    # into the settings file reaches this folder only when it is regenerated.
-    frozen = {"NVIDIA_GPU": gpu}
-    selector = _frozen_assignment(run_text, _FROZEN_SELECTOR_RE)
-    selector_origin = "generated launch files"
-    if selector is None:
-        selector = environ.get(MOE_RUNNER_KEY, "").strip()
-        selector_origin = "inherited by the generated launcher"
-    frozen[MOE_RUNNER_KEY] = selector
     startup_text = _launch_file_text(Path(directory) / "config" / startup_name)
-    for name, pattern in _FROZEN_STARTUP_RES.items():
-        value = _frozen_assignment(startup_text, pattern)
-        if value is not None:
+    if plan.config.profile == LECHONK_PROFILE:
+        startup_names = [
+            "TARGET_MODEL",
+            "TP_SIZE",
+            "SGLANG_MM_PREPROCESS_DEVICE",
+            "NIXL",
+            "MAX_RUNNING_REQUESTS",
+            "MAX_MAMBA_CACHE_SIZE",
+            "CONTEXT_LENGTH",
+            "MAX_TOTAL_TOKENS",
+        ]
+    else:
+        startup_names = [
+            "TP_SIZE",
+            "SGLANG_MM_PREPROCESS_DEVICE",
+            "NIXL",
+            MTP_POLICY_KEY,
+        ]
+    startup_values: dict[str, str] = {}
+    for name in startup_names:
+        present, value = _startup_cache_assignment(startup_text, name)
+        if present and value is not None:
+            startup_values[name] = value
+    runtime_values = _generated_env_values(run_text)
+    recipe_values: dict[str, str] = {}
+    if plan.config.profile == LECHONK_PROFILE:
+        # Explicit-only serve switches are frozen in generated run.sh copies.
+        flag_names = {flag: name for name, flag in LECHONK_CLI_KEYS}
+        for line in run_text.splitlines():
+            match = re.match(
+                r"^[ \t]*saved_recipe_args\+=\((--[a-z0-9-]+) (.*)\)[ \t]*$",
+                line,
+            )
+            if not match or match.group(1) not in flag_names:
+                continue
+            try:
+                words = shlex.split(match.group(2))
+            except ValueError:
+                continue
+            if len(words) == 1:
+                recipe_values[flag_names[match.group(1)]] = words[0]
+
+    frozen: dict[str, str] = {}
+    for host_name, env_name in (
+        ("HOST_MODELS_ROOT", "HOST_MODELS_ROOT"),
+        ("HOST_CACHE_BASE", "HOST_CACHE_BASE"),
+        ("HOST_NIXL_STORAGE_BASE", "HOST_NIXL_STORAGE_BASE"),
+        ("PORT", "PENNYROYAL_PORT"),
+        ("GPU", "NVIDIA_GPU"),
+        ("IMAGE", "PENNYROYAL_IMAGE"),
+        ("NIXL_CONFIG", "NIXL_CONFIG"),
+    ):
+        if host_name in host_settings:
+            frozen[env_name] = host_settings[host_name]
+    frozen["GPU"] = host_settings["GPU"]
+    if "RUN_AS" in host_settings:
+        user, sep, group = host_settings["RUN_AS"].partition(":")
+        if sep and user and group:
+            frozen["USER_ID"] = user
+            frozen["GROUP_ID"] = group
+    selector_origin = "generated launch files"
+    if plan.config.profile == PROFILE:
+        # Next's selector is forwarded by the shipped loop when the generated
+        # arguments do not state it; only then may the caller supply it.
+        selector = _frozen_assignment(run_text, _FROZEN_SELECTOR_RE)
+        if selector is None:
+            selector = environ.get(MOE_RUNNER_KEY, "").strip()
+            selector_origin = "inherited by the generated launcher"
+        frozen[MOE_RUNNER_KEY] = selector
+    if plan.config.profile == LECHONK_PROFILE:
+        allowed_runtime = (
+            set(_container_passthrough_keys(plan.config.profile))
+            | set(LECHONK_ADOPT_KEYS)
+            | set(GRAFANA_LIVE_KEYS)
+        )
+        for name, value in runtime_values.items():
+            if name in allowed_runtime:
+                frozen[name] = value
+    frozen.update(recipe_values)
+    for name, value in startup_values.items():
+        if name != "NIXL":
             frozen[name] = value
-    # The Live pair is a setting of the launcher rather than of the mounted
-    # script, so it is read out of run.sh's own docker arguments, and both halves
-    # are answered even when the folder carries neither: what this folder does is
-    # what --check says, not what somebody has exported since it was generated.
+    if "PENNYROYAL_IMAGE" not in frozen:
+        frozen["PENNYROYAL_IMAGE"] = DEFAULT_IMAGE
+
+    # The host mount and the mounted recipe have separate NIXL settings. Never
+    # let the startup value silently enable or disable the host mount.
+    run_nixl = host_settings.get("NIXL")
+    startup_nixl = startup_values.get("NIXL")
+    if run_nixl is not None and startup_nixl is not None and run_nixl != startup_nixl:
+        plan.issues.append(
+            Issue(
+                "error",
+                f"run.sh NIXL={run_nixl} but config/{startup_name} "
+                f"NIXL={startup_nixl}; regenerate the launch so both agree",
+                key="NIXL",
+                overridable=False,
+            )
+        )
+    if run_nixl is not None:
+        frozen["NIXL"] = run_nixl
+    elif startup_nixl is not None:
+        frozen["NIXL"] = startup_nixl
     for name, value in _frozen_live_pair(run_text).items():
         frozen[name] = value
     for name, value in frozen.items():
         plan.env[name] = value
         plan.origins[name] = (
-            selector_origin if name == MOE_RUNNER_KEY else ("generated launch files")
+            selector_origin if name == MOE_RUNNER_KEY else "generated launch files"
         )
+
+    if plan.config.profile == LECHONK_PROFILE:
+        # Only recipe-owned optional overrides disappear when the generated
+        # files do not carry them. Host paths, identity and other core settings
+        # remain in the plan and are recovered above.
+        generated_keys = (
+            set(frozen) | set(startup_values) | set(runtime_values) | set(recipe_values)
+        )
+        optional = (
+            set(_container_passthrough_keys(LECHONK_PROFILE))
+            | set(LECHONK_ADOPT_KEYS)
+            | {
+                "TP_SIZE",
+                "SGLANG_MM_PREPROCESS_DEVICE",
+                "MAX_RUNNING_REQUESTS",
+                "MAX_MAMBA_CACHE_SIZE",
+                "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
+                "PENNY_HICACHE_SIZE_GB",
+                MM_CACHE_DIR_KEY,
+                MM_CACHE_SIZE_KEY,
+                *GRAFANA_LIVE_KEYS,
+            }
+        )
+        optional.discard("NIXL_CONFIG")
+        for name in optional - generated_keys:
+            plan.env.pop(name, None)
+            plan.origins.pop(name, None)
+    # Next has always used the generated TOML. A saved unmanaged NIXL_CONFIG is
+    # not a Next passthrough setting and must not replace it on reload.
+    if "NIXL_CONFIG" not in host_settings:
+        plan.env.pop("NIXL_CONFIG", None)
+        plan.origins.pop("NIXL_CONFIG", None)
     policy = frozen.get(MTP_POLICY_KEY, "")
     if policy and policy not in MTP_POLICY_SPEC:
         # The image's shared selector stops the launch on a name it does not carry
@@ -1972,13 +2721,33 @@ def _adopt_generated_launch_settings(
         )
 
 
-def _hicache_size_line(chosen: str) -> str:
+def _hicache_size_line(chosen: str, profile: str = PROFILE, tp_ranks: int = 0) -> str:
     """Say which --hicache-size the recipe will pass, and in which unit.
 
     The unit is decimal GB (server_args.hicache_size is an INT consumed as
     host_size * 1e9 bytes), never GiB, and it is separate from the PLE
     embedding table, which lives in its own host-RAM/NVMe placement.
     """
+    if profile == LECHONK_PROFILE:
+        qualified = (
+            "48 GB at TP1"
+            if tp_ranks == 1
+            else (
+                "32 GB per rank at TP2"
+                if tp_ranks == 2
+                else "48 GB at TP1 or 32 GB per rank at TP2"
+            )
+        )
+        if chosen:
+            return (
+                f"RAM cache (HiCache): {chosen} GB as --hicache-size "
+                f"(1 GB = 1e9 bytes, not GiB; the recipe default "
+                f"{qualified} is not used)"
+            )
+        return (
+            f"RAM cache (HiCache): recipe default {qualified} as --hicache-size "
+            f"(1 GB = 1e9 bytes, not GiB; unset keeps the TP-dependent default)"
+        )
     qualified = f"{PROFILE_HICACHE_SIZE_GB} GB"
     if chosen:
         return (
@@ -2323,7 +3092,7 @@ def _grafana_live_issues(plan: Plan) -> None:
     publisher never starts, and an operator who cleared the destination to turn
     Live off keeps a launchable setup.
     """
-    specs = specs_for(plan.config.mode)
+    specs = specs_for(plan.config.mode, plan.config.profile)
     refused = False
     for name in GRAFANA_LIVE_KEYS:
         value = plan.env.get(name, "")
@@ -2445,12 +3214,26 @@ def _nixl_budget_line(budget: str) -> str:
     )
 
 
+def _container_passthrough_keys(profile: str) -> tuple[str, ...]:
+    if profile == PROFILE:
+        return CONTAINER_PASSTHROUGH_KEYS
+    excluded = NEXT_ONLY_KEYS | NEXT_ONLY_UNKNOWN_KEYS
+    keys = tuple(key for key in CONTAINER_PASSTHROUGH_KEYS if key not in excluded)
+    return keys + (
+        "SERVED_MODEL_NAME",
+        "SGLANG_MAMBA_CONV_DTYPE",
+        "SGLANG_HICACHE_MAMBA_EXTRA_GB",
+        "NIXL_CONFIG",
+    )
+
+
 def _plan_container(
     config: Config,
     environ: dict[str, str],
     repo_root: Optional[Path],
     check_mounted_cache: bool = True,
     adopt_generated: bool = True,
+    require_generated: bool = False,
 ) -> Plan:
     """Plan the ordinary prebuilt-container launch: run.sh plus mounted files.
 
@@ -2476,14 +3259,12 @@ def _plan_container(
     )
     plan.launch_dir = launch_dir
 
-    for name in (
+    passthrough = _container_passthrough_keys(config.profile)
+    adopt_names = [
         "HOST_MODELS_ROOT",
         "HOST_CACHE_BASE",
         "HOST_NIXL_STORAGE_BASE",
         "NIXL",
-        "PENNY_PLE_BACKEND",
-        "PENNY_PLE_NVME_MODEL",
-        "SGLANG_SM120_ONLINE_MXFP8",
         "SGLANG_MM_PREPROCESS_DEVICE",
         "SGLANG_FORWARD_UNKNOWN_TOOLS",
         MM_CACHE_DIR_KEY,
@@ -2493,18 +3274,27 @@ def _plan_container(
         "MAX_TOTAL_TOKENS",
         "SGLANG_HICACHE_NIXL_MAX_CACHE_GB",
         "PENNY_HICACHE_SIZE_GB",
-        "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
         "USER_ID",
         "GROUP_ID",
         "TP_SIZE",
-        MTP_POLICY_KEY,
-    ):
+    ]
+    if config.profile == PROFILE:
+        adopt_names += [
+            "PENNY_PLE_BACKEND",
+            "PENNY_PLE_NVME_MODEL",
+            "SGLANG_SM120_ONLINE_MXFP8",
+            "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
+            MTP_POLICY_KEY,
+        ]
+    else:
+        adopt_names += list(LECHONK_ADOPT_KEYS)
+    for name in adopt_names:
         _adopt(plan, config, environ, name)
     # Settings the generated launch forwards but no KeySpec owns: the saved
     # file wins over the caller's shell, exactly like every other setting, and
     # an inherited value still reaches the running container, as Compose's
     # ${VAR:-} forwarding would.
-    for name in CONTAINER_PASSTHROUGH_KEYS:
+    for name in passthrough:
         if name in config.unknown:
             plan.env[name] = config.unknown[name]
             plan.origins[name] = "saved file"
@@ -2517,7 +3307,7 @@ def _plan_container(
     image = _adopt(plan, config, environ, "PENNYROYAL_IMAGE") or DEFAULT_IMAGE
     for name, value in config.unknown.items():
         plan.env[name] = value
-        if name not in CONTAINER_PASSTHROUGH_KEYS:
+        if name not in passthrough:
             # Nothing reads it: the mounted script names its own settings and
             # run.sh forwards the documented runtime knobs (the list the manual
             # Compose file forwards). Saying so beats a launch that quietly
@@ -2528,27 +3318,45 @@ def _plan_container(
                     f"{name}={value} is saved but no Pennyroyal container "
                     "launch file reads it; the startup script owns its "
                     "settings and run.sh forwards "
-                    f"{', '.join(CONTAINER_PASSTHROUGH_KEYS)}",
+                    f"{', '.join(passthrough)}",
                     key=name,
                 )
             )
     plan.env[PROFILE_KEY] = config.profile
 
-    # An unset target is the qualified Next checkpoint under the /models mount;
+    # An unset target uses the selected profile's shipped checkpoint path;
     # an explicit path from the file or the environment always wins.
     target = resolve(config, environ, "TARGET_MODEL")
     if target.value:
         plan.env["TARGET_MODEL"] = target.value
     else:
-        plan.env["TARGET_MODEL"] = CONTAINER_DEFAULT_TARGET
+        plan.env["TARGET_MODEL"] = (
+            LECHONK_CONTAINER_DEFAULT_TARGET
+            if config.profile == LECHONK_PROFILE
+            else CONTAINER_DEFAULT_TARGET
+        )
     plan.origins["TARGET_MODEL"] = target.origin or "profile default"
     # A DRAFT_MODEL line an older file carries is left in the file: this launch
     # takes no external draft, so the key reaches neither the container
     # environment nor the generated startup script.
 
-    disk_tier = plan.env.get("NIXL", "on")
-    startup_name = CONTAINER_STARTUP
-    toml_name = CONTAINER_NIXL_TOML
+    disk_tier = plan.env.get(
+        "NIXL", "off" if config.profile == LECHONK_PROFILE else "on"
+    )
+    startup_name = CONTAINER_STARTUPS[config.profile]
+    toml_name = CONTAINER_NIXL_TOMLS[config.profile]
+    if adopt_generated and config.profile == LECHONK_PROFILE:
+        _adopt_generated_launch_settings(
+            plan, startup_name, environ, require_missing=require_generated
+        )
+        disk_tier = plan.env.get("NIXL", disk_tier)
+        image = plan.env.get("PENNYROYAL_IMAGE", image)
+    if adopt_generated and config.profile == PROFILE:
+        _adopt_generated_launch_settings(
+            plan, startup_name, environ, require_missing=require_generated
+        )
+        disk_tier = plan.env.get("NIXL", disk_tier)
+        image = plan.env.get("PENNYROYAL_IMAGE", image)
     # The shipped examples are the template for the generated launch; a missing
     # one is a broken checkout, and nothing here guesses a replacement. The NIXL
     # TOML is only part of the picture while the disk tier is mounted: requiring
@@ -2570,7 +3378,7 @@ def _plan_container(
                 f"./configure-penny --container",
             )
         )
-    if not (launch_dir / "run.sh").is_file():
+    if not (launch_dir / "run.sh").is_file() and not launch_dir.exists():
         plan.issues.append(
             Issue(
                 "warn",
@@ -2580,13 +3388,30 @@ def _plan_container(
                 f"{launch_dir / 'run.sh'}",
             )
         )
+    if require_generated and launch_dir.exists() and disk_tier == "on":
+        enabled_toml = Path(
+            plan.env.get("NIXL_CONFIG") or launch_dir / "config" / toml_name
+        )
+        if not enabled_toml.is_file() or not os.access(enabled_toml, os.R_OK):
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"the enabled NIXL tier needs {enabled_toml}; "
+                    "regenerate the launch with ./configure-penny --container",
+                    key="NIXL_CONFIG",
+                    overridable=False,
+                )
+            )
     # When the folder already exists, its generated files are the launch: the
     # topology they emitted outranks these settings and this shell, because the
     # container reads only those files and run.sh options would repeat them. A
     # save of a new set is the exception -- those answers are what will be
     # written, and the folder being left behind has no vote.
-    if adopt_generated:
-        _adopt_generated_launch_settings(plan, startup_name, environ)
+    port = plan.env.get("PENNYROYAL_PORT", port)
+    if config.profile == LECHONK_PROFILE:
+        image_issue = _lechonk_image_issue(image)
+        if image_issue is not None:
+            plan.issues.append(image_issue)
     gpu = plan.env.get("NVIDIA_GPU") or gpu
     # The models root is bind-mounted read-only, so it only has to exist and be
     # readable here; the cache roots must be writable by the configured runtime
@@ -2620,6 +3445,34 @@ def _plan_container(
             writable=writable,
             runtime_identity=_runtime_identity(plan) if writable else "",
         )
+    custom_nixl_config = plan.env.get("NIXL_CONFIG", "")
+    default_nixl_config = str(launch_dir / "config" / toml_name)
+    if (
+        config.profile == LECHONK_PROFILE
+        and disk_tier == "on"
+        and custom_nixl_config
+        and custom_nixl_config != default_nixl_config
+    ):
+        if not Path(custom_nixl_config).is_absolute():
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"NIXL_CONFIG must be an absolute host path: {custom_nixl_config}",
+                    key="NIXL_CONFIG",
+                    overridable=False,
+                )
+            )
+        elif not Path(custom_nixl_config).is_file() or not os.access(
+            custom_nixl_config, os.R_OK
+        ):
+            plan.issues.append(
+                Issue(
+                    "error",
+                    f"NIXL_CONFIG is missing or unreadable: {custom_nixl_config}",
+                    key="NIXL_CONFIG",
+                    overridable=False,
+                )
+            )
     # run.sh options win over its own settings, so the printed command carries
     # the validated values and cannot run on a stale or ambient one.
     plan.argv = [
@@ -2644,12 +3497,16 @@ def _plan_container(
             "--nixl-root",
             plan.env.get("HOST_NIXL_STORAGE_BASE", ""),
             "--nixl-config",
-            str(launch_dir / "config" / toml_name),
+            plan.env.get("NIXL_CONFIG") or str(launch_dir / "config" / toml_name),
         ]
     else:
         plan.argv.append("--no-nixl")
-    if plan.env.get("PENNY_PLE_BACKEND") == "nvme":
+    if config.profile == PROFILE and plan.env.get("PENNY_PLE_BACKEND") == "nvme":
         plan.argv.append("--nvme-ple")
+    if config.profile == LECHONK_PROFILE:
+        recipe_args = _lechonk_recipe_args(plan)
+        if recipe_args:
+            plan.argv += ["--", *recipe_args]
     plan.forced_env = dict(plan.env)
     models_root = plan.env.get("HOST_MODELS_ROOT", "")
     if models_root:
@@ -2658,11 +3515,32 @@ def _plan_container(
             issue = container_mount_issue(models_root, target_path, "TARGET_MODEL")
             if issue:
                 plan.issues.append(issue)
+            elif config.profile == LECHONK_PROFILE:
+                relative = target_path[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
+                layout_issue = lechonk_layout_issue(Path(models_root) / relative)
+                if layout_issue is not None:
+                    plan.issues.append(layout_issue)
+            else:
+                relative = target_path[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
+                mixup = next_checkpoint_issue(Path(models_root) / relative)
+                if mixup is not None:
+                    plan.issues.append(mixup)
+        if config.profile == LECHONK_PROFILE:
+            token_map = plan.env.get("SPECULATIVE_TOKEN_MAP", "")
+            if token_map:
+                issue = container_mount_issue(
+                    models_root,
+                    token_map,
+                    "SPECULATIVE_TOKEN_MAP",
+                    regular_file=True,
+                )
+                if issue is not None:
+                    plan.issues.append(issue)
         # The prepared NVMe PLE snapshot is read inside the container like any
         # other model path, so it gets the same mount check: an arbitrary host
         # directory would be forwarded and then simply not exist there. The
         # choice stays independent of the disk tier above.
-        if plan.env.get("PENNY_PLE_BACKEND") == "nvme":
+        if config.profile == PROFILE and plan.env.get("PENNY_PLE_BACKEND") == "nvme":
             snapshot = plan.env.get("PENNY_PLE_NVME_MODEL", "")
             if not snapshot:
                 plan.issues.append(
@@ -2679,11 +3557,13 @@ def _plan_container(
                 )
                 if issue:
                     plan.issues.append(issue)
+    if config.profile == LECHONK_PROFILE:
+        _lechonk_value_issues(plan)
     _topology_issues(plan, environ)
     _mm_preprocess_cache_issues(plan, environ)
     _grafana_live_issues(plan)
 
-    if check_mounted_cache:
+    if check_mounted_cache and config.profile == PROFILE:
         issue = _startup_file_cache_issue(
             launch_dir / "config" / startup_name,
             {name: plan.env.get(name, "") for name in MM_CACHE_KEYS},
@@ -2699,7 +3579,7 @@ def _plan_container(
         f"launch directory: {launch_dir}",
         f"generated startup script: config/{startup_name}",
         f"image: {image}",
-        f"recipe in the image: configs/pennyroyal/{NATIVE_RECIPE}",
+        f"recipe in the image: configs/pennyroyal/{NATIVE_RECIPES[config.profile]}",
         f"host models root: {models_root or 'not set'} -> {CONTAINER_MODELS_TARGET}",
         f"target: {plan.env['TARGET_MODEL']} ({plan.origins['TARGET_MODEL']})",
         "draft: the NEXTN draft inside the target (no external draft model)",
@@ -2709,17 +3589,24 @@ def _plan_container(
         f":{plan.env.get('GROUP_ID', '1000')}",
         f"API port: {port}",
         f"GPU: {gpu}",
-        _hicache_size_line(plan.env.get("PENNY_HICACHE_SIZE_GB", "")),
+        _hicache_size_line(
+            plan.env.get("PENNY_HICACHE_SIZE_GB", ""),
+            config.profile,
+            _tp_ranks(plan)[1],
+        ),
         _mm_preprocess_cache_line(plan),
         _grafana_live_line(plan),
     ]
-    policy_line = _mtp_policy_line(
-        plan.env.get(MTP_POLICY_KEY, ""),
-        plan.origins.get(MTP_POLICY_KEY, ""),
-        _tp_ranks(plan)[1],
-    )
-    if policy_line:
-        plan.summary.append(policy_line)
+    if config.profile == LECHONK_PROFILE:
+        plan.summary.extend(_lechonk_summary_lines(plan))
+    if config.profile == PROFILE:
+        policy_line = _mtp_policy_line(
+            plan.env.get(MTP_POLICY_KEY, ""),
+            plan.origins.get(MTP_POLICY_KEY, ""),
+            _tp_ranks(plan)[1],
+        )
+        if policy_line:
+            plan.summary.append(policy_line)
     if disk_tier == "on":
         plan.summary.append(
             _nixl_budget_line(plan.env.get("SGLANG_HICACHE_NIXL_MAX_CACHE_GB", "0"))
@@ -2765,6 +3652,31 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
     startup script names it in its own settings block, exactly like the capacity
     knobs and the PLE backend, so the generated file is the one place that value
     lives."""
+    if plan.config.profile == LECHONK_PROFILE:
+        # The shipped loop is for Flash-Next's ambient overrides. LeChonk's
+        # shipped recipe owns its MoE runner; do not let a caller's QWEN_* or
+        # Next selector leak into the container.
+        text = text.replace(
+            "for opt_in in PENNY_MOE_RUNNER_BACKEND QWEN_J_WIDE_FP8LIN QWEN_EP_HC_WIDE \\\n"
+            "    QWEN_I_WIDE_LMHEAD QWEN_A_MQA_DEC_GRP TOKENIZERS_PARALLELISM; do",
+            "for opt_in in TOKENIZERS_PARALLELISM; do",
+            1,
+        )
+        text = text.replace(
+            "setting, served name, MoE runner, QWEN_* wide controls and tokenizer",
+            "setting, served name, MoE runner and tokenizer",
+            1,
+        )
+        # _forward_runtime_env below owns the served-name choice for this
+        # profile, including an explicitly saved blank.  Do not append a
+        # second, ambient value later in the shipped run.sh.
+        text = text.replace(
+            'if [[ -n "${SERVED_MODEL_NAME:-}" ]]; then\n'
+            '  docker_args+=(-e "SERVED_MODEL_NAME=$SERVED_MODEL_NAME")\n'
+            "fi\n",
+            "",
+            1,
+        )
     anchor = "docker_args=(\n  run --rm --init\n"
     if anchor not in text:
         raise ConfigError(
@@ -2772,8 +3684,9 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
         )
     keys = [
         key
-        for key in CONTAINER_PASSTHROUGH_KEYS
-        if (
+        for key in _container_passthrough_keys(plan.config.profile)
+        if key != "NIXL_CONFIG"
+        and (
             # A saved blank for one of these overrides is the explicit default
             # choice: it travels as `-e NAME=` (which the image entrypoint reads as
             # unset) so run.sh cannot let the caller's shell answer for it. Every
@@ -2781,7 +3694,13 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
             (key in EXPERIMENTAL_EXEC_KEYS and key in plan.env)
             or bool(plan.env.get(key))
         )
-        and not (key in DISK_ONLY_KEYS and plan.env.get("NIXL", "on") == "off")
+        and not (
+            key in DISK_ONLY_KEYS
+            and plan.env.get(
+                "NIXL", "off" if plan.config.profile == LECHONK_PROFILE else "on"
+            )
+            == "off"
+        )
     ]
     lines = [f"  -e {shlex.quote(f'{key}={plan.env[key]}')}" for key in keys]
     if not lines:
@@ -2802,34 +3721,85 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
     return text.replace(anchor, anchor + block, 1)
 
 
+def _forward_recipe_args(text: str, plan: Plan) -> str:
+    """Freeze LeChonk's explicit serve switches in a generated run.sh.
+
+    The saved switches are prepended only when the operator did not supply the
+    same switch after ``--``.  Thus direct ./run.sh, the displayed command, and
+    later recipe overrides all converge on one value instead of duplicates.
+    """
+    if plan.config.profile != LECHONK_PROFILE:
+        return text
+    args = _lechonk_recipe_args(plan)
+    if not args:
+        return text
+    anchor = "startup_profile=unknown\n"
+    if anchor not in text:
+        raise ConfigError("the run.sh template has no recipe-argument anchor")
+    lines = [
+        "  # Pennyroyal setup: saved LeChonk recipe switches. Help stays",
+        "  # argument-free so it keeps run.sh's no-GPU/no-data path.",
+        '  if [[ "${recipe_args[0]:-}" != --help && "${recipe_args[0]:-}" != -h ]]; then',
+        "    pennyroyal_recipe_arg_supplied() {",
+        '      local wanted="$1" argument',
+        '      for argument in "${recipe_args[@]}"; do',
+        '        case "$argument" in',
+        '          "$wanted"|"$wanted="*) return 0 ;;',
+        "        esac",
+        "      done",
+        "      return 1",
+        "    }",
+        "    saved_recipe_args=()",
+    ]
+    for index in range(0, len(args), 2):
+        flag, value = args[index : index + 2]
+        lines += [
+            f"    if ! pennyroyal_recipe_arg_supplied {flag}; then",
+            f"      saved_recipe_args+=({flag} {shlex.quote(value)})",
+            "    fi",
+        ]
+    lines += [
+        '    recipe_args=("${saved_recipe_args[@]}" "${recipe_args[@]}")',
+        "  fi",
+    ]
+    block = "\n".join(lines) + "\n"
+    return text.replace(anchor, block + anchor, 1)
+
+
 def _render_startup(template: Path, plan: Plan, disk_tier: str) -> str:
     text = _read_template(template, "startup script")
     choices = {
         "TARGET_MODEL": plan.env.get("TARGET_MODEL", ""),
-        "HICACHE_SIZE_GB": plan.env.get("PENNY_HICACHE_SIZE_GB", ""),
         "TP_SIZE": plan.env.get("TP_SIZE", ""),
-        "PENNY_PLE_BACKEND": plan.env.get("PENNY_PLE_BACKEND", ""),
-        "export SGLANG_MM_PREPROCESS_DEVICE": plan.env.get(
-            "SGLANG_MM_PREPROCESS_DEVICE", ""
-        ),
-        # The optional image preprocessing cache pair, stated the same way the
-        # capacity knobs are: this file is what a container launch reads, and a
-        # blank (the default) leaves the shipped blank line, which is off.
-        MM_CACHE_DIR_KEY: plan.env.get(MM_CACHE_DIR_KEY, ""),
-        MM_CACHE_SIZE_KEY: plan.env.get(MM_CACHE_SIZE_KEY, ""),
         "MAX_RUNNING_REQUESTS": plan.env.get("MAX_RUNNING_REQUESTS", ""),
         "MAX_MAMBA_CACHE_SIZE": plan.env.get("MAX_MAMBA_CACHE_SIZE", ""),
         # The disk tier always has to be stated: run.sh decides the mount
         # separately and the two choices must agree.
         "NIXL": disk_tier,
-        # The width policy is stated the same way, in the same block: this file
-        # is what the container launch reads, so a resolved choice belongs in
-        # it and a setup that named no policy writes nothing (the shipped line
-        # stays, which is how an older template keeps the answer it shipped with).
-        # A startup script without the setting is skipped by the same check that
-        # skips any setting the shipped file does not name.
-        MTP_POLICY_KEY: plan.env.get(MTP_POLICY_KEY, ""),
     }
+    if plan.config.profile == PROFILE:
+        choices.update(
+            {
+                "HICACHE_SIZE_GB": plan.env.get("PENNY_HICACHE_SIZE_GB", ""),
+                "PENNY_PLE_BACKEND": plan.env.get("PENNY_PLE_BACKEND", ""),
+                "export SGLANG_MM_PREPROCESS_DEVICE": plan.env.get(
+                    "SGLANG_MM_PREPROCESS_DEVICE", ""
+                ),
+                # The optional image preprocessing cache pair is stated in
+                # the Next startup file, whose template carries both lines.
+                MM_CACHE_DIR_KEY: plan.env.get(MM_CACHE_DIR_KEY, ""),
+                MM_CACHE_SIZE_KEY: plan.env.get(MM_CACHE_SIZE_KEY, ""),
+                MTP_POLICY_KEY: plan.env.get(MTP_POLICY_KEY, ""),
+            }
+        )
+    else:
+        choices["CONTEXT_LENGTH"] = plan.env.get("CONTEXT_LENGTH", "")
+        choices["MAX_TOTAL_TOKENS"] = plan.env.get("MAX_TOTAL_TOKENS", "")
+        # LeChonk's shipped startup has a plain (not export) media assignment.
+        # Its other explicit-only options travel in run.sh recipe arguments.
+        choices["SGLANG_MM_PREPROCESS_DEVICE"] = plan.env.get(
+            "SGLANG_MM_PREPROCESS_DEVICE", ""
+        )
     for lhs, value in choices.items():
         if lhs in MM_CACHE_KEYS:
             # Clearing a value must replace template edits too. Missing or repeated
@@ -2864,9 +3834,11 @@ def container_launch_files(plan: Plan) -> list[tuple[Path, str]]:
     launch_dir = plan.launch_dir or Path(
         _expand(plan.env.get("LAUNCH_DIR", "") or DEFAULT_CONTAINER_LAUNCH_DIR, root)
     )
-    startup_name = CONTAINER_STARTUP
-    toml_name = CONTAINER_NIXL_TOML
-    disk_tier = plan.env.get("NIXL", "on")
+    startup_name = CONTAINER_STARTUPS[plan.config.profile]
+    toml_name = CONTAINER_NIXL_TOMLS[plan.config.profile]
+    disk_tier = plan.env.get(
+        "NIXL", "off" if plan.config.profile == LECHONK_PROFILE else "on"
+    )
     run_text = _read_template(templates / "run.sh", "run.sh")
     for lhs, value in (
         ("IMAGE", quote_command_arg(plan.env.get("PENNYROYAL_IMAGE", DEFAULT_IMAGE))),
@@ -2886,10 +3858,26 @@ def container_launch_files(plan: Plan) -> list[tuple[Path, str]]:
             f"{plan.env.get('USER_ID', '1000')}" f":{plan.env.get('GROUP_ID', '1000')}",
         ),
         ("NIXL", disk_tier),
-        ("NVME_PLE", "on" if plan.env.get("PENNY_PLE_BACKEND") == "nvme" else "off"),
+        (
+            "NVME_PLE",
+            (
+                "on"
+                if plan.config.profile == PROFILE
+                and plan.env.get("PENNY_PLE_BACKEND") == "nvme"
+                else "off"
+            ),
+        ),
     ):
         run_text = _set_setting(run_text, "run.sh", lhs, value)
+    if plan.config.profile == LECHONK_PROFILE:
+        run_text = _set_setting(
+            run_text,
+            "run.sh",
+            "NIXL_CONFIG",
+            quote_command_arg(plan.env.get("NIXL_CONFIG", "")),
+        )
     run_text = _forward_runtime_env(run_text, plan)
+    run_text = _forward_recipe_args(run_text, plan)
     files = [
         (launch_dir / "run.sh", run_text),
         (
@@ -2918,23 +3906,52 @@ def write_container_files(plan: Plan) -> list[Path]:
 
 
 def container_mount_issue(
-    host_models_root: str, container_path: str, name: str
+    host_models_root: str,
+    container_path: str,
+    name: str,
+    *,
+    regular_file: bool = False,
 ) -> Optional[Issue]:
-    """Constrain container paths to the read-only /models mount."""
-    if not container_path.startswith(f"{CONTAINER_MODELS_TARGET}/"):
+    """Resolve a container path without letting it escape the /models mount."""
+    normalized = os.path.normpath(container_path)
+    if not normalized.startswith(f"{CONTAINER_MODELS_TARGET}/"):
         return Issue(
             "error",
             f"{name} must live under {CONTAINER_MODELS_TARGET}/ "
-            f"because only the host models root is mounted "
-            f"there: {container_path}",
+            f"because only the host models root is mounted there: {container_path}",
         )
-    relative = container_path[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
-    host_path = Path(host_models_root) / relative
+    root = Path(host_models_root).resolve()
+    relative = normalized[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
+    host_path = (root / relative).resolve()
+    try:
+        host_path.relative_to(root)
+    except ValueError:
+        return Issue(
+            "error",
+            f"{name} escapes the /models mount: {container_path}",
+            key=name,
+        )
     if not host_path.exists():
         return Issue(
             "error",
             f"{name} does not exist under the models mount: "
             f"{container_path} (expected host path {host_path})",
+            key=name,
+        )
+    if regular_file:
+        if not host_path.is_file() or not os.access(host_path, os.R_OK):
+            return Issue(
+                "error",
+                f"{name} must be a readable regular file under /models: "
+                f"{container_path} (expected host path {host_path})",
+                key=name,
+            )
+    elif not host_path.is_dir() or not os.access(host_path, os.R_OK | os.X_OK):
+        return Issue(
+            "error",
+            f"{name} must be a readable directory under /models: "
+            f"{container_path} (expected host path {host_path})",
+            key=name,
         )
     return None
 
@@ -3107,8 +4124,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=None,
-        help=f"select {PROFILE} over an inherited {PROFILE_KEY}; reconfigure a "
-        "retired profile saved in the file first",
+        help=f"select {PROFILE} or {LECHONK_PROFILE} over an inherited "
+        f"{PROFILE_KEY}; reconfigure a retired profile saved in the file first",
     )
     parser.add_argument(
         "--check",
@@ -3160,7 +4177,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             config.cli_profile = chosen
             config.profile = chosen
             config.profile_origin = "--profile"
-        plan = build_plan(args.mode, config, environ)
+        plan = build_plan(args.mode, config, environ, require_generated=args.check)
     except ConfigError as exc:
         print(f"Pennyroyal config error: {exc}", file=sys.stderr)
         return 2
@@ -3174,7 +4191,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             for issue in plan.errors:
                 print(f"check failed: {issue.message}", file=sys.stderr)
             return 1
-        os.execvpe(plan.argv[0], plan.argv, {**environ, **plan.env})
+        launch_env = {
+            key: value
+            for key, value in environ.items()
+            if key not in profile_stale_names(plan.config.profile)
+        }
+        launch_env.update(plan.env)
+        os.execvpe(plan.argv[0], plan.argv, launch_env)
         return 1  # unreachable
     if args.json:
         print(JSON_BEGIN)
