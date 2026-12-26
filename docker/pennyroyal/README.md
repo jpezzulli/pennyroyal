@@ -222,10 +222,11 @@ such as an external PLE snapshot, must be mounted in `run.sh` as well.
 
 ## Optional beta configurator
 
-With a source checkout and Python 3, [the beta configurator](../../CONFIGURE.md)
-can generate the host launch files for you. It writes a new timestamped folder
-and prints the command to start it. It is open for testing; the manual files
-above are the normal setup path.
+With Python 3, run `./configure-penny --container` from this checkout.
+The [configurator](../../CONFIGURE.md) generates a launch folder for Flash-Next
+or LeChonk and prints the command to start it. Use the
+[3.5.0 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
+with the generated files for either profile.
 
 <a id="manual-setup"></a>
 <a id="guided-setup"></a>

@@ -2,7 +2,7 @@
 
 Penny Royal 3.3 runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
-There is one profile, `next`, for one or two RTX PRO 6000 Blackwell cards.
+Use `next` for Flash-Next on one or two RTX PRO 6000 Blackwell cards.
 
 [Build the native runtime](BUILD.md) first. For Docker, use the
 [container guide](docker/pennyroyal/README.md). The [configuration reference](CONFIGURATION.md)
@@ -10,8 +10,9 @@ covers launch settings and what changes after a restart.
 
 ## Configure and run
 
-From your 3.3 checkout, run the [beta configurator](CONFIGURE.md) to save
-the model path, GPU selection and cache directories.
+Run the [configurator](CONFIGURE.md) to save the model path, GPU selection
+and cache directories. Choose `next` for Flash-Next or `lechonk` for Mistral 5
+Nano, including Heretic.
 
 ```bash
 ./configure-penny

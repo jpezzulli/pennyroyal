@@ -77,7 +77,7 @@ W4 sampler and cache reporting are specific to the single-GPU packed
 |---|---|---|
 | `TARGET_MODEL` | required | Use an absolute path for the direct recipe. Native setup also accepts paths relative to `REPO_ROOT`. For Docker, use the path inside `/models`. |
 | `SERVED_MODEL_NAME` | `pennyroyal` | Export an alias before starting the launcher, or set it in Compose. Use that ID in API requests. Avoid a leading dash or colon. Requested by @partizanna in [#169](https://github.com/jpezzulli/pennyroyal/issues/169). |
-| `PENNYROYAL_PROFILE` | `next` | The only 3.3 profile. An explicit `--profile next` overrides an inherited selection. Reconfigure a retired saved file first. |
+| `PENNYROYAL_PROFILE` | `next` | Use `next` for Flash-Next or `lechonk` for Mistral 5 Nano. The checkpoint path selects the weights. An explicit `--profile` overrides an inherited selection. |
 | `REPO_ROOT` / `VENV_PATH` | Checkout and its `.venv` | Native setup uses these to locate the recipe and environment. |
 | `PYTHON` | `$REPO_ROOT/.venv/bin/python` | Interpreter for the native FR-Spec launcher. |
 | `CACHE_BASE` | Native setup `~/.cache/pennyroyal`, Docker `/cache` | Writable root for compiler, runtime and [startup caches](#startup-caching). See the WSL2 note below. |

@@ -2,6 +2,13 @@
 
 > Penny Royal serves Qwen3.8 Flash-Next ModelOpt NVFP4 with the native NEXTN head and FR-Spec on NVIDIA RTX PRO 6000 Blackwell. Use the original checkpoint shard layout. Flash-Next remains supported. NanoChonk 95B is under evaluation.
 
+## Guided setup in this checkout
+
+Use `./configure-penny` for native or `./configure-penny --container` for Docker.
+Profiles are `next` (Flash-Next) and `lechonk` (Mistral 5 Nano, including Heretic).
+The checkpoint path selects the weights. Use the [setup guide](CONFIGURE.md) and
+[3.5.0 container instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md).
+
 ## Run Penny Royal 3.3.1
 
 - [Current release](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.1) · [3.3.1 release notes](RELEASE_NOTES_3.3.1.md) · [Source, image digest and validation](release-3.3.1.json)
