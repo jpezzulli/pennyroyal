@@ -15,6 +15,10 @@ single-GPU 3.3 qualification and its measurement method, see
 - [AntigravityAI: Flash-Next with 62 GB host RAM](#antigravityai--flash-next-with-62-gb-host-ram)
 - [untcoder2: TP2 with GPU-resident PLE](#untcoder2--tp2-with-gpu-resident-ple)
 
+Historical checkpoint reports include the
+[Swift 27B FP8 validation](evidence/checkpoints/SWIFT-27B.md) and the
+[Swift-1.5 Flash-Next recipe with FP8 embeddings](evidence/checkpoints/SWIFT1.5-FLASH-NEXT.md).
+
 ## Flash-Next on two GPUs
 
 In [discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215),

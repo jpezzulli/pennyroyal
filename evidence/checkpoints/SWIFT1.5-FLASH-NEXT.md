@@ -1,7 +1,7 @@
 # Swift-1.5 Qwen3.8-Flash-Next NVFP4 with FP8 PLE: validation
 
 This historical community recipe describes a derived checkpoint outside the
-current [supported configuration](LIMITATIONS.md#evidence-scope). The operator
+current [supported configuration](../../LIMITATIONS.md#evidence-scope). The operator
 ran it daily with an unmodified Penny Royal image.
 
 Swift-1.5 shipped 137 n-gram PLE tensors in BF16
@@ -10,7 +10,7 @@ requires FP8 tables. The operator used RadixArk’s FP8 E4M3 tables in the
 derived checkpoint, reducing table memory from about 95.4 to 47.68 GiB of
 host RAM.
 
-The separate [v2.5.2 NVMe fix](tools/ple_nvme/BF16-STAGING-HOTFIX.md)
+The separate [v2.5.2 NVMe fix](../../tools/ple_nvme/BF16-STAGING-HOTFIX.md)
 increased the reader’s staging space for BF16 tables on SSD. Penny Royal
 has included that fix since v2.5.3.
 
@@ -115,4 +115,4 @@ Ran for 7 days as daily driver before this document existed.
 
 The [validation repository](https://github.com/jpezzulli/pennyroyal-validation)
 covers the reasoning and tool cases. For the launch configuration, see the
-Flash-Next FR-Spec recipe in [RUN.md](RUN.md).
+Flash-Next FR-Spec recipe in [RUN.md](../../RUN.md).
