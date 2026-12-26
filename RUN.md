@@ -256,10 +256,11 @@ Set `SGLANG_HICACHE_NIXL_MAX_CACHE_GB=200` in your saved config, Compose `.env`,
 or environment before launching to give the active NIXL cache a 200 GiB
 budget. The setup utility asks about this too. Zero or unset leaves disk caching uncapped.
 
-This is a periodic cleanup target, not a hard disk quota: writes can briefly
-exceed it, and cleanup aims for 90% of the budget. Existing filesystem-space
-watermarks still apply. It covers the active cache namespace, not old caches
-left by other versions or configurations. No model files are removed.
+The budget is a soft target for the active cache namespace. On shared drives,
+other activity can delay detection of an overrun until the next
+[cache scan](MEMORY-AND-PERSISTENCE.md#disk-cleanup). Cleanup aims for 90%
+of the budget. Filesystem watermarks still apply. Old caches from other
+versions or configurations and model files are left alone.
 
 ### Cache reuse
 

@@ -154,6 +154,17 @@ the byte limit and leaves filesystem thresholds active. Neither mechanism
 cleans up inactive namespaces. Before retiring one, check which directory
 each running server uses. [Disk budget settings](RUN.md#limit-nixl-disk-use)
 
+With a positive budget, the cleaner measures the active cache on its first
+check. Between scans it adds increases in filesystem usage to that estimate.
+It checks disk pressure every cycle (normally every 30 seconds) and scans
+the cache again on the first check after five minutes, or sooner if the
+estimate exceeds the budget or disk space runs low.
+
+On a shared drive, other applications can trigger an early scan. Their
+deletions can also hide cache growth until the next scan. The cleaner
+checks the space actually allocated to cache files before evicting any
+pages for the budget. Leave enough free space for temporary overruns.
+
 ## Restart evidence
 
 Both releases recorded a cold retrieval and a separate restore. In 3.3,
