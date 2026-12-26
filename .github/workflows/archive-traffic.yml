@@ -11,6 +11,7 @@ permissions:
 concurrency:
   group: archive-repository-traffic
   cancel-in-progress: false
+  queue: max
 
 jobs:
   archive:
