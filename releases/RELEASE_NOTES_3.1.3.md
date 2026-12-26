@@ -71,7 +71,7 @@ Published October 27, 2026. [Image and source details](release-3.1.3.json).
 
 The QSA, NIXL, hybrid-prefill and admission fixes adapt accepted upstream work
 (#46125, #46131, #45607 and #46643); the original authors and the adaptation are
-recorded in the commit messages and in [PROVENANCE.md](PROVENANCE.md). Features
+recorded in the commit messages and in [PROVENANCE.md](../PROVENANCE.md). Features
 from #80 and the remaining #47 work are not included.
 
 ## DFlash2 maturity correction
@@ -83,8 +83,8 @@ long-context retrieval and a fresh-process cache restore. It keeps its recipe an
 fixed block-8 width. Only the Flash-Next DFlash2 profile, which is optional, has
 seen less field use and was not requalified on this candidate, carries the
 experimental / alpha label
-([README](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.3/README.md#dflash2-maturity), [RUN](RUN.md#launch-27b-with-dflash2),
-[limitations](LIMITATIONS.md),
+([README](https://github.com/jpezzulli/sglang-rtxpro6000/blob/pennyroyal-v3.1.3/README.md#dflash2-maturity), [RUN](../RUN.md#launch-27b-with-dflash2),
+[limitations](../LIMITATIONS.md),
 [#133](https://github.com/jpezzulli/sglang-rtxpro6000/pull/133)).
 
 The draft's host-memory bill is a separate matter, and it applies to both
@@ -116,22 +116,22 @@ public `tiered` profile.
 
 ## Update
 
-Native users can follow [BUILD.md](BUILD.md). Container users should pull
+Native users can follow [BUILD.md](../BUILD.md). Container users should pull
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.3` and restart with their existing
 external configuration
-([container guide](docker/pennyroyal/README.md)). Fresh launch files, Compose
+([container guide](../docker/pennyroyal/README.md)). Fresh launch files, Compose
 defaults, `.env.example` and the beta configurator name the new image, but an
 explicit image pin in your saved setup or in an edited `run.sh` survives on
 purpose — changing the default does not move your pin, so update it to `v3.1.3`
 yourself when you upgrade. The 3.1.3 startup files belong with the 3.1.3 image;
 change them together
-([configuration reference](CONFIGURATION.md#container-routing-settings)).
+([configuration reference](../CONFIGURATION.md#container-routing-settings)).
 
 Nothing here changes a setting or a default: the public native-MTP width policy
 stays `tiered` (block 8 at one running request, block 4 at two or more),
 `adaptive` and `fixed-w4` remain operator choices, the launcher default for
 reasoning effort remains `medium`, and local diagnostics stay off. The rows in
-[RESULTS.md](RESULTS.md#penny-royal-313-october-27-2026) record what was
+[RESULTS.md](../RESULTS.md#penny-royal-313-october-27-2026) record what was
 measured on this candidate and with which configuration; they are dated
 observations, not a matched-baseline speed-up claim.
 
@@ -176,7 +176,7 @@ documentation-only parts of this release:
   invoice request also returned unwanted explanatory prose alongside a correct
   call. The separate agentic and vision checks passed.
 - Dated native decode and time-to-first-token measurements for both profiles are
-  in [RESULTS.md](RESULTS.md#penny-royal-313-october-27-2026).
+  in [RESULTS.md](../RESULTS.md#penny-royal-313-october-27-2026).
 
 Two observations are recorded as open rather than fixed:
 
@@ -198,7 +198,7 @@ runtime, launch, policy and version files hash-matched, the 8 installed
 NVMe-reader Python files matched the vendored source, the obsolete NVMe source
 manifest was absent, and the 16 existing recipe tests passed inside the image;
 the actual-GPU serving smoke details are recorded in the machine-readable
-record and in [RESULTS.md](RESULTS.md#penny-royal-313-october-27-2026).
+record and in [RESULTS.md](../RESULTS.md#penny-royal-313-october-27-2026).
 
 ## Thanks
 
@@ -208,4 +208,4 @@ record and in [RESULTS.md](RESULTS.md#penny-royal-313-october-27-2026).
   integration and this release's documentation.
 
 The upstream authors whose corrections were adapted here are credited in the
-commit messages and in [PROVENANCE.md](PROVENANCE.md).
+commit messages and in [PROVENANCE.md](../PROVENANCE.md).

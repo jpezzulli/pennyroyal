@@ -27,7 +27,7 @@ modified source is marked in the same line, making bug reports easier to trace.
 
 ## Update
 
-Native users can follow [BUILD.md](BUILD.md). Container users should pull
+Native users can follow [BUILD.md](../BUILD.md). Container users should pull
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.0.1` and restart with their existing
 external configuration. Model and cache mounts stay in place. Fresh launch
 files and the beta configurator select the new image.

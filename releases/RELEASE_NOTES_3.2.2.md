@@ -17,7 +17,7 @@ weights load. The loader pins the table in memory once the reads finish and
 uses the system page cache for expert weights when there’s enough free RAM.
 Two-GPU startup defaults stay the same.
 
-Thanks to **aiueo52** for the [Hyperburst bulk loader and parallel reader](PROVENANCE.md#322-startup-and-prefill-source)
+Thanks to **aiueo52** for the [Hyperburst bulk loader and parallel reader](../PROVENANCE.md#322-startup-and-prefill-source)
 that these changes build on.
 
 ## One process to start FR-Spec
@@ -32,7 +32,7 @@ interpreter launches. The bundled FR-Spec token map is part of that identity.
   process 64 rows per tile. In paired runs, prefill fell from 44.46 to 40.26
   seconds at 489,921 tokens and rose from 4.69 to 4.89 seconds at 63,906 tokens.
   The output matched the previous 32-row kernel byte for byte on both tested
-  routing patterns. [Measurements](RESULTS.md#penny-royal-322)
+  routing patterns. [Measurements](../RESULTS.md#penny-royal-322)
 - **Draft attention.** On short contexts, QSA could hide new draft positions in
   unused slots. Penny now places them directly after the valid entries.
   [#228](https://github.com/jpezzulli/sglang-rtxpro6000/pull/228)
@@ -56,16 +56,16 @@ tokens with the Mamba state and the model returned all three keys again.
 Dependent tool calls and vision passed. The local and GitHub Actions images both
 reused all 48 packed-scale files and the bulk loading plan after a restart
 with NIXL off. Two-GPU coverage was limited to CPU
-launch checks. [Native results and settings](RESULTS.md#penny-royal-322)
+launch checks. [Native results and settings](../RESULTS.md#penny-royal-322)
 
 ## Updating
 
-**Native 3.2.1 users** should [refresh the FlashInfer Python wheel](BUILD.md#from-321)
+**Native 3.2.1 users** should [refresh the FlashInfer Python wheel](../BUILD.md#from-321)
 even though its version stays the same. This picks up the new packed expert
 kernel selection and reuses the compiled SM120 module.
 
-For [older native versions](BUILD.md#update-an-existing-install), follow the
-upgrade for your release. For [Docker](docker/pennyroyal/README.md), update
+For [older native versions](../BUILD.md#update-an-existing-install), follow the
+upgrade for your release. For [Docker](../docker/pennyroyal/README.md), update
 the image and launch files together. Restart Penny to use 3.2.2.
 
 [Release record](release-3.2.2.json)

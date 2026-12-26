@@ -73,12 +73,12 @@ What that label means today, in two separate parts:
 
 ## Update
 
-Native users can follow [BUILD.md](BUILD.md). Container users should pull
+Native users can follow [BUILD.md](../BUILD.md). Container users should pull
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.2` and restart with their existing
 external configuration. New host startup scripts and image v3.1.2 are a pair:
 the 3.1.2 startup scripts require the `mtp-policy.sh` helper that only ships
 in the v3.1.2 image, so replace your downloaded launch files and move to the
-new image together ([container guide](docker/pennyroyal/README.md#edit-your-configuration)).
+new image together ([container guide](../docker/pennyroyal/README.md#edit-your-configuration)).
 Fresh launch files and the beta configurator select the new image, but an
 explicit older image pin in saved settings survives regeneration on purpose:
 changing the default does not move your pin, so update it to `v3.1.2`

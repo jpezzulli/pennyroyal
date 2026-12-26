@@ -123,7 +123,7 @@ reasoning. It leaves quoted text in prompts unchanged.
 
 Custom-tool grammar descriptions guide the model’s input to a tool. Penny
 does not enforce those descriptions through constrained decoding. The
-[Responses API checks](RELEASE_NOTES_3.1.4.md) did not qualify native tool
+[Responses API checks](releases/RELEASE_NOTES_3.1.4.md) did not qualify native tool
 search, complete subagent workflows, asynchronous Guardian or remote
 compaction.
 

@@ -55,7 +55,7 @@ PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
 Build tooling may download dependencies. Serving from an already prepared
 snapshot works offline.
 
-When upgrading the native reader, install the version in your checkout into an unused `PENNY_PLE_PLUGIN_DIR` and select it at launch. The 3.1.1 patch retired the whole-module source-hash check. [3.1.1 release notes](RELEASE_NOTES_3.1.1.md)
+When upgrading the native reader, install the version in your checkout into an unused `PENNY_PLE_PLUGIN_DIR` and select it at launch. The 3.1.1 patch retired the whole-module source-hash check. [3.1.1 release notes](releases/RELEASE_NOTES_3.1.1.md)
 
 A previously prepared 48 GiB overlay can be reused when the normal preflight
 accepts the source config/index/header identity, prepared ordinary-weight

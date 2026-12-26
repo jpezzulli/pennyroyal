@@ -25,7 +25,7 @@ Images install the exact dependency versions qualified on the native host, gated
 around the FlashInfer compile and in the final image (#150); compiled artifacts
 restore only when their recorded inputs match (#147, #148). Custom-tool grammar is
 prompt guidance, not enforced decoding, AutoReview stays optional, and features not
-yet qualified are in [LIMITATIONS.md](LIMITATIONS.md).
+yet qualified are in [LIMITATIONS.md](../LIMITATIONS.md).
 
 ## Validation
 
@@ -39,9 +39,9 @@ digests and history in the [release record](release-3.1.4.json).
 
 Pull `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.4` and restart with your existing
 configuration; update any saved image pin. Manual download: matching launch files in
-the [docker guide](docker/pennyroyal/README.md); native setup: [BUILD.md](BUILD.md).
+the [docker guide](../docker/pennyroyal/README.md); native setup: [BUILD.md](../BUILD.md).
 
 ## Thanks
 
 [@BoneGoat](https://github.com/BoneGoat) for the report and reproduction, and
-Penny Royal for the fixes. Upstream lineage: [PROVENANCE.md](PROVENANCE.md).
+Penny Royal for the fixes. Upstream lineage: [PROVENANCE.md](../PROVENANCE.md).

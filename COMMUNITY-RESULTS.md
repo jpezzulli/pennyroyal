@@ -63,7 +63,7 @@ On the earlier `v3.2.0-tp2-test` image, [paulorsjr](https://github.com/jpezzulli
 reported an out-of-memory error on the second GPU during a cold 24K prefill
 at 0.97. Both benchmark runs completed at 0.94. [thatcori’s earlier tests](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20215866)
 used plain NEXTN at 0.88 with explicit backend overrides.
-[3.2.1 adopted the new FR-Spec defaults](RELEASE_NOTES_3.2.1.md).
+[3.2.1 adopted the new FR-Spec defaults](releases/RELEASE_NOTES_3.2.1.md).
 The [3.2.2 checks](RESULTS.md#penny-royal-322) covered two-GPU launch
 configuration on CPU and serving on one GPU.
 
