@@ -5,7 +5,7 @@ preprocessing cache, and fixes partial hybrid-cache prefetch handling.
 
 On Flash-Next with 200,000 cached tokens and 4,000 new input tokens, fresh-input
 prefill improved by about 26% for one request and 33% for four concurrent requests
-versus 3.1.5. See [RESULTS.md](RESULTS.md) for the measured configurations and both
+versus 3.1.5. See [RESULTS.md](../RESULTS.md) for the measured configurations and both
 profiles' results.
 
 The optional shared image preprocessing cache lets compatible tokenizer workers reuse
@@ -28,4 +28,4 @@ Zhangheng ([#48421](https://github.com/sgl-project/sglang/pull/48421)); and to
 
 Use source tag `pennyroyal-v3.1.6` and image
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.6`. Update existing image pins and launch
-files together; see the [container guide](docker/pennyroyal/README.md).
+files together; see the [container guide](../docker/pennyroyal/README.md).

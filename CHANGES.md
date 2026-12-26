@@ -1,5 +1,7 @@
 # Penny Royal release history
 
+[Release notes and JSON records for 3.0.0 through 3.2.2](releases/README.md)
+
 ## 3.5.0 — LeChonk Nano, video and disk cache reuse
 
 Flash-Next remains the default. Both models share one installation or
@@ -51,15 +53,15 @@ SM120 MIX2 and FP8 GEMV signal completion at block exit. Jim Smith ported the
 QSA draft attention fix and packed PLE prefill from SGLang #56455 and #43032.
 The public width policy stays `tiered` and diagnostics stay off.
 
-[Release notes](RELEASE_NOTES_3.2.2.md) · [December 11 results](RESULTS.md#penny-royal-322) · [Release record](release-3.2.2.json)
+[Release notes](releases/RELEASE_NOTES_3.2.2.md) · [December 11 results](RESULTS.md#penny-royal-322) · [Release record](releases/release-3.2.2.json)
 
 ## 3.2.1 — more GPU KV capacity, parallel tokenization and TP2 FR-Spec
 
-Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe uses SM12x with the model’s default scales and adopts wider verification from the community test image. [Release notes](RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)
+Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GPU test. The FR-Spec recipe enables parallel tokenization for eligible long text requests. On two GPUs the recipe uses SM12x with the model’s default scales and adopts wider verification from the community test image. [Release notes](releases/RELEASE_NOTES_3.2.1.md) · [Qualifications and measurements](RESULTS.md#penny-royal-321)
 
 ## 3.2 — Flash-Next native NEXTN is the only maintained profile
 
-**Released December 4, 2026.** Git tag `pennyroyal-v3.2.0` and container `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. The versioned image uses the digest verified on the RTX PRO 6000. [GitHub release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0) · [Release record](release-3.2.json)
+**Released December 4, 2026.** Git tag `pennyroyal-v3.2.0` and container `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.2.0`. The versioned image uses the digest verified on the RTX PRO 6000. [GitHub release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.0) · [Release record](releases/release-3.2.json)
 
 - As of 3.2 the maintained profile is Qwen3.8 Flash-Next with native NEXTN MTP
   (FR-Spec in the default recipe, automatic KV sizing, tiered width policy by
@@ -78,7 +80,7 @@ Lossless expert-scale packing added 201,408 GPU KV tokens in a matched single-GP
   failed on idempotency (official 35/100 after cap). John accepted the 10-slide
   OWUI presentation on operator review.
 
-[Release notes](RELEASE_NOTES_3.2.md) · [Release record](release-3.2.json)
+[Release notes](releases/RELEASE_NOTES_3.2.md) · [Release record](releases/release-3.2.json)
 
 ## 3.1.7 — Claude Code compatibility and multi-GPU Flash-Next startup
 
@@ -87,7 +89,7 @@ Published November 19, 2026 as `pennyroyal-v3.1.7` with image `ghcr.io/jpezzulli
 - Claude Code requests with `thinking.display: "updates"` now succeed for adaptive and enabled thinking. Penny streams ordinary reasoning. [PR #172](https://github.com/jpezzulli/sglang-rtxpro6000/pull/172)
 - Flash-Next launchers default CUDA expandable segments off when using multiple GPUs. A dual RTX PRO 6000 field test is pending. [PR #173](https://github.com/jpezzulli/sglang-rtxpro6000/pull/173)
 
-[Release notes and contributor credits](RELEASE_NOTES_3.1.7.md) · [Release record](release-3.1.7.json)
+[Release notes and contributor credits](releases/RELEASE_NOTES_3.1.7.md) · [Release record](releases/release-3.1.7.json)
 
 ## 3.1.6 — Long cached prefixes score per request, and the shared image cache becomes a setting
 
@@ -97,7 +99,7 @@ without rebuilding. Image source `470eada6c67f4096cb35b237b67e1d07f9dae1b6`
 includes runtime PRs #155, #162 and #163, setup PR #164, and release-assets
 PR #165. The November 6 native measurements remain attributed to qualified
 candidate `6c5cf32b51b6fead7b0760eba7486e6fb6c5e2cc`. Dependency pins are unchanged;
-[release-3.1.6.json](release-3.1.6.json) records the exact image and verification.
+[release-3.1.6.json](releases/release-3.1.6.json) records the exact image and verification.
 
 - **QSA prefill scores per request** (port commit `d4703ed417393655ad84b1062b474b674a238393`,
   merged as PR #162 at `dfd469c3a774789ad0b3476386fdfd9df5a42298`, check run
@@ -145,7 +147,7 @@ candidate `6c5cf32b51b6fead7b0760eba7486e6fb6c5e2cc`. Dependency pins are unchan
   sizing are untouched; 27B DFlash2 stays qualified and Flash-Next DFlash2 stays
   alpha, with the draft-cache host-RAM guidance unchanged. PR #159 is not part of
   this release. Measurements are in [RESULTS.md](RESULTS.md) and the pending
-  record is [release-3.1.6.json](release-3.1.6.json).
+  record is [release-3.1.6.json](releases/release-3.1.6.json).
 
 ## 3.1.5 — Hybrid-Mamba checkpoint copies stay within a bounded gather
 
@@ -156,7 +158,7 @@ and verified at its build-SHA tag and published November 3, 2026 as
 `pennyroyal-v3.1.5`, with `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.5` promoted
 without rebuilding at index digest
 `sha256:6a10be9d0b34a3b78d81d20c649a1278ecea8acebdec835185a2605837c44f37`;
-the build, digests and container checks are in [release-3.1.5.json](release-3.1.5.json).
+the build, digests and container checks are in [release-3.1.5.json](releases/release-3.1.5.json).
 
 - The MambaPool temporal-state copy gathered every selected source slot into
   one temporary tensor before writing the destination slots, so one checkpoint
@@ -187,7 +189,7 @@ and promoted to `v3.1.4` without rebuilding; the `pennyroyal-v3.1.4` tag and rel
 accompany these records. The native service stays on its working 3.1.4 candidate with
 the documented fallback, with no cutover. Candidate build 40798675809 and its
 rejected image digest, the superseded build 40757589184 and the CI history are
-recorded in [release-3.1.4.json](release-3.1.4.json).
+recorded in [release-3.1.4.json](releases/release-3.1.4.json).
 
 - Anthropic histories carrying recognized nested `tool_reference` blocks
   returned HTTP 500 on the bundled Froggeric v22.5 template, which has no
@@ -265,8 +267,8 @@ documentation followups #134 and #135, image
 
 No setting or default changed: the public native-MTP width policy stays `tiered`
 and the launcher reasoning-effort default stays `medium`. See the
-[3.1.3 release notes](RELEASE_NOTES_3.1.3.md) and
-[machine-readable record](release-3.1.3.json).
+[3.1.3 release notes](releases/RELEASE_NOTES_3.1.3.md) and
+[machine-readable record](releases/release-3.1.3.json).
 
 ## 3.1.2 — MTP width-policy setting, DFlash2 checkpoint fix, alpha labeling
 
@@ -290,7 +292,7 @@ and the launcher reasoning-effort default stays `medium`. See the
   embeddings under `--sleep-on-idle` with language-only EPD separation
   (PR117, Jim Smith).
 
-See the [3.1.2 release notes](RELEASE_NOTES_3.1.2.md).
+See the [3.1.2 release notes](releases/RELEASE_NOTES_3.1.2.md).
 
 ## 3.1.1 — NVMe PLE startup fix
 
@@ -298,7 +300,7 @@ The NVMe PLE reader's whole-module source-hash guard still carried the v3.0.1
 hashes, so 3.1.0 rejected explicit NVMe PLE selection before the model could
 load. The gate and its source manifest are removed; table and artifact
 validation, cache identity, explicit NVMe selection and required-hook failure
-handling remain. See the [3.1.1 release notes](RELEASE_NOTES_3.1.1.md).
+handling remain. See the [3.1.1 release notes](releases/RELEASE_NOTES_3.1.1.md).
 
 ## 3.1 — Flash-Next DFlash2 option, automatic KV sizing, maintained MTP default
 
@@ -328,8 +330,8 @@ handling remain. See the [3.1.1 release notes](RELEASE_NOTES_3.1.1.md).
   (PR102); the external container configuration files and the manual native
   recipes remain the primary paths.
 
-See the [3.1 release notes](RELEASE_NOTES_3.1.md) for the change list with
-problem/fix/user effect and credits, the [machine-readable record](release-3.1.json)
+See the [3.1 release notes](releases/RELEASE_NOTES_3.1.md) for the change list with
+problem/fix/user effect and credits, the [machine-readable record](releases/release-3.1.json)
 for source and validation identity, and [CONFIGURATION.md](CONFIGURATION.md)
 for the complete settings reference. Publication of the tag and image is
 tracked separately; no official tag, image or GitHub release exists yet.
@@ -339,7 +341,7 @@ tracked separately; no official tag, image or GitHub release exists yet.
 Fix WSL2 RAM PLE device pointers, keep TileLang kernels in the persistent cache
 for custom container UIDs, and refresh the NVMe PLE reader's source guard.
 Startup logs now identify the Penny Royal release and source commit.
-See the [3.0.1 release notes](RELEASE_NOTES_3.0.1.md).
+See the [3.0.1 release notes](releases/RELEASE_NOTES_3.0.1.md).
 
 ## 3.0 — Adaptive decoding and simpler setup
 
@@ -352,7 +354,7 @@ See the [3.0.1 release notes](RELEASE_NOTES_3.0.1.md).
 - GPU build scope is being narrowed to RTX Blackwell inference, with Ampere
   and Ada Lovelace retained for optional sidecar image processing.
 
-See the [3.0 release notes](RELEASE_NOTES_3.0.md) for technical details, direct
+See the [3.0 release notes](releases/RELEASE_NOTES_3.0.md) for technical details, direct
 contributor acknowledgements and results, or the [machine-readable record](release-3.0.json).
 
 The entries below are retained history. They keep their original labels and

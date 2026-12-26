@@ -2,7 +2,7 @@
 
 ## More GPU KV cache on one GPU
 
-Single-GPU FR-Spec now packs the FP8 expert scales in Flash-Next ModelOpt NVFP4. On our 96 GB RTX PRO 6000, this added **201,408 GPU KV-cache tokens (+17.75%)**. The tradeoff against 3.2.0 was **3.5% lower mean decode throughput with one request** and **2.3% lower aggregate throughput with six**. [Measurements](RESULTS.md#packed-expert-scales)
+Single-GPU FR-Spec now packs the FP8 expert scales in Flash-Next ModelOpt NVFP4. On our 96 GB RTX PRO 6000, this added **201,408 GPU KV-cache tokens (+17.75%)**. The tradeoff against 3.2.0 was **3.5% lower mean decode throughput with one request** and **2.3% lower aggregate throughput with six**. [Measurements](../RESULTS.md#packed-expert-scales)
 
 The compression is lossless. For each expert matrix, Penny stores scale bytes within a 15-value range as four-bit offsets and saves outliers verbatim. A modified FlashInfer kernel reads the packed data directly during prefill and decode, reconstructing the original FP8 scales as it uses them. Across 48 expert layers this reduced scale storage from **7.03 to 3.87 GiB**. [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178)
 
@@ -18,7 +18,7 @@ At `TP_SIZE=2`, the FR-Spec recipe now selects FlashInfer SM12x with the model�
 
 ## Updating
 
-Use the launch files that match your image. For native installs, follow the build guide to install the matching runtime and FlashInfer kernels before restarting. [Container guide](docker/pennyroyal/README.md) · [Native upgrade](BUILD.md#update-an-existing-install)
+Use the launch files that match your image. For native installs, follow the build guide to install the matching runtime and FlashInfer kernels before restarting. [Container guide](../docker/pennyroyal/README.md) · [Native upgrade](../BUILD.md#update-an-existing-install)
 
 <details>
 <summary>Pull requests in Penny Royal 3.2.1</summary>
