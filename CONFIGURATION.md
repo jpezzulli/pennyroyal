@@ -12,11 +12,26 @@ and the [container example](docker/pennyroyal/README.md#lechonk-nano).
 
 | Route | What to edit |
 |---|---|
-| Native Flash-Next | Set `KEY=value` in the file passed to `./run-penny --config`, or export the setting before starting the [recipe](configs/pennyroyal/serve-flash-next-frspec.sh) directly. |
-| Native Nano | Edit [serve-lechonk.sh](configs/pennyroyal/serve-lechonk.sh) or supply [Nano switches](configs/pennyroyal/LECHONK.md#launch-options). |
-| Docker | Set image, GPU IDs, port, mounts and user in [run.sh](docker/pennyroyal/launch/run.sh). Use `--startup` to select the host file with your [Flash-Next](docker/pennyroyal/launch/config/start-flash-next-frspec.sh) or [Nano](docker/pennyroyal/launch/config/start-lechonk.sh) settings. |
+| Native Flash-Next | Put switches on the [recipe command](RUN.md#launch-flash-next-with-fr-spec) or edit a copy of [flash-next.sh.example](configs/pennyroyal/flash-next.sh.example). For `./run-penny --config`, edit the saved `KEY=value` file. |
+| Native Nano | Pass [Nano switches](configs/pennyroyal/LECHONK.md#launch-options) to `serve-lechonk.sh` for either the official or Heretic checkpoint. |
+| Docker | Use [run.sh](docker/pennyroyal/launch/run.sh) with host options before `--` and [recipe switches](docker/pennyroyal/README.md#recipe-switches) after it. `--startup` selects the [Flash-Next](docker/pennyroyal/launch/config/start-flash-next-frspec.sh) or [Nano](docker/pennyroyal/launch/config/start-lechonk.sh) startup file on the host. |
 | Compose (Flash-Next) | Edit `.env` next to [compose.yaml](docker/pennyroyal/compose.yaml). Shell exports take precedence over that file. |
 | Configurator (Flash-Next) | Run `./configure-penny` or `./configure-penny --container`. Each save creates a timestamped file or folder and prints its launch command. |
+
+Moving from 3.3.1? See the [launcher migration](RUN.md#upgrading-your-launcher).
+The native recipes accept `--option value` or `--option=value`. An explicit
+switch wins over the corresponding environment input, then the recipe
+supplies defaults. Keep process settings such as `CUDA_VISIBLE_DEVICES`
+in the environment. Run either recipe with `--help` for its options.
+
+| Direct recipe option | Native environment or saved Flash-Next key |
+|---|---|
+| `--model-path` | `TARGET_MODEL` |
+| `--cache-base` | `CACHE_BASE` |
+| `--tp-size` | `TP_SIZE` |
+| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` |
+| `--nixl` | `NIXL` |
+| `--nixl-storage-base` | `NIXL_STORAGE_BASE` |
 
 For `run-penny`, `--config PATH` wins over `PENNYROYAL_CONFIG`. Otherwise
 `./run-penny` looks for `~/.config/pennyroyal/pennyroyal.env`. Saved values
@@ -101,8 +116,9 @@ W4 sampler and cache reporting are specific to the single-GPU packed
 | `CACHE_BASE` | Native setup `~/.cache/pennyroyal`, Docker `/cache` | Writable root for compiler, runtime and [startup caches](#startup-caching). See the WSL2 note below. |
 | `NIXL_STORAGE_BASE` | Native setup `~/.local/share/pennyroyal/nixl`, Docker `/nixl` | Persistent NIXL root; required only while `NIXL=on`. |
 
-When running the shell recipe directly, set `CACHE_BASE` and, if NIXL is on,
-`NIXL_STORAGE_BASE`. The [native example](RUN.md#common-setup) sets both.
+For a direct launch, pass `--cache-base` and, when NIXL is on,
+`--nixl-storage-base`. The [native example](RUN.md#launch-flash-next-with-fr-spec)
+sets both. The matching variables are `CACHE_BASE` and `NIXL_STORAGE_BASE`.
 
 ## Capacity and memory
 
@@ -172,9 +188,11 @@ file does not forward the Mamba override from `.env`. Add
 
 ### Two-GPU setup
 
-Expose both cards and set `TP_SIZE=2`. Use `CUDA_VISIBLE_DEVICES=0,1` for the
-direct native recipe, `--gpu 0,1` for `run.sh`, or `device_ids: ["0", "1"]`
-in the Compose device reservation. Remove any saved packed-scale override.
+Expose both cards and tell the recipe to use two ranks. Set
+`CUDA_VISIBLE_DEVICES=0,1` before the native command and pass `--tp-size 2`.
+For Docker, use `./run.sh --gpu 0,1 -- --tp-size 2`. For Compose, set
+`TP_SIZE=2` and `device_ids: ["0", "1"]` in the device reservation.
+Remove any saved Flash-Next packed-scale override.
 The [community reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) cover
 earlier two-GPU builds. The 3.5.0 two-GPU launch checks ran on CPU.
 
@@ -400,7 +418,8 @@ private. Flash-Next does not generate separate progress summaries.
 ## Metrics and Grafana Live
 
 The Rust server exposes Prometheus metrics at `/metrics`. For the optional
-[Grafana Live dashboard](configs/pennyroyal/GRAFANA-LIVE.md), set both
+[Grafana Live dashboard](configs/pennyroyal/GRAFANA-LIVE.md), pass
+`--grafana-live-url` and `--grafana-live-token-file`. Saved settings use
 `PENNY_GRAFANA_LIVE_URL` and `PENNY_GRAFANA_LIVE_TOKEN_FILE`. The second
 value is a path to a file the server can read. In Docker, mount the file
 read-only and use its container path. Leave both settings blank to keep
@@ -491,8 +510,9 @@ from a launch generated with `NIXL=off`.
 
 ## Interactions worth knowing
 
-- With NIXL off, set `NIXL=off` in the startup file and pass `--no-nixl`
-  to `run.sh`. If you stream PLE from NVMe, also pass `--nvme-ple`.
+- With NIXL off in Docker, use `./run.sh --no-nixl -- --nixl off` or save
+  `NIXL=off` in the startup file and pass `--no-nixl` to `run.sh`.
+  If you stream PLE from NVMe, also pass `--nvme-ple` before `--`.
 - Keep `CACHE_BASE` writable even with NIXL off. The startup caches and
   compiled kernels still use it.
 - To adopt the defaults for a new GPU count, [clear the saved policy,

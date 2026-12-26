@@ -127,9 +127,10 @@ how much quality changes relative to the original higher-precision model or
 unmodified upstream SGLang. Lossless reconstruction of expert scale bytes
 answers a narrower question about how Penny stores the loaded model.
 
-In 3.5.0 both models passed 25 of 30 automatic tool checks. Each made
-29 exact selections with arguments. [The results](RESULTS.md#penny-royal-350)
-explain the wording misses and Nano's retry at the generation limit.
+Flash-Next passed 25 of 30 automatic tool checks. Nano passed 26 of 30
+with the coding map. Both made 29 exact selections with arguments.
+The [tool results](QUALIFICATION_3.5.0.md#tools) cover wording misses
+and the retry that hit the generation limit on the earlier Nano run.
 
 In the [3.3 reasoning suite](RESULTS.md#qualification-by-revision), one
 sequential answer contained a pseudocode error that capped the score at

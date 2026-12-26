@@ -12,14 +12,17 @@ covers launch settings and what changes after a restart.
 
 ## Configure and run
 
-From your 3.5.0 checkout, run the [beta configurator](CONFIGURE.md) to save
-the model path, GPU selection and cache directories.
+For **Flash-Next**, the optional [configurator](CONFIGURE.md) saves the
+model path, GPU selection and cache directories. To use command-line
+switches directly, see [Flash-Next](#launch-flash-next-with-fr-spec) or
+[LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options).
 
 ```bash
 ./configure-penny
 ```
 
-Use the timestamped path it prints to check the settings and start Penny.
+Use the timestamped path it prints. Add `--check` to validate the saved
+settings, then run the command without it to start Penny.
 
 ```bash
 ./run-penny --config /path/to/saved.env --check
@@ -37,6 +40,68 @@ Restart the server after changing settings.
 **Upgrading from 3.2.** Keep existing `next` settings or use a fresh
 configuration. The [3.2.2 instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/RUN.md)
 remain available for the retired `next-plain`, `27b` and `next-dflash2` launchers.
+
+## Upgrading your launcher
+
+After the [3.3.x rebuild](BUILD.md#from-331-or-330), keep your model and
+cache directories. If you use `./run-penny --config`, your saved `next`
+file still works. Pass model options directly to the recipe when you want
+to control them from the command line.
+
+If you copied or modified the 3.3.1 recipe, **replace that copy with a
+short script that calls the current recipe**. The checkout now handles
+setup, checks and `sglang serve`. Keep its helpers in the checkout.
+For a script outside the checkout, set `REPO_ROOT` to the checkout's
+absolute path. Update your service to run your new script.
+
+### Before and after
+
+Here is a 3.3.1 Flash-Next wrapper with a custom 48 GB host cache.
+The default is 32 GB per rank. Use your existing paths and budget.
+
+```bash
+export REPO_ROOT=/path/to/pennyroyal
+export CUDA_VISIBLE_DEVICES=0
+export TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4
+export CACHE_BASE="$HOME/.cache/pennyroyal"
+export TP_SIZE=1
+export PENNY_HICACHE_SIZE_GB=48
+export NIXL=on
+export NIXL_STORAGE_BASE="$HOME/.local/share/pennyroyal/nixl"
+bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
+```
+
+The same launch on 3.5.0 puts the settings in one command.
+
+```bash
+export REPO_ROOT=/path/to/pennyroyal
+export CUDA_VISIBLE_DEVICES=0
+exec bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh" \
+  --model-path /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --tp-size 1 \
+  --hicache-size 48 \
+  --nixl on \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl"
+```
+
+Keep GPU visibility and [process settings](#optional-host-and-launcher-controls)
+above the command. A switch overrides its matching environment variable.
+Omit the switch to keep an existing export or use the recipe default.
+Give each switch once. For automatic KV sizing, omit `--max-total-tokens`
+and clear any old `MAX_TOTAL_TOKENS` cap.
+
+- [Editable Flash-Next launcher](configs/pennyroyal/flash-next.sh.example).
+  Copy this example anywhere, set `REPO_ROOT` if needed and edit the values.
+- [Nano launcher](configs/pennyroyal/LECHONK.md#launch-options).
+  Use `serve-lechonk.sh` for the official or Heretic checkpoint.
+- [Docker launch files](docker/pennyroyal/README.md#get-the-launch-files).
+  Replace or regenerate the host folder. The new `./run.sh` accepts host
+  options before `--` and [recipe options after it](docker/pennyroyal/README.md#recipe-switches).
+
+Check the [startup summary](#startup-checks) after restarting. A new
+revision can select a new disk namespace under the same storage root.
+Leave the previous namespace in place for rollback.
 
 ## Common setup
 
@@ -78,7 +143,7 @@ configured O_DIRECT/io_uring path.
 
 ## Launch Flash-Next with FR-Spec
 
-On 3.5.0 or `dev`, put the settings in one command or copy the
+Put the settings in one command or copy the
 [editable launcher](configs/pennyroyal/flash-next.sh.example).
 The [model directory](BUILD.md#reference-and-measured-checkpoints)
 includes the prediction head.
@@ -216,29 +281,26 @@ inherited from upstream serve their upstream purposes.
 
 ## WSL2 host-memory workaround
 
-If HiCache transfers fail under WSL2, try the pinned-memory workaround
-before launching the recipe.
-
-```bash
-export SGLANG_HICACHE_TORCH_PINNED_ALLOC=true
-```
+If HiCache transfers fail under WSL2, add `--hicache-torch-pinned-alloc on`
+to the Flash-Next launch command. For Docker, put it after `--`.
 
 This setting addresses host-memory pointer issues reported under WSL2.
 Leave it off on native Linux. If you use `run-penny` with a saved configuration, set
-`SGLANG_HICACHE_TORCH_PINNED_ALLOC=true` in that file: saved settings take
+`SGLANG_HICACHE_TORCH_PINNED_ALLOC=true` in that file. Saved settings take
 precedence over shell exports. In the beta configurator, choose **WSL2
 host-memory workaround** under **Advanced**. For Docker Compose, set the same variable in
 your `.env` file using the [host configuration reference](CONFIGURATION.md#host-and-build-controls).
 
 ## Startup checks
 
-- Check the banner and its short source revision. Expect **Penny Royal DEV**
-  for the [native preview](BUILD.md#development-checkouts) or **Penny Royal 3.5.0**
-  for the stable release.
+- Check the **Penny Royal 3.5.0** banner and short source revision against
+  the checkout or [image source](PROVENANCE.md#source-identity).
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
-- Confirm the Rust server and cache tree loaded. If NIXL is on, check the
+- Confirm the Rust server and the expected cache tree loaded. Flash-Next
+  uses Rust TreeCore. Nano uses Python UnifiedTreeCore on one GPU and
+  Rust TreeCore on two. If NIXL is on, check the
   namespace and writable storage root. For NVMe PLE, also check that the
   reader opened the prepared snapshot.
 - Verify the model ID and [generate a response](#smoke-through-the-normal-api).
@@ -250,15 +312,16 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 ### Choose HiCache RAM size
 
 `--hicache-size` (`PENNY_HICACHE_SIZE_GB`) sets the host pool in whole decimal GB per rank.
-The default is 32. A smaller pool holds less conversation history. GPU KV sizing,
+Flash-Next defaults to 32 GB per rank. [Nano](configs/pennyroyal/LECHONK.md#two-gpus)
+defaults to 48 GB on one GPU or 32 GB per rank on two. A smaller pool holds less conversation history. GPU KV sizing,
 the PLE embedding table and the disk budget are separate. To give recurrent
 state a larger share of this budget, see [adjust the host Mamba pool](CONFIGURATION.md#adjust-the-host-mamba-pool).
 
 ### Limit NIXL disk use
 
-Set `SGLANG_HICACHE_NIXL_MAX_CACHE_GB=200` in your saved config, Compose `.env`,
-or environment before launching to give the active NIXL cache a 200 GiB
-budget. The setup utility asks about this too. Zero or unset leaves disk caching uncapped.
+Use `--nixl-max-cache-gb 200` for a 200 GiB budget. The saved or Compose
+setting is `SGLANG_HICACHE_NIXL_MAX_CACHE_GB=200`. A quota in the NIXL
+TOML takes precedence. Zero leaves disk caching uncapped.
 
 This is a periodic cleanup target, not a hard disk quota: writes can briefly
 exceed it, and cleanup aims for 90% of the budget. Existing filesystem-space
@@ -291,18 +354,10 @@ output head during loading. NVFP4 experts, routers and PLE keep their
 checkpoint formats. GDN state remains BF16 and KV remains FP8. See the
 FP8 guide before using the private `SGLANG_SM120_ONLINE_MXFP8` override.
 
-PLE placement is independent. Keep the default RAM placement with
-
-```bash
-export PENNY_PLE_BACKEND=ram
-```
-
-To stream from a prepared local SSD overlay, use
-
-```bash
-export PENNY_PLE_BACKEND=nvme
-export PENNY_PLE_NVME_MODEL=/path/on/local-nvme/flash-next-ple
-```
+PLE placement is independent. The default is `--ple-backend ram`.
+To stream from a prepared local SSD overlay, replace that option with
+`--ple-backend nvme --ple-nvme-model /path/on/local-nvme/flash-next-ple`.
+Saved files use `PENNY_PLE_BACKEND` and `PENNY_PLE_NVME_MODEL`.
 
 NVMe mode requires the isolated reader and prepared overlay in
 [NVME-PLE.md](NVME-PLE.md). Explicit NVMe errors stop startup. Either PLE
@@ -327,8 +382,9 @@ positive multiple of 64. For example, `--max-total-tokens 1000000` caps the
 shared pool at one million tokens. It cannot raise the per-request context
 limit or create extra GPU memory.
 
-To keep a six-request setup, set `MAX_RUNNING_REQUESTS=6` and
-`MAX_MAMBA_CACHE_SIZE=36`. Clear both saved overrides to use the topology
+To keep a six-request Flash-Next setup, use `--max-running-requests 6`
+and `--max-mamba-cache-size 36`. Saved files use `MAX_RUNNING_REQUESTS`
+and `MAX_MAMBA_CACHE_SIZE`. Clear both saved overrides to use the topology
 defaults. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 <a id="cpu-model-gpu-or-secondary-gpu-media-preprocessing"></a>
@@ -380,10 +436,12 @@ restore NumPy's huge-page requests. NumPy reads the setting at import, so a
 change requires a server restart. A host-wide `always` policy can still supply
 huge pages.
 
-The default reasoning effort is `medium`. A request can override it with
+Flash-Next defaults to `medium`. A request can override it with
 `reasoning_effort` in Chat Completions or `reasoning.effort` in Responses.
-Use `--reasoning-effort` or set `PENNY_REASONING_EFFORT` to change the default. Accepted
+Use `--reasoning-effort` or set `PENNY_REASONING_EFFORT` to change the Flash-Next default. Accepted
 values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+[Nano](configs/pennyroyal/LECHONK.md#clients-and-limits) defaults to `xhigh`
+and rejects `none`.
 
 Prometheus metrics are available at `/metrics`. For the optional dashboard,
 follow the [Grafana Live guide](configs/pennyroyal/GRAFANA-LIVE.md).

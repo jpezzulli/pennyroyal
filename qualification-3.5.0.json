@@ -867,6 +867,10 @@
     }
   },
   "links": {
+    "launcher_upgrade": "RUN.md#upgrading-your-launcher",
+    "guided_setup": "CONFIGURE.md#upgrading-from-331",
+    "native_nano": "configs/pennyroyal/LECHONK.md#launch-options",
+    "container_launch": "docker/pennyroyal/README.md#recipe-switches",
     "report": "QUALIFICATION_3.5.0.md",
     "measurement_history": "RESULTS.md#penny-royal-350",
     "package_and_dependencies": "release-3.5.0.json",

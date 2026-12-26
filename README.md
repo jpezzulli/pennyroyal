@@ -23,7 +23,9 @@ We sent **1,000,000 uncached tokens in a single request**. Nano found all three 
 
 > **LeChonk finished our reasoning suite 4 minutes 37 seconds sooner.** On one RTX PRO 6000, Nano took 9m 19s to complete eight problems in nine sequential turns. Flash-Next took 13m 56s. That’s **33.2% less elapsed time**, with a higher blind score for Nano (98.34 vs 95.14). Flash-Next led single-request generation at 208.46 tok/s versus Nano’s 184.31. [See the comparison](#performance)
 
-Flash-Next remains the default. Coming from 3.3.1? Keep your weights and saved settings. [Native upgrade](BUILD.md#update-an-existing-install) · [Container upgrade](docker/pennyroyal/README.md#start-and-verify) · [3.5.0 release notes](RELEASE_NOTES_3.5.0.md)
+**Upgrading from 3.3.1?** Keep your Flash-Next weights and settings. If you copied or edited the old launcher, move your choices into the [new startup command](RUN.md#upgrading-your-launcher). Options such as `--model-path`, `--tp-size` and `--hicache-size` now fit in one place. Saved `run-penny` files still work. Docker users should [replace the host launch files](docker/pennyroyal/README.md#get-the-launch-files) along with the image.
+
+[Native upgrade](BUILD.md#update-an-existing-install) · [Container upgrade](docker/pennyroyal/README.md#start-and-verify) · [3.5.0 release notes](RELEASE_NOTES_3.5.0.md)
 
 <a id="whats-new-in-33"></a>
 
@@ -142,11 +144,13 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 
 ## Build and launch
 
+Flash-Next is the default. For a launcher you can edit, start with the [Flash-Next example](configs/pennyroyal/flash-next.sh.example) or [Nano command](configs/pennyroyal/LECHONK.md#launch-options). With Docker, put host options before `--` and model options after it. [Examples](docker/pennyroyal/README.md#recipe-switches)
+
 | Installation | Start here |
 |---|---|
 | Prebuilt container | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
 | Native | [Build the runtime](BUILD.md) once, then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec) or [start LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options). |
-| Guided setup | [Use the configurator](CONFIGURE.md) to save Flash-Next settings for either installation. |
+| Guided setup | [Use the configurator](CONFIGURE.md) for Flash-Next on native or Docker. For Nano and Heretic use the launchers above. |
 
 ### Qwen3.8 Flash-Next
 

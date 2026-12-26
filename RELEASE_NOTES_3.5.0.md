@@ -3,9 +3,10 @@
 [Native installation](BUILD.md#fresh-install) · [Container guide](docker/pennyroyal/README.md) · [Verified v3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Qualification](QUALIFICATION_3.5.0.md#container-verification)
 
 **If you run Flash-Next on 3.3.1, keep your weights and saved settings.**
-Flash-Next stays the default. Native users need to update one Python
-dependency and rebuild both Rust modules. For Docker, update the image
-and host launch files together.
+Flash-Next stays the default. The new launchers put model settings such as
+`--model-path`, `--tp-size` and `--hicache-size` in one command. If you
+copied or edited the old script, [move your settings to the 3.5 launcher](RUN.md#upgrading-your-launcher).
+For Docker, update the image and host launch files together.
 
 **LeChonk brings Mistral 5 Nano to Penny Royal.** The 95B model activates
 7B parameters per token and gives you a 1,048,576-token context on the same 96 GB RTX PRO
@@ -30,15 +31,27 @@ Keep your working FlashInfer SM120 build and W4 sampler libraries.
 2. Rebuild **both Rust modules**, even for Flash-Next. The HTTP server
    handles the new media formats. The cache tree needs to understand the
    scale counts returned on disk reads.
-3. Run `./run-penny --config /path/to/saved.env --check` before restarting.
-   With an external virtual environment, set `SGLANG_EXE` to its
-   `bin/sglang`. Check the `Penny Royal 3.5.0` banner after restart.
+3. If you use **saved settings**, keep your `next` file and run
+   `./run-penny --config /path/to/saved.env --check`. If you maintain
+   **your own launcher**, start with the [editable example](configs/pennyroyal/flash-next.sh.example).
+   Copy your paths and overrides into its command. For example,
+   `PENNY_HICACHE_SIZE_GB=48` becomes `--hicache-size 48`. The standard
+   Flash-Next budget is 32 GB per rank.
+
+The native recipes now call `sglang serve`. For an external virtual
+environment, set `SGLANG_EXE` to its `bin/sglang`. Verify the
+`Penny Royal 3.5.0` banner and effective settings on restart.
 
 ### Docker
 
 Keep the 3.3.1 folder and image for rollback. [Get the matching 3.5 files](docker/pennyroyal/README.md#get-the-launch-files)
 in a fresh directory. Transfer your host paths, GPU selection, port and
-user IDs. Pull the same image for either model.
+user IDs. If you used guided setup, [regenerate the launch folder](CONFIGURE.md#update-the-setup-files).
+The new `run.sh` takes host options before `--` and recipe options
+after it. For example, `./run.sh --gpu 0 -- --hicache-size 32` overrides
+the host cache budget for one launch. [Docker examples](docker/pennyroyal/README.md#recipe-switches)
+
+Pull the same image for either model.
 
 ```bash
 docker pull ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0
@@ -46,7 +59,8 @@ docker pull ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0
 
 ### Switching to Nano
 
-Stop Flash-Next. Use [Nano’s four original shards](configs/pennyroyal/LECHONK.md#what-you-need)
+Stop Flash-Next. Guided setup covers Flash-Next only. Use
+[Nano’s four original shards](configs/pennyroyal/LECHONK.md#what-you-need)
 with the [native launcher](README.md#lechonk-nano) or select
 `--startup config/start-lechonk.sh` in [Docker](docker/pennyroyal/README.md#lechonk-nano).
 The default API address and model name stay the same.

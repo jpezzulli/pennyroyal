@@ -7,6 +7,17 @@ dependencies. You supply the checkpoint and choose a startup file on the
 host. To switch models, stop the server and select the other startup file.
 The image stays the same.
 
+**Upgrading from 3.3.1? Replace the host launch files too.** Download the
+[matching files](#get-the-launch-files) in a new folder or [regenerate
+them from saved settings](../../CONFIGURE.md#update-the-setup-files).
+Keep the old folder paired with the old image for rollback. Pulling a new
+image leaves the scripts on your host unchanged.
+
+The new `./run.sh` takes **host options before `--`** and **model options
+after it**. For example, in a configured Flash-Next folder,
+`./run.sh --port 9000 -- --hicache-size 32` publishes port 9000 and
+sets 32 GB of host cache per rank for that run. [More examples](#recipe-switches)
+
 | Model | Host startup file | RTX PRO 6000 Blackwell GPUs |
 |---|---|---|
 | [Qwen3.8 Flash-Next ModelOpt NVFP4](#flash-next) (default) | `config/start-flash-next-frspec.sh` | One or two |
@@ -80,8 +91,9 @@ access to the cache directories you use.
 
 ### LeChonk Nano
 
-Place the [four official shards and tokenizer](../../configs/pennyroyal/LECHONK.md#what-you-need)
-in `$HOME/models/NemoChonk-Nano-95B-A7B-Preview`. Edit
+Use the [four shards, index and tokenizer](../../configs/pennyroyal/LECHONK.md#what-you-need)
+from the official checkpoint or Heretic. This example puts the official
+checkpoint in `$HOME/models/NemoChonk-Nano-95B-A7B-Preview`. Edit
 `config/start-lechonk.sh` to keep your launch settings. This example
 starts eight request slots with automatic KV sizing. It leaves disk
 caching off and keeps the GPU and host caches.
@@ -101,8 +113,19 @@ with `--variant coding` on the host and put `lechonk-coding-64k.pt` in
 `$HOME/models`. Append `-- --speculative-token-map /models/lechonk-coding-64k.pt`
 to the command above. Use the path inside the container.
 
-If your checkpoint directory has another name, put
-`--model-path /models/YourDirectory` after the same `--`.
+For Heretic, put the checkpoint under `$HOME/models` and use its directory
+name **inside the container**. Keep all model options after one `--`.
+
+```bash
+./run.sh \
+  --startup config/start-lechonk.sh \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --no-nixl \
+  -- \
+  --model-path /models/NemoChonk-Nano-95B-A7B-Heretic \
+  --nixl off
+```
 
 For disk reuse, make a writable directory on a suitable filesystem. Check
 the watermarks in `config/nixl-posix-frspec.toml` before enabling the cleaner.
@@ -146,10 +169,11 @@ topologies in their own namespaces.
 
 ### Flash-Next
 
-In `config/start-flash-next-frspec.sh`, set `TARGET_MODEL` to its path **inside**
-the container. For example, if you mount `/srv/models` at `/models`, enter
-`/models/MyCheckpoint` for `/srv/models/MyCheckpoint`. This file also sets
-the host cache size, GPU count, request capacity and PLE placement.
+Use `--model-path` after the separator or save `TARGET_MODEL` in
+`config/start-flash-next-frspec.sh`. Both take the path **inside the
+container**. For example, `./run.sh --models /srv/models -- --model-path /models/MyCheckpoint`
+selects `/srv/models/MyCheckpoint` on the host. The startup file also sets
+host cache size, GPU count, request capacity and PLE placement.
 
 The [mounted FR-Spec script](launch/config/start-flash-next-frspec.sh)
 checks the bundled map and `tokenizer.json` against pinned checksums.
@@ -231,9 +255,7 @@ ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:32fb885bc65eef2aaee106d0c4b5aba1912e8
 
 [Build and verification record](../../release-3.5.0.json)
 
-**Upgrading from 3.3.x.** Download the [matching files](#get-the-launch-files)
-in a fresh directory or regenerate the folder with the 3.5.0 configurator.
-Transfer your host paths, model path inside the container, GPU selection,
+**Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
 user IDs and cache settings. Update any saved image tag or digest. Keep the
 old folder with its matching image for rollback. Stop the previous container,
 start the new one and [check Responses](../../RUN.md#check-codex-compatibility).
@@ -303,14 +325,16 @@ retains its saved choices and existing environment handling. The built-in
 ## Optional disk caching
 
 NIXL defaults to **off for [Nano](#lechonk-nano)** and **on for Flash-Next**.
-With `run.sh`, make both changes to turn it off for Flash-Next.
-
-1. Set `NIXL=off` in your startup file.
-2. Add `--no-nixl` to `run.sh` so it skips the disk-cache mount.
+To turn it off for a single Flash-Next launch, skip the host mount
+with `--no-nixl` and disable disk caching in the recipe with `--nixl off`.
 
 ```bash
-./run.sh --image "$IMAGE" --startup config/start-flash-next-frspec.sh --no-nixl
+./run.sh --no-nixl -- --nixl off
 ```
+
+If you save `NIXL=off` in the startup file, you still need `--no-nixl`
+on the host. To enable disk caching again, supply the NIXL configuration
+and host storage mount, then use `--nixl on` after the separator.
 
 For Compose, add `NIXL: "off"` under the service's `environment` in
 `compose.yaml`. The supplied file does not read this key from `.env`.

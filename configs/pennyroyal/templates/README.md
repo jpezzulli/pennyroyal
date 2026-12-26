@@ -8,5 +8,6 @@ revision `4ea21db90694e60d002500dae85ebff26e4b23ad`.
 - SHA-256: `e57684bae4156211a55473c5a63be976a405a37ab5be5ae0e5abf1df5349c4b2`.
 - Author: Froggeric; license: [Apache-2.0](../../../LICENSE).
 
-Every Pennyroyal launcher selects this template explicitly and carries its
-hash in the launcher's persistent-cache identity.
+Flash-Next selects this template and includes its hash in the persistent
+cache identity. [LeChonk Nano](../LECHONK.md) uses the checkpoint's
+Tekken v15 format.

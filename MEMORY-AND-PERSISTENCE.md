@@ -13,6 +13,12 @@ off NIXL leaves the embedding table, startup caches and RAM tier in place.
 
 ## Planning a single-GPU installation
 
+For [LeChonk Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts),
+the one-GPU host cache defaults to 48 GB and disk caching starts off.
+For both models, use `--hicache-size` for the host budget and
+`--nixl-storage-base` for the native FILE storage root when disk caching
+is on. [Launcher upgrade](RUN.md#upgrading-your-launcher)
+
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
 native NEXTN and FR-Spec, in Penny Royal 3.5.0. The conversation cache runs on
 the Rust cache tree; a buffer-only host tier is not supported there and stops
@@ -137,8 +143,8 @@ conversation reuse. For mounted Docker startup files, pair that setting with
 
 ## Representation namespaces
 
-At startup the launcher prints `NIXL FILE namespace`. This is the directory
-Penny will look in for compatible prefix data. The [namespace helper](scripts/pennyroyal/derive_namespace.py)
+At startup, check the reported NIXL directory. Penny looks there for
+compatible prefix data. The [namespace helper](scripts/pennyroyal/derive_namespace.py)
 adds a 12-character hash suffix and checks the full identity in
 `namespace-identity.json`. A conflicting manifest stops startup.
 

@@ -2,7 +2,14 @@
 
 > Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano uses a fixed NEXTN window with three proposed tokens and four verified positions. Both models run natively or in the same container image.
 
-[Prebuilt 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Container verification](QUALIFICATION_3.5.0.md#container-verification). Pair the image with the 3.5.0 host launch files.
+[Prebuilt 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Container verification](QUALIFICATION_3.5.0.md#container-verification) · [Launcher upgrade](RUN.md#upgrading-your-launcher)
+
+## Choose the 3.5.0 launcher
+
+- Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
+- [Flash-Next](configs/pennyroyal/flash-next.sh.example) uses `configs/pennyroyal/serve-flash-next-frspec.sh`. [Nano and Heretic](configs/pennyroyal/LECHONK.md#launch-options) use `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
+- [Guided setup](CONFIGURE.md#upgrading-from-331) covers Flash-Next only. Keep saved `next` files. Use `./run-penny --config PATH --check` to validate and omit `--check` to start. For command-line recipe options, invoke the recipe directly.
+- Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
 
 ## Run Penny Royal
 
@@ -17,7 +24,7 @@
 
 ## 3.3.1 client compatibility
 
-Native tests covered Codex, Claude Code, Open WebUI and Pi. From 3.3.0, rebuild the Rust HTTP module or switch to the 3.3.1 image. The stateless Responses API accepts Codex client metadata and encrypted reasoning requests without returning encrypted content. Keep hosted OpenAI search disabled. [Client settings](CONFIGURATION.md#codex-and-claude-code) · [Image URLs and download limits](CONFIGURATION.md#image-urls)
+The 3.3.1 native tests covered Codex, Claude Code, Open WebUI and Pi. That release added Codex client metadata and encrypted reasoning request compatibility to the stateless Responses API. [Current client settings](CONFIGURATION.md#codex-and-claude-code) · [Image URLs and download limits](CONFIGURATION.md#image-urls)
 
 Chat Completions again honors sampling, stopping and reasoning options. The [December 19 native run](RESULTS.md#penny-royal-331) on `332aa244c55` measured 224.64 tok/s for one request and 750.20 tok/s across seven. The [tested 3.3.1 image](release-3.3.1.json) passed Codex, tool, vision and remote image checks. The GPU held 1,513,408 KV tokens. The 493,837-token input with four images took 36.13 and 37.26 seconds to first token on two cold passes and 5.15 seconds on replay.
 

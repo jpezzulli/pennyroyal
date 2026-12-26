@@ -11,6 +11,13 @@ host budget after rank overrides. Two ranks use Rust TreeCore and share KV,
 index and scale pages. [Native qualification](QUALIFICATION_3.5.0.md) covers
 one GPU with separate two-rank CPU checks.
 
+**Launcher upgrade.** Both native recipes now accept settings as switches
+and start `sglang serve`. If you copied an old recipe, [move your settings
+to a short wrapper](RUN.md#upgrading-your-launcher). Existing Flash-Next
+`run-penny` settings still work. Docker users need the [3.5 host
+files](docker/pennyroyal/README.md#get-the-launch-files) to pass model
+options after `--`.
+
 [Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)
 
 ## 3.3.1 — Client compatibility

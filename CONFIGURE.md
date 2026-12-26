@@ -1,6 +1,6 @@
 # Penny Royal beta configurator
 
-`./configure-penny` helps prepare ordinary launch and configuration files.
+`./configure-penny` prepares **Flash-Next** native settings or a Docker launch folder.
 It is **optional and open for testing**. The manual
 [native instructions](RUN.md) and [container instructions](docker/pennyroyal/README.md)
 work without it. Please [report problems](https://github.com/jpezzulli/pennyroyal/issues)
@@ -18,11 +18,24 @@ Have Python 3 and a Penny Royal checkout. For native use, finish the
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
-The 3.5.0 configurator sets up `next`. It runs Flash-Next ModelOpt NVFP4
+The 3.5.0 configurator prepares the `next` profile for Flash-Next ModelOpt NVFP4
 with the model’s native NEXTN head and FR-Spec on one or two RTX PRO 6000
 Blackwell GPUs. Setup shows the profile and goes straight to its settings.
 For Nano, use the [native launcher](configs/pennyroyal/LECHONK.md) or
 [select the Nano startup file](docker/pennyroyal/README.md#lechonk-nano) with `run.sh`.
+
+## Upgrading from 3.3.1
+
+| How you start Penny | What to do on 3.5.0 |
+|---|---|
+| Native `./run-penny --config` | Keep the saved `next` file. After the [native rebuild](BUILD.md#from-331-or-330), run the same command with `--check`. |
+| Native script you maintain | Follow the [before and after example](RUN.md#before-and-after). The new recipe accepts options directly. |
+| Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
+| Docker folder you maintain | Download the [3.5.0 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
+
+On native installs, `run-penny` reads the saved file. Use the
+[Flash-Next recipe](RUN.md#launch-flash-next-with-fr-spec) directly for
+switches such as `--model-path` and `--hicache-size`.
 
 ## Native setup
 
@@ -33,8 +46,8 @@ Run this from the checkout.
 ```
 
 Review the choices and save. Each save creates a **new timestamped configuration**
-and prints its check and launch commands. Run those exact commands so the
-new file is selected. Substitute the file path printed by setup.
+and prints a launch command. Use the printed path in both commands below.
+Add `--check` for the first run.
 
 ```bash
 ./run-penny --config /path/to/the-new-file.env --check
@@ -64,6 +77,11 @@ Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`
 and the mounted startup script. With NIXL on, the folder also contains
 the disk cache configuration. Use the printed command to launch that folder
 with Docker. Keep the settings file for `--check` and future edits.
+
+From that folder, use `./run.sh --help` for host options and
+`./run.sh -- --help` for the image's recipe options. For example,
+`./run.sh --port 9000 -- --reasoning-effort high` publishes port 9000
+and overrides the saved reasoning effort for this run. The files stay unchanged.
 
 Host model paths and container model paths differ: if `/srv/models` is mounted
 at `/models`, `/srv/models/MyCheckpoint` is `/models/MyCheckpoint` inside the
@@ -131,8 +149,13 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Include `--container`, save into
-a fresh folder and launch its `./run.sh`. Keep the old folder for rollback.
+even if your shell exports an older pin. Run this from the 3.5.0 checkout.
+
+```bash
+./configure-penny --container --config /path/to/copied.env
+```
+
+Save into a fresh folder and launch its `./run.sh`. Keep the old folder for rollback.
 Changing a saved answer such as `NIXL` alone leaves the old mounted script in place.
 Regenerate before using `--check` so the host mounts agree with the script.
 
@@ -148,9 +171,10 @@ To check a generated Docker folder, use its saved settings path.
 ./configure-penny --container --check --config /path/to/saved.env
 ```
 
-The command checks the actual generated startup file. If it is missing or
-the folder selects a retired launcher, regenerate the folder before use.
-Editing the settings file alone leaves the old launch files in place.
+This checks the saved settings and selected values in the generated files.
+For a hand-edited folder, also check that [the disk mount and the recipe's
+NIXL setting agree](docker/pennyroyal/README.md#optional-disk-caching).
+Regenerate a missing folder or one that selects a retired launcher.
 
 <!-- Compatibility anchors for earlier versions of this guide. -->
 <a id="configure-pennyroyal-with-configure-penny"></a>
