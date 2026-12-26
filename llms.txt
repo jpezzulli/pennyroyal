@@ -1,14 +1,16 @@
 # Penny Royal 3.5.0
 
-> Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano uses a fixed NEXTN window with three proposed tokens and four verified positions. Both models run natively or in the same container image.
+> Penny Royal is an SGLang runtime for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. One native install or Docker image runs either model. Select the profile and checkpoint at startup. Both profiles use the API model name `pennyroyal` by default.
 
 [Prebuilt 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Container verification](QUALIFICATION_3.5.0.md#container-verification) · [Launcher upgrade](RUN.md#upgrading-your-launcher)
 
 ## Choose the 3.5.0 launcher
 
+- [Qwen3.8 Flash-Next](BUILD.md#reference-and-measured-checkpoints) uses the original ModelOpt NVFP4 shards. Run `./configure-penny --profile next` (default) or use the [native](RUN.md#launch-flash-next-with-fr-spec) or [Docker](docker/pennyroyal/README.md#flash-next) launcher.
+- [Mistral 5 Nano](configs/pennyroyal/LECHONK.md#what-you-need) uses native MXFP4 weights for NemoChonk Nano 95B A7B or Heretic. Run `./configure-penny --profile lechonk` or use the [native](configs/pennyroyal/LECHONK.md#launch-options) or [Docker](docker/pennyroyal/README.md#lechonk-nano) launcher. NEXTN proposes three tokens and verifies four positions.
+- [Guided setup](CONFIGURE.md#before-you-start) supports both profiles in the updated checkout. Add `--container` for Docker. The original 3.5.0 tag has both launchers and a Flash-Next-only wizard. Keep saved `next` files. For native setup, validate with `./run-penny --config PATH --check` and omit `--check` to start.
 - Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
-- [Flash-Next](configs/pennyroyal/flash-next.sh.example) uses `configs/pennyroyal/serve-flash-next-frspec.sh`. [Nano and Heretic](configs/pennyroyal/LECHONK.md#launch-options) use `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
-- [Guided setup](CONFIGURE.md#before-you-start) on the updated 3.5 checkout supports `next` (Flash-Next) and `lechonk` (Mistral 5 Nano, including Heretic). The original tag's wizard supports `next` only. Use `./configure-penny --profile lechonk` with the desired checkpoint path. Keep saved `next` files. Use `./run-penny --config PATH --check` to validate and omit `--check` to start. For command-line recipe options, invoke the recipe directly.
+- Pass recipe options directly to `configs/pennyroyal/serve-flash-next-frspec.sh` ([example](configs/pennyroyal/flash-next.sh.example)) or `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
 - Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
 
 ## Run Penny Royal

@@ -1,6 +1,8 @@
 # SGLang Documentation
 
-The official documentation and cookbook for [SGLang](https://github.com/sgl-project/sglang) — a high-performance serving framework for large language models and vision-language models.
+**Looking for Penny Royal?** [Choose Qwen3.8 Flash-Next or Mistral 5 Nano (LeChonk)](../README.md#choose-a-model) or go straight to [guided setup](../CONFIGURE.md).
+
+This directory contains the documentation and cookbook from [upstream SGLang](https://github.com/sgl-project/sglang). The cookbook covers additional models and hardware outside Penny Royal’s supported profiles.
 
 - **Docs**: Getting started guides, installation, and reference
 - **Cookbook**: Battle-tested recipes for deploying specific models (Qwen, DeepSeek, Llama, GLM, etc.) on various hardware
