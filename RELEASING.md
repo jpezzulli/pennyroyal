@@ -9,6 +9,11 @@ An explicitly accepted reuse or exception satisfies the relevant item when
 its scope and date are recorded. This checklist does not reopen completed
 qualification or reverse John's decision to reuse the 27B checks for 3.0.
 
+For documentation-only corrections, open a PR against the published main
+branch. After independent QA and verified integration, carry the applicable
+edits to `dev`. This keeps the live guides current without shipping development
+code or cutting another release.
+
 ## Stamp the release candidate
 
 - [ ] Cut `release/<version>` from the agreed `dev` commit. On that branch
@@ -111,12 +116,37 @@ qualification and promote the verified digest without rebuilding.
 - [ ] Publishing a GitHub release also triggers the container workflow. If the verified image has already been promoted, cancel the duplicate release-triggered build for that tag and confirm the public digest again.
 - [ ] Verify the public README, release body, image reference and versioned downloads.
 
+## Close out the release
+
+The Git tag identifies the release. Keep main and `dev`, plus work that is
+active, deferred or still needs recovery. Record remaining exceptions and
+their owners on the release item.
+
+- [ ] Reconcile published main into `dev` through a reviewed PR. Compare
+  the result with both parents. Retain later development changes, the
+  `DEV` stamp and the native preview instructions. Check the release pins,
+  build inputs, launcher labels and matching tests.
+- [ ] Verify a native rollback path for the latest published tag before
+  retiring the previous one. Check the source, interpreter, native modules,
+  dependencies and operator settings. Protect that checkout, its environment
+  and required files from cleanup until a newer rollback has been verified.
+  Record which paths are still in use.
+- [ ] Remove local release images after publication, including test builds
+  and pulled copies. Match each local ID to its release evidence and check
+  for dependent containers first. Preserve shared caches, published images
+  and historical tags.
+- [ ] Retire completed local branches, worktrees, temporary environments
+  and build artifacts individually. Verify recovery from published history,
+  check tracked, untracked and ignored files, and inspect live references
+  and shared paths. Keep unique work and qualification evidence. Skip any
+  target whose ownership or use is uncertain.
+
 ## Return to everyday use
 
-Restore the agreed service after each validation window. Complete the checkout and cleanup steps once the release is published.
+Restore the agreed service after each authorized validation window.
+Everyday Penny uses a verified `dev` checkout and the operator's chosen
+profile. Publication alone never changes the installation or starts a service.
 
-- [ ] Bring the normal native checkout to published main and install from it using stable paths. Check the launcher, virtual environment and live worker paths for candidate dependencies. Publication alone does not restart the service.
 - [ ] Publish with stall diagnostics off — the public default — and keep any loaded local diagnostic profile as a separate operator preference (it may be on), not a public default and not baked into the published settings.
 - [ ] When the operator does relaunch, confirm API readiness and the operator's chosen diagnostic state for that launch; a launcher flag alone is insufficient.
-- [ ] Retire completed local release worktrees, candidate environments and temporary build artifacts after checking live references and uncommitted work. Preserve ongoing investigations and deliberate qualification results; name any cleanup still pending.
 - [ ] Report publication/build status and any remaining work.
