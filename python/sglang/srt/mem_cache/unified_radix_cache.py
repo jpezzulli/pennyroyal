@@ -2128,14 +2128,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 if x.host_indices is not None
             )
             if req is not None:
-                fill_ids = (
-                    req.get_fill_ids()
-                    if hasattr(req, "get_fill_ids")
-                    else getattr(req, "full_untruncated_fill_ids", ())
-                )
+                # init_load_back runs before set_extend_range. Use the refreshed
+                # full sequence and the current match boundary, including any
+                # device-resident suffix re-surfaced for aux-only restores;
+                # kv_tokens is only the physical H2D transfer count.
+                fill_ids = req.full_untruncated_fill_ids
+                device_prefix_len = len(req.prefix_indices)
+                matched_len = device_prefix_len + req.host_hit_length
+                if kv_tokens == 0 and not self.tree_core.is_full_device_evicted(
+                    node_id
+                ):
+                    matched_len = device_prefix_len + len(
+                        self.tree_core.collect_full_device_indices(
+                            node_id, req.last_node
+                        )
+                    )
                 incoming_key = RadixKey(fill_ids, is_bigram=self.tree_core.is_eagle)
                 token_sequence = incoming_key.page_aligned(self.page_size)[
-                    :kv_tokens
+                    :matched_len
                 ].raw_token_ids()
             else:
                 token_sequence = ()
