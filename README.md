@@ -9,11 +9,20 @@
 
 # Penny Royal — Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on RTX PRO 6000
 
-Run long conversations, coding agents, and tool-heavy workflows on one or two NVIDIA RTX PRO 6000 Blackwell GPUs. Penny Royal runs **Qwen3.8 Flash-Next** with up to **524,288 tokens** of context and **Mistral 5 Nano** with up to **1,048,576 tokens**. Both use their own NEXTN prediction heads, support vision and tools, and can pick up a conversation from cached history after a server restart.
+Penny Royal is an SGLang runtime for long conversations, coding agents and tool use on one or two NVIDIA RTX PRO 6000 Blackwell GPUs. **Qwen3.8 Flash-Next** supports up to **524,288 tokens** per request and **Mistral 5 Nano** up to **1,048,576**. Both use their own NEXTN prediction heads, support vision and tools, and can reuse cached history across restarts with [disk caching](#conversation-cache-and-host-memory) enabled.
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
 
-**Penny Royal 3.5.0** · [Install natively](BUILD.md#fresh-install) · [Upgrade from 3.3.1](BUILD.md#update-an-existing-install) · [Guided setup](CONFIGURE.md) · [Run either model in Docker](docker/pennyroyal/README.md) · [Get the image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578)
+## Choose a model
+
+The same [native install](BUILD.md#fresh-install) or [Penny Royal 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) runs either model. Pick one at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
+
+| Checkpoint | [Guided setup](CONFIGURE.md) | Manual launch |
+|---|---|---|
+| [Qwen3.8 Flash-Next](BUILD.md#reference-and-measured-checkpoints) · ModelOpt NVFP4 | `./configure-penny --profile next` | [Native](RUN.md#launch-flash-next-with-fr-spec) · [Docker](docker/pennyroyal/README.md#flash-next) |
+| [Mistral 5 Nano (LeChonk)](configs/pennyroyal/LECHONK.md#what-you-need) · MXFP4, including Heretic | `./configure-penny --profile lechonk` | [Native](configs/pennyroyal/LECHONK.md#launch-options) · [Docker](docker/pennyroyal/README.md#lechonk-nano) |
+
+For [Docker](CONFIGURE.md#container-setup), add `--container` to either setup command. The original 3.5.0 tag includes both launchers. Guided LeChonk setup needs the [updated wizard](CONFIGURE.md#before-you-start).
 
 **New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
 
@@ -144,13 +153,9 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 
 ## Build and launch
 
-Flash-Next is the default. For a launcher you can edit, start with the [Flash-Next example](configs/pennyroyal/flash-next.sh.example) or [Nano command](configs/pennyroyal/LECHONK.md#launch-options). With Docker, put host options before `--` and model options after it. [Examples](docker/pennyroyal/README.md#recipe-switches)
+[Choose a model](#choose-a-model) to get the setup command. Flash-Next is the default. For a launcher you can edit, start with the [Flash-Next example](configs/pennyroyal/flash-next.sh.example) or [Nano command](configs/pennyroyal/LECHONK.md#launch-options).
 
-| Installation | Start here |
-|---|---|
-| Prebuilt container | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
-| Native | [Build the runtime](BUILD.md) once, then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec) or [start LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options). |
-| Guided setup | [Run the configurator](CONFIGURE.md) for native or Docker. Choose Flash-Next or LeChonk, then point it at your checkpoint. Mistral’s Nano and Heretic use the same LeChonk settings. |
+With [Docker](docker/pennyroyal/README.md), the weights, configuration and writable caches stay on the host. Put host options before `--` and model options after it. [Examples](docker/pennyroyal/README.md#recipe-switches)
 
 ### Qwen3.8 Flash-Next
 
