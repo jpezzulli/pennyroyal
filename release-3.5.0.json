@@ -16,7 +16,7 @@
     "accepted": "2026-12-25",
     "image_build_revision": "89b49877a94fa88b3561770e99c9be961df8723a",
     "image_build_tree": "f9162e6a168609fc7a6308ff211bb95d7fc9046f",
-    "packaging_merge": null,
+    "packaging_merge": "89b49877a94fa88b3561770e99c9be961df8723a",
     "release_tag": "pennyroyal-v3.5.0",
     "dependency_baseline": {
       "pins": "docker/pennyroyal/native-baseline.json",
@@ -62,7 +62,9 @@
       "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298eee61925a3d585d20d605888b3917e2181940eafee8ab532e90dc21346850",
       "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
       "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
-    }
+    },
+    "release_commit": "d596809e286f06d0ec0f72997892363314169d7d",
+    "release_tree": "5f78b31802940ea15774965c44a3f4e5c955783a"
   },
   "changes": [
     "Mistral 5 Nano MXFP4 including official and Heretic checkpoints, with native and mounted startup files for one or two GPUs",
@@ -439,15 +441,15 @@
           "model": "Flash-Next",
           "tp_size": 1,
           "native": "Live one-GPU qualification",
-          "mounted": "pending image verification",
+          "mounted": "Local and hosted TP1 generation, tools, vision, video and Responses page replay plus warm restart",
           "device_tested": true,
-          "image_device_tested": false
+          "image_device_tested": true
         },
         {
           "model": "Flash-Next",
           "tp_size": 2,
           "native": "CPU launch, rank and device-grant checks",
-          "mounted": "pending image verification",
+          "mounted": "CPU launcher arguments and GPU grants",
           "device_tested": false,
           "image_device_tested": false
         },
@@ -455,15 +457,15 @@
           "model": "Nano",
           "tp_size": 1,
           "native": "Live one-GPU qualification",
-          "mounted": "pending image verification",
+          "mounted": "Local and hosted TP1 generation, tools, vision, video and Responses page replay",
           "device_tested": true,
-          "image_device_tested": false
+          "image_device_tested": true
         },
         {
           "model": "Nano",
           "tp_size": 2,
           "native": "CPU launch, rank and device-grant checks",
-          "mounted": "pending image verification",
+          "mounted": "CPU launcher arguments, Rust TreeCore, host budgets, FILE and GPU grants",
           "device_tested": false,
           "image_device_tested": false
         }
@@ -512,12 +514,197 @@
   "container": {
     "repository": "ghcr.io/jpezzulli/sglang-rtxpro6000",
     "profile": "Flash-Next and Nano selected externally",
-    "local": null,
-    "hosted": null,
-    "promoted": false,
-    "verified_on": null,
+    "local": {
+      "status": "verified",
+      "source": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "size_bytes": 16979750469,
+      "image_id": "sha256:03f0657699562ec3aa248e75348fdfee2b6603ce740f869d38053cfb5960fc04",
+      "local_manifest_digest": "sha256:279472e246ca50537c6a39bb336c306a55b90aee275dd4014cfae31037bd0ff2",
+      "version_banner": "Penny Royal 3.5.0 | source 89b49877a9",
+      "sglang_package": "0.5.19+g89b49877a94f",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "d3754b0b44ee6656ce5899d6ab4d9e39136e0fbfb474847d7cc7c6aa20ca349a",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "bff9531de3c5b2c822177c1dffb568536c93e76bb50bb516c64912e90bc793a7",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "35d295de85657dda6bd62f30bdc5f9d89598532c3cb00fbec6be674224439ed2",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "f2e71b6d2489577210c3ce1adc5f505737ed0ef223435a939588cd8a7bd0c0e8",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "21f7628084a6bdddd8ca628ee2d8a5293af9d5094d040c0d26050cc70b815376"
+      },
+      "healthcheck_configured": true,
+      "podman_healthcheck_imported": true,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "gpu_tested": true,
+      "smoke": {
+        "hardware": "One RTX PRO 6000 Blackwell 96 GB, TP1",
+        "configuration": "Host-mounted startup files, automatic KV sizing, FP8 E4M3, NEXTN W4 and NIXL FILE with POSIX direct I/O",
+        "profiles": {
+          "Flash-Next": {
+            "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+            "launcher": "start-flash-next-frspec.sh",
+            "draft_map": "Flash-Next FR-Spec",
+            "expert_scales": "packed",
+            "cache_tree": "RustUnifiedTreeCore",
+            "automatic_gpu_kv_tokens": 1513408,
+            "max_requests": 7,
+            "mamba_slots": 36,
+            "warm_start": {
+              "cached_expert_plan_tensors": 270336,
+              "packed_files_reused": 48,
+              "packed_bytes": 4161755323,
+              "unchanged_file_identity": true,
+              "streamed_responses_page": "Juniper"
+            }
+          },
+          "Nano": {
+            "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "launcher": "start-lechonk.sh",
+            "draft_map": "coding (explicit)",
+            "ordered_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+            "cache_tree": "UnifiedTreeCore",
+            "automatic_gpu_kv_tokens": 4453184,
+            "max_requests": 8,
+            "mamba_slots": 40,
+            "video_retry": "Initial local MP4 request at temperature 0 and 2048 tokens returned no final text. Shipped sampling allowed 16384 tokens and returned the correct order in 372."
+          }
+        },
+        "each_profile": {
+          "chat_answer": "391",
+          "dependent_tools": [
+            "C-771",
+            "O-9",
+            "$42.50"
+          ],
+          "spatial_image": "passed",
+          "video_order": {
+            "VP9 WebM": "red, blue",
+            "H.264 Baseline MP4": "blue, red"
+          },
+          "streamed_responses_page": "Juniper",
+          "healthcheck": "passed",
+          "in_container_http_health": 200
+        }
+      },
+      "nano_launcher_cpu": {
+        "matched_native_and_mounted": 8,
+        "rust_tree_instances": 8,
+        "simulated_insufficient_grants_rejected": 8
+      }
+    },
+    "hosted": {
+      "status": "verified",
+      "source": "89b49877a94fa88b3561770e99c9be961df8723a",
+      "size_bytes": 16979716591,
+      "image_id": "sha256:42e0971223c4512fa8261870b29631b2e1b8b0c048727cb7d52a37264533bf10",
+      "local_manifest_digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+      "version_banner": "Penny Royal 3.5.0 | source 89b49877a9",
+      "sglang_package": "0.5.19+g89b49877a94f",
+      "package_count": 219,
+      "shared_external_distributions": 217,
+      "unexplained_package_differences": [],
+      "compiled_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "d3754b0b44ee6656ce5899d6ab4d9e39136e0fbfb474847d7cc7c6aa20ca349a",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "bff9531de3c5b2c822177c1dffb568536c93e76bb50bb516c64912e90bc793a7",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "c3e644ca290168e514cea79d8732e8567f58afac6ec8fc63fadd0a2923fb28af",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "c95dca3e648fb38b6d1b4d66b2bb21862cc03b2a4b3c183f714f0a6d0c151559",
+        ".venv/lib/python3.12/site-packages/flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "532c5ea731748e7c347f2c6a37ab7bac9168ec4dbc9068eb057c7e3ba7f744b7"
+      },
+      "healthcheck_configured": true,
+      "podman_healthcheck_imported": false,
+      "checkout_clean": true,
+      "nixl_posix_available": true,
+      "mounted_launcher_help": true,
+      "built_in_launcher_help": true,
+      "ffmpeg_rpms": [
+        "libavcodec-free-8.1.4-1.fc44.x86_64",
+        "libavformat-free-8.1.4-1.fc44.x86_64",
+        "libavutil-free-8.1.4-1.fc44.x86_64",
+        "libswscale-free-8.1.4-1.fc44.x86_64",
+        "ffmpeg-free-8.1.4-1.fc44.x86_64"
+      ],
+      "gpu_tested": true,
+      "smoke": {
+        "hardware": "One RTX PRO 6000 Blackwell 96 GB, TP1",
+        "configuration": "Host-mounted startup files, automatic KV sizing, FP8 E4M3, NEXTN W4 and NIXL FILE with POSIX direct I/O",
+        "profiles": {
+          "Flash-Next": {
+            "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+            "launcher": "start-flash-next-frspec.sh",
+            "draft_map": "Flash-Next FR-Spec",
+            "expert_scales": "packed",
+            "cache_tree": "RustUnifiedTreeCore",
+            "automatic_gpu_kv_tokens": 1513408,
+            "max_requests": 7,
+            "mamba_slots": 36,
+            "warm_start": {
+              "cached_expert_plan_tensors": 270336,
+              "packed_files_reused": 48,
+              "packed_bytes": 4161755315,
+              "unchanged_file_identity": true,
+              "streamed_responses_page": "Juniper"
+            }
+          },
+          "Nano": {
+            "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "launcher": "start-lechonk.sh",
+            "draft_map": "coding (explicit)",
+            "ordered_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+            "cache_tree": "UnifiedTreeCore",
+            "automatic_gpu_kv_tokens": 4453184,
+            "max_requests": 8,
+            "mamba_slots": 40
+          }
+        },
+        "each_profile": {
+          "chat_answer": "391",
+          "dependent_tools": [
+            "C-771",
+            "O-9",
+            "$42.50"
+          ],
+          "spatial_image": "passed",
+          "video_order": {
+            "VP9 WebM": "red, blue",
+            "H.264 Baseline MP4": "blue, red"
+          },
+          "streamed_responses_page": "Juniper",
+          "healthcheck": "passed",
+          "in_container_http_health": 200
+        }
+      },
+      "nano_launcher_cpu": {
+        "matched_native_and_mounted": 8,
+        "rust_tree_instances": 8,
+        "simulated_insufficient_grants_rejected": 8
+      },
+      "build_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/51869235757",
+      "digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+      "reference": "ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+      "linux_amd64_manifest": "sha256:56c7527ace7c2af9dbc001b479ba09efb05305376658d98877021fe5af2cc82e",
+      "compressed_layer_bytes": 8003152273,
+      "flashinfer_sm120": "GitHub compiled a fresh SM120 module and refreshed the build cache.",
+      "healthcheck": "The Docker configuration contains the health check. For Podman 5.8.11 we restored its command and timing from the registry and ran it under the service memory lock limit."
+    },
+    "promoted": true,
+    "verified_on": "2026-12-25",
     "engine": "Podman 5.8.11, rootless, linux/amd64",
-    "status": "pending_verification"
+    "status": "published",
+    "tag": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0",
+    "package_url": "https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578",
+    "promoted_digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/51882510359",
+    "rebuilt_during_promotion": false
   },
   "pull_requests": [
     {
@@ -1312,7 +1499,7 @@
       "area": "Setup, dependencies and diagnostics"
     }
   ],
-  "publication_pr": null,
+  "publication_pr": "https://github.com/jpezzulli/pennyroyal/pull/444",
   "prior_image_verification": {
     "revision": "3b36670555c868df08ce1a98d510366b7864423e",
     "tree": "8397b9bd3e828d5b0ec8e53f67debf3d25275a94",

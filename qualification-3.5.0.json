@@ -1,9 +1,9 @@
 {
   "schema": "pennyroyal-qualification/3.5.0",
   "release": "3.5.0",
-  "status": "native_pass_image_pending",
+  "status": "native_and_image_pass",
   "candidate_at_review": "89b49877a94fa88b3561770e99c9be961df8723a",
-  "final_candidate_qualified": false,
+  "final_candidate_qualified": true,
   "measurement_dates_local": [
     "2026-12-24",
     "2026-12-25"
@@ -38,9 +38,7 @@
       "scope": "Native TP1 on both profiles. Final Nano coding map, sampling, 1M cold, generation, reasoning, tools and media. Both models’ four real clients, three API paths, image counts and RAM and FILE restores. Flash-Next performance, full reasoning and tools retain their December 24 sources."
     }
   ],
-  "pending": [
-    "Verify the local and hosted images on both profiles and promote the verified digest"
-  ],
+  "pending": [],
   "hardware": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120",
   "server": "Rust HTTP",
   "gpu_count": 1,
@@ -865,7 +863,7 @@
         "warm reuse of the loading plan and all 48 scale files",
         "standalone page title in streamed Responses replay"
       ],
-      "scope": "Earlier Flash-Next image. The final two-model image is pending."
+      "scope": "Earlier Flash-Next image before the final two-model build."
     }
   },
   "links": {
@@ -1461,7 +1459,7 @@
       "Nano": "CPU and source checks for two ranks including Rust TreeCore and shared host cache",
       "hardware_verified_in_this_run": false
     },
-    "image": "pending"
+    "image": "Local and hosted TP1 checks passed for Flash-Next and official Nano. TP2 launcher checks on CPU."
   },
   "sampling": {
     "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
@@ -1949,5 +1947,151 @@
       "compose_cli": "5.8.1"
     }
   },
-  "source_release": "pennyroyal-v3.5.0"
+  "source_release": "pennyroyal-v3.5.0",
+  "container_verification": {
+    "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+    "date_local": "2026-12-25",
+    "image": "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0",
+    "digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+    "verified_package": "https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578",
+    "build": "https://github.com/jpezzulli/pennyroyal/actions/runs/51869235757",
+    "promotion": "https://github.com/jpezzulli/pennyroyal/actions/runs/51882510359",
+    "profiles": [
+      {
+        "model": "Flash-Next",
+        "tp_size": 1,
+        "native": "Live one-GPU qualification",
+        "mounted": "Local and hosted TP1 generation, tools, vision, video and Responses page replay plus warm restart",
+        "device_tested": true,
+        "image_device_tested": true
+      },
+      {
+        "model": "Flash-Next",
+        "tp_size": 2,
+        "native": "CPU launch, rank and device-grant checks",
+        "mounted": "CPU launcher arguments and GPU grants",
+        "device_tested": false,
+        "image_device_tested": false
+      },
+      {
+        "model": "Nano",
+        "tp_size": 1,
+        "native": "Live one-GPU qualification",
+        "mounted": "Local and hosted TP1 generation, tools, vision, video and Responses page replay",
+        "device_tested": true,
+        "image_device_tested": true
+      },
+      {
+        "model": "Nano",
+        "tp_size": 2,
+        "native": "CPU launch, rank and device-grant checks",
+        "mounted": "CPU launcher arguments, Rust TreeCore, host budgets, FILE and GPU grants",
+        "device_tested": false,
+        "image_device_tested": false
+      }
+    ],
+    "local": {
+      "hardware": "One RTX PRO 6000 Blackwell 96 GB, TP1",
+      "configuration": "Host-mounted startup files, automatic KV sizing, FP8 E4M3, NEXTN W4 and NIXL FILE with POSIX direct I/O",
+      "profiles": {
+        "Flash-Next": {
+          "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+          "launcher": "start-flash-next-frspec.sh",
+          "draft_map": "Flash-Next FR-Spec",
+          "expert_scales": "packed",
+          "cache_tree": "RustUnifiedTreeCore",
+          "automatic_gpu_kv_tokens": 1513408,
+          "max_requests": 7,
+          "mamba_slots": 36,
+          "warm_start": {
+            "cached_expert_plan_tensors": 270336,
+            "packed_files_reused": 48,
+            "packed_bytes": 4161755323,
+            "unchanged_file_identity": true,
+            "streamed_responses_page": "Juniper"
+          }
+        },
+        "Nano": {
+          "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "launcher": "start-lechonk.sh",
+          "draft_map": "coding (explicit)",
+          "ordered_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+          "cache_tree": "UnifiedTreeCore",
+          "automatic_gpu_kv_tokens": 4453184,
+          "max_requests": 8,
+          "mamba_slots": 40,
+          "video_retry": "Initial local MP4 request at temperature 0 and 2048 tokens returned no final text. Shipped sampling allowed 16384 tokens and returned the correct order in 372."
+        }
+      },
+      "each_profile": {
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image": "passed",
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "streamed_responses_page": "Juniper",
+        "healthcheck": "passed",
+        "in_container_http_health": 200
+      }
+    },
+    "hosted": {
+      "hardware": "One RTX PRO 6000 Blackwell 96 GB, TP1",
+      "configuration": "Host-mounted startup files, automatic KV sizing, FP8 E4M3, NEXTN W4 and NIXL FILE with POSIX direct I/O",
+      "profiles": {
+        "Flash-Next": {
+          "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+          "launcher": "start-flash-next-frspec.sh",
+          "draft_map": "Flash-Next FR-Spec",
+          "expert_scales": "packed",
+          "cache_tree": "RustUnifiedTreeCore",
+          "automatic_gpu_kv_tokens": 1513408,
+          "max_requests": 7,
+          "mamba_slots": 36,
+          "warm_start": {
+            "cached_expert_plan_tensors": 270336,
+            "packed_files_reused": 48,
+            "packed_bytes": 4161755315,
+            "unchanged_file_identity": true,
+            "streamed_responses_page": "Juniper"
+          }
+        },
+        "Nano": {
+          "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "launcher": "start-lechonk.sh",
+          "draft_map": "coding (explicit)",
+          "ordered_ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+          "cache_tree": "UnifiedTreeCore",
+          "automatic_gpu_kv_tokens": 4453184,
+          "max_requests": 8,
+          "mamba_slots": 40
+        }
+      },
+      "each_profile": {
+        "chat_answer": "391",
+        "dependent_tools": [
+          "C-771",
+          "O-9",
+          "$42.50"
+        ],
+        "spatial_image": "passed",
+        "video_order": {
+          "VP9 WebM": "red, blue",
+          "H.264 Baseline MP4": "blue, red"
+        },
+        "streamed_responses_page": "Juniper",
+        "healthcheck": "passed",
+        "in_container_http_health": 200
+      }
+    },
+    "native_distributions": 232,
+    "image_distributions": 219,
+    "unexplained_package_differences": [],
+    "packages_and_module_hashes": "release-3.5.0.json"
+  }
 }

@@ -13,7 +13,7 @@ Run long conversations, coding agents, and tool-heavy workflows on one or two NV
 
 [Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
 
-**3.5.0 is available from source.** [Install natively](BUILD.md#fresh-install) or [upgrade from 3.3.1](BUILD.md#update-an-existing-install). The [container image](docker/pennyroyal/README.md) is coming separately.
+**Penny Royal 3.5.0** · [Install natively](BUILD.md#fresh-install) · [Upgrade from 3.3.1](BUILD.md#update-an-existing-install) · [Run either model in Docker](docker/pennyroyal/README.md) · [Get the image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578)
 
 **New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
 
@@ -50,7 +50,7 @@ At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said
 
 ### Flash-Next and the shared runtime
 
-- **Seven active requests on one GPU.** Flash-Next keeps its packed expert scales, FP8 KV and fixed four-token verification. The [December 25 container checks](RESULTS.md#flash-next-container-checks-on-december-25) reproduced the **1,513,408-token** GPU cache we measured in 3.3.1.
+- **Seven active requests on one GPU.** Flash-Next keeps its packed expert scales, FP8 KV and fixed four-token verification. The [3.5.0 container checks](QUALIFICATION_3.5.0.md#container-verification) reproduced the **1,513,408-token** GPU cache we measured in 3.3.1.
 - **Disk cache reuse.** A complete restore now refreshes the age of the pages Penny used. A conversation you reopen every day can stay ahead of newer conversations you only opened once. [Disk cleanup](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
 - **Images, video and tool results.** Claude Code can ask about a JPEG returned by Read. Codex can resume a conversation with page selections between tool calls. The Rust server also handles inline GIF and WebP and can sample frames from [video in Chat Completions](CONFIGURATION.md#video-input).
 - **Editable launchers.** Both native recipes put the `sglang serve` settings together. Choose the number of active requests and recurrent state slots independently. Penny sizes the GPU KV cache automatically unless you supply a cap.
@@ -144,7 +144,7 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 
 | Installation | Start here |
 |---|---|
-| Prebuilt container · coming soon | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
+| Prebuilt container | [Choose the startup file](docker/pennyroyal/README.md) for [Flash-Next](docker/pennyroyal/README.md#flash-next) or [Nano](docker/pennyroyal/README.md#lechonk-nano). The model, configuration and writable caches stay on the host. |
 | Native | [Build the runtime](BUILD.md) once, then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec) or [start LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options). |
 | Guided setup | [Use the configurator](CONFIGURE.md) to save Flash-Next settings for either installation. |
 
