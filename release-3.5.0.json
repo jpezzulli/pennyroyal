@@ -104,6 +104,8 @@
         "lechonk": "Mistral 5 Nano native MXFP4, including Heretic"
       },
       "original_tag_profiles": ["next"],
+      "setup_revision": "a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73",
+      "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73.zip",
       "default_profile": "next",
       "checkpoint_selection": "model path",
       "setup_native": "./configure-penny --profile PROFILE",
