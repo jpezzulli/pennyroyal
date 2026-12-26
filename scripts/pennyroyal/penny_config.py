@@ -72,7 +72,7 @@ CONTAINER_NIXL_TOML = "nixl-posix-frspec.toml"
 # host pool sizes itself at host_size * 1e9 bytes), not GiB.
 PROFILE_HICACHE_SIZE_GB = "32"
 CONTAINER_MODELS_TARGET = "/models"
-DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1"
+DEFAULT_IMAGE = "ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # The accepted manual container path: an ordinary host run.sh plus a mounted,
 # user-editable directory of SGLang startup scripts and NIXL TOMLs. The beta
@@ -266,11 +266,11 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         "PENNY_HICACHE_SIZE_GB",
-        "host-RAM HiCache tier in decimal GB (blank = the recipe's "
+        "host-RAM HiCache tier in decimal GB per rank (blank = the recipe's "
         f"qualified default: {PROFILE_HICACHE_SIZE_GB} GB)",
         "positive-int",
-        prompt="RAM (HiCache) cache size in GB (1 GB = 1e9 bytes, not GiB; "
-        "blank = the recipe's default for this profile)",
+        prompt="RAM (HiCache) cache size in GB per rank (1 GB = 1e9 bytes, not GiB). "
+        "A saved blank = the recipe's default.",
     ),
     KeySpec(
         "SGLANG_HICACHE_TORCH_PINNED_ALLOC",
@@ -336,7 +336,7 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         "path in the container, e.g. /cache/<name> or /dev/shm/<name>)",
         "path",
         advanced=True,
-        prompt="Shared image preprocessing cache directory "
+        prompt="Shared Python image preprocessing cache directory "
         "(blank = off; a positive MiB budget is required with it)",
     ),
     KeySpec(
@@ -346,7 +346,7 @@ SHARED_KEYS: tuple[KeySpec, ...] = (
         "directory needs a positive value",
         "mib",
         advanced=True,
-        prompt="Image preprocessing cache budget in MiB "
+        prompt="Python image preprocessing cache budget in MiB "
         "(0 = off; a shared directory needs a positive value)",
     ),
     KeySpec(
@@ -2023,7 +2023,7 @@ def _mtp_policy_line(chosen: str, origin: str = "", tp_ranks: int = 0) -> str:
         # hint points. The origin keeps the two no-choice shapes apart: a saved
         # blank suppresses the shell, absence lets it through.
         hint = (
-            "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered"
+            "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered"
             if mtp_policy_default(tp_ranks) == MTP_POLICY_DEFAULT_TP1
             else "tiered"
         )
