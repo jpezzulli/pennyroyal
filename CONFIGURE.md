@@ -79,7 +79,17 @@ The checkout's `.venv` is the default.
 ```
 
 To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
-Both profiles use `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`. To pin a specific build, enter its full [image reference](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#start-and-verify) under **Advanced** (`PENNYROYAL_IMAGE`).
+Both profiles default to `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`.
+
+To keep a specific build, enter the full image reference under **Advanced**
+(`PENNYROYAL_IMAGE`). Copy the name and the entire `@sha256:` digest from
+the [3.5.0 container guide](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#start-and-verify).
+This works for both profiles. Setup checks the format locally. Docker
+checks availability when you pull the image.
+
+When you change the pin, [regenerate the launch folder](#update-the-setup-files).
+The generated `run.sh` keeps its own `IMAGE` value. Editing the saved settings
+alone leaves the old launch folder unchanged.
 
 Saving writes a new timestamped settings file alongside the selected file.
 Its `LAUNCH_DIR` points to a separate timestamped folder containing `run.sh`
