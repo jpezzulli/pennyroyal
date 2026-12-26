@@ -3,7 +3,7 @@
 In September 2026, Swift 27B FP8 passed our preliminary reasoning checks
 as an alternative checkpoint for the 27B/DFlash2 profile. It generally
 used fewer reasoning tokens, though some tasks took longer. Penny Royal
-[deprecated this profile in 3.2](CONFIGURATION.md#legacy-profiles).
+[deprecated this profile in 3.2](../../CONFIGURATION.md#legacy-profiles).
 
 ## Model and setup
 
@@ -71,4 +71,4 @@ persistent-cache restoration.
 
 The [validation repository](https://github.com/jpezzulli/pennyroyal-validation)
 describes the reasoning and tool cases. For the existing launch configuration,
-see the [27B/DFlash2 recipe](RUN.md#launch-27b-with-dflash2).
+see the [27B/DFlash2 recipe](../../RUN.md#launch-27b-with-dflash2).
