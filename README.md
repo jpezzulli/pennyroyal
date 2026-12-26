@@ -15,7 +15,11 @@ Run long conversations, coding agents, and tool-heavy workflows on one or two NV
 
 **3.5.0 is available from source.** [Install natively](BUILD.md#fresh-install) or [upgrade from 3.3.1](BUILD.md#update-an-existing-install). The [container image](docker/pennyroyal/README.md) is coming separately.
 
-**New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout. In one request on our 96 GB card, Nano read **1,000,000 uncached tokens** and found all three keys we’d buried in the text. The first token reached the client in **84.06 seconds**. [The million-token run](QUALIFICATION_3.5.0.md#long-context)
+**New in 3.5 — [LeChonk](#lechonk).** We now run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
+
+On one 96 GB RTX PRO 6000, Nano’s GPU KV cache had room for **4,453,184 tokens shared across eight request slots**. Each request can use up to **1,048,576 tokens**, including the answer. [Measured settings](QUALIFICATION_3.5.0.md#settings)
+
+We sent **1,000,000 uncached tokens in a single request**. Nano found all three keys we’d buried in the text. The first token reached the client in **84.06 seconds**. [The million-token run](QUALIFICATION_3.5.0.md#long-context)
 
 > **LeChonk finished our reasoning suite 4 minutes 37 seconds sooner.** On one RTX PRO 6000, Nano took 9m 19s to complete eight problems in nine sequential turns. Flash-Next took 13m 56s. That’s **33.2% less elapsed time**, with a higher blind score for Nano (98.34 vs 95.14). Flash-Next led single-request generation at 208.46 tok/s versus Nano’s 184.31. [See the comparison](#performance)
 
@@ -38,7 +42,7 @@ Mistral calls a 95-billion-parameter model Nano. We call it LeChonk.
 At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said we’d try Nano next. I wanted to see whether we could fit the full context on one card, keep several coding agents moving and pick up their conversations after a restart. Here’s what we got working.
 
 - **A million tokens on one GPU.** Nano’s sparse attention uses an index to choose which parts of the conversation to read. Our bundled B12x kernels score earlier positions and pick up to 2,048 for each query. Each of the four positions checked together during single-request generation can choose a different set. [How the indexer works](BACKENDS.md#lechonk-nano)
-- **Eight active requests.** Penny runs the model’s packed MXFP4 experts on Blackwell, uses MXFP8 for expert computation while reading the prompt, and stores both target and draft KV in FP8. On the measured configuration, automatic sizing left room for **4,453,184 tokens** of GPU KV shared across eight request slots. Each request has its own 1,048,576-token context limit.
+- **Eight active requests.** Penny runs the model’s packed MXFP4 experts on Blackwell, uses MXFP8 for expert computation while reading the prompt, and stores both target and draft KV in FP8. Automatic sizing gives the requests a shared pool, so a long conversation can use space that shorter ones leave free.
 - **Native speculative decoding.** The prediction head in the checkpoint drafts three tokens. The main model checks four positions in one pass. For coding we recommend the [64K FR-Spec coding map](scripts/pennyroyal/frspec/README.md#coding-map). It gives tokens such as `_kernel`, `_scale` and `torch` a place in the draft vocabulary. The main model can still use all 262,144 tokens.
 - **Pick up an earlier conversation.** Nano needs its recurrent state, its sparse index and the scales for its FP8 data at the same point in the conversation. Penny saves those with the attention cache. You can edit a passage, follow the new branch, then go back to the original. [Restore and branching results](QUALIFICATION_3.5.0.md#cache-reuse)
 
