@@ -8,10 +8,11 @@
 # service or container start, no model load, no cache deletion, no ownership
 # change, no sudo, no network access.
 #
-# Usage: ./configure-penny [--container] [--config PATH] [--check] [--yes]
+# Usage: ./configure-penny [--container] [--config PATH] [--profile NAME] [--check] [--yes]
 #   (no arguments)   interactive setup for the native launcher
 #   --container      setup for the prebuilt container: a fresh timestamped
 #                    folder with run.sh and the startup files it mounts
+#   --profile NAME   next (default) or lechonk; overrides an inherited selection
 #   --config PATH    read this file; each save writes a NEW timestamped copy
 #   --check          validate a saved config without a GPU and exit
 #   --show-config    print the resolved configuration and launch command
@@ -21,16 +22,17 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SETUP_UTILITY="$ROOT/scripts/pennyroyal/penny_setup.py"
-PYTHON="${PENNY_PYTHON:-python3}"
-command -v "$PYTHON" >/dev/null 2>&1 || {
+# Keep PYTHON for the recipe; use PENNY_PYTHON only for this configurator.
+PENNY_PYTHON="${PENNY_PYTHON:-python3}"
+command -v "$PENNY_PYTHON" >/dev/null 2>&1 || {
   echo "python3 is required to write the saved configuration" >&2
   exit 1
 }
 
 case " $* " in
   *" --help "* | *" -h "*)
-    sed -n '10,17p' "${BASH_SOURCE[0]}" | cut -c 3-
-    exec "$PYTHON" "$SETUP_UTILITY" --help ;;
+    sed -n '11,19p' "${BASH_SOURCE[0]}" | cut -c 3-
+    exec "$PENNY_PYTHON" "$SETUP_UTILITY" --help ;;
 esac
 
-exec "$PYTHON" "$SETUP_UTILITY" "$@"
+exec "$PENNY_PYTHON" "$SETUP_UTILITY" "$@"
