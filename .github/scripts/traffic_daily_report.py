@@ -18,6 +18,20 @@ from traffic_watchdog import (
     timestamp,
 )
 
+PENNYROYAL_PACKAGE_PATH = "packages/pennyroyal/package-downloads.json"
+PENNYROYAL_PACKAGE_ID = "ghcr.io/jpezzulli/pennyroyal"
+PENNYROYAL_PACKAGE_URL = (
+    "https://github.com/users/jpezzulli/packages/container/package/pennyroyal"
+)
+PENNYROYAL_PENDING = (
+    "- Pennyroyal GHCR package downloads: pending "
+    "(no archived count; unique users/installations unknown)"
+)
+PENNYROYAL_UNAVAILABLE = (
+    "- Pennyroyal GHCR package downloads: unavailable; "
+    "unique users/installations unknown"
+)
+
 
 def require(condition, message):
     if not condition:
@@ -113,6 +127,45 @@ def read_documents(github, tree_sha, required_paths):
         else:
             documents[path] = decode_blob(github, entries[path]["sha"], path)
     return documents
+
+
+def subtree_entries(request, tree_sha, prefix):
+    """Descend to prefix, then make one bounded recursive package-tree request."""
+    require(prefix, "Package subtree prefix required")
+    current = tree_sha
+    for part in prefix.split("/"):
+        tree = request("git/trees/" + current)
+        require(not tree.get("truncated"), f"Truncated optional tree: {tree_sha}")
+        entry = next((item for item in tree["tree"] if item["path"] == part), None)
+        if entry is None:
+            return None
+        require(entry.get("type") == "tree", f"Optional path is not a tree: {part}")
+        current = entry["sha"]
+    tree = request("git/trees/" + current + "?recursive=1")
+    require(not tree.get("truncated"), "Truncated Pennyroyal package tree")
+    entries = {}
+    for item in tree["tree"]:
+        child = item["path"]
+        if child != prefix and not child.startswith(prefix + "/"):
+            child = f"{prefix}/{child}"
+        entries[child] = item
+    return entries
+
+
+def read_optional_document(github, tree_sha, path):
+    """Return (state, document), reading only the optional package subtree."""
+    try:
+        prefix = path.rsplit("/", 1)[0]
+        entries = subtree_entries(github.api, tree_sha, prefix)
+        if not entries:
+            return "pending", None
+        entry = entries.get(path)
+        if entry is None:
+            return "unavailable", None
+        return "present", decode_blob(github, entry["sha"], path)
+    except Exception:
+        # Optional provenance must never make the legacy report unavailable.
+        return "unavailable", None
 
 
 def validate_document(value, label):
@@ -381,17 +434,86 @@ def read_baseline(github, head, collected_at, launch, days):
     ):
         if documents[name] is not None:
             validate_document(documents[name], f"baseline {name}")
+    pennyroyal_state, pennyroyal = read_optional_document(
+        github, commits[0]["sha"], PENNYROYAL_PACKAGE_PATH
+    )
     return {
         "collected_at": daily["collected_at"],
         "daily": daily,
         "package": documents["package-downloads.json"],
         "metrics": documents["repository-metrics.json"],
         "hf": documents["huggingface-downloads.json"],
+        "pennyroyal_package": pennyroyal,
+        "pennyroyal_state": pennyroyal_state,
     }
 
 
 def delta(current, previous):
     return "—" if previous is None else f"{current - previous:+,}"
+
+
+def optional_package_latest(document, label, today):
+    validate_document(document, label)
+    require(
+        document.get("package") == PENNYROYAL_PACKAGE_ID,
+        f"Invalid {label} identity",
+    )
+    require(
+        document.get("package_html_url") == PENNYROYAL_PACKAGE_URL,
+        f"Invalid {label} package URL",
+    )
+    _, row = latest_record(document, ("total_downloads",), label, today)
+    stamp = document.get("collected_at")
+    require(
+        isinstance(stamp, str) and stamp.endswith("Z"),
+        f"Invalid {label} collection timestamp",
+    )
+    require(
+        row.get("collected_at") == stamp,
+        f"Invalid {label} observation timestamp",
+    )
+    observed = timestamp(stamp)
+    require(observed <= now(), f"Future {label} observation")
+    first = document.get("first_collected_at")
+    require(
+        isinstance(first, str) and first.endswith("Z"),
+        f"Invalid {label} first collection timestamp",
+    )
+    require(timestamp(first) <= observed, f"Invalid {label} first collection")
+    return {
+        "row": row,
+        "observed_at": observed,
+        "first_collected_at": first,
+    }
+
+
+def pennyroyal_report_line(state, current, baseline):
+    if state == "pending":
+        return PENNYROYAL_PENDING
+    if state not in ("current", "stale") or current is None:
+        return PENNYROYAL_UNAVAILABLE
+    if state == "stale" or (
+        baseline is not None
+        and (
+            baseline["first_collected_at"] != current["first_collected_at"]
+            or baseline["observed_at"] >= current["observed_at"]
+        )
+    ):
+        baseline = None
+    previous = baseline["row"]["total_downloads"] if baseline else None
+    change = delta(current["row"]["total_downloads"], previous)
+    baseline_text = (
+        f"; baseline observation {baseline['observed_at'].date().isoformat()} UTC"
+        if baseline
+        else ""
+    )
+    stale_text = " (stale)" if state == "stale" else ""
+    day = current["observed_at"].date().isoformat()
+    return (
+        f"- Pennyroyal GHCR package downloads: {current['row']['total_downloads']:,} "
+        f"({change}), recorded {day} UTC{stale_text}{baseline_text}; "
+        "unique users/installations unknown"
+    )
 
 
 def span(days):
@@ -404,6 +526,9 @@ def report(github, branch):
         "Report target is not the authorized repository",
     )
     head, traffic, package, metrics, hf, snapshot = read_current(github, branch)
+    penny_state, pennyroyal = read_optional_document(
+        github, head, PENNYROYAL_PACKAGE_PATH
+    )
     today = now().date()
     through = traffic["coverage"]["through_date"]
     totals = daily_totals(traffic, "archive", today)
@@ -454,6 +579,29 @@ def report(github, branch):
         "baseline Hugging Face",
         today,
     )
+
+    penny_current = None
+    if penny_state == "present":
+        try:
+            current = optional_package_latest(pennyroyal, "Pennyroyal package", today)
+            if current["observed_at"] < required_cutoff(now()):
+                penny_state = "stale"
+            else:
+                penny_state = "current"
+            penny_current = current
+        except Exception:
+            penny_state = "unavailable"
+
+    baseline_penny = None
+    if baseline and baseline["pennyroyal_state"] == "present":
+        try:
+            baseline_penny = optional_package_latest(
+                baseline["pennyroyal_package"], "baseline Pennyroyal package", today
+            )
+        except Exception:
+            baseline_penny = None
+
+    pennyroyal_line = pennyroyal_report_line(penny_state, penny_current, baseline_penny)
 
     values = {
         "stars": adoption["stars"],
@@ -516,6 +664,7 @@ def report(github, branch):
         f'- Container downloads: {values["package_downloads"]:,} '
         f'({delta(values["package_downloads"], baseline_package["total_downloads"] if baseline_package else None)}), '
         f"recorded {package_day} UTC",
+        pennyroyal_line,
         "",
         "Hugging Face model",
         f'- Model: {hf["model_id"]}',
