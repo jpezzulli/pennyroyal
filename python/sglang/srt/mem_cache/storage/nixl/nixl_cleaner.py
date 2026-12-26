@@ -38,6 +38,8 @@ _POOL_NAME_PATTERN = "|".join(
 )
 _HYBRID_COMPONENT_SUFFIX_RE = re.compile(
     rf"_(?:{_POOL_NAME_PATTERN})(?:_(?:temporal|conv_\d+|[kv]|\d+))?$"
+    # Flash-Next stores both PLE states alongside the same Mamba checkpoint.
+    rf"|_{PoolName.MAMBA.value}_ple_(?:short_conv|ngram)$"
 )
 _BUCKET_NAME_RE = re.compile(rf"^[0-9a-f]{{{BUCKET_HEX_CHARS}}}$")
 
