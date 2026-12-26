@@ -30,7 +30,7 @@ The preview is **native only**. It has no container image and hasn’t completed
 
 **3.3 is probably the last feature release for Qwen3.8 Flash-Next.** We’re down to [shaving a few microseconds off individual kernels](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here). I’ll keep maintaining Flash-Next and fixing bugs while we evaluate **NanoChonk 95B**.
 
-[3.3.1 update instructions](RELEASE_NOTES_3.3.1.md#update) · [3.3 release notes](RELEASE_NOTES_3.3.md) · [3.2.2 notes](RELEASE_NOTES_3.2.2.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
+[3.3.1 update instructions](RELEASE_NOTES_3.3.1.md#update) · [3.3 release notes](RELEASE_NOTES_3.3.md) · [3.2.2 notes](releases/RELEASE_NOTES_3.2.2.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>

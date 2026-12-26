@@ -136,10 +136,10 @@ The cold 489,921-token prompt returned all three keys. In a separate restart che
 - **Start-up.** Two warm boots of the accepted source were answering the LAN readiness check in **2:47.6** and **2:13.8**, with the packed-scale and bulk-plan caches populated on the qualification host: 48 packed expert-scale entries occupying **3.88 GiB** and one **16 MiB** scatter plan. No cold boot of the accepted source was timed, and the **4:43.7** cold figure belongs to the predecessor revision `aeeaae6c1ad`, so this release publishes no cold-start number.
 - **Packed gate/up tile at 4,096 rows.** The paired warm-kernel, cold-prefix runs recorded with the accepted kernel source on December 10 are listed as the 32-row baseline and then the 64-row selection: **4.686 s → 4.888 s** over a 63,906-token scheduler prefill and **44.462 s → 40.261 s** over a 489,921-token one. The long prefill gains **4.2 s** and the short one gives up **0.2 s**, so the tile is scoped to that dispatch rather than made a general policy. The 64-row output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales.
 - **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
-- **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](release-3.2.2.json)
+- **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](releases/release-3.2.2.json)
 - **Topology.** We tested 3.2.2 on one GPU and checked the two-GPU launch settings on CPU. Community members ran the test image, 3.2.1 and 3.2.2 on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
-[Release record](release-3.2.2.json) · [Release notes](RELEASE_NOTES_3.2.2.md)
+[Release record](releases/release-3.2.2.json) · [Release notes](releases/RELEASE_NOTES_3.2.2.md)
 
 ## Penny Royal 3.2.1
 
@@ -159,7 +159,7 @@ The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000,
 Long-context retrieval recovered all needles. HiCache reused **63,872 host tokens** on replay. A fresh server restored **31,936 tokens** from NIXL FILE after restart. Vision and the sealed agent workflow passed.
 
 - **Earlier local container.** The packed local image built from `5a1ce0d3004` used four request slots and 24 Mamba slots, yielding **1,387,072 KV tokens**. It returned `READY` over the LAN, completed two dependent tool calls, and processed a cold 63,906-token prompt. Its first request included TileLang/Triton compilation and reached first token in 48.56 s.
-- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With the model’s default scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](release-3.2.1.json)
+- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With the model’s default scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](releases/release-3.2.1.json)
 - **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
 - **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
 - **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
@@ -239,7 +239,7 @@ The wide-verify build gained **37.2% in mean throughput** over the earlier build
 | Simulated agent | Six model turns and five mock tool calls completed. The model revised its artifact after inspection and passed the final check. |
 | Natural decode control | The model completed the 3,072-token window. The recorder captured zero direct token IDs, so the token-level control failed. |
 
-The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](release-3.2.json)
+The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](releases/release-3.2.json)
 
 ### FastSafetensors startup comparison (intermediate, December 2)
 
@@ -270,7 +270,7 @@ highest eligible native rate from the same windows, with reasoning included and 
 figures given as full-batch aggregates, as defined in
 [How we measure current Penny performance](#how-we-measure-current-penny-performance).
 These are dated native measurements on the candidate source. Container verification
-is recorded in [release-3.1.6.json](release-3.1.6.json).
+is recorded in [release-3.1.6.json](releases/release-3.1.6.json).
 
 ### Decode rates
 
@@ -625,7 +625,7 @@ memory, C6 arithmetic, post-concurrency continuation, a tool call and a tool
 result. The TP2 capture support (PR89) passed 21 focused capture
 tests with pinned lint and an independent review.
 
-[Machine-readable release record](release-3.1.json) includes the exact source
+[Machine-readable release record](releases/release-3.1.json) includes the exact source
 identities, settings, validation scope, and published image digest for
 [Penny Royal 3.1.0](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.1.0).
 The 3.0 and earlier entries below remain dated history with their original
@@ -705,7 +705,7 @@ originally recorded: the older queued 12/18-request ShareGPT protocol, 128
 input / 1,024 output tokens, three repeats, normal non-greedy sampling with
 xhigh, private diagnostics on. The corrected values replace the drain-inclusive
 means 496.12604 and 457.50336 in
-[release-3.0.2.json](release-3.0.2.json); no new tests were run.
+[release-3.0.2.json](releases/release-3.0.2.json); no new tests were run.
 
 ### Recorded comparison with 2.5.3
 

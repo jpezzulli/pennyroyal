@@ -95,7 +95,7 @@ the two paths produced the number you are reading.
 SGLang generation rates on one RTX PRO 6000: mean and sampled peak, including
 reasoning, with normal non-greedy sampling. The final native MTP runs used
 block 8 at C1 and block 4 at C4/C6. Full settings and source records are in
-[RESULTS.md](RESULTS.md#penny-royal-31).
+[RESULTS.md](../RESULTS.md#penny-royal-31).
 
 | Profile / workload | Mean tok/s | Sampled peak tok/s |
 |---|---:|---:|
@@ -119,16 +119,16 @@ The native coding workflow completed naturally at 27 model turns and the
 agentic ten-slide presentation at 80 model turns, both at medium reasoning on
 block 8. The DFlash2 reasoning qualification scored 93.46/100 for Flash-Next
 and 96.94/100 for 27B, recorded on the DFlash2 profile.
-[RESULTS.md](RESULTS.md#penny-royal-31) records the qualification and all
+[RESULTS.md](../RESULTS.md#penny-royal-31) records the qualification and all
 measurements.
 
 ## Updating
 
-Native: follow [BUILD.md](BUILD.md#update-an-existing-install) with
+Native: follow [BUILD.md](../BUILD.md#update-an-existing-install) with
 `RELEASE_REF='pennyroyal-v3.1.0'`. Container:
 download the release's launch-file set and run
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.0` with the matching startup files,
-per the [container guide](docker/pennyroyal/README.md). Update any explicit
+per the [container guide](../docker/pennyroyal/README.md). Update any explicit
 image pin — `PENNYROYAL_IMAGE=` in saved setup settings or the Compose `.env`,
 or the `IMAGE=` value in an edited `run.sh` — to
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.0`, or pass that image name with `--image`. Existing target weights
@@ -138,7 +138,7 @@ folders and persistent caches stay as they are, and no blanket cache deletion
 is required. Regenerate setup files with the 3.1 configurator or edit the 3.1
 samples; every save writes new timestamped files and preserves existing ones.
 The complete settings list, defaults, interactions and restart/cache effects
-are in [CONFIGURATION.md](CONFIGURATION.md).
+are in [CONFIGURATION.md](../CONFIGURATION.md).
 
 ## Thanks
 

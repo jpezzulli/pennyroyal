@@ -101,7 +101,7 @@ The saved native regular C1 mean rose from **186.79 to 218.63 tok/s** (**+17.0%*
 and the C6 GPU token pool grew **2.7%**, from **1,039,040 to 1,067,072 tokens**.
 The context limit remains 524,288. These are the recorded release configurations:
 medium reasoning in the October 6 baseline, xhigh in the October 10 run.
-[Results](RESULTS.md#recorded-comparison-with-253) retains the request settings.
+[Results](../RESULTS.md#recorded-comparison-with-253) retains the request settings.
 
 ### Public code-edit score
 
@@ -113,19 +113,19 @@ used the accepted code with a 1,048,576-token pool before the final pool increas
 The prompt is a mechanical rewrite of supplied code, which gives speculative
 decoding highly predictable text. It is reported separately from the real
 coding workflow's **262.32 mean / 518.18 peak**, which includes model turns
-that use tools and write and test code. [Code-edit settings](RESULTS.md#public-code-edit-benchmark)
+that use tools and write and test code. [Code-edit settings](../RESULTS.md#public-code-edit-benchmark)
 are recorded alongside the measurements.
 
 The reasoning suite scored **95.69/100**, with all nine scenarios completing.
 All 30 tool responses were parseable; 28 passed automatically and two hit a
 confirmed fixture-classifier error. Image input and RAM cache restoration
-also passed. [Detailed results](RESULTS.md#penny-royal-30) and the
-[machine-readable release notes](release-3.0.json) retain the exact conditions.
+also passed. [Detailed results](../RESULTS.md#penny-royal-30) and the
+[machine-readable release notes](../release-3.0.json) retain the exact conditions.
 
 ## Install or update
 
-Use the [native installation guide](BUILD.md) or the
-[prebuilt container guide](docker/pennyroyal/README.md). Source tag:
+Use the [native installation guide](../BUILD.md) or the
+[prebuilt container guide](../docker/pennyroyal/README.md). Source tag:
 `pennyroyal-v3.0.0`; container image:
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.0.0`. The prebuilt image is available now
 (about **7.65 GB** to download).

@@ -14,7 +14,7 @@ prefill batch. The concurrent 27B requests entered prefill separately.
 
 Penny Royal 3.1.5 is published. Update by pairing the `pennyroyal-v3.1.5`
 launch files with `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.5`, as shown in the
-[container guide](docker/pennyroyal/README.md); the full record is in
+[container guide](../docker/pennyroyal/README.md); the full record is in
 [release-3.1.5.json](release-3.1.5.json).
 
 Thanks to [Tanish Malekar](https://github.com/tanish-malekar) and co-author

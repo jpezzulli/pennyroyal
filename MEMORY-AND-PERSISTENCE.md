@@ -71,7 +71,7 @@ switching back. Packing made room for **201,408 more tokens (+17.75%)**.
 | [December 18 native run](RESULTS.md#penny-royal-33), fixed W4, xhigh | 7 / 36 | 48 GB, host Mamba share 11.34 GB | 1,513,408 |
 | [December 19 container](release-3.3.json), fixed W4, NIXL off | 7 / 36 | 32 GB | 1,513,408 |
 | [December 11 native run](RESULTS.md#penny-royal-322), adaptive width | 6 / 36 | 37 GB | 1,335,936 |
-| [Local and hosted images](release-3.2.2.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
+| [Local and hosted images](releases/release-3.2.2.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
 
 These are measured allocations. The launches used different settings. On the
 host side, the December 18 tier stored **2,591,680 tokens** and **193 host
