@@ -425,6 +425,43 @@ class SetupSessionTests(FixtureMixin):
             self.assertIn("Enter keeps the current value (1)", output)
             self.assertEqual(pc.read_env_file(path)["GPU"], "1")
 
+    def test_legacy_device_list_survives_resave_and_reload(self):
+        for devices in ("1,0", ""):
+            with self.subTest(devices=devices):
+                existing = (
+                    f"{pc.PROFILE_KEY}=next\n"
+                    f"TARGET_MODEL={pc.quote_value(str(self.next_model))}\n"
+                    f"CACHE_BASE={pc.quote_value(str(self.cache))}\n"
+                    f"NIXL_STORAGE_BASE={pc.quote_value(str(self.nixl))}\n"
+                    f"GPU=0\nCUDA_VISIBLE_DEVICES={devices}\n"
+                )
+                original = self.base / f"legacy-{devices or 'blank'}.env"
+                shell = {"GPU": "7", "CUDA_VISIBLE_DEVICES": "6,5"}
+                answers = self.basics("")
+                answers[6] = ""
+                code, output, path = self.run_setup(
+                    answers + ["n", "y"],
+                    existing=existing,
+                    config_path=original,
+                    environ=shell,
+                )
+                self.assertEqual(code, 0, output)
+                saved = pc.read_env_file(path)
+                aliases = [
+                    key for key in ("GPU", "CUDA_VISIBLE_DEVICES") if key in saved
+                ]
+                self.assertEqual(len(aliases), 1, saved)
+                self.assertEqual(saved[aliases[0]], devices)
+                plan = pc.build_plan(
+                    "native",
+                    pc.load_config("native", path, shell, self.repo),
+                    shell,
+                    self.repo,
+                )
+                self.assertEqual(plan.errors, [])
+                self.assertEqual(plan.env["CUDA_VISIBLE_DEVICES"], devices)
+                self.assertEqual(original.read_text(), existing)
+
     def test_container_mode_shows_the_same_numbered_menus_and_valid_file(self):
         # Config parity: the container wizard offers the identical numbered
         # menus (profile, fixed choices, yes/no gates) and its saved .env-style
@@ -678,7 +715,7 @@ class SetupSessionTests(FixtureMixin):
                 )
                 self.assertEqual(code, 2, output)
                 self.assertIn(f"{retired} is retired in 3.3", output)
-                self.assertIn("next is the only profile", output)
+                self.assertIn("use next or lechonk", output)
                 self.assertEqual(stale.read_text(), existing)
                 self.assertEqual(
                     sorted(path for path in self.base.glob("*.env") if path != stale),
@@ -961,7 +998,7 @@ class SetupSessionTests(FixtureMixin):
         self.assertEqual(code, 2, output)
         self.assertIn("Profile from the saved file is unusable", output)
         self.assertIn("unknown profile", output)
-        self.assertIn("next is the only profile", output)
+        self.assertIn("use next or lechonk", output)
         self.assertEqual(stale.read_text(), existing)
         self.assertEqual(list(self.base.glob("*.env")), [stale])
         # No saved selector, retired ambient one: refused, not rewritten.
