@@ -1,9 +1,12 @@
 """Unit tests for hybrid HiCache pool assembly."""
 
+import mmap
 import unittest
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import numpy as np
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -489,6 +492,102 @@ class TestDraftSidecarPoolDispatch(CustomTestCase):
         self.assertEqual(build_host_pool.call_args.kwargs["host_to_device_ratio"], 1.0)
         self.assertEqual(len(specs), 1)
         self.assertIs(entries[0].host_pool, draft_host_pool)
+
+
+class TestFixedSharedHostPools(CustomTestCase):
+    def test_tp2_decimal_gb_budget_with_numpy_counters(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as hpa
+
+        page_bytes = mmap.PAGESIZE
+        private_width = page_bytes
+
+        def attention_pool(parts):
+            pool = _Pool(tuple(np.int64(part) for part in parts))
+            pool.head_num = 1
+            pool.head_dim = 256
+            pool.store_dtype = SimpleNamespace(itemsize=1)
+            pool.page_size = 64
+            return pool
+
+        # 40 GB target + 8 GB packed draft = 48 GB common; each rank has
+        # a 1 GB private GDP allocation. All counters are native int64 scalars.
+        device_pool = attention_pool((20_000_000_000, 20_000_000_000))
+        device_pool.mistral5_index_head_dim = 128
+        device_pool.index_k_buffer_pool = (SimpleNamespace(shape=(1, 64 * 132)),)
+        device_pool.kv_scales_page_pool = (SimpleNamespace(shape=(1, 64 * 16)),)
+        kv_pool = attention_pool((0, 0))
+        draft_pool = attention_pool((4_000_000_000, 4_000_000_000))
+
+        mamba_pool = _Pool(np.int64(1_000_000_000))
+        mamba_pool.num_mamba_layers = 1
+        mamba_pool.mamba_cache = SimpleNamespace(
+            temporal=SimpleNamespace(
+                shape=(1, 1, private_width), dtype=SimpleNamespace(itemsize=1)
+            ),
+            conv=[SimpleNamespace(shape=(1, 1, 0), dtype=SimpleNamespace(itemsize=1))],
+        )
+
+        private_host_sizes = []
+
+        def make_host_pool(_pool, _ratio, host_size, **_kwargs):
+            private_host_sizes.append(host_size)
+            slots = int(host_size * 1e9 // private_width) + 1
+            return SimpleNamespace(
+                size=slots, size_per_token=private_width, destroy=lambda: None
+            )
+
+        def duplicate_report(reports, local, group=None):
+            reports[:] = [local, local]
+
+        with (
+            patch.dict("os.environ", {"SGLANG_HICACHE_MAMBA_EXTRA_GB": ""}),
+            patch(
+                "psutil.virtual_memory",
+                return_value=SimpleNamespace(available=64_000_000_000),
+            ),
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch("torch.distributed.all_gather_object", side_effect=duplicate_report),
+            patch.object(hpa, "MambaPoolHost", side_effect=make_host_pool),
+            patch.object(
+                hpa,
+                "get_memory",
+                return_value=SimpleNamespace(
+                    hicache_mem_layout="page_first", hicache_ratio=1.0
+                ),
+            ),
+            patch.object(hpa, "_get_allocator_type", return_value="default"),
+        ):
+            kv_host_size, _ = hpa._mistral5_fixed_host_pools(
+                hicache_size=32,
+                device_pool=device_pool,
+                kv_pool=kv_pool,
+                draft_pools=(draft_pool,),
+                mamba_pool=mamba_pool,
+                page_size=64,
+                share_group=SimpleNamespace(world_size=2, ranks=[0, 1], cpu_group=None),
+            )
+
+        # 32 GB * (2 * 1 GB) / (48 GB + 2 * 1 GB) = 1.28 GB
+        # total private, hence 0.64 GB per rank before slot rounding.
+        self.assertEqual(private_host_sizes, [0.64])
+        private_slots = 640_000_000 // private_width + 1
+        private_bytes = private_slots * private_width
+        remaining = 32_000_000_000 - 2 * private_bytes
+
+        # One target and one draft layer give 1024 KV bytes/token. The
+        # target-only index and scales add 128 + 4 and 4 * 4 bytes/token.
+        widths = (1024, 132, 16)
+
+        def mapped_bytes(tokens):
+            return sum(
+                -(-tokens * width // page_bytes) * page_bytes for width in widths
+            )
+
+        tokens = remaining // (64 * sum(widths)) * 64
+        while mapped_bytes(tokens) > remaining:
+            tokens -= 64
+        self.assertEqual(tokens % 64, 0)
+        self.assertEqual(kv_host_size, (tokens - 1) * widths[0] / 1e9)
 
 
 if __name__ == "__main__":

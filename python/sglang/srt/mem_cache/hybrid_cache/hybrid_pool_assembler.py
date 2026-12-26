@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import mmap
 import os
 from dataclasses import dataclass, field
@@ -235,6 +236,50 @@ def _destroy_host_pools(pools) -> None:
                 logger.exception("Failed to roll back host pool")
 
 
+def _page_round_bytes(nbytes: int) -> int:
+    return -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
+
+
+def _mapped_bytes(rows: int, widths: tuple[int, ...]) -> int:
+    # Each buffer has its own mapping, for both KV tokens and private GDP slots.
+    return sum(_page_round_bytes(rows * width) for width in widths)
+
+
+def _shared_bytes_for_floor(
+    floor_bytes: int, page_size: int, widths: tuple[int, ...]
+) -> int:
+    # The floor is logical shared capacity; padding is charged to the machine
+    # budget when the private mappings are priced below.
+    row_bytes = sum(widths)
+    tokens = -(-floor_bytes // row_bytes)
+    tokens = -(-tokens // page_size) * page_size
+    return _mapped_bytes(tokens, widths)
+
+
+def _mamba_host_mapping_widths(mamba_pool: Any, layout: str) -> tuple[int, ...]:
+    """Mirror MambaPoolHost geometry without allocating another host pool."""
+    cache = mamba_pool.mamba_cache
+    layer_num = mamba_pool.num_mamba_layers
+    temporal = cache.temporal
+    temporal_width = layer_num * math.prod(temporal.shape[2:]) * temporal.dtype.itemsize
+    conv_dtype = cache.conv[0].dtype
+    conv_widths = [
+        layer_num * math.prod(conv.shape[2:]) * conv_dtype.itemsize
+        for conv in cache.conv
+    ]
+    sibling_widths = []
+    if getattr(mamba_pool, "_slot_siblings", ()):
+        from sglang.srt.mem_cache.pool_host.mamba import _align_slot_sibling_strides
+
+        specs = MambaPoolHost._collect_slot_sibling_specs(mamba_pool)
+        if layout in ("page_first", "page_first_direct"):
+            _align_slot_sibling_strides(specs)
+        sibling_widths = [spec.bytes_per_slot for spec in specs]
+    return tuple(
+        width for width in (temporal_width, *conv_widths, *sibling_widths) if width > 0
+    )
+
+
 def _check_shared_host_memory(share_group, mapping_lengths: list[int]) -> None:
     """Make one aggregate RAM-admission decision for every shared buffer."""
     import torch
@@ -249,7 +294,7 @@ def _check_shared_host_memory(share_group, mapping_lengths: list[int]) -> None:
         available_bytes = host_memory_budget_bytes()
         shares = []
         for nbytes in mapping_lengths:
-            mapping_bytes = -(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE
+            mapping_bytes = _page_round_bytes(nbytes)
             shares.append(-(-mapping_bytes // share_group.world_size))
     except Exception as exc:
         local_error = exc
@@ -288,17 +333,52 @@ def _mistral5_fixed_host_pools(
 ) -> tuple[float, Any]:
     from sglang.srt.mem_cache.pool_host.mistral5 import Mistral5PagePoolHost
 
-    # The outer pool already prices its two target sidecars.  Include the
-    # packed draft and recurrent pool once in the existing fixed-size split.
-    configured_bytes = 0
+    def device_bytes(pool) -> int:
+        # Native pools can return NumPy scalars. The budget × weight product
+        # exceeds int64 even at 32 GB, so widen before any arithmetic.
+        size_bytes = pool.get_kv_size_bytes()
+        if isinstance(size_bytes, tuple):
+            return sum(map(int, size_bytes))
+        return int(size_bytes)
+
+    def row_geometry() -> tuple[int, int, int, int]:
+        # These are the actual standard MHA host rows, including the packed
+        # draft and the two target-only sidecars.
+        kv_bytes_per_token = sum(
+            pool.head_num
+            * pool.head_dim
+            * pool.layer_num
+            * pool.store_dtype.itemsize
+            * 2
+            for pool in (kv_pool, *draft_pools)
+        )
+        index_bytes_per_token = Mistral5PagePoolHost.bytes_per_full_token(
+            device_pool, scales=False
+        )
+        scale_bytes_per_token = Mistral5PagePoolHost.bytes_per_full_token(
+            device_pool, scales=True
+        )
+        row_bytes = kv_bytes_per_token + index_bytes_per_token + scale_bytes_per_token
+        return (
+            kv_bytes_per_token,
+            index_bytes_per_token,
+            scale_bytes_per_token,
+            row_bytes,
+        )
+
     sizing_error = None
-    try:
-        if share_group is not None and hicache_size <= 0:
-            raise NotImplementedError(
-                "Mistral5 shared host pools require a fixed --hicache-size"
-            )
-        if share_group is not None:
-            configured_bytes = int(hicache_size * 1e9)
+    mamba_host_size = 0
+    kv_bytes_per_token = index_bytes_per_token = scale_bytes_per_token = row_bytes = 0
+    common_device_bytes = 0
+    gdp_device_bytes = 0
+    private_mappings = ()
+    shared_widths = ()
+    layout_metadata = None
+    effective_bias_bytes = None
+    preagreed_available_bytes = None
+
+    if share_group is None:
+        # Preserve the existing TP1 and non-Mistral sizing exactly.
         try:
             shares = _split_hicache_size(
                 hicache_size, (device_pool, mamba_pool, *draft_pools)
@@ -312,27 +392,265 @@ def _mistral5_fixed_host_pools(
             raise ValueError(
                 "Mistral5 HiCache fixed size leaves no recurrent pool budget"
             )
-    except Exception as exc:
-        if share_group is None:
-            raise
-        sizing_error = exc
-        mamba_host_size = 0
+        (
+            kv_bytes_per_token,
+            index_bytes_per_token,
+            scale_bytes_per_token,
+            row_bytes,
+        ) = row_geometry()
+        if row_bytes <= 0:
+            raise ValueError("Mistral5 HiCache has an invalid host row width")
+    else:
+        import torch
 
-    # These are the actual standard MHA host rows, including the packed draft.
-    kv_bytes_per_token = sum(
-        pool.head_num * pool.head_dim * pool.layer_num * pool.store_dtype.itemsize * 2
-        for pool in (kv_pool, *draft_pools)
-    )
-    index_bytes_per_token = Mistral5PagePoolHost.bytes_per_full_token(
-        device_pool, scales=False
-    )
-    scale_bytes_per_token = Mistral5PagePoolHost.bytes_per_full_token(
-        device_pool, scales=True
-    )
-    sidecar_bytes_per_token = index_bytes_per_token + scale_bytes_per_token
-    row_bytes = kv_bytes_per_token + sidecar_bytes_per_token
-    if row_bytes <= 0:
-        raise ValueError("Mistral5 HiCache has an invalid host row width")
+        local = {
+            "budget": 0,
+            "available": 0,
+            "common": 0,
+            "gdp": 0,
+            "private_mappings": (),
+            "page_size": page_size,
+            "kv_bytes": 0,
+            "index_bytes": 0,
+            "scale_bytes": 0,
+            "error": None,
+        }
+        try:
+            if hicache_size <= 0:
+                raise NotImplementedError(
+                    "Mistral5 shared host pools require a fixed --hicache-size"
+                )
+            import psutil
+
+            from sglang.srt.mem_cache.pool_host.base import (
+                HICACHE_HOST_MEMORY_RESERVE_BYTES,
+            )
+
+            # Sample whole-machine usable RAM before either private allocation.
+            local["available"] = (
+                psutil.virtual_memory().available - HICACHE_HOST_MEMORY_RESERVE_BYTES
+            )
+            local["budget"] = int(hicache_size * 1e9)
+            layout = get_memory().hicache_mem_layout
+            # The target and packed draft are common to the TP ranks.  Price
+            # them once; only the private GDP shards are summed below.
+            common_device_bytes = device_bytes(device_pool) + sum(
+                device_bytes(pool) for pool in draft_pools
+            )
+            gdp_device_bytes = device_bytes(mamba_pool)
+            local["common"] = common_device_bytes
+            local["gdp"] = gdp_device_bytes
+            (
+                kv_bytes_per_token,
+                index_bytes_per_token,
+                scale_bytes_per_token,
+                row_bytes,
+            ) = row_geometry()
+            if page_size <= 0:
+                raise ValueError("Mistral5 HiCache has an invalid host page size")
+            if (
+                row_bytes <= 0
+                or min(kv_bytes_per_token, index_bytes_per_token, scale_bytes_per_token)
+                < 0
+            ):
+                raise ValueError("Mistral5 HiCache has an invalid host row width")
+            local.update(
+                kv_bytes=kv_bytes_per_token,
+                index_bytes=index_bytes_per_token,
+                scale_bytes=scale_bytes_per_token,
+            )
+            private_mappings = _mamba_host_mapping_widths(mamba_pool, layout)
+            if not private_mappings or sum(private_mappings) <= 0:
+                raise ValueError("Mistral5 HiCache has invalid private GDP geometry")
+            local["private_mappings"] = private_mappings
+            # Build the common metadata in the gathered sizing phase so an
+            # attribute failure cannot leave a peer waiting at the next gather.
+            layout_metadata = (
+                layout,
+                page_size,
+                getattr(kv_pool, "page_size", None),
+                getattr(device_pool, "page_size", None),
+                tuple(getattr(pool, "page_size", None) for pool in draft_pools),
+                kv_pool.head_num,
+                kv_pool.head_dim,
+                getattr(kv_pool, "v_head_dim", kv_pool.head_dim),
+                kv_pool.layer_num,
+                str(kv_pool.store_dtype),
+                getattr(kv_pool, "kv_cache_layout", None),
+                tuple(
+                    (
+                        pool.head_num,
+                        pool.head_dim,
+                        pool.layer_num,
+                        str(pool.store_dtype),
+                        getattr(pool, "kv_cache_layout", None),
+                    )
+                    for pool in draft_pools
+                ),
+                device_pool.mistral5_index_head_dim,
+                len(device_pool.index_k_buffer_pool),
+                len(device_pool.kv_scales_page_pool),
+                tuple(
+                    tuple(
+                        tuple(buffer.shape)
+                        for buffer in (getattr(pool, "k_buffer", ()) or ())
+                    )
+                    for pool in (kv_pool, *draft_pools)
+                ),
+                tuple(
+                    tuple(
+                        tuple(buffer.shape)
+                        for buffer in device_pool.index_k_buffer_pool
+                    )
+                ),
+                tuple(
+                    tuple(
+                        tuple(buffer.shape)
+                        for buffer in device_pool.kv_scales_page_pool
+                    )
+                ),
+                common_device_bytes,
+                kv_bytes_per_token,
+                index_bytes_per_token,
+                scale_bytes_per_token,
+                row_bytes,
+            )
+        except Exception as exc:
+            local["error"] = repr(exc)
+
+        # Gather device and mapping geometry before the single private allocation.
+        sizing_reports = [None] * share_group.world_size
+        torch.distributed.all_gather_object(
+            sizing_reports, local, group=share_group.cpu_group
+        )
+        metadata_failures = [
+            (share_group.ranks[index], report["error"])
+            for index, report in enumerate(sizing_reports)
+            if report["error"] is not None
+        ]
+        if metadata_failures:
+            raise RuntimeError(
+                "Mistral5 shared host pools could not size host pools: "
+                f"{metadata_failures}"
+            )
+
+        first = sizing_reports[0]
+        machine_bytes = first["budget"]
+        mismatched_budgets = [
+            share_group.ranks[index]
+            for index, report in enumerate(sizing_reports)
+            if report["budget"] != machine_bytes
+        ]
+        if mismatched_budgets:
+            raise ValueError(
+                "Mistral5 shared host pools require one machine-wide hicache size; "
+                f"mismatched ranks: {mismatched_budgets}"
+            )
+
+        def private_bytes_for_rank(total_gdp_gb, weight, widths, total_weight):
+            if weight <= 0:
+                return 0
+            host_size = total_gdp_gb * weight / total_weight
+            slots = int(host_size * 1e9 // sum(widths)) + 1
+            return _mapped_bytes(slots, widths)
+
+        def private_bytes_for_total(total_gdp_gb, weights, mappings):
+            total_weight = sum(weights)
+            return sum(
+                private_bytes_for_rank(total_gdp_gb, weight, widths, total_weight)
+                for weight, widths in zip(weights, mappings)
+            )
+
+        try:
+            weights = [report["gdp"] for report in sizing_reports]
+            mappings = [report["private_mappings"] for report in sizing_reports]
+            total_gdp_weight = sum(weights)
+            total_device_weight = first["common"] + total_gdp_weight
+            if total_device_weight <= 0:
+                raise ValueError("Mistral5 HiCache has no device bytes to size against")
+            if total_gdp_weight <= 0:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves no recurrent pool budget"
+                )
+            initial_bytes = machine_bytes * total_gdp_weight // total_device_weight
+            if initial_bytes <= 0:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves no recurrent pool budget"
+                )
+            requested_gb = _bias_mamba_host_size(
+                initial_bytes / 1e9, budget_gb=machine_bytes / 1e9
+            )
+            if requested_gb <= 0:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves no recurrent pool budget"
+                )
+            requested_bytes = max(initial_bytes, int(requested_gb * 1e9))
+            shared_widths = (
+                first["kv_bytes"],
+                first["index_bytes"],
+                first["scale_bytes"],
+            )
+            floor_shared_bytes = _shared_bytes_for_floor(
+                16_000_000_000, first["page_size"], shared_widths
+            )
+
+            def fits_floor(total_bytes):
+                return (
+                    private_bytes_for_total(total_bytes / 1e9, weights, mappings)
+                    + floor_shared_bytes
+                    <= machine_bytes
+                )
+
+            # If the unbiased geometry can cover the floor, reduce only the
+            # extra until actual private mappings plus the minimum shared pages
+            # fit.  Otherwise retain the existing proportional policy.
+            if fits_floor(initial_bytes) and not fits_floor(requested_bytes):
+                low, high = initial_bytes, requested_bytes
+                while high - low > 1:
+                    midpoint = (low + high) // 2
+                    if fits_floor(midpoint):
+                        low = midpoint
+                    else:
+                        high = midpoint
+                effective_bytes = low
+            else:
+                effective_bytes = requested_bytes
+
+            projected_total_bytes = private_bytes_for_total(
+                effective_bytes / 1e9, weights, mappings
+            )
+            common_available_bytes = min(
+                report["available"] for report in sizing_reports
+            )
+            if projected_total_bytes > common_available_bytes:
+                raise ValueError(
+                    "Mistral5 shared host pools exceed available machine RAM: "
+                    f"projected {projected_total_bytes} bytes, available "
+                    f"{common_available_bytes} bytes"
+                )
+            local_projected_bytes = private_bytes_for_rank(
+                effective_bytes / 1e9,
+                gdp_device_bytes,
+                private_mappings,
+                total_gdp_weight,
+            )
+            # Reserve the peer's projected cost instead of splitting RAM evenly.
+            preagreed_available_bytes = common_available_bytes - (
+                projected_total_bytes - local_projected_bytes
+            )
+            effective_bias_bytes = effective_bytes
+            mamba_host_size = (
+                effective_bytes / 1e9 * gdp_device_bytes / total_gdp_weight
+            )
+            if mamba_host_size <= 0:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves no recurrent pool budget"
+                )
+        except Exception as exc:
+            sizing_error = exc
+            mamba_host_size = 0
+            effective_bias_bytes = None
+            preagreed_available_bytes = None
 
     # MambaPoolHost rounds its slot count up by one.  Construct it once and
     # price those actual aligned slots (including siblings) before assigning
@@ -342,134 +660,118 @@ def _mistral5_fixed_host_pools(
     mamba_bytes = 0
     if sizing_error is None:
         try:
+            mamba_kwargs = {}
+            if share_group is not None:
+                mamba_kwargs["available_bytes"] = preagreed_available_bytes
             mamba_host_pool = MambaPoolHost(
                 mamba_pool,
                 get_memory().hicache_ratio,
                 mamba_host_size,
                 allocator_type=_get_allocator_type(),
                 layout=get_memory().hicache_mem_layout,
+                **mamba_kwargs,
             )
             mamba_bytes = mamba_host_pool.size * mamba_host_pool.size_per_token
+            if share_group is not None:
+                mamba_bytes = _mapped_bytes(mamba_host_pool.size, private_mappings)
         except Exception as exc:
             if share_group is None:
                 raise
             mamba_error = exc
             mamba_bytes = 0
-    if share_group is None:
-        # Preserve the existing TP1 and non-Mistral sizing exactly.
-        remaining_kv_bytes = hicache_size * 1e9 - mamba_bytes
-    else:
-        import torch
 
-        # The common MHA/draft and target-only sidecar layouts must be identical
-        # before any rank maps a memfd.  GDP/Mamba geometry is intentionally not
-        # part of this check: each rank owns a real, potentially different shard.
-        layout_metadata = (
-            get_memory().hicache_mem_layout,
-            page_size,
-            getattr(kv_pool, "page_size", None),
-            getattr(device_pool, "page_size", None),
-            tuple(getattr(pool, "page_size", None) for pool in draft_pools),
-            kv_pool.head_num,
-            kv_pool.head_dim,
-            getattr(kv_pool, "v_head_dim", kv_pool.head_dim),
-            kv_pool.layer_num,
-            str(kv_pool.store_dtype),
-            getattr(kv_pool, "kv_cache_layout", None),
-            tuple(
-                (
-                    pool.head_num,
-                    pool.head_dim,
-                    pool.layer_num,
-                    str(pool.store_dtype),
-                    getattr(pool, "kv_cache_layout", None),
-                )
-                for pool in draft_pools
-            ),
-            device_pool.mistral5_index_head_dim,
-            len(device_pool.index_k_buffer_pool),
-            len(device_pool.kv_scales_page_pool),
-            tuple(
-                tuple(
-                    tuple(buffer.shape)
-                    for buffer in (getattr(pool, "k_buffer", ()) or ())
-                )
-                for pool in (kv_pool, *draft_pools)
-            ),
-            tuple(
-                tuple(tuple(buffer.shape) for buffer in device_pool.index_k_buffer_pool)
-            ),
-            tuple(
-                tuple(tuple(buffer.shape) for buffer in device_pool.kv_scales_page_pool)
-            ),
-        )
-        # Gather actual per-rank decimal-GB budgets and the already-rounded
-        # private Mamba allocations.  The common 5792-byte Nano row is charged
-        # once from the summed remainder, not once per rank.
+    if share_group is None:
+        remaining_kv_bytes = hicache_size * 1e9 - mamba_bytes
+        if remaining_kv_bytes < page_size * row_bytes:
+            mamba_host_pool.destroy()
+            raise ValueError(
+                "Mistral5 HiCache fixed size leaves less than one KV host page"
+            )
+        host_tokens = int(remaining_kv_bytes // row_bytes)
+        rounded_tokens = host_tokens // page_size * page_size
+    else:
+        # Reuse the gathered common metadata for the pre-existing checks.
+        # Private shard geometry remains intentionally asymmetric.
         reports = [None] * share_group.world_size
         try:
             torch.distributed.all_gather_object(
                 reports,
-                (
-                    configured_bytes,
-                    mamba_bytes,
-                    layout_metadata,
-                    repr(mamba_error) if mamba_error is not None else None,
-                ),
+                {
+                    "private_bytes": mamba_bytes,
+                    "layout": layout_metadata,
+                    "error": repr(mamba_error) if mamba_error is not None else None,
+                    "bias": effective_bias_bytes,
+                },
                 group=share_group.cpu_group,
             )
         except BaseException:
             if mamba_host_pool is not None:
                 mamba_host_pool.destroy()
             raise
-        allocation_failures = [
-            (share_group.ranks[index], report[3])
-            for index, report in enumerate(reports)
-            if report[3] is not None
-        ]
-        if allocation_failures:
-            if mamba_host_pool is not None:
-                mamba_host_pool.destroy()
-            raise RuntimeError(
-                "Mistral5 shared host pools could not allocate private GDP "
-                f"state: {allocation_failures}"
-            )
-        mismatched = [
-            share_group.ranks[index]
-            for index, report in enumerate(reports)
-            if report[2] != layout_metadata
-        ]
-        if mismatched:
-            if mamba_host_pool is not None:
-                mamba_host_pool.destroy()
-            raise ValueError(
-                "Mistral5 shared host pools require equal layouts across "
-                f"attention-TP ranks; mismatched ranks: {mismatched}"
-            )
-        remaining_kv_bytes = sum(report[0] for report in reports) - sum(
-            report[1] for report in reports
-        )
-    if remaining_kv_bytes < page_size * row_bytes:
-        mamba_host_pool.destroy()
-        raise ValueError(
-            "Mistral5 HiCache fixed size leaves less than one KV host page"
-        )
-    if share_group is None:
-        host_tokens = int(remaining_kv_bytes // row_bytes)
-        rounded_tokens = host_tokens // page_size * page_size
-    else:
-        # Round the summed common remainder directly to whole pages, once.
-        rounded_tokens = int(remaining_kv_bytes // (page_size * row_bytes)) * page_size
-    if share_group is not None:
         try:
-            _check_shared_host_memory(
-                share_group,
-                [
+            allocation_failures = [
+                (share_group.ranks[index], report["error"])
+                for index, report in enumerate(reports)
+                if report["error"] is not None
+            ]
+            if allocation_failures:
+                raise RuntimeError(
+                    "Mistral5 shared host pools could not allocate private GDP "
+                    f"state: {allocation_failures}"
+                )
+
+            # Compare the priced total, not raw environment strings or
+            # per-rank shard sizes: floor-capped policies may coincide.
+            mismatched_bias = [
+                share_group.ranks[index]
+                for index, report in enumerate(reports)
+                if report["bias"] != reports[0]["bias"]
+            ]
+            if mismatched_bias:
+                raise ValueError(
+                    "Mistral5 shared host pools require equal effective Mamba bias; "
+                    f"mismatched ranks: {mismatched_bias}"
+                )
+
+            mismatched = [
+                share_group.ranks[index]
+                for index, report in enumerate(reports)
+                if report["layout"] != layout_metadata
+            ]
+            if mismatched:
+                raise ValueError(
+                    "Mistral5 shared host pools require equal layouts across "
+                    f"attention-TP ranks; mismatched ranks: {mismatched}"
+                )
+
+            remaining_kv_bytes = machine_bytes - sum(
+                report["private_bytes"] for report in reports
+            )
+            if remaining_kv_bytes < page_size * row_bytes:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves less than one KV host page"
+                )
+
+            # Charge each shared mapping's OS-page padding once in the physical
+            # budget, while retaining whole token pages for the shared pool.
+            rounded_tokens = (
+                int(remaining_kv_bytes // (page_size * row_bytes)) * page_size
+            )
+            while rounded_tokens > 0:
+                mapping_lengths = [
                     rounded_tokens * kv_bytes_per_token,
                     rounded_tokens * index_bytes_per_token,
                     rounded_tokens * scale_bytes_per_token,
-                ],
-            )
+                ]
+                mapped_bytes = _mapped_bytes(rounded_tokens, shared_widths)
+                if mapped_bytes <= remaining_kv_bytes:
+                    break
+                rounded_tokens -= page_size
+            if rounded_tokens <= 0:
+                raise ValueError(
+                    "Mistral5 HiCache fixed size leaves less than one KV host page"
+                )
+            _check_shared_host_memory(share_group, mapping_lengths)
         except BaseException:
             if mamba_host_pool is not None:
                 mamba_host_pool.destroy()
@@ -544,12 +846,16 @@ def _split_hicache_size(
     )
 
 
-def _bias_mamba_host_size(mamba_host_size: float) -> float:
+def _bias_mamba_host_size(
+    mamba_host_size: float, *, budget_gb: Optional[float] = None
+) -> float:
     """Move host gigabytes from the KV/QSA budget onto Mamba.
 
     The proportional split follows GPU pool bytes and leaves about 110 host
     Mamba slots. ``SGLANG_HICACHE_MAMBA_EXTRA_GB`` adds slots without growing
     the hicache total or the GPU Mamba pool. KV+QSA keeps at least 16 GB.
+    ``budget_gb`` supplies the gathered machine budget for shared TP2; the
+    default preserves the published budget for every existing caller.
     """
     raw = os.environ.get("SGLANG_HICACHE_MAMBA_EXTRA_GB", "")
     if not raw:
@@ -561,7 +867,7 @@ def _bias_mamba_host_size(mamba_host_size: float) -> float:
         return mamba_host_size
     if extra <= 0:
         return mamba_host_size
-    budget = float(get_memory().hicache_size)
+    budget = float(get_memory().hicache_size if budget_gb is None else budget_gb)
     floor = 16.0
     grown = min(mamba_host_size + extra, max(mamba_host_size, budget - floor))
     if grown > mamba_host_size:

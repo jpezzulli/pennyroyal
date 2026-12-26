@@ -126,6 +126,8 @@ class MambaPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         layout: str = "layer_first",
+        *,
+        available_bytes: Optional[int] = None,
     ):
         self.device_pool = device_pool
         self.page_size = 1
@@ -181,7 +183,8 @@ class MambaPoolHost(HostKVCache):
             )
 
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes()
+        if available_bytes is None:
+            available_bytes = host_memory_budget_bytes()
         if requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
