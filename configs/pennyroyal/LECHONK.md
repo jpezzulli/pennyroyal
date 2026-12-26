@@ -74,7 +74,7 @@ with a dash with `./`.
 | `--moe-prefill-backend` | recipe setting | `mxfp8` |
 | `--speculative-token-map` | None | No map. To use the [recommended coding map](#lechonk-64k-map), supply its path. |
 | `--mm-preprocess-device` | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` |
-| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | 48 GB on TP1, 32 GB per rank on TP2 |
+| `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | 48 GB total on TP1, 32 GB total on TP2 |
 | `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB within the host budget |
 | `--nixl` | `NIXL` | `off` |
 | `--nixl-storage-base` | `NIXL_STORAGE_BASE` | required with `--nixl on` |
@@ -119,14 +119,22 @@ CUDA_VISIBLE_DEVICES=0,1 configs/pennyroyal/serve-lechonk.sh \
 For Docker, use the [two-GPU Nano example](../../docker/pennyroyal/README.md#nano-on-two-gpus).
 `--tp-size` selects how many ranks share the work. It cannot expose a hidden GPU.
 
-`--hicache-size` is a per-rank budget in decimal GB. If you leave it unset,
-the launcher uses `PENNY_HICACHE_SIZE_GB` when supplied, then the default for
-the selected rank count. With two ranks, 32 GB each uses 64 GB before overhead.
-An explicit 48 GB uses 96 GB. A GPU token cap is a separate setting.
+Set `--hicache-size` once for the whole machine. For example,
+`--tp-size 2 --hicache-size 50` gives both GPUs one 50 GB host cache.
+The flag overrides `PENNY_HICACHE_SIZE_GB`. If neither is set, the launcher
+defaults to 32 GB on TP2 or 48 GB on TP1.
 
-The two ranks share host KV pages, index data and scales. Each keeps its own
-recurrent state. TP2 selects Rust TreeCore to coordinate restores. TP1 keeps
-the Python tree. [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
+Both GPUs write pages asynchronously to the same pool. The budget covers
+shared target and draft KV pages, index data, scales and each GPU's own
+recurrent state. The allocator rounds down to whole cache pages. Allow
+additional RAM for runtime overhead. `--max-total-tokens` limits GPU KV
+capacity and `--nixl-max-cache-gb` controls the optional FILE disk quota.
+
+Nano TP2 in **3.5.0** counted the configured amount twice. To retain the
+old default of 64 GB total after upgrading, set `--hicache-size 64`.
+
+TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
+[Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
 
 ## Qualified profile
 
