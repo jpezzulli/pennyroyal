@@ -21,9 +21,9 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --moe-prefill-backend mxfp8|triton  default mxfp8
   --speculative-token-map PATH      optional LeChonk map
   --mm-preprocess-device cpu|cuda:N default cpu
-  --hicache-size GB                 decimal GB per rank (PENNY_HICACHE_SIZE_GB)
-                                    TP1 defaults to 48, TP2 to 32 each (64 total)
-  --hicache-mamba-extra-gb GB       share within that budget (default 2.34)
+  --hicache-size GB                 total host cache in decimal GB (PENNY_HICACHE_SIZE_GB)
+                                    default 48 on TP1, 32 across both GPUs on TP2
+  --hicache-mamba-extra-gb GB       extra Mamba share within that total (default 2.34)
   --nixl on|off                     optional FILE disk tier (default off)
   --nixl-storage-base DIR           required with --nixl on
   --nixl-config PATH                default nixl-posix-frspec.toml
@@ -46,7 +46,7 @@ pennyroyal_prepare_lechonk() {
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
   source "$SCRIPT_DIR/flash-next-options.sh"
   pennyroyal_launch_options lechonk "$@"
-  # Resolve the per-rank budget after overrides. TP2 needs Rust TreeCore for
+  # Pass the whole host budget to the server. TP2 uses Rust TreeCore for
   # coordinated restores. TP1 keeps the default Python tree.
   case "$TP_SIZE" in
     1) : "${PENNY_HICACHE_SIZE_GB:=48}" ;;
