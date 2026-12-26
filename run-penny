@@ -9,7 +9,8 @@
 # through the shell.
 #
 # Usage: ./run-penny [--profile NAME] [--config PATH] [--check] [--show-config]
-#   --profile NAME   next (the only profile; beats an inherited one)
+#   --profile NAME   next (default) or lechonk for LeChonk Nano/Heretic;
+#                    an explicit choice beats an inherited profile
 #   --config PATH    use this saved config instead of the default one
 #   --check          validate the config without a GPU and exit
 #   --show-config    print the resolved configuration and launch command

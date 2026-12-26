@@ -130,6 +130,16 @@ def make_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+def write_lechonk_checkpoint(directory: Path) -> None:
+    directory.mkdir(parents=True)
+    shards = [f"consolidated-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
+    for name in ("params.json", "tekken.json", *shards):
+        (directory / name).write_text("{}")
+    (directory / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict(enumerate(shards))})
+    )
+
+
 def run_helper(directory: str | None = None, budget: str | None = None) -> dict:
     """Run the real shared launcher helper over one pair, as every launch path does.
 
@@ -641,7 +651,7 @@ class DiscoveryTests(FixtureMixin):
                         pc.validate_profile(request, "container")
                     message = str(caught.exception)
                     self.assertIn(f"{retired} is retired in 3.3", message)
-                    self.assertIn("next is the only profile; use next", message)
+                    self.assertIn("use next or lechonk", message)
 
 
 def runtime_max_cache_gb_parser():
@@ -985,7 +995,7 @@ class NativePlanTests(FixtureMixin):
                     pc.load_config("native", path, {}, self.repo)
                 message = str(caught.exception)
                 self.assertIn(f"{retired} is retired in 3.3", message)
-                self.assertIn("next is the only profile; use next", message)
+                self.assertIn("use next or lechonk", message)
                 self.assertEqual(path.read_bytes(), before)
                 blank = self.write_native_config(self.native_env(), profile="")
                 with self.assertRaises(pc.ConfigError):
@@ -1760,8 +1770,8 @@ class LauncherTests(FixtureMixin):
         self.assertEqual(run.returncode, 0)
         self.assertIn("--show-config", run.stdout)
         self.assertIn("--mode {native,container}", run.stdout)
-        # The usage block names the one profile rather than a menu of them.
-        self.assertIn("next (the only profile; beats an inherited one)", run.stdout)
+        # The usage block names the default and lechonk without retired names.
+        self.assertIn("next (default) or lechonk for LeChonk Nano/Heretic", run.stdout)
         for retired in pc.RETIRED_PROFILES:
             self.assertNotIn(retired, run.stdout)
 
@@ -1802,7 +1812,7 @@ class LauncherTests(FixtureMixin):
                 result = run(args, ambient)
                 self.assertEqual(result.returncode, wanted, result.stderr)
                 if wanted == 2:
-                    self.assertIn("next is the only profile", result.stderr)
+                    self.assertIn("use next or lechonk", result.stderr)
                     self.assertFalse(capture.exists())
                 else:
                     self.assertTrue(capture.exists())
@@ -2120,6 +2130,80 @@ class ContainerPlanTests(FixtureMixin):
         pc.write_container_files(plan)
         return plan
 
+    def test_lechonk_host_mount_glob_does_not_change_loader_target(self):
+        host_root = self.base / "models[archive]"
+        write_lechonk_checkpoint(host_root / "Nano")
+        values = {
+            **self.base_values(),
+            "HOST_MODELS_ROOT": str(host_root),
+            "TARGET_MODEL": "/models/Nano",
+            "NIXL": "off",
+        }
+        plan = self.regenerate(values, profile="lechonk")
+        self.assertEqual(plan.errors, [])
+        startup = plan.launch_dir / "config" / "start-lechonk.sh"
+        line = next(
+            line
+            for line in startup.read_text().splitlines()
+            if line.startswith("TARGET_MODEL=")
+        )
+        self.assertEqual(shlex.split(line), ["TARGET_MODEL=/models/Nano"])
+
+    def test_lechonk_loader_visible_glob_is_refused(self):
+        target = "/models/Nano[0]"
+        write_lechonk_checkpoint(self.host_root / "Nano[0]")
+        values = {
+            **self.base_values(),
+            "LAUNCH_DIR": str(self.base / "glob-launch"),
+            "TARGET_MODEL": target,
+            "NIXL": "off",
+        }
+        plan = self.container_plan(values, profile="lechonk")
+        self.assertEqual([issue.key for issue in plan.errors], ["TARGET_MODEL"])
+        self.assertIn("glob characters", plan.errors[0].message)
+
+    def test_generated_lechonk_context_follows_run_sh_switch(self):
+        write_lechonk_checkpoint(self.host_root / "Nano")
+        for label, startup_context, cap, invalid in (
+            ("valid", "16384", "8192", False),
+            ("invalid", "4096", "4096", True),
+        ):
+            with self.subTest(case=label):
+                values = {
+                    **self.base_values(),
+                    "LAUNCH_DIR": str(self.base / f"launch-{label}"),
+                    "TARGET_MODEL": "/models/Nano",
+                    "NIXL": "off",
+                    "CONTEXT_LENGTH": "8192",
+                    "MAX_TOTAL_TOKENS": "16384",
+                }
+                plan = self.regenerate(values, profile="lechonk")
+                self.assertEqual(plan.errors, [])
+                startup = plan.launch_dir / "config" / "start-lechonk.sh"
+                startup.write_text(
+                    startup.read_text()
+                    .replace(
+                        "CONTEXT_LENGTH=8192\n",
+                        f"CONTEXT_LENGTH={startup_context}\n",
+                        1,
+                    )
+                    .replace("MAX_TOTAL_TOKENS=16384\n", f"MAX_TOTAL_TOKENS={cap}\n", 1)
+                )
+                self.assertIn(
+                    "--context-length 8192", (plan.launch_dir / "run.sh").read_text()
+                )
+                reloaded = self.container_plan(values, profile="lechonk")
+                self.assertEqual(reloaded.env["CONTEXT_LENGTH"], "8192")
+                self.assertEqual(reloaded.env["MAX_TOTAL_TOKENS"], cap)
+                self.assertEqual(
+                    [issue.key for issue in reloaded.errors],
+                    ["MAX_TOTAL_TOKENS"] if invalid else [],
+                )
+                if invalid:
+                    self.assertIn(
+                        "must cover CONTEXT_LENGTH", self.messages(reloaded, "error")
+                    )
+
     def test_invalid_rank_fails_for_inherited_and_generated_values(self):
         values = self.base_values()
         native = self.native_plan(self.native_env(), environ={"TP_SIZE": "01"})
@@ -2315,7 +2399,7 @@ class ContainerPlanTests(FixtureMixin):
         self.assertEqual(reloaded.origins["PENNY_MTP_POLICY"], "generated launch files")
         line = [line for line in reloaded.summary if "MTP width policy" in line][0]
         self.assertIn("MTP width policy: recipe default", line)
-        self.assertIn("(unset: 3.3 single-GPU FR-Spec uses fixed-w4", line)
+        self.assertIn("(unset: single-GPU FR-Spec uses fixed-w4 from 3.3 onward", line)
         # The same literal typed with double quotes for the shell is that policy,
         # not a value wrapped in punctuation: the quotes are quoting, the name is
         # the name, and nothing was expanded or evaluated to find out.
@@ -3504,13 +3588,13 @@ class ContainerLaunchGenerationTests(FixtureMixin):
             (
                 {},
                 {},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(unset:",
             ),
             (
                 {"PENNY_MTP_POLICY": ""},
                 {"PENNY_MTP_POLICY": "adaptive"},
-                "3.3 single-GPU FR-Spec uses fixed-w4; older images use tiered",
+                "single-GPU FR-Spec uses fixed-w4 from 3.3 onward. Earlier images use tiered",
                 "(saved blank:",
             ),
             ({"TP_SIZE": "2", "NVIDIA_GPU": "0,1"}, {}, "tiered", "(unset:"),

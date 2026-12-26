@@ -2,7 +2,7 @@
 # Flash-Next FR-Spec. The image provides the runtime and helpers.
 # ./run.sh mounts this directory at /config. Use container paths here.
 # Keep these literal assignments for saved setups and older images.
-# Matching development images also accept ./run.sh [host options] -- [recipe options].
+# With matching 3.5.0 files, use ./run.sh [host options] -- [recipe options].
 set -euo pipefail
 
 # --- Saved settings ---------------------------------------------------------

@@ -75,7 +75,7 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 |---|---|
 | Prebuilt container | [Download the launch files and run the tested image](docker/pennyroyal/README.md). Your configuration, weights, and caches live on the host. |
 | Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
-| Guided setup | [Use the beta configurator](CONFIGURE.md) to write the same configuration files for either installation. |
+| Guided setup | [Run the configurator](CONFIGURE.md) for native or Docker. Choose Flash-Next or LeChonk, then enter the checkpoint path. Mistral’s Nano and Heretic use the same LeChonk settings. |
 
 Penny Royal 3.3 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The only launch profile is `next`. FR-Spec narrows the draft head to 65,536 tokens. The model still verifies proposals against its full vocabulary. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 

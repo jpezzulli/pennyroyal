@@ -27,7 +27,7 @@
 #                              The two choices are separate and must agree.
 #   --nvme-ple                 keep the io_uring-permitting seccomp setting for the
 #                              independent NVMe PLE reader while NIXL is off
-#   --image NAME               container image (default: v3.3.1)
+#   --image NAME               container image (default: v3.5.0)
 #   --port HOST_PORT           published server port (default: 8001)
 #   --gpu IDS                  GPU id list, e.g. 0 or 0,1 (default: 0)
 #   --models DIR               host models root, mounted read-only at /models
@@ -36,7 +36,7 @@
 #   --user UID:GID             identity owning the writable directories (default: 1000:1000)
 #   -- OPTIONS                 pass recipe switches to a matching startup file
 #                              and image. Use paths inside the container.
-#                              The released v3.3.1 image uses saved settings only.
+#                              These switches override the saved settings.
 #   -- --help                  show the selected recipe's options without
 #                              requesting GPUs or mounting data
 #   --help, -h                 this text
@@ -52,7 +52,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- Your host settings ------------------------------------------------------
-IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1}"
+IMAGE="${PENNYROYAL_IMAGE:-ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0}"
 STARTUP="${PENNYROYAL_STARTUP:-$SCRIPT_DIR/config/start-flash-next-frspec.sh}"
 # Empty means: use the NIXL config the selected startup script names itself.
 NIXL_CONFIG="${PENNYROYAL_NIXL_CONFIG:-}"
