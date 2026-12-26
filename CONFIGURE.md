@@ -53,8 +53,6 @@ The checkout's `.venv` is the default.
 
 ## Container setup
 
-> **The 3.5.0 image is coming separately.** Keep your current image and launch files together until the [3.5.0 container](docker/pennyroyal/README.md) is available.
-
 ```bash
 ./configure-penny --container
 ```

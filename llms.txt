@@ -2,7 +2,7 @@
 
 > Penny Royal runs on RTX PRO 6000 Blackwell. Flash-Next ModelOpt NVFP4 is the default. LeChonk Nano uses a fixed NEXTN window with three proposed tokens and four verified positions. Both models run natively or in the same container image.
 
-3.5.0 is available from source. The 3.5.0 container tag is pending. Keep existing image and launcher versions paired.
+[Prebuilt 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Container verification](QUALIFICATION_3.5.0.md#container-verification). Pair the image with the 3.5.0 host launch files.
 
 ## Run Penny Royal
 

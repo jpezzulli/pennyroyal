@@ -33,12 +33,12 @@ W4 NEXTN, 48 GB of host cache and NIXL FILE.
 
 | Profile | Native | Container with host startup |
 |---|---|---|
-| Flash-Next TP1 | Live generation, four clients, media and cache recovery | Final image verification pending |
+| Flash-Next TP1 | Live generation, four clients, media and cache recovery | Both builds passed generation, tools, media, page replay and warm restart |
 | Flash-Next TP2 | CPU launcher and grant checks | CPU argument and device-grant checks |
-| Nano TP1 | Live generation, four clients, media and cache recovery | Final image verification pending |
+| Nano TP1 | Live generation, four clients, media and cache recovery | Both builds passed generation, tools, media and page replay |
 | Nano TP2 | CPU checks of both ranks, shared host pool selection and Rust TreeCore | CPU checks of mounted arguments, budget overrides, FILE and grants |
 
-The two-GPU rows cover source and CPU checks. See [limits](LIMITATIONS.md#nano-on-two-gpus)
+[Container verification](QUALIFICATION_3.5.0.md#container-verification) covers the local and hosted images. The two-GPU rows cover source and CPU checks. See [limits](LIMITATIONS.md#nano-on-two-gpus)
 and [community hardware reports](COMMUNITY-RESULTS.md) for separate coverage.
 
 ### Generation on 3.5.0

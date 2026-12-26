@@ -8,7 +8,7 @@ These are the measured runs behind the [README](README.md#performance). Each mod
 
 **Native qualification passed on [`89b49877a94f`](https://github.com/jpezzulli/pennyroyal/commit/89b49877a94fa88b3561770e99c9be961df8723a).** We ran both models on the same card, one at a time. Both repeated the client, sampling and cache checks on December 25. Nano also repeated the performance, tools and reasoning suites with the coding map. The Flash-Next throughput, full reasoning and tool results come from the December 24 run on `bb950072a3fc`. [Revisions and checks](#revisions-and-checks) gives the scope of each run.
 
-[Settings](#settings) · [Generation](#generation) · [Long context](#long-context) · [Reasoning](#reasoning) · [Tools](#tools) · [Cache reuse](#cache-reuse) · [Clients and media](#clients-and-media) · [Revisions and checks](#revisions-and-checks)
+[Settings](#settings) · [Generation](#generation) · [Long context](#long-context) · [Reasoning](#reasoning) · [Tools](#tools) · [Cache reuse](#cache-reuse) · [Clients and media](#clients-and-media) · [Revisions and checks](#revisions-and-checks) · [Container verification](#container-verification)
 
 ## Settings
 
@@ -292,8 +292,24 @@ The M4 expert reference left EXTEND mode before comparison. Eleven elements diff
 
 The [earlier Flash-Next image](RESULTS.md#flash-next-container-checks-on-december-25) used source `3b36670555c8`. Local and hosted checks covered the order lookup, images, VP9 and H.264 clips, warm restart and streamed page history. The two-model build uses the revised source above. [Package versions and digests](release-3.5.0.json)
 
+### Container verification
+
+We built `89b49877a94f` locally, then pulled the [GitHub build](https://github.com/jpezzulli/pennyroyal/actions/runs/51869235757) by digest. Each image ran both models on one 96 GB RTX PRO 6000 Blackwell. We mounted the checkpoint, startup file and writable caches from the host. The [published image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) uses the same digest.
+
+| Check | Flash-Next | Official Nano |
+|---|---|---|
+| Host startup file | `start-flash-next-frspec.sh` | `start-lechonk.sh` |
+| Automatic GPU KV capacity | 1,513,408 tokens, 7 slots | 4,453,184 tokens, 8 slots |
+| Draft map | Flash-Next FR-Spec | Explicit 64K coding map |
+| Prefix tree | Rust TreeCore | Python UnifiedTreeCore |
+| Local and hosted | Passed | Passed |
+
+Both models looked up a customer and used the returned ID to find order O-9 and its $42.50 total. Both read the top and bottom comments in a screenshot, identified the colors in order in VP9 WebM and H.264 MP4 clips, and recovered a document title from standalone page history in a streamed Responses request. The first local Nano MP4 request returned no final text with greedy sampling and a 2,048-token budget. With the shipped sampling settings it answered in 372 tokens out of 16,384 available.
+
+Flash-Next reused the loading plan and all 48 packed scale files after restarting each image on its original cache mount. Both images matched the expected 219 installed distributions. The registry includes the Docker health check. Podman 5.8.11 dropped it on import, so we supplied the same command and timings to Podman and ran the probe inside the service. [Versions, module hashes and digests](release-3.5.0.json)
+
 ### Coverage by topology
 
 Both Nano launchers support two ranks and select Rust TreeCore with a default host budget of 32 GB per rank. Two-rank evidence covers source and CPU behavior. See [two-GPU limits](LIMITATIONS.md#nano-on-two-gpus) for startup, memory headroom, cold metadata and graph coverage. [Community hardware reports](COMMUNITY-RESULTS.md) stay separate.
 
-The [container](docker/pennyroyal/README.md) follows the source release. Verification covers both host startup files.
+[Launch either model from the same image](docker/pennyroyal/README.md).

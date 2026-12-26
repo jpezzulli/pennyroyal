@@ -1,6 +1,6 @@
 # Run Penny Royal from the prebuilt container
 
-> **The 3.5.0 image is coming separately.** These instructions apply once the image is available. Keep your current container and matching startup files together. [Install 3.5.0 from source](../../BUILD.md#fresh-install) to run it now.
+[Verified 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Get the launch files](#get-the-launch-files) · [Upgrade from 3.3.x](#start-and-verify) · [Container checks](../../QUALIFICATION_3.5.0.md#container-verification)
 
 **One image runs both models.** The image supplies Penny Royal and its
 dependencies. You supply the checkpoint and choose a startup file on the
@@ -223,9 +223,13 @@ IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0'
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-For a digest pin, use the matching hosted image reference from the
-[release record](../../release-3.5.0.json) once verified. Earlier Flash-Next
-images lack the Nano startup helper for two GPUs.
+To pin the exact image we verified, use this reference in place of the tag.
+
+```text
+ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5
+```
+
+[Build and verification record](../../release-3.5.0.json)
 
 **Upgrading from 3.3.x.** Download the [matching files](#get-the-launch-files)
 in a fresh directory or regenerate the folder with the 3.5.0 configurator.

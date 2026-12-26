@@ -1,11 +1,11 @@
 # Penny Royal 3.5.0
 
-**3.5.0 is available from source.** The container is coming separately. [Install or upgrade natively](BUILD.md#fresh-install) · [Container status](docker/pennyroyal/README.md)
+[Native installation](BUILD.md#fresh-install) · [Container guide](docker/pennyroyal/README.md) · [Verified v3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Qualification](QUALIFICATION_3.5.0.md#container-verification)
 
 **If you run Flash-Next on 3.3.1, keep your weights and saved settings.**
 Flash-Next stays the default. Native users need to update one Python
-dependency and rebuild both Rust modules. Docker users should keep their current image and launch files together
-until the 3.5.0 image is available.
+dependency and rebuild both Rust modules. For Docker, update the image
+and host launch files together.
 
 **LeChonk brings Mistral 5 Nano to Penny Royal.** The 95B model activates
 7B parameters per token and gives you a 1,048,576-token context on the same 96 GB RTX PRO
@@ -38,7 +38,11 @@ Keep your working FlashInfer SM120 build and W4 sampler libraries.
 
 Keep the 3.3.1 folder and image for rollback. [Get the matching 3.5 files](docker/pennyroyal/README.md#get-the-launch-files)
 in a fresh directory. Transfer your host paths, GPU selection, port and
-user IDs. The image tag to use once available is `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`.
+user IDs. Pull the same image for either model.
+
+```bash
+docker pull ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0
+```
 
 ### Switching to Nano
 
