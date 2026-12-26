@@ -26,17 +26,8 @@ prepare Docker/NVIDIA support and model/cache directories as described in the
 includes the Flash-Next wizard. The updated wizard uses the same native
 installation and Docker image.
 
-If you cloned Penny Royal and checked out the original tag, use this
-command sequence from a clean checkout to get the updated setup tool.
-
-```bash
-git fetch origin pennyroyal-main-sm120-final
-git switch --detach 46512501c2854982364d6e44d1f82145306d695c
-./configure-penny --help
-```
-
-You can also [download the source with the updated wizard](https://github.com/jpezzulli/pennyroyal/archive/46512501c2854982364d6e44d1f82145306d695c.zip).
-Run the wizard from the extracted directory. For an existing native install,
+If you have the source archive, run the wizard from the extracted directory.
+For an existing native install,
 use that directory as the Penny Royal folder and point `VENV_PATH` at your
 existing Python environment. This keeps `configure-penny` and `run-penny` together.
 
@@ -107,7 +98,18 @@ and uses 40 GB of RAM per rank for HiCache for this run. The files stay unchange
 
 If your model lives at `/srv/models/Heretic` and you mount `/srv/models`
 at `/models`, the checkpoint path inside Docker is `/models/Heretic`.
-The startup file uses paths inside the container.
+The LeChonk loader checks the path it sees inside the container. The host
+folder can contain brackets, for example `/srv/models[archive]`. Keep
+`*`, `?`, `[` and `]` out of the checkpoint path inside Docker and out
+of native checkpoint paths.
+
+**Changing LeChonk context length.** Rerun the wizard with your saved
+file and set the context and token cap together in **Advanced**.
+Leave the cap blank for automatic sizing. An explicit cap must be a
+multiple of 64 and cover the full context. A saved `--context-length`
+in `run.sh` takes precedence over `CONTEXT_LENGTH` in
+`config/start-lechonk.sh`. Editing just the startup file can leave the
+old context in effect.
 
 ## Changing an existing configuration
 
