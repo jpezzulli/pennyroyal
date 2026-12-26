@@ -1,28 +1,33 @@
-# Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
+<a id="build-sglang-for-nvidia-rtx-pro-6000-blackwell-sm120"></a>
 
-Build Penny Royal for Qwen3.8 Flash-Next ModelOpt NVFP4 and its native NEXTN
-head on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
+# Build Penny Royal for NVIDIA RTX PRO 6000 Blackwell (SM120)
+
+Build Penny Royal for Flash-Next ModelOpt NVFP4 or
+[LeChonk Nano](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 [update an existing install](#update-an-existing-install).
 
-Install Penny Royal 3.3.1 from the `pennyroyal-v3.3.1` ref used below.
-[Release notes](RELEASE_NOTES_3.3.1.md) · [Release record](release-3.3.1.json)
+Install Penny Royal 3.5.0 from the `pennyroyal-v3.5.0` ref used below.
+[Release notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json)
 
-For the native preview, start with [Development checkouts](#development-checkouts).
+If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
+For [guided LeChonk setup](CONFIGURE.md#before-you-start), get the updated
+configurator after installing 3.5.0. The original tag has the Flash-Next wizard.
 
-Penny Royal 3.3.1 uses four compiled modules. Set
+Penny Royal 3.5.0 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to
 build the Rust HTTP server. Two more scripts install the Rust cache tree
 and the pair of W4 sampling libraries. Both installation paths below include
 [checks for all four](#native-extensions-for-the-release).
 
 The [prebuilt container](docker/pennyroyal/README.md) includes the compiled
-modules and the NIXL POSIX plugin. Models and writable caches stay on the host.
+modules and the NIXL POSIX plugin for both models. Checkpoints, launch
+settings and writable caches stay on the host.
 The rest of this guide covers native installation.
 
 ## Prerequisites
 
 Use Linux with a working NVIDIA driver for RTX PRO 6000 Blackwell (SM120).
-Install Git, `uv`, CUDA 13.4, GCC/G++ 15, Make, Rust, Cargo, CMake, Meson and
+Install Git, `uv`, CUDA 13.4, GCC/G++ 15, Make, Rust, Cargo, CMake, NASM, Meson and
 `pkg-config`. The fresh install below adds Ninja for FlashInfer. Keep the
 OpenSSL development headers installed. HiCache compiles a helper on first
 use and links it against `libcrypto`.
@@ -30,32 +35,9 @@ use and links it against `libcrypto`.
 Check the [tested versions](#qualified-environment) and
 [host memory and disk requirements](RUN.md#host-memory-and-first-start).
 The [NIXL POSIX installation](#nixl-posix) below is optional. It serves the disk
-tier, which is on by default. With `NIXL=off` the GPU radix cache and the
+tier, enabled by default for Flash-Next and disabled by default for Nano.
+With `--nixl off`, the GPU radix cache and the
 host-RAM HiCache tier need no NIXL packages.
-
-## Development checkouts
-
-The [development branch](https://github.com/jpezzulli/pennyroyal/tree/dev)
-is a native-only preview with no container image or full release qualification.
-Check the [prerequisites](#prerequisites), then clone it into a separate
-directory so you can keep your stable installation.
-
-```bash
-git clone --branch dev https://github.com/jpezzulli/pennyroyal.git pennyroyal-dev
-cd pennyroyal-dev
-git rev-parse HEAD
-```
-
-**Continue directly to [Native build steps](#native-build-steps)** in this
-shell. Skip the release checkout below. To try a particular revision,
-run `git switch --detach <commit>` before building.
-
-Use the [Flash-Next launch guide](RUN.md#configure-and-run) for the default
-recipe. For the [opt-in LeChonk text beta](configs/pennyroyal/LECHONK.md),
-use its direct launcher and check its model requirements and limits.
-The preview prints `Penny Royal DEV` and the short source revision at startup.
-Include the full output of `git rev-parse HEAD` in bug reports and mention
-any local modifications.
 
 ### Optional video support
 
@@ -81,32 +63,16 @@ with a fresh Cargo target directory.
 
 ### Existing native environments
 
-The preview builds libjpeg-turbo from the source bundled in the locked
+Penny Royal builds libjpeg-turbo from the source bundled in the locked
 Rust dependency. The shared server links it statically for LeChonk JPEG
 decoding. Rebuilding the server requires CMake even for Flash-Next users.
 On x86-64, install NASM before building to enable SIMD. The build also
 supports a scalar fallback. No system JPEG development package is needed.
 
-A fresh preview build installs `mistral-common==1.13.0` on Linux x86-64
+A fresh installation includes `mistral-common==1.13.0` on Linux x86-64
 with Python 3.12. LeChonk needs it to read the v15 settings in `tekken.json`.
-To switch an existing 3.3.1 installation to the preview, stop the server
-and save any local edits first. Run these commands from that checkout with
-the public remote named `origin`. The tokenizer update is explicit because
-the editable rebuild skips dependencies.
-
-```bash
-git fetch origin dev
-git switch --detach FETCH_HEAD
-git rev-parse HEAD
-source .venv/bin/activate
-source scripts/pennyroyal/build-env.sh
-export SGLANG_BUILD_RUST_EXTS=_server
-uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
-uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e python
-```
-
-Run [build verification](#build-verification) before restarting. For a new
-environment, use the [native build steps](#native-build-steps) instead.
+If you already have Penny installed, follow the [upgrade steps](#update-an-existing-install)
+for your version. The editable rebuild needs an explicit tokenizer update.
 
 ## Fresh install
 
@@ -114,7 +80,7 @@ For the **stable release**, check out the release tag in Bash, then continue
 with the native build steps in the same shell.
 
 ```bash
-RELEASE_REF='pennyroyal-v3.3.1'
+RELEASE_REF='pennyroyal-v3.5.0'
 git clone https://github.com/jpezzulli/pennyroyal.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
@@ -123,7 +89,7 @@ git switch --detach "$RELEASE_REF"
 
 ### Native build steps
 
-Start in the directory you just cloned for the release or preview. These
+Start in the directory you just cloned. These
 commands build the checked-out revision in its own Python environment.
 
 ```bash
@@ -166,8 +132,9 @@ The last two commands build the Rust tree core and the W4 sampler pair; see
 they are and how to verify all four modules. A fresh install has run them once
 by now, so do not build them again.
 
-For the development preview’s [opt-in LeChonk text beta](configs/pennyroyal/LECHONK.md),
-continue with its checkpoint and launch instructions.
+For the [opt-in LeChonk Nano](configs/pennyroyal/LECHONK.md),
+follow its checkpoint and launch instructions. If you enable the disk tier,
+complete [NIXL POSIX](#nixl-posix) first.
 
 For Flash-Next, complete [NIXL POSIX](#nixl-posix) if you use the disk tier and it is not
 already installed, [download your checkpoints](#reference-and-measured-checkpoints),
@@ -179,15 +146,13 @@ that; compiler paths can also be overridden.
 ## Update an existing install
 
 Stop the server using this checkout and save any local edits. The commands
-assume your public remote is named `origin`. For the preview, use
-[Development checkouts](#development-checkouts) instead. To upgrade to
-the stable release, run these common steps, then follow the section for
+assume your public remote is named `origin`. Run these common steps, then follow the section for
 your installed version. For releases older than 3.1.7,
 [start with a fresh environment](#fresh-install).
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='pennyroyal-v3.3.1'
+RELEASE_REF='pennyroyal-v3.5.0'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
@@ -196,26 +161,53 @@ source scripts/pennyroyal/build-env.sh
 export SGLANG_BUILD_RUST_EXTS=_server   # the editable rebuild builds the Rust HTTP module
 ```
 
-### From 3.3.0
+For all upgrades, use the same [build prerequisites](#prerequisites) as a fresh install. Install the tokenizer package explicitly because the editable rebuild below skips dependency resolution.
 
-Rebuild the Rust HTTP server in the same checkout and virtual environment.
-Checking out the tag alone leaves the old API handlers installed.
-The common steps above select `_server`. Keep your existing FlashInfer build,
-Rust cache tree and W4 libraries.
+```bash
+uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
+```
+
+<a id="from-330"></a>
+
+### From 3.3.1 or 3.3.0
+
+Install CMake and NASM first. For video, install the [FFmpeg development
+headers](#optional-video-support) before rebuilding. Keep the existing
+FlashInfer SM120 build and W4 sampler libraries. Rebuild **both** Rust
+modules. The HTTP server handles the new client and media formats. The
+cache tree must recognize the scale counts returned on disk restores,
+including a zero count on Flash-Next.
 
 ```bash
 uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e python
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py --check
+.venv/bin/python scripts/pennyroyal/w4_sampler/install.py --check
+.venv/bin/python scripts/pennyroyal/flashinfer/install.py --check
 .venv/bin/python -c "import torch, sglang.srt.rust_extensions._server"
 ```
 
-Restart with your existing settings. Look for **Penny Royal 3.3.1** and
-[check the Responses endpoint](RUN.md#check-codex-compatibility). See the
-[Codex and Claude Code settings](CONFIGURATION.md#codex-and-claude-code) before reconnecting.
-You can skip the remaining build steps for this upgrade.
+**Update how you start Penny.** Keep your weights, cache paths and chosen
+limits. The 3.5 recipes call `sglang serve` and accept command-line options.
+
+- If you use `./run-penny`, keep your saved `next` file and run
+  `./run-penny --config /path/to/saved.env --check`.
+- If your script exports variables and calls the recipe in the checkout,
+  those inputs still work. You can [move them into the command](RUN.md#upgrading-your-launcher)
+  one at a time.
+- If you copied the old recipe or edited it in place, start with the
+  [3.5 example](configs/pennyroyal/flash-next.sh.example). Transfer your
+  settings and point your service at the new script. The recipe and its
+  helper files stay together in the checkout.
+
+For an external environment, set `SGLANG_EXE` to its `bin/sglang`. With
+only `PYTHON` set, the recipe uses the adjacent `sglang`. Otherwise it uses
+the checkout’s `.venv`. [Restart Penny](#restart-penny) and check the
+**Penny Royal 3.5.0** banner and the [effective settings](RUN.md#startup-checks).
 
 ### From 3.2.2
 
-3.3.1 keeps the same FlashInfer `0.7.5.post1` pin and the same SM120 module a
+3.5.0 keeps the same FlashInfer `0.7.5.post1` pin and the same SM120 module a
 3.2.2 build already compiled, so no FlashInfer step is needed. What is new is
 the set of native modules a 3.2.2 build did not carry: rebuild the editable
 package so it picks up the Rust HTTP module (`SGLANG_BUILD_RUST_EXTS` was
@@ -277,7 +269,7 @@ Run `scripts/pennyroyal/flashinfer/install.py --check` with the environment’s 
 For upgrades from 3.2.2 or earlier, the editable install builds the Rust
 HTTP module. Run the following two installers for the Rust cache tree and
 the two W4 sampler libraries. A fresh installation already runs both.
-A working 3.3.0 installation can reuse those three modules.
+For 3.3.x, rebuild the cache tree and retain the working W4 pair as described above.
 
 ```bash
 # The Rust tree core (mem_cache.so), then the W4 sampler pair
@@ -295,7 +287,7 @@ HTTP module is the editable install's own output:
 .venv/bin/python -c "import torch, sglang.srt.rust_extensions._server"
 ```
 
-3.3.1 keeps the FlashInfer `0.7.5.post1` family and patches used by 3.3.0.
+3.5.0 keeps the FlashInfer `0.7.5.post1` family and patches used by 3.3.0.
 The [3.3.0 performance measurements](RESULTS.md#penny-royal-33) used CUDA 13.4.92.
 
 Continue with [Restart Penny](#restart-penny).
@@ -311,10 +303,11 @@ do not manually point it at an older namespace.
 
 ## NIXL POSIX
 
-This install is optional. It provides the disk tier of the conversation cache
-(`NIXL=on`, the default). With `NIXL=off` the GPU radix cache and the host-RAM
-HiCache tier run without it, and you can skip this section and its package check
-below. RUN.md covers the switch on every launch route.
+NIXL provides the disk tier of the conversation cache. Flash-Next enables it
+by default. [Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts)
+defaults to off. With `NIXL=off` the GPU and RAM tiers remain active and you
+can skip the native NIXL install and package check. The [container](docker/pennyroyal/README.md#optional-disk-caching)
+already includes the POSIX plugin.
 
 The native NIXL build used upstream commit
 `aecbc3846d92c34c7507a58d776e1fda50ff4fba`, release mode, the supported RTX
@@ -357,7 +350,10 @@ The recorded `nixl-cu13==1.4.0` wheel SHA-256 was
 
 ## Reference and measured checkpoints
 
-The native NEXTN head is part of the target checkpoint. Download **one** Flash-Next model and point `TARGET_MODEL` at its directory.
+Both models include their own NEXTN head. For Mistral 5 Nano, follow the
+[official and Heretic checkpoint instructions](configs/pennyroyal/LECHONK.md#what-you-need).
+For Flash-Next, download **one** of the models below. Pass its directory
+as `--model-path` or set `TARGET_MODEL` in a saved configuration.
 
 The December 3 qualification used the [OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4).
 
@@ -448,6 +444,13 @@ are recorded in [CHANGES.md](CHANGES.md).
 
 ## Advanced details
 
+### Development checkouts
+
+For a development build, use a separate checkout of `dev` and follow the
+[native build steps](#native-build-steps) from its root. The startup
+banner prints `Penny Royal DEV` and the short revision. Include the output
+of `git rev-parse HEAD` and any local edits in bug reports.
+
 <a id="qualified-environment"></a>
 
 ### Build environment
@@ -463,6 +466,7 @@ are recorded in [CHANGES.md](CHANGES.md).
 | PyTorch | `2.13.0+cu130` |
 | FlashInfer | `0.7.5.post1`, plus the accepted SM120 source below |
 | NIXL | `1.4.0` |
+| mistral-common / Transformers | `1.13.0` / `5.12.1` |
 | `sglang-kernel` | `0.4.6.post1` |
 | FastSafetensors / CuTe DSL | `0.5.0` / `4.8.0` |
 | Triton / XGrammar | `3.7.1` / `0.2.1` |
@@ -471,10 +475,9 @@ These are the versions used for the release. A fresh native install can
 resolve newer versions of unpinned packages. Use the release container for
 the packaged environment.
 
-The December 19 [3.3.1 baseline](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.1/docker/pennyroyal/native-baseline.json)
-covers 232 native packages. The image excludes 14 development tools and adds
-`types-PyYAML`. All shared runtime pins match 3.3.0. See the
-[package checks](release-3.3.1.json).
+The [3.5.0 native inventory](docker/pennyroyal/native-baseline.json) covers
+232 distributions. The image excludes 14 development tools and adds the
+pinned `types-PyYAML` package. See the [release record](release-3.5.0.json).
 
 <a id="operator-tuning"></a>
 
@@ -497,14 +500,12 @@ The December 3 measurement run set both explicitly on one GPU.
 
 The release container installs exact versions instead of resolving them.
 The [manifest in this checkout](docker/pennyroyal/native-baseline.json)
-stages the [development change](#development-checkouts) against the 3.3.1
-inventory. Refresh it from the qualified native environment before building
-the release image. It lists each distribution at its exact version including any local
-build tag, classified as a runtime dependency, a build tool, a native-only
-development tool the image excludes, a source build (`nixl`, from the pinned POSIX
-commit below), the editable checkout -- checked against the revision it is built
-from, never against the stale metadata of another checkout -- or the exact version
-of an image-only addition (`types-PyYAML`). FastSafetensors is a runtime pin. The optional `flashinfer-cubin` wheel is absent from the baseline. The packaging gate checks its version and prunes it when installed. Excluding a tool is a claim that nothing
+records the qualified native versions, including local build identifiers.
+It separates runtime and build packages, native development tools, the
+source-built NIXL wheels and the image-only `types-PyYAML` package. The
+image derives its editable SGLang package version from its checkout.
+The Penny Royal startup banner identifies the release separately.
+FastSafetensors is a runtime pin. The optional `flashinfer-cubin` wheel is absent from the baseline. The packaging gate checks its version and prunes it when installed. Excluding a tool is a claim that nothing
 installed asks for it: `pyelftools` looks like a development tool and ships, because
 the retained Humming wheel requires it unconditionally.
 

@@ -17,7 +17,7 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
   Compose and environment image defaults and the `RELEASED_IMAGE` test pin.
   Commit the stamp before qualification and record the candidate SHA.
 - [ ] From the candidate checkout, set `RELEASE_REF` to the intended tag
-  (for example, `pennyroyal-v3.3.1`) and run this Bash check before building.
+  (for example, `pennyroyal-v3.5.0`) and run this Bash check before building.
   It must reject an unstamped candidate even on detached HEAD.
 
 ```bash
@@ -27,24 +27,24 @@ qualification or reverse John's decision to reuse the 27B checks for 3.0.
 ```
 
 - [ ] When carrying fixes back to `dev`, keep its version file at `DEV`.
-  After publication, update the released image defaults and the development
-  preview comparison links on both branches to the new stable tag. Verify
-  that the native preview still prints `Penny Royal DEV` with its source SHA.
+  After publication, update the image defaults and stable release links
+  on both branches. Verify that a native development checkout still prints
+  `Penny Royal DEV` with its source SHA.
 
 ## Validation
 
-Penny Royal 3.3 ships one profile, `next`, for Flash-Next ModelOpt NVFP4
-with native NEXTN and FR-Spec. Check the settings that change on one or
-two GPUs and keep CPU launch checks separate from hardware results.
+Penny Royal 3.5 ships Flash-Next ModelOpt NVFP4 and LeChonk Nano MXFP4.
+Check both profiles. Record the checkpoint, draft map, GPU count and
+settings used. Separate CPU launch checks from hardware results.
 
-- [ ] Maintained profile (Flash-Next native NEXTN MTP): full reasoning, tool, long-context and media suites completed.
+- [ ] Complete the reasoning, tool, long-context and media suites for each maintained profile.
 - [ ] Run the actual Codex client against `/v1/responses`. Verify a streamed reply, a follow-up and a harmless tool call whose result the answer uses. Resume a test conversation with prior tool output and replay a sanitized history containing standalone page context.
 - [ ] Run Claude Code against the Anthropic `/v1/messages` API. Verify a streamed reply, a follow-up and a tool result used in the answer with thinking enabled. Check `/v1/messages/count_tokens` against reported input usage for the same image prompt, including cached input.
 - [ ] Verify Pi used a tool result in a successful Penny Executor task. Record the task ID and serving revision. Run a separate Pi check only if that evidence is missing or the Pi path has changed since the task ran.
 - [ ] In Open WebUI, verify a streamed reply through `/v1/chat/completions` and a follow-up that depends on the previous turn.
 - [ ] Record each client's version, tested server revision, outcome and any gaps on the release item. Use disposable conversations for dedicated tests. Keep credentials and private histories out of the evidence. Direct API probes supplement the client runs.
-- [ ] Maintained profile: prefill/decode speed and time to first token recorded.
-- [ ] Maintained profile: cache restore checked, including correct answers and actual cache reuse.
+- [ ] Record prefill, decode and time to first token for each profile.
+- [ ] Check correct answers and actual cache reuse after restores on each profile.
 - [ ] Check the changed behavior. Link dated evidence for unchanged paths.
 - [ ] New fixes have focused regression checks and completed review.
 - [ ] Results identify the tested source, model and settings. Reused results remain dated; failures are resolved or explicitly discussed.
@@ -53,8 +53,9 @@ two GPUs and keep CPU launch checks separate from hardware results.
 
 - [ ] Beta configurator updated for every accepted user-facing change, including defaults, supported combinations and generated startup settings. Record the checked revision on the release item.
 - [ ] Every new user setting appears where needed: native instructions, host container startup files, environment examples and configurator.
-- [ ] Configurator saves, reloads and passes settings to the launched process.
-- [ ] Defaults agree across native, container and generated launches. Check strict thinking on TP1 and TP2 with every width policy and supported scale backend. TP1 defaults to fixed W4 and 7 requests with 36 Mamba slots. TP2 defaults to tiered and 4 requests with 24 slots. Verify explicit overrides and keep diagnostics off by default.
+- [ ] Verify the configurator saves, reloads and passes settings to the launched process. Identify which models it supports and check the direct commands for the others.
+- [ ] Defaults agree across native, container and generated launches. For Flash-Next, check strict thinking on TP1 and TP2 with every width policy and supported scale backend. TP1 defaults to fixed W4 and 7 requests with 36 Mamba slots. TP2 defaults to tiered and 4 requests with 24 slots. Verify explicit overrides and keep diagnostics off by default.
+- [ ] Check both Nano launchers with fixed W4, explicit and omitted draft maps, and NIXL on and off. Check the two-device grant, Rust tree and 32 GB per rank on TP2, and the 48 GB default on TP1.
 - [ ] Check the RTX PRO 6000 Blackwell launch settings for TP1 and TP2. Record which GPU configurations ran, the actual image identity and its size. The image retains Ampere and Ada build targets. Rust Chat processes images on CPU.
 - [ ] Fresh-install and upgrade instructions fetch the correct files, including setup updates made after a runtime release.
 - [ ] Version references, image defaults and compatibility hashes are updated.
@@ -67,12 +68,12 @@ two GPUs and keep CPU launch checks separate from hardware results.
 ## README and documentation
 
 - [ ] Configuration reference completed after release scope and defaults are agreed: all supported settings and overrides, defaults and recommendations for each profile, where to set them, interactions, and restart/cache effects (see [CONFIGURATION.md](CONFIGURATION.md)). Record the checked revision on the release item.
-- [ ] Update the [README](README.md#documentation), `llms.txt`, release notes and machine-readable release JSON together. Follow their links to the current setup and download instructions, including the native and Docker upgrade paths.
+- [ ] Update the [README](README.md#documentation), `llms.txt`, release notes, qualification report and companion JSON files together. Document how to migrate copied launchers and saved settings. Follow their links to the current setup and download instructions, including the native and Docker upgrade paths.
 - [ ] Check [limitations](LIMITATIONS.md), [memory and persistence](MEMORY-AND-PERSISTENCE.md), [backends](BACKENDS.md) and affected specialist guides against the actual launchers. Check defaults, supported checkpoints, cache locations, units, and what a restart reuses.
 - [ ] Separate [community reports](COMMUNITY-RESULTS.md) from [release measurements](RESULTS.md). Label the tested version, hardware, topology and settings. Keep prior measurements with their original conditions. Record the checked revision on the release item.
 - [ ] Human-readable wording; no defensive qualification boilerplate. In public copy, call the model’s original FP8 expert scales “default scales” and the losslessly compressed representation “packed scales.”
 - [ ] Search terms, descriptive headings and canonical links preserved.
-- [ ] Current results shown for the maintained profile; deprecated-profile and earlier results linked as dated history.
+- [ ] Show current results for each maintained profile and link earlier results as dated history.
 - [ ] Penny Royal name, approved logo assets and light/dark presentation are consistent.
 - [ ] Native SGLang mean/peak measurements follow `RESULTS.md`; client wall-time rates stay separately labelled.
 - [ ] README, setup-guide links and section anchors checked.
@@ -94,7 +95,7 @@ two GPUs and keep CPU launch checks separate from hardware results.
 
 For substantial changes to the loader, GPU build stack, dependencies or
 Dockerfile, build the candidate locally from the exact source and recipe first.
-Verify package parity and run generation and tool calls on the maintained
+Verify package parity and run generation and tool calls on each maintained
 profile on the target hardware. Then build that source and recipe in GitHub
 Actions and verify the hosted image and digest before publication. For minor
 packaging changes, build and smoke-test the candidate image. Record any agreed

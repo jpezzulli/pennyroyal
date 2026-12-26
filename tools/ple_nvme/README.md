@@ -37,20 +37,22 @@ may download dependencies; inference needs no network access to this snapshot.
 
 ## Select in the existing recipe
 
-Retain the recipe's usual compiler-cache, NIXL, template and GPU settings:
+Run the Flash-Next recipe from the checkout with your model and cache paths.
 
 ```bash
-export TARGET_MODEL=/path/to/original-checkpoint
-export PENNY_PLE_BACKEND=nvme
-export PENNY_PLE_NVME_MODEL=/path/on/local-nvme/flash-next-ple
-bash configs/pennyroyal/serve-flash-next-frspec.sh
+bash configs/pennyroyal/serve-flash-next-frspec.sh \
+  --model-path /path/to/original-checkpoint \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl" \
+  --ple-backend nvme \
+  --ple-nvme-model /path/on/local-nvme/flash-next-ple
 ```
 
-Set `PENNY_PLE_BACKEND=ram` to return to the original pinned table. If the NVMe
+Use `--ple-backend ram` to return to the original pinned table. If the NVMe
 reader fails to start, the launcher reports the error and stops.
 
 Eligible SM120 Flash-Next launches select row-wise FP8 automatically.
-See [online FP8](../../FP8.md) for the private overrides and
+See [online FP8](../../FP8.md) for the launch options and
 [Docker setup](../../NVME-PLE.md#inside-the-container) for mounted paths.
 The optional reader is imported only in NVMe mode; its registration also requires
 the explicit mode, so RAM launches skip plugin discovery.

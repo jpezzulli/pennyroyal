@@ -24,8 +24,11 @@ prepare Docker/NVIDIA support and model/cache directories as described in the
 The native launcher reports `Penny Royal DEV` and its source revision
 when you use a development checkout. For the published 3.5.0 runtime,
 see the [release guides](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch).
+
 The original `pennyroyal-v3.5.0` tag includes the Flash-Next wizard.
-Guided LeChonk setup followed the tag.
+For guided LeChonk setup on the release, use the
+[updated download or Git instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/CONFIGURE.md#before-you-start).
+If you're already on `dev`, run the wizard from this checkout.
 
 ## Upgrading from 3.3.1
 
@@ -209,7 +212,8 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Run this from the 3.5.0 checkout.
+even if your shell exports an older pin. Run this from the checkout
+containing the updated wizard.
 
 ```bash
 ./configure-penny --container --config /path/to/copied.env

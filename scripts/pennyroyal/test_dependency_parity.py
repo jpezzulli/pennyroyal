@@ -472,16 +472,16 @@ class DependencyParityTests(unittest.TestCase):
         self.assertNotIn("flashinfer-cubin", MANIFEST["packages"])
         self.assertNotIn("https://flashinfer.ai/whl", MODULE.indexes(MANIFEST))
         self.assertEqual(self.problems(qualified_environment()), [])
-        # The stale editable metadata is provenance of the actual observation, not
-        # a runtime source: check judges the checkout-derived version instead.
+        # Record the qualified editable version here. The image check derives
+        # its expected package version from the image source revision.
         self.assertEqual(
-            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev885+gda294e3b3"
+            MANIFEST["packages"]["sglang"]["version"], "0.5.24.dev1447+g1d84dc237"
         )
         self.assertEqual(MANIFEST["qualified"]["environment"], ".venv")
         self.assertEqual(MANIFEST["qualified"]["interpreter"], ".venv/bin/python")
         self.assertEqual(
             MANIFEST["qualified"]["sglang_source"],
-            "332aa244c55cc3bd11829b664323d7673b53c2bd",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         additions = sum(
             1
@@ -629,17 +629,16 @@ class DependencyParityTests(unittest.TestCase):
             MANIFEST["packages"]["fastsafetensors"]["sha256"],
             "cf8085203d83abbf2ea37edfb4b007cf1de521ab1cd29b46935f611d68c80d7d",
         )
-        # The capture names the real qualified interpreter and imported source, not
-        # the earlier editable origin's stale metadata; the recorded paths are
-        # portable relative to the native install root of the manifest.
-        self.assertEqual(QUALIFIED["inspected"], "2026-12-19")
+        # The capture identifies the qualified interpreter and source. Paths
+        # are relative to the native install root.
+        self.assertEqual(QUALIFIED["inspected"], "2026-12-25")
         self.assertEqual(
             QUALIFIED["package_list_sha256"],
-            "b24f8b6f3d8b98953ea9478042b1ac03bf9751f1184f759b79780524130ebf22",
+            "edf8b173cbea86dc74181ea446f67e8a7071fd176e3c4402500a441152f29aca",
         )
         self.assertEqual(
             QUALIFIED["sglang_source"],
-            "332aa244c55cc3bd11829b664323d7673b53c2bd",
+            "1d84dc23786c6c3416a8e4e6740bcc14f4e8a55a",
         )
         self.assertEqual(MODULE.ACCEPTED_HUMMING_INSTALLED, "0.1.10")
         self.assertEqual(

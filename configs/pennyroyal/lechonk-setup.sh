@@ -3,7 +3,7 @@ pennyroyal_lechonk_help() {
   cat <<'HELP'
 Usage: serve-lechonk.sh --model-path DIR --cache-base DIR [options]
 
-LeChonk beta uses vision and bundled NEXTN on one or two SM120 GPUs.
+LeChonk Nano uses vision and bundled NEXTN on one or two SM120 GPUs.
 Switches override saved settings and environment values. Grant both GPUs for TP2
 with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --model-path DIR                  local Mistral checkpoint (TARGET_MODEL)

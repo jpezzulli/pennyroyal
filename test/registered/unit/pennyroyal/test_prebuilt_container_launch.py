@@ -2151,7 +2151,7 @@ def test_lechonk_native_cli_and_startup_report(tmp_path, capsys):
             assert not args.language_model_only
             run_native_to_http(args)
             report = capsys.readouterr().out
-            assert "Penny Royal LeChonk beta" in report
+            assert "Penny Royal LeChonk Nano" in report
             assert f"Context: {32768 if overrides else 8192}" in report
             assert (
                 f"KV cap: {65536 if overrides else 'automatic'} | KV: fp8_e4m3"
