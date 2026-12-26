@@ -20,7 +20,7 @@ performance defaults are unchanged from 3.1.
 
 ## Update
 
-Native users can follow [BUILD.md](BUILD.md). Container users should pull
+Native users can follow [BUILD.md](../BUILD.md). Container users should pull
 `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.1` and restart with their existing
 external configuration. Fresh launch files and the beta configurator select
 the new image; an explicit older image pin in saved settings survives until
