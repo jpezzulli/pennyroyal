@@ -30,13 +30,20 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 
 ## Launch options
 
-For a native install, run this from the repository root. The script uses the default checkout `.venv`.
+For a native install, run this from the repository root. The script uses
+the checkout's `.venv` and starts `sglang serve`. The guided configurator
+covers Flash-Next. For Nano, save this command in your own script.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh \
   --model-path /models/NemoChonk-Nano-95B-A7B-Preview \
   --cache-base "$HOME/.cache/pennyroyal"
 ```
+
+For Heretic, change `--model-path` to the directory holding its four
+shards. Keep the rest of the command. With [Docker](../../docker/pennyroyal/README.md#lechonk-nano),
+choose `--startup config/start-lechonk.sh` before `--` and put the model
+path inside the container after it.
 
 For an external environment, set `SGLANG_EXE` to its `bin/sglang`. If you
 set `PYTHON` too, use the same environment. With only `PYTHON` set, the
@@ -84,9 +91,9 @@ HiCache is on. The two `--mm-preprocess-cache-*` settings control the
 Leave them unset for the Rust server. A shared directory requires a positive
 MiB budget.
 
-`--kv-cache-dtype fp8_e4m3` selects [FP8 KV](#optional-fp8-kv-cache),
-`--dsa-indexer b12x` selects the [bundled indexer](#opt-in-bundled-indexer), and
-`--moe-prefill-backend mxfp8` selects [MXFP8 prefill](#opt-in-native-mxfp8-expert-prefill).
+The defaults are `--kv-cache-dtype fp8_e4m3` for [FP8 KV](#kv-cache-precision),
+`--dsa-indexer b12x` for the [bundled indexer](#bundled-sparse-indexer) and
+`--moe-prefill-backend mxfp8` for [MXFP8 prefill](#expert-prefill-precision).
 The recipe also reads
 `WATCHDOG_TIMEOUT` and `SGLANG_MAMBA_CONV_DTYPE` from the environment.
 It serves `pennyroyal` on `0.0.0.0:8001` without

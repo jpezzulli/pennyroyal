@@ -67,6 +67,7 @@
     "release_tree": "5f78b31802940ea15774965c44a3f4e5c955783a"
   },
   "changes": [
+    "Native recipes now run sglang serve and accept command-line switches. Docker forwards recipe options after -- with matching 3.5.0 host files.",
     "Mistral 5 Nano MXFP4 including official and Heretic checkpoints, with native and mounted startup files for one or two GPUs",
     "Recommended opt-in Nano 64K coding map. Build with --variant coding and select with --speculative-token-map. No map loads by default.",
     "One container image for both models. Choose the startup file, checkpoint, GPU grant, host cache and disk mounts at launch.",
@@ -76,6 +77,45 @@
     "Shared Nano host pages with private recurrent state on TP2. Rust TreeCore, 32 GB per rank unless overridden.",
     "Nano sampling defaults 1/1/0.005 across Chat Completions, Responses and Messages when model defaults apply."
   ],
+  "launcher_upgrade": {
+    "from": "3.3.x",
+    "guide": "RUN.md#upgrading-your-launcher",
+    "before_after": "RUN.md#before-and-after",
+    "native": {
+      "next": "configs/pennyroyal/serve-flash-next-frspec.sh",
+      "lechonk": "configs/pennyroyal/serve-lechonk.sh",
+      "editable_flash_next_example": "configs/pennyroyal/flash-next.sh.example",
+      "copied_recipe": "Call the recipe in the updated checkout. Transfer paths and overrides to your wrapper.",
+      "executable_order": ["SGLANG_EXE", "sglang beside PYTHON", ".venv/bin/sglang"],
+      "precedence": ["explicit recipe switch", "matching environment variable", "recipe default"],
+      "switches": {
+        "TARGET_MODEL": "--model-path",
+        "CACHE_BASE": "--cache-base",
+        "TP_SIZE": "--tp-size",
+        "PENNY_HICACHE_SIZE_GB": "--hicache-size",
+        "NIXL": "--nixl",
+        "NIXL_STORAGE_BASE": "--nixl-storage-base"
+      }
+    },
+    "guided_setup": {
+      "supported_models": ["Flash-Next"],
+      "saved_next_files_compatible": true,
+      "check_native": "./run-penny --config PATH --check",
+      "run_penny_forwards_recipe_switches": false,
+      "regenerate_docker": "./configure-penny --container --config PATH",
+      "guide": "CONFIGURE.md#update-the-setup-files"
+    },
+    "docker": {
+      "replace_host_files": true,
+      "download": "docker/pennyroyal/README.md#get-the-launch-files",
+      "usage": "./run.sh [host options] -- [recipe options]",
+      "host_startup_option": "--startup",
+      "flash_next": "config/start-flash-next-frspec.sh",
+      "nano": "config/start-lechonk.sh",
+      "recipe_paths": "inside the container",
+      "disable_file_example": "./run.sh --no-nixl -- --nixl off"
+    }
+  },
   "native_qualification": {
     "date": "2026-12-25",
     "source": "89b49877a94fa88b3561770e99c9be961df8723a",

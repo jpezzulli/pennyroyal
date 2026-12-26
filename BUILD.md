@@ -1,4 +1,6 @@
-# Build SGLang for NVIDIA RTX PRO 6000 Blackwell (SM120)
+<a id="build-sglang-for-nvidia-rtx-pro-6000-blackwell-sm120"></a>
+
+# Build Penny Royal for NVIDIA RTX PRO 6000 Blackwell (SM120)
 
 Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 [LeChonk Nano](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
@@ -7,7 +9,7 @@ Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 Install Penny Royal 3.5.0 from the `pennyroyal-v3.5.0` ref used below.
 [Release notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json)
 
-For the native preview, start with [Development checkouts](#development-checkouts).
+If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
 
 Penny Royal 3.5.0 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to
@@ -31,32 +33,9 @@ use and links it against `libcrypto`.
 Check the [tested versions](#qualified-environment) and
 [host memory and disk requirements](RUN.md#host-memory-and-first-start).
 The [NIXL POSIX installation](#nixl-posix) below is optional. It serves the disk
-tier, which is on by default. With `NIXL=off` the GPU radix cache and the
+tier, enabled by default for Flash-Next and disabled by default for Nano.
+With `--nixl off`, the GPU radix cache and the
 host-RAM HiCache tier need no NIXL packages.
-
-## Development checkouts
-
-The [development branch](https://github.com/jpezzulli/pennyroyal/tree/dev)
-is a native-only preview with no container image or full release qualification.
-Check the [prerequisites](#prerequisites), then clone it into a separate
-directory so you can keep your stable installation.
-
-```bash
-git clone --branch dev https://github.com/jpezzulli/pennyroyal.git pennyroyal-dev
-cd pennyroyal-dev
-git rev-parse HEAD
-```
-
-**Continue directly to [Native build steps](#native-build-steps)** in this
-shell. Skip the release checkout below. To try a particular revision,
-run `git switch --detach <commit>` before building.
-
-Use the [Flash-Next launch guide](RUN.md#configure-and-run) for the default
-recipe. For the [opt-in LeChonk Nano](configs/pennyroyal/LECHONK.md),
-use its direct launcher and check its model requirements and limits.
-The preview prints `Penny Royal DEV` and the short source revision at startup.
-Include the full output of `git rev-parse HEAD` in bug reports and mention
-any local modifications.
 
 ### Optional video support
 
@@ -90,25 +69,8 @@ supports a scalar fallback. No system JPEG development package is needed.
 
 A fresh installation includes `mistral-common==1.13.0` on Linux x86-64
 with Python 3.12. LeChonk needs it to read the v15 settings in `tekken.json`.
-To switch an existing 3.3.1 installation to the preview, stop the server
-and save any local edits first. Run these commands from that checkout with
-the public remote named `origin`. The tokenizer update is explicit because
-the editable rebuild skips dependencies.
-
-```bash
-git fetch origin dev
-git switch --detach FETCH_HEAD
-git rev-parse HEAD
-source .venv/bin/activate
-source scripts/pennyroyal/build-env.sh
-export SGLANG_BUILD_RUST_EXTS=_server
-uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
-uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e python
-.venv/bin/python scripts/pennyroyal/rust_tree/install.py
-```
-
-Run [build verification](#build-verification) before restarting. For a new
-environment, use the [native build steps](#native-build-steps) instead.
+If you already have Penny installed, follow the [upgrade steps](#update-an-existing-install)
+for your version. The editable rebuild needs an explicit tokenizer update.
 
 ## Fresh install
 
@@ -125,7 +87,7 @@ git switch --detach "$RELEASE_REF"
 
 ### Native build steps
 
-Start in the directory you just cloned for the release or preview. These
+Start in the directory you just cloned. These
 commands build the checked-out revision in its own Python environment.
 
 ```bash
@@ -182,9 +144,7 @@ that; compiler paths can also be overridden.
 ## Update an existing install
 
 Stop the server using this checkout and save any local edits. The commands
-assume your public remote is named `origin`. For the preview, use
-[Development checkouts](#development-checkouts) instead. To upgrade to
-the stable release, run these common steps, then follow the section for
+assume your public remote is named `origin`. Run these common steps, then follow the section for
 your installed version. For releases older than 3.1.7,
 [start with a fresh environment](#fresh-install).
 
@@ -225,12 +185,23 @@ uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e pyth
 .venv/bin/python -c "import torch, sglang.srt.rust_extensions._server"
 ```
 
-Keep your saved Flash-Next settings. Run `./run-penny --config /path/to/saved.env --check`,
-then [restart Penny](#restart-penny) and check the **Penny Royal 3.5.0**
-banner. If you call the recipe directly with an external environment, set
-`SGLANG_EXE` to its `bin/sglang`. If only `PYTHON` is set, the recipe uses
-the adjacent `sglang` executable. Otherwise it uses the checkout’s
-`.venv`. No settings conversion is needed.
+**Update how you start Penny.** Keep your weights, cache paths and chosen
+limits. The 3.5 recipes call `sglang serve` and accept command-line options.
+
+- If you use `./run-penny`, keep your saved `next` file and run
+  `./run-penny --config /path/to/saved.env --check`.
+- If your script exports variables and calls the recipe in the checkout,
+  those inputs still work. You can [move them into the command](RUN.md#upgrading-your-launcher)
+  one at a time.
+- If you copied the old recipe or edited it in place, start with the
+  [3.5 example](configs/pennyroyal/flash-next.sh.example). Transfer your
+  settings and point your service at the new script. The recipe and its
+  helper files stay together in the checkout.
+
+For an external environment, set `SGLANG_EXE` to its `bin/sglang`. With
+only `PYTHON` set, the recipe uses the adjacent `sglang`. Otherwise it uses
+the checkout’s `.venv`. [Restart Penny](#restart-penny) and check the
+**Penny Royal 3.5.0** banner and the [effective settings](RUN.md#startup-checks).
 
 ### From 3.2.2
 
@@ -377,7 +348,10 @@ The recorded `nixl-cu13==1.4.0` wheel SHA-256 was
 
 ## Reference and measured checkpoints
 
-The native NEXTN head is part of the target checkpoint. Download **one** Flash-Next model and point `TARGET_MODEL` at its directory.
+Both models include their own NEXTN head. For Mistral 5 Nano, follow the
+[official and Heretic checkpoint instructions](configs/pennyroyal/LECHONK.md#what-you-need).
+For Flash-Next, download **one** of the models below. Pass its directory
+as `--model-path` or set `TARGET_MODEL` in a saved configuration.
 
 The December 3 qualification used the [OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4).
 
@@ -467,6 +441,13 @@ API process; RUN lists the functional startup checks. Focused source regressions
 are recorded in [CHANGES.md](CHANGES.md).
 
 ## Advanced details
+
+### Development checkouts
+
+For a development build, use a separate checkout of `dev` and follow the
+[native build steps](#native-build-steps) from its root. The startup
+banner prints `Penny Royal DEV` and the short revision. Include the output
+of `git rev-parse HEAD` and any local edits in bug reports.
 
 <a id="qualified-environment"></a>
 

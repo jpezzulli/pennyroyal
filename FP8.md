@@ -19,14 +19,18 @@ for measurements and timing definitions.
 
 ## Launching it
 
-Use the normal Flash-Next launcher; nothing else to set:
+The [Flash-Next launcher](RUN.md#launch-flash-next-with-fr-spec) selects
+online FP8 automatically. This example keeps the default disk tier.
 
 ```bash
-export TARGET_MODEL=/path/to/compatible-flash-next-checkpoint
-configs/pennyroyal/serve-flash-next-frspec.sh
+configs/pennyroyal/serve-flash-next-frspec.sh \
+  --model-path /path/to/compatible-flash-next-checkpoint \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl"
 ```
 
-The saved private overrides remain for compatibility and debugging:
+To override the selection, use `--online-fp8 off` or `--online-fp8 on`.
+The corresponding environment settings still work.
 `SGLANG_SM120_ONLINE_MXFP8=false` pins the original path, and `=true` forces
 the conversion even where automatic eligibility would decline. An explicit
 request on unsupported hardware still fails at startup. These values are part
@@ -111,7 +115,7 @@ precision modes.
 
 That review used
 [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4).
-The [3.3 setup guide](BUILD.md#reference-and-measured-checkpoints) lists current checkpoints.
+The [setup guide](BUILD.md#reference-and-measured-checkpoints) lists current checkpoints.
 Use the Qwen3.8 Flash-Next architecture, ModelOpt NVFP4
 expert layout, tokenizer/FR-Spec mapping, native-MTP shape and expected
 unquantized projection structure.

@@ -1,8 +1,8 @@
 # Penny Royal backends on RTX PRO 6000
 
 Penny Royal 3.5.0 serves both models through the Rust HTTP frontend.
-Flash-Next uses the Rust cache tree. The opt-in [LeChonk Nano](configs/pennyroyal/LECHONK.md)
-uses UnifiedTreeCore with its own Mamba state, sparse index and FP8 scales.
+Flash-Next uses the Rust cache tree. [LeChonk Nano](configs/pennyroyal/LECHONK.md)
+uses Python UnifiedTreeCore on one GPU and Rust TreeCore on two.
 The recipes select different GPU kernels and use separate cache namespaces.
 
 <a id="lechonk-nano-beta"></a>
@@ -16,8 +16,7 @@ indexer gives each query an independent group. Larger batches retain the
 shared layout. On TP1, tied zero scores at the boundary can change which
 IDs are selected. On TP2, grouped decode, W4 verification and fused prefill
 break ties by keeping higher logical positions first. Each rank maps those
-positions to its own cache slots. The host cache uses Python TreeCore at
-TP1 and Rust TreeCore at TP2. The [B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
+positions to its own cache slots. The [B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md)
 describe the bundled code and upstream credits.
 
 ## Qwen3.8 Flash-Next
@@ -41,7 +40,7 @@ fraction. You can also select CUTLASS. [Community members](COMMUNITY-RESULTS.md#
 tested `3.2.0-tp2-test` and 3.2.1 on two GPUs, and that remains the GPU
 evidence for this path. For 3.2.2 we checked the two-GPU launch settings on
 CPU and tested serving on one GPU; 3.5.0 checks launch settings on CPU as well.
-[Launch selection](configs/pennyroyal/qfn-execution.sh) · [3.3 results](RESULTS.md#penny-royal-33) · [3.2.2 results](RESULTS.md#penny-royal-322) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
+[Launch selection](configs/pennyroyal/qfn-execution.sh) · [3.5.0 results](RESULTS.md#penny-royal-350) · [3.3 results](RESULTS.md#penny-royal-33) · [3.2.2 results](RESULTS.md#penny-royal-322) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
 ## Serving path (Rust)
 
@@ -102,8 +101,8 @@ pairs FlashInfer 0.7.5.post1 with CuTe DSL 4.8.0. [Build guide](BUILD.md)
 
 [Online FP8](FP8.md) converts eligible dense projections, HyperConnection
 mix weights and the output head at load time. Expert scale packing is a
-separate choice. Both single-GPU recipes enable wider verification kernels.
-On two GPUs only FR-Spec enables them by default. Eligible batches of 17–64
+separate choice. The Flash-Next FR-Spec recipe enables wider verification
+kernels on one or two GPUs. Eligible batches of 17–64
 rows can use the wider projection, output-head and Triton HC MIX2 kernels.
 The two-GPU MIX2 path also requires the standard two-rank layout and
 non-deterministic execution.

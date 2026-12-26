@@ -11,9 +11,10 @@ The offline builder needs PyTorch, the local model's `params.json` and `tekken.j
 and the [32K seed from Joshua8-AI/elena](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt).
 The builder checks the exact seed and Tekken v15 file bytes before
 building the map. Even a reformatted `tekken.json` will fail this check.
-The official `mistralai/NemoChonk-Nano-95B-A7B-Preview` checkpoint used for
-3.5.0 and the earlier `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` fixture
-have the same checked tokenizer digest. Flash-Next uses a different map.
+The official `mistralai/NemoChonk-Nano-95B-A7B-Preview` and
+`synthetic0x/NemoChonk-Nano-95B-A7B-Heretic` checkpoints share the
+checked tokenizer digest. The 3.5.0 qualification used the official
+checkpoint. Flash-Next uses a different map.
 
 From the repository root, set `MODEL` to the local LeChonk checkpoint.
 If the seed is already available, skip the download.

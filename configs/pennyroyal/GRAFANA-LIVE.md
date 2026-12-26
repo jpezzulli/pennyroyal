@@ -9,8 +9,17 @@ watching right now sees.
 
 ## Turn it on
 
-Two settings, both in your Pennyroyal settings file (see
-`configs/pennyroyal/pennyroyal.env.example`), both absent by default:
+On a direct Flash-Next or Nano launch, add both switches to the recipe
+command. Give the path to the token file, keeping the token itself out of
+the command and logs.
+
+```text
+--grafana-live-url wss://grafana.example.org/api/live/push/pennyroyal \
+--grafana-live-token-file /etc/pennyroyal/grafana-live.token
+```
+
+For a saved Flash-Next setup, use these keys in the
+[settings file](pennyroyal.env.example). Both default to off.
 
 ```
 PENNY_GRAFANA_LIVE_URL=wss://grafana.example.org/api/live/push/pennyroyal
@@ -66,9 +75,9 @@ path goes in front of the route:
 For a container the token path is a path **inside** the container, and you mount
 it yourself: no mount, service or port is added for it.
 
-Point `PENNYROYAL_IMAGE` at a Live-capable 3.3 image first — the shipped default
-in `docker/pennyroyal/compose.yaml` is an older tag, and an image without the
-publisher simply publishes nothing. Then a compose override beside it is enough:
+The [Compose file](../../docker/pennyroyal/compose.yaml) defaults to the
+3.5.0 image and forwards both settings. Use a Compose override alongside
+it to mount the token read-only.
 
 ```yaml
 # docker/pennyroyal/compose.override.yaml
@@ -96,15 +105,15 @@ before the `exec docker` at the end:
 docker_args+=(--volume "/etc/pennyroyal/grafana-live.token:/run/secrets/grafana-live.token:ro")
 ```
 
-A folder generated with Live off forwards neither name and stays off however the
-shell looks today: `--check` reads the folder's own `-e` lines, so it reports
-what that folder will start rather than what is exported now.
-A hand-written `docker run` needs the same: two `-e` pairs and one read-only
-mount.
+For a one-time override with the [3.5.0 launcher](../../docker/pennyroyal/README.md#recipe-switches),
+pass both switches after `--` and use the mounted path
+`/run/secrets/grafana-live.token`. The host still needs the read-only
+mount. The configurator's `--check` reads the saved settings in the
+generated folder. It cannot see one-time overrides.
 
-## Needs a 3.3 frontend
+<a id="needs-a-33-frontend"></a>
 
-The publisher is part of the 3.3 Rust frontend and is only reached when the
-server runs with `--enable-metrics`, which the maintained recipes and the
-generated startup files already pass. Without it — or on an older image or
-checkout — the server launches normally and publishes nothing.
+## Runtime requirements
+
+The Rust server publishes when metrics and both Live settings are enabled.
+The supplied Flash-Next and Nano recipes already pass `--enable-metrics`.
