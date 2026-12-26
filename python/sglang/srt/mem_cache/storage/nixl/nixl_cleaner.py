@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # GiB units: the cache byte budget is configured in gibibytes.
 GIBIBYTE = 1024**3
 _DEFAULT_INTERVAL_SEC = 30.0
+_QUOTA_REFRESH_SEC = 300.0
 _DEFAULT_RECHECK_GROUPS = 50
 _REFRESH_QUEUE_SIZE = 64
 _REFRESH_STOP = object()
@@ -307,6 +308,13 @@ class HiCacheL3Cleaner:
         self._thread: Optional[threading.Thread] = None
         # Jobs carry only key metadata; this thread owns path routing.
         self._refresh_queue: queue.Queue = queue.Queue(maxsize=_REFRESH_QUEUE_SIZE)
+        self._disk_usage_uncertain = False
+        self._scan_complete = True
+        self._quota_estimate: Optional[int] = None
+        self._quota_baseline_at = 0.0
+        self._quota_samples: dict[int, int] = {}
+        self._quota_root_ids: dict[str, tuple[int, int]] = {}
+        self._statvfs_cache: dict[str, Any] = {}
 
     def start(self) -> None:
         """Start the cleaner thread on TP rank 0."""
@@ -314,6 +322,7 @@ class HiCacheL3Cleaner:
             return
         if self._thread is not None and self._thread.is_alive():
             return
+        self._invalidate_quota()
         self._thread = threading.Thread(
             target=self._loop, name="hicache-l3-cleaner", daemon=True
         )
@@ -369,10 +378,14 @@ class HiCacheL3Cleaner:
     def _disk_usage_pct(self, path: str) -> float:
         try:
             stat = os.statvfs(path)
+            self._statvfs_cache[path] = stat
         except OSError:
+            self._statvfs_cache.pop(path, None)
+            self._disk_usage_uncertain = True
             return 0.0
         total = stat.f_blocks * stat.f_frsize
         if total == 0:
+            self._disk_usage_uncertain = True
             return 0.0
         available = stat.f_bavail * stat.f_frsize
         return 100.0 * (total - available) / total
@@ -433,17 +446,101 @@ class HiCacheL3Cleaner:
             if job is not _REFRESH_STOP:
                 self._refresh_mtime(job)
 
+    def _invalidate_quota(self) -> None:
+        self._quota_estimate = None
+        self._quota_baseline_at = 0.0
+        self._quota_samples = {}
+        self._quota_root_ids = {}
+
+    def _quota_sample(self) -> tuple[dict[int, int], dict[str, tuple[int, int]]]:
+        """Sample used bytes once per filesystem and identify every root."""
+        samples: dict[int, int] = {}
+        root_ids: dict[str, tuple[int, int]] = {}
+        for path in self.storage_dirs:
+            info = os.stat(path)
+            root_ids[os.path.abspath(path)] = (info.st_dev, info.st_ino)
+            if info.st_dev in samples:
+                continue
+            vfs = self._statvfs_cache.get(path)
+            if vfs is None:
+                vfs = os.statvfs(path)
+            frsize = getattr(vfs, "f_frsize", 0) or getattr(vfs, "f_bsize", 0)
+            free = getattr(vfs, "f_bfree", None)
+            if free is None:
+                free = vfs.f_bavail
+            if vfs.f_blocks <= 0 or frsize <= 0:
+                raise OSError("invalid filesystem sample")
+            used = (vfs.f_blocks - free) * frsize
+            if used < 0:
+                raise OSError("invalid filesystem usage")
+            # f_bfree measures physical growth; pressure above still uses
+            # f_bavail exactly as before.
+            samples[info.st_dev] = int(used)
+        return samples, root_ids
+
+    def _quota_update(
+        self, samples: dict[int, int], root_ids: dict[str, tuple[int, int]]
+    ) -> tuple[bool, bool]:
+        """Return (skip_walk, may_seed_baseline) for a cool quota tick."""
+        initialized = bool(self._quota_root_ids or self._quota_samples)
+        if (self._quota_estimate is not None or initialized) and (
+            self._quota_root_ids != root_ids
+            or self._quota_samples.keys() != samples.keys()
+        ):
+            self._invalidate_quota()
+            self._quota_samples = samples
+            self._quota_root_ids = root_ids
+            return False, False
+        if self._quota_estimate is not None:
+            for dev, used in samples.items():
+                previous = self._quota_samples[dev]
+                if used > previous:
+                    self._quota_estimate += used - previous
+            if (
+                self._quota_estimate <= self.max_cache_bytes
+                and time.monotonic() - self._quota_baseline_at < _QUOTA_REFRESH_SEC
+            ):
+                self._quota_samples = samples
+                self._quota_root_ids = root_ids
+                return True, False
+        self._quota_samples = samples
+        self._quota_root_ids = root_ids
+        return False, True
+
     def _tick(self) -> bool:
+        self._disk_usage_uncertain = False
+        self._statvfs_cache.clear()
         initial_pcts = {path: self._disk_usage_pct(path) for path in self.storage_dirs}
         hot_dirs = {
             path for path, pct in initial_pcts.items() if pct >= self.high_watermark
         }
+        uncertain_pcts = self._disk_usage_uncertain or any(
+            not math.isfinite(pct) for pct in initial_pcts.values()
+        )
         quota_enabled = self.max_cache_bytes > 0
+        if not quota_enabled or hot_dirs or uncertain_pcts or self.tp_rank != 0:
+            self._invalidate_quota()
         if not hot_dirs and not quota_enabled:
             return False
 
+        quota_seed_ok = False
+        if quota_enabled and not hot_dirs and not uncertain_pcts and self.tp_rank == 0:
+            try:
+                samples, root_ids = self._quota_sample()
+            except Exception:
+                self._invalidate_quota()
+            else:
+                skip, quota_seed_ok = self._quota_update(samples, root_ids)
+                if skip:
+                    return False
+
+        # A real walk establishes fresh physical accounting.  An incomplete
+        # walk must not leave the previous low estimate reusable.
+        self._quota_estimate = None
+        self._quota_baseline_at = 0.0
         scan_start = time.perf_counter()
         groups: dict[str, _GroupInfo] = {}
+        self._scan_complete = True
         for base_dir in self.storage_dirs:
             self._scan_base_dir(base_dir, groups)
 
@@ -456,8 +553,15 @@ class HiCacheL3Cleaner:
             or not any(group.base_dirs & hot_dirs for group in groups.values())
         ):
             # No quota pressure and no group lives on a hot filesystem.
+            if quota_seed_ok and self._scan_complete:
+                self._quota_estimate = cache_bytes
+                self._quota_baseline_at = time.monotonic()
+            else:
+                self._invalidate_quota()
             return False
 
+        # A fresh scan, not the estimate, decides whether cleanup is needed.
+        self._invalidate_quota()
         ordered = sorted(groups.values(), key=lambda group: group.mtime)
         deleted_groups = 0
         deleted_files = 0
@@ -561,10 +665,12 @@ class HiCacheL3Cleaner:
 
     def _scan_base_dir(self, base_dir: str, groups: dict[str, _GroupInfo]) -> None:
         if not os.path.isdir(base_dir):
+            self._scan_complete = False
             return
         try:
             bucket_entries = list(os.scandir(base_dir))
         except OSError:
+            self._scan_complete = False
             logger.warning("NIXL L3 cleaner failed to scan %s", base_dir, exc_info=True)
             return
 
@@ -572,6 +678,7 @@ class HiCacheL3Cleaner:
             try:
                 is_bucket_dir = bucket_entry.is_dir(follow_symlinks=False)
             except OSError:
+                self._scan_complete = False
                 continue
             if (
                 not is_bucket_dir
@@ -586,6 +693,7 @@ class HiCacheL3Cleaner:
         try:
             entries = list(os.scandir(bucket_path))
         except OSError:
+            self._scan_complete = False
             logger.debug(
                 "NIXL L3 cleaner skipped bucket %s", bucket_path, exc_info=True
             )
@@ -597,6 +705,7 @@ class HiCacheL3Cleaner:
                     continue
                 stat = entry.stat(follow_symlinks=False)
             except OSError:
+                self._scan_complete = False
                 continue
 
             group_key = _parse_group_key(entry.name)
