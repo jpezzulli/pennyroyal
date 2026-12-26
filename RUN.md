@@ -12,8 +12,9 @@ covers launch settings and what changes after a restart.
 
 ## Configure and run
 
-For **Flash-Next**, the optional [configurator](CONFIGURE.md) saves the
-model path, GPU selection and cache directories. To use command-line
+The optional [configurator](CONFIGURE.md#before-you-start) saves the
+model path, GPU selection and cache directories. Choose `next` for Flash-Next
+or `lechonk` for Mistral 5 Nano, including Heretic. To use command-line
 switches directly, see [Flash-Next](#launch-flash-next-with-fr-spec) or
 [LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options).
 

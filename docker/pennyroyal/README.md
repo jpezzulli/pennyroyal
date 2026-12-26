@@ -350,10 +350,10 @@ such as an external PLE snapshot, must be mounted in `run.sh` as well.
 
 ## Optional beta configurator
 
-With a source checkout and Python 3, [the beta configurator](../../CONFIGURE.md)
-can generate the Flash-Next host launch files. It writes a new timestamped folder
-and prints the command to start it. It is open for testing; the manual files
-above are the normal setup path.
+With Python 3 and the [updated checkout](../../CONFIGURE.md#before-you-start),
+run `./configure-penny --container`. Choose Flash-Next or LeChonk and enter
+your model and cache paths. Setup writes a new timestamped launch folder
+and prints the command to start it. The same 3.5.0 image runs either profile.
 
 <a id="manual-setup"></a>
 <a id="guided-setup"></a>

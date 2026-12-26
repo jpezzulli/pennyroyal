@@ -10,6 +10,8 @@ Install Penny Royal 3.5.0 from the `pennyroyal-v3.5.0` ref used below.
 [Release notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json)
 
 If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
+For [guided LeChonk setup](CONFIGURE.md#before-you-start), get the updated
+configurator after installing 3.5.0. The original tag has the Flash-Next wizard.
 
 Penny Royal 3.5.0 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to

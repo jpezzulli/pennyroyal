@@ -18,6 +18,11 @@ to a short wrapper](RUN.md#upgrading-your-launcher). Existing Flash-Next
 files](docker/pennyroyal/README.md#get-the-launch-files) to pass model
 options after `--`.
 
+**After the 3.5.0 tag.** [Guided setup](CONFIGURE.md#before-you-start) now
+saves native and Docker configurations for both models. Select LeChonk for
+Nano or Heretic and supply the checkpoint directory. The 3.5.0 runtime
+and container image stay the same.
+
 [Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)
 
 ## 3.3.1 — Client compatibility
