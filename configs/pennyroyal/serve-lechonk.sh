@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LeChonk beta. Supply --model-path and --cache-base. Leave context and the
+# LeChonk Nano. Supply --model-path and --cache-base. Leave context and the
 # total KV limit unset to use the checkpoint context and automatic pool sizing.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

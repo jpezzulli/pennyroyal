@@ -2,8 +2,8 @@
 
 These are results from people running Penny Royal on their own hardware.
 Each report identifies the release, checkpoint and workload. For the
-single-GPU 3.3 qualification and its measurement method, see
-[our native results](RESULTS.md#penny-royal-33). Older reports include
+single-GPU 3.5.0 qualification and its measurement method, see
+[our native results](RESULTS.md#penny-royal-350). Older reports include
 27B and DFlash2, [retired in 3.3](CONFIGURATION.md#legacy-profiles).
 
 - [thatcori and paulorsjr on two RTX PRO 6000s with Flash-Next](#flash-next-on-two-gpus)

@@ -328,7 +328,7 @@ def native_namespace(cfg, repo: Path, lechonk: bool) -> str:
 def prepare_native(cfg, repo: str) -> None:
     """Run once in the native HTTP process before workers inherit the disk root."""
     lechonk = cfg.model_config_parser == "mistral"
-    label = "LeChonk beta" if lechonk else "Flash-Next FR-Spec"
+    label = "LeChonk Nano" if lechonk else "Flash-Next FR-Spec"
     os.environ.pop(NIXL_STORAGE_DIR_ENV, None)
     root = "off"
     if cfg.hicache_storage_backend == "nixl":

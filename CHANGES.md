@@ -2,6 +2,31 @@
 
 [Release notes and JSON records for 3.0.0 through 3.2.2](releases/README.md)
 
+## 3.5.0 — LeChonk Nano, video and disk cache reuse
+
+Flash-Next remains the default. Both models share one installation or
+[prebuilt image](docker/pennyroyal/README.md). The operator selects an
+editable startup command and supplies the weights. The Rust frontend handles inline GIF and WebP, video on builds with
+FFmpeg support, and images in Codex page history and Claude Code tool results. Disk cleanup
+now accounts for complete prefix restores. Both launchers select the Nano
+host budget after rank overrides. Two ranks use Rust TreeCore and share KV,
+index and scale pages. [Native qualification](QUALIFICATION_3.5.0.md) covers
+one GPU with separate two-rank CPU checks.
+
+**Launcher upgrade.** Both native recipes now accept settings as switches
+and start `sglang serve`. If you copied an old recipe, [move your settings
+to a short wrapper](RUN.md#upgrading-your-launcher). Existing Flash-Next
+`run-penny` settings still work. Docker users need the [3.5 host
+files](docker/pennyroyal/README.md#get-the-launch-files) to pass model
+options after `--`.
+
+**After the 3.5.0 tag.** [Guided setup](CONFIGURE.md#before-you-start) now
+saves native and Docker configurations for both models. Select LeChonk for
+Nano or Heretic and supply the checkpoint directory. The 3.5.0 runtime
+and container image stay the same.
+
+[Notes and upgrade](RELEASE_NOTES_3.5.0.md) · [Measurements](RESULTS.md#penny-royal-350) · [Release record](release-3.5.0.json)
+
 ## 3.3.1 — Client compatibility
 
 Restores Codex history replay, Claude Code thinking and tool handling, and image input across all three APIs. Chat Completions again honors sampling, stop and reasoning controls and keeps separate cache keys isolated. We tested the native server with Codex, Claude Code, Open WebUI and Pi.

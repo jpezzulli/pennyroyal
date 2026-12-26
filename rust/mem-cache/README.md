@@ -5,10 +5,12 @@ Rust tree core for the Unified Radix Cache, covering Full attention, sliding win
 ## Usage
 
 The [Flash-Next recipe](../../configs/pennyroyal/qfn-execution.sh) selects
-the Rust tree automatically. The release image includes the compiled extension.
+the Rust tree on one or two GPUs. [LeChonk Nano](../../configs/pennyroyal/LECHONK.md#two-gpus)
+uses the Rust tree on two GPUs and Python UnifiedTreeCore on one.
+The release image includes the compiled extension.
 For a native checkout, follow the [build instructions](../../BUILD.md#native-extensions-for-the-release).
 The installer places `mem_cache.so` in the Python package. Startup imports it
-directly and stops if it is missing.
+directly when the Rust tree is selected and stops if it is missing.
 
 LibTorch comes from the active interpreter’s PyTorch installation.
 PyTorch 2.11 through 2.13 are accepted explicitly,

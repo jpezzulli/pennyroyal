@@ -1,11 +1,28 @@
 # Run Penny Royal from the prebuilt container
 
-Download the image, put your startup and configuration files on the host,
-and run it. The container supplies the runtime; you control the model,
-GPUs, mounts, and settings from ordinary files. No image build or Compose
-setup is required.
+[Verified 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Get the launch files](#get-the-launch-files) · [Upgrade from 3.3.x](#start-and-verify) · [Container checks](../../QUALIFICATION_3.5.0.md#container-verification)
 
-Use one or two RTX PRO 6000 Blackwell GPUs with Qwen3.8 Flash-Next ModelOpt NVFP4.
+**One image runs both models.** The image supplies Penny Royal and its
+dependencies. You supply the checkpoint and choose a startup file on the
+host. To switch models, stop the server and select the other startup file.
+The image stays the same.
+
+**Upgrading from 3.3.1? Replace the host launch files too.** Download the
+[matching files](#get-the-launch-files) in a new folder or [regenerate
+them from saved settings](../../CONFIGURE.md#update-the-setup-files).
+Keep the old folder paired with the old image for rollback. Pulling a new
+image leaves the scripts on your host unchanged.
+
+The new `./run.sh` takes **host options before `--`** and **model options
+after it**. For example, in a configured Flash-Next folder,
+`./run.sh --port 9000 -- --hicache-size 32` publishes port 9000 and
+sets 32 GB of host cache per rank for that run. [More examples](#recipe-switches)
+
+| Model | Host startup file | RTX PRO 6000 Blackwell GPUs |
+|---|---|---|
+| [Qwen3.8 Flash-Next ModelOpt NVFP4](#flash-next) (default) | `config/start-flash-next-frspec.sh` | One or two |
+| [LeChonk Nano](#lechonk-nano) | `config/start-lechonk.sh` | One or two |
+
 For a native install, use [BUILD.md](../../BUILD.md).
 
 ## What goes where
@@ -14,7 +31,8 @@ For a native install, use [BUILD.md](../../BUILD.md).
 Your host
   run.sh                  image, GPUs, port, user and host mount paths
   config/
-    start-flash-next-frspec.sh   model and startup settings
+    start-flash-next-frspec.sh   Flash-Next settings
+    start-lechonk.sh             Nano settings
     nixl-posix-frspec.toml       disk-cache settings
   model files             mounted read-only at /models
   compiler/runtime cache  mounted writable at /cache
@@ -32,46 +50,130 @@ is copied out of the image and no image rebuild is needed.
 ## Before you start
 
 - Linux, Docker Engine, a compatible NVIDIA driver and NVIDIA Container Toolkit.
-- Downloaded [target model files](../../BUILD.md#reference-and-measured-checkpoints).
+- The original [Flash-Next shards](../../BUILD.md#reference-and-measured-checkpoints)
+  or [official Nano checkpoint](../../configs/pennyroyal/LECHONK.md#what-you-need).
 - Writable cache directories owned by the UID/GID you will run as.
 - <a id="selinux-hosts"></a>**SELinux hosts.** Check that directory labels and ownership
   let the container read the model and startup mounts, write to `/cache`,
   and write to `/nixl` when the disk tier is enabled.
-- Allow 32 GB for HiCache and about 48 GiB for the RAM-backed PLE embedding
-  table at the default settings. Leave room for loading and the OS.
+- Flash-Next uses 32 GB of host cache per rank (64 GB on TP2) and about
+  48 GiB for the RAM-backed PLE embedding table. Nano defaults to 48 GB of host
+  cache on one GPU or 32 GB per rank on two. Leave room for loading and the OS.
 - If using NIXL, a local filesystem supporting its O_DIRECT/io_uring path.
 
 <a id="configure-and-start"></a>
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.3.1 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.3.1.md) · [Release record](../../release-3.3.1.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.0.md) · [Release record](../../release-3.5.0.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.3.1'
+RELEASE_REF='pennyroyal-v3.5.0'
 BASE="https://raw.githubusercontent.com/jpezzulli/pennyroyal/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
 curl -fL "$BASE/run.sh" -o run.sh
-for file in start-flash-next-frspec.sh nixl-posix-frspec.toml; do
+for file in start-flash-next-frspec.sh start-lechonk.sh nixl-posix-frspec.toml; do
   curl -fL "$BASE/config/$file" -o "config/$file"
 done
 chmod +x run.sh
 ```
 
-[run.sh](launch/run.sh) · [Flash-Next startup](launch/config/start-flash-next-frspec.sh) · [NIXL settings](launch/config/nixl-posix-frspec.toml)
+[run.sh](launch/run.sh) · [Flash-Next startup](launch/config/start-flash-next-frspec.sh) · [Nano startup](launch/config/start-lechonk.sh) · [NIXL settings](launch/config/nixl-posix-frspec.toml)
 
 ## Edit your configuration
 
 In `run.sh`, set the image tag, host model/cache folders, GPU selection, API
-port and numeric UID/GID. Keep the default `STARTUP` path.
+port and numeric UID/GID. Select the startup script with `--startup` or
+set `PENNYROYAL_STARTUP` to its host path.
 Give that identity read access to the model and startup files and write
 access to the cache directories you use.
 
-In `config/start-flash-next-frspec.sh`, set `TARGET_MODEL` to its path **inside**
-the container. For example, if you mount `/srv/models` at `/models`, enter
-`/models/MyCheckpoint` for `/srv/models/MyCheckpoint`. This file also sets
-the host cache size, GPU count, request capacity and PLE placement.
+### LeChonk Nano
+
+Use the [four shards, index and tokenizer](../../configs/pennyroyal/LECHONK.md#what-you-need)
+from the official checkpoint or Heretic. This example puts the official
+checkpoint in `$HOME/models/NemoChonk-Nano-95B-A7B-Preview`. Edit
+`config/start-lechonk.sh` to keep your launch settings. This example
+starts eight request slots with automatic KV sizing. It leaves disk
+caching off and keeps the GPU and host caches.
+
+```bash
+mkdir -p "$HOME/.cache/pennyroyal"
+./run.sh \
+  --startup config/start-lechonk.sh \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --no-nixl
+```
+
+The example starts Nano without a draft map. For the recommended
+[64K coding map](../../scripts/pennyroyal/frspec/README.md#coding-map), build
+with `--variant coding` on the host and put `lechonk-coding-64k.pt` in
+`$HOME/models`. Append `-- --speculative-token-map /models/lechonk-coding-64k.pt`
+to the command above. Use the path inside the container.
+
+For Heretic, put the checkpoint under `$HOME/models` and use its directory
+name **inside the container**. Keep all model options after one `--`.
+
+```bash
+./run.sh \
+  --startup config/start-lechonk.sh \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --no-nixl \
+  -- \
+  --model-path /models/NemoChonk-Nano-95B-A7B-Heretic \
+  --nixl off
+```
+
+For disk reuse, make a writable directory on a suitable filesystem. Check
+the watermarks in `config/nixl-posix-frspec.toml` before enabling the cleaner.
+This example mounts the disk root and enables NIXL in the recipe.
+
+```bash
+./run.sh \
+  --startup config/start-lechonk.sh \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --nixl-root /srv/pennyroyal-nixl \
+  -- \
+  --nixl on
+```
+
+See [Nano launch settings](../../configs/pennyroyal/LECHONK.md#launch-options)
+for attention, expert prefill, cache budgets and request limits.
+
+#### Nano on two GPUs
+
+Grant two devices with `--gpu` before the separator. Request two ranks with
+`--tp-size` or `--tp` after it. Each rank uses 32 GB of host cache by default.
+For a persistent override, set `PENNY_HICACHE_SIZE_GB` in
+`config/start-lechonk.sh`. For one launch, `--hicache-size` after the
+separator takes precedence. A value of 20 uses 40 GB across both ranks.
+
+```bash
+./run.sh \
+  --startup config/start-lechonk.sh \
+  --gpu 0,1 \
+  --models "$HOME/models" \
+  --cache "$HOME/.cache/pennyroyal" \
+  --no-nixl \
+  -- \
+  --tp-size 2
+```
+
+For disk reuse, replace `--no-nixl` with `--nixl-root /srv/pennyroyal-nixl`
+and add `--nixl on` after the separator. Keep caches from different
+topologies in their own namespaces.
+
+### Flash-Next
+
+Use `--model-path` after the separator or save `TARGET_MODEL` in
+`config/start-flash-next-frspec.sh`. Both take the path **inside the
+container**. For example, `./run.sh --models /srv/models -- --model-path /models/MyCheckpoint`
+selects `/srv/models/MyCheckpoint` on the host. The startup file also sets
+host cache size, GPU count, request capacity and PLE placement.
 
 The [mounted FR-Spec script](launch/config/start-flash-next-frspec.sh)
 checks the bundled map and `tokenizer.json` against pinned checksums.
@@ -86,14 +188,14 @@ checks the mount and requires it to be writable by the running UID/GID. These
 caches do not use the NIXL disk tier.
 [Startup caching](../../CONFIGURATION.md#startup-caching)
 
-The qualified single-GPU FR-Spec launch serves medium reasoning effort over an
-FP8 KV cache with packed expert scales. Optional live metrics are off until you
-turn them on; the Prometheus `/metrics` endpoint is unchanged.
+Single-GPU Flash-Next defaults to medium reasoning, FP8 KV and packed expert
+scales. We used xhigh for the native performance runs. Grafana Live is off by
+default. The Prometheus `/metrics` endpoint remains available.
 [Grafana Live](../../configs/pennyroyal/GRAFANA-LIVE.md)
 
 <a id="profiles-and-checks"></a>
 
-3.3 ships only `next`. It uses the model’s native NEXTN head with FR-Spec.
+The image’s default `next` command launches Flash-Next with native NEXTN and FR-Spec.
 The head drafts from 65,536 token IDs and the target verifies against the
 full vocabulary. Strict thinking filters tool-call markers during reasoning
 on both GPU configurations.
@@ -126,28 +228,39 @@ image cache is off by default. The `PENNY_MM_PREPROCESS_CACHE_DIR` and
 `PENNY_MM_PREPROCESS_CACHE_SIZE_MB` settings apply to Python preprocessing
 and do not enable the Rust cache.
 
+### Video on both models
+
+The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
+built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
+Both the local and hosted images decoded VP9 in WebM and H.264 Baseline in
+MP4. Neither includes an HEVC decoder. Check the codec if an MP4 works on
+the host but fails in the container.
+
 ## Start and verify
 
-Start the 3.3.1 image from your launch folder. The default Flash-Next FR-Spec
-recipe needs only the target checkpoint.
+Start from your launch folder. Run one model at a time. This command
+uses Flash-Next. For Nano, use the [Nano command above](#lechonk-nano).
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1'
+IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0'
 ./run.sh --image "$IMAGE"
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-To pin the exact image we tested, use this reference in place of the tag.
+To pin the exact image we verified, use this reference in place of the tag.
 
 ```text
-ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:316871ad94783da6d08129f1cb530c9f210a44beb14088d9661b07696fc0aec2
+ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5
 ```
 
-**Upgrading from 3.3.0.** Keep your launch folder and mounted settings.
-Stop the old container and start the new image with the command above,
-preserving any extra flags you normally pass. Update saved image tags and
-digest pins as well. [Check the Responses endpoint](../../RUN.md#check-codex-compatibility)
-after the server starts.
+[Build and verification record](../../release-3.5.0.json)
+
+**Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
+user IDs and cache settings. Update any saved image tag or digest. Keep the
+old folder with its matching image for rollback. Stop the previous container,
+start the new one and [check Responses](../../RUN.md#check-codex-compatibility).
+Existing disk namespaces can remain in place. The launcher selects the
+namespace for this revision.
 
 The script runs `docker run` in the foreground and shows the server logs.
 Docker pulls the image if needed. Wait for API readiness, then check it from
@@ -173,17 +286,25 @@ in `run.sh`, `--image` or `PENNYROYAL_IMAGE`. If you use the
 launch folder. Keep the original folder with its matching image if you
 still need a [3.2.2 launcher](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/docker/pennyroyal/README.md).
 
-### Development launcher switches
+<a id="development-launcher-switches"></a>
 
-With matching development launch files and an image built from the same
-source, `./run.sh --image "$DEV_IMAGE" -- --help` lists the
-[Flash-Next options](../../RUN.md#launch-flash-next-with-fr-spec) without
-requesting GPUs or mounting data.
-The released 3.3.1 image uses the saved settings above.
+### Recipe switches
+
+Ask the selected recipe for its switches without a GPU, checkpoint or cache.
+Nano help reads the mounted startup file.
+
+```bash
+./run.sh --image "$IMAGE" -- --help
+./run.sh --image "$IMAGE" --startup config/start-lechonk.sh -- --help
+```
+
+Options after `--` override the saved recipe values for that launch.
+Set the published port before `--`, for example `./run.sh --port 9000`.
+Keep port 8001 inside the container for the API and health check.
 
 ```bash
 ./run.sh \
-  --image "$DEV_IMAGE" \
+  --image "$IMAGE" \
   --models "$HOME/models" \
   --cache "$HOME/.cache/pennyroyal" \
   --no-nixl \
@@ -195,7 +316,7 @@ The released 3.3.1 image uses the saved settings above.
   --nixl off
 ```
 
-Set `DEV_IMAGE` to your matching image. Before `--`, choose host mounts,
+Before `--`, choose host mounts,
 devices and permissions. After `--`, use paths inside the container.
 These switches override the mounted startup file. Without them the file
 retains its saved choices and existing environment handling. The built-in
@@ -203,14 +324,21 @@ retains its saved choices and existing environment handling. The built-in
 
 ## Optional disk caching
 
-NIXL is **on by default**. To turn it off:
-
-1. Set `NIXL=off` in your startup file.
-2. Add `--no-nixl` to `run.sh` so it skips the disk-cache mount.
+NIXL defaults to **off for [Nano](#lechonk-nano)** and **on for Flash-Next**.
+To turn it off for a single Flash-Next launch, skip the host mount
+with `--no-nixl` and disable disk caching in the recipe with `--nixl off`.
 
 ```bash
-./run.sh --image "$IMAGE" --startup config/start-flash-next-frspec.sh --no-nixl
+./run.sh --no-nixl -- --nixl off
 ```
+
+If you save `NIXL=off` in the startup file, you still need `--no-nixl`
+on the host. To enable disk caching again, supply the NIXL configuration
+and host storage mount, then use `--nixl on` after the separator.
+
+For Compose, add `NIXL: "off"` under the service's `environment` in
+`compose.yaml`. The supplied file does not read this key from `.env`.
+You can then remove the bind mount whose target is `/nixl`.
 
 GPU radix caching and RAM HiCache stay active. Existing disk-cache data is
 not deleted. NVMe PLE is separate: if using it with NIXL off, also pass
@@ -222,17 +350,16 @@ such as an external PLE snapshot, must be mounted in `run.sh` as well.
 
 ## Optional beta configurator
 
-With Python 3, run `./configure-penny --container` from this checkout.
-The [configurator](../../CONFIGURE.md) generates a launch folder for Flash-Next
-or LeChonk and prints the command to start it. Use the
-[3.5.0 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
-with the generated files for either profile.
+With Python 3 and the [updated checkout](../../CONFIGURE.md#before-you-start),
+run `./configure-penny --container`. Choose Flash-Next or LeChonk and enter
+your model and cache paths. Setup writes a new timestamped launch folder
+and prints the command to start it. The same 3.5.0 image runs either profile.
 
 <a id="manual-setup"></a>
 <a id="guided-setup"></a>
 <a id="get-the-compose-files"></a>
 
-Existing Compose deployments can continue to use their own configuration.
+The supplied Compose file starts Flash-Next. Existing Compose deployments can continue to use their own configuration.
 New installations can use the `run.sh` and host startup files above.
 
 <!-- Compatibility anchors for earlier versions of this guide. -->

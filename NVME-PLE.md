@@ -85,25 +85,28 @@ The [container section](#inside-the-container) shows one concrete setup.
 
 ## Launch with NVMe PLE
 
-Retain the normal compiler-cache, NIXL and model settings, then select `nvme`:
+Keep your model and cache paths. Add `--ple-backend nvme` and point
+`--ple-nvme-model` at the prepared overlay.
 
 ```bash
-export TARGET_MODEL=/path/to/original-flash-next-checkpoint
-export PENNY_PLE_BACKEND=nvme
-export PENNY_PLE_NVME_MODEL=/path/on/local-nvme/flash-next-ple
-configs/pennyroyal/serve-flash-next-frspec.sh
+configs/pennyroyal/serve-flash-next-frspec.sh \
+  --model-path /path/to/original-flash-next-checkpoint \
+  --cache-base "$HOME/.cache/pennyroyal" \
+  --nixl-storage-base "$HOME/.local/share/pennyroyal/nixl" \
+  --ple-backend nvme \
+  --ple-nvme-model /path/on/local-nvme/flash-next-ple
 ```
 
 If the reader was installed
 outside `.ple-nvme`, also set `PENNY_PLE_PLUGIN_DIR` to that exact directory.
 
-Use `PENNY_PLE_BACKEND=ram`, or leave it unset, to use the original pinned-RAM
-path. An explicit NVMe selection fails at startup on an error. The plugin loads
-only in NVMe mode.
+To return to the pinned table, use `--ple-backend ram`. Saved configurations
+use `PENNY_PLE_BACKEND` and `PENNY_PLE_NVME_MODEL`. The plugin loads only in
+NVMe mode. An explicit NVMe selection stops at startup on an error.
 
 ### Inside the container
 
-Use the [3.3.1 launch files](docker/pennyroyal/README.md) with the matching
+Use the [3.5.0 launch files](docker/pennyroyal/README.md) with the matching
 image. It includes the required reader (`0.2.0+pennyroyal2`) in
 `/opt/pennyroyal/.ple-nvme`. This example keeps conversation caching in
 GPU and host memory while streaming the PLE table from NVMe.
@@ -120,35 +123,34 @@ docker run --rm --user "$(id -u):$(id -g)" \
   --volume /srv/models/RadixArk-Qwen3.8-Flash-Next-NVFP4:/models/RadixArk-Qwen3.8-Flash-Next-NVFP4:ro \
   --volume /srv/models/prepared:/models/prepared \
   --entrypoint /opt/pennyroyal/.venv/bin/python \
-  ghcr.io/jpezzulli/sglang-rtxpro6000:v3.3.1 \
+  ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0 \
   /opt/pennyroyal/scripts/pennyroyal/prepare_ple_nvme.py \
     --source /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
     --output /models/prepared/flash-next-ple
 ```
 
 The serving launcher mounts `/srv/models` read-only at `/models`. The user
-running the container needs read access to both directories. Set these
-values in `config/start-flash-next-frspec.sh`, adding `PENNY_PLE_NVME_MODEL`
-next to `PENNY_PLE_BACKEND`.
+running the container needs read access to both directories. From the
+[3.5.0 launch folder](docker/pennyroyal/README.md#get-the-launch-files),
+use host paths before `--` and container paths after it.
 
 ```bash
-TARGET_MODEL=/models/RadixArk-Qwen3.8-Flash-Next-NVFP4
-PENNY_PLE_BACKEND=nvme
-PENNY_PLE_NVME_MODEL=/models/prepared/flash-next-ple
-NIXL=off
+./run.sh \
+  --models /srv/models \
+  --no-nixl \
+  --nvme-ple \
+  -- \
+  --model-path /models/RadixArk-Qwen3.8-Flash-Next-NVFP4 \
+  --ple-backend nvme \
+  --ple-nvme-model /models/prepared/flash-next-ple \
+  --nixl off
 ```
 
-Run this from the launch folder with the usual GPU and cache settings.
-
-```bash
-./run.sh --models /srv/models --no-nixl --nvme-ple
-```
-
-`--no-nixl` skips the `/nixl` mount and goes with `NIXL=off`. Pass
-`--nvme-ple` to keep `io_uring` available for the reader in this mode.
-The startup file’s `PENNY_PLE_BACKEND` setting selects NVMe placement.
-To keep NIXL on, leave `NIXL=on` and omit `--no-nixl`. That launch already
-allows `io_uring`.
+`--no-nixl` skips the disk mount and `--nixl off` disables disk caching.
+`--nvme-ple` keeps `io_uring` available for the reader. The recipe's
+`--ple-backend nvme` selects NVMe placement. To keep disk caching on, use
+`--nixl-root /path/to/cache` in place of `--no-nixl` and `--nvme-ple`,
+then pass `--nixl on` after the separator.
 
 If preflight reports a broken link, check the source and resolved paths
 inside the container. For example, `readlink -f /models/prepared/flash-next-ple/config.json`
