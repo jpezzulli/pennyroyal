@@ -6,29 +6,35 @@
 </p>
 
 <a id="sglang-for-qwen38-on-one-nvidia-rtx-pro-6000-blackwell-sm120"></a>
+<a id="penny-royal--qwen38-flash-next-on-rtx-pro-6000"></a>
 
-# Penny Royal — Qwen3.8 Flash-Next on RTX PRO 6000
+# Penny Royal DEV — Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on RTX PRO 6000
 
-Run long conversations, coding agents, and tool-heavy workflows on one NVIDIA RTX PRO 6000 Blackwell. Penny Royal runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native NEXTN prediction head and FR-Spec. Each request can use up to **524,288 tokens** of context. HiCache and NIXL let a conversation pick up from cached history, even after a server restart.
+Penny Royal is an SGLang runtime for long conversations, coding agents and tool use on NVIDIA RTX PRO 6000 Blackwell. This branch is the **native development preview**. For a released build or Docker image, start with the [release guide](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch).
 
-[Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
-
-**We don’t recommend using 3.3.0.** [Penny Royal 3.3.1](RELEASE_NOTES_3.3.1.md) fixes failed Codex conversations, Claude Code tool results and images, and Chat Completions settings that 3.3.0 ignored. We tested with Codex, Claude Code, Open WebUI and Pi. To upgrade from 3.3.0, [rebuild the Rust HTTP server](BUILD.md#update-an-existing-install) or [update the container](docker/pennyroyal/README.md#start-and-verify).
+[Build and launch](#build-and-launch) · [3.5.0 results for both models](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-350) · [Earlier performance](#performance) · [Earlier qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation)
 
 ## Development preview
 
-[Latest source on `dev`](https://github.com/jpezzulli/pennyroyal/tree/dev) · [Native installation](https://github.com/jpezzulli/pennyroyal/blob/dev/BUILD.md#development-checkouts) · [Changes since 3.3.1](https://github.com/jpezzulli/pennyroyal/compare/pennyroyal-v3.3.1...dev)
+[Install from `dev`](BUILD.md#development-checkouts), then [run guided setup](CONFIGURE.md#native-setup) for your checkpoint. Choose one model at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
 
-The preview is **native only**. It has no container image and hasn’t completed full release qualification. At startup, look for `Penny Royal DEV` and the short commit ID. When reporting a bug, include the full output of `git rev-parse HEAD` from your checkout.
+| Checkpoint | Guided setup | Native recipe |
+|---|---|---|
+| Qwen3.8 Flash-Next · ModelOpt NVFP4 | `./configure-penny --profile next` | [Flash-Next with FR-Spec](configs/pennyroyal/serve-flash-next-frspec.sh) |
+| Mistral 5 Nano · MXFP4, including Heretic | `./configure-penny --profile lechonk` | [LeChonk beta](configs/pennyroyal/serve-lechonk.sh) |
 
-## What's new in 3.3
+There is no DEV image. [Docker setup](CONFIGURE.md#container-setup) defaults to the [released image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md). The preview hasn’t completed full release qualification. Look for `Penny Royal DEV` and the short commit ID at startup. Include the full output of `git rev-parse HEAD` in bug reports. [Recent changes on `dev`](https://github.com/jpezzulli/pennyroyal/commits/dev)
+
+<a id="whats-new-in-33"></a>
+
+## Flash-Next release history (3.3 and 3.3.1)
 
 - **Rust serving and cache management.** Chat Completions, Responses and Anthropic Messages now run through an embedded Rust server. When an agent sends its history back after a tool call, Penny can reuse token IDs and cached model state.
 - **13.3% more GPU cache.** Penny shares the draft vocabulary before sizing the cache and reuses temporary buffers across expert layers. Our 96 GB card held **1,513,408 tokens**, up **177,472** from 3.2.2. We kept the packed expert scales and [recovered the decode speed we gave up in 3.2.1](RELEASE_NOTES_3.3.md#packed-expert-scales-and-decode-speed) at both one and six requests.
 - **Seven active requests on one GPU.** Flash-Next with FR-Spec now verifies four tokens at a time at every batch size. New Blackwell kernels handle expert projections, sampling and draft acceptance. Attention can read selected FP8 cache entries directly during long-prefix prefill and verification.
 - **Monitoring.** Rust reads Prometheus metrics without competing for the Python interpreter lock. The native journal highlights throughput and cache usage. You can also enable the [Grafana Live dashboard](configs/pennyroyal/GRAFANA-LIVE.md).
 
-**3.3 is probably the last feature release for Qwen3.8 Flash-Next.** We’re down to [shaving a few microseconds off individual kernels](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here). I’ll keep maintaining Flash-Next and fixing bugs while we evaluate **NanoChonk 95B**.
+**Still running 3.3.0?** [Penny Royal 3.3.1](RELEASE_NOTES_3.3.1.md) fixed failed Codex conversations, Claude Code tool results and images, and Chat Completions settings that 3.3.0 ignored. We tested with Codex, Claude Code, Open WebUI and Pi. [3.3.1 native upgrade](BUILD.md#update-an-existing-install) · [3.3.1 container upgrade](docker/pennyroyal/README.md#start-and-verify)
 
 [3.3.1 update instructions](RELEASE_NOTES_3.3.1.md#update) · [3.3 release notes](RELEASE_NOTES_3.3.md) · [3.2.2 notes](releases/RELEASE_NOTES_3.2.2.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
 
@@ -71,13 +77,15 @@ The full 3.3 suite also covered reasoning, tools, vision, agent workflows and ca
 
 ## Build and launch
 
-| Installation | Start here |
-|---|---|
-| Prebuilt container | [Download the launch files and run the tested image](docker/pennyroyal/README.md). Your configuration, weights, and caches live on the host. |
-| Native | [Build the runtime and get the weights](BUILD.md), then [launch Flash-Next with FR-Spec](RUN.md#launch-flash-next-with-fr-spec). |
-| Guided setup | [Run the configurator](CONFIGURE.md) for native or Docker. Choose Flash-Next or LeChonk, then enter the checkpoint path. Mistral’s Nano and Heretic use the same LeChonk settings. |
+Use the [development preview instructions](#development-preview) for native setup. For Docker, choose the released [Flash-Next](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#flash-next) or [LeChonk](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#lechonk-nano) startup file. Your configuration, weights and caches live on the host.
 
-Penny Royal 3.3 supports **Qwen3.8 Flash-Next checkpoints in NVIDIA’s ModelOpt NVFP4 format** and uses the model’s native NEXTN prediction head. Support covers checkpoint files as distributed, with their original shard layout. User-repacked checkpoints are unsupported. The only launch profile is `next`. FR-Spec narrows the draft head to 65,536 tokens. The model still verifies proposals against its full vocabulary. The qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
+### Mistral 5 Nano (LeChonk beta)
+
+Mistral’s NemoChonk Nano 95B A7B and Heretic use the same `lechonk` profile. Keep the [native MXFP4 shards and tokenizer files](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/configs/pennyroyal/LECHONK.md#what-you-need) together and point setup at the checkpoint directory. [LeChonk settings](CONFIGURE.md#lechonk)
+
+### Qwen3.8 Flash-Next
+
+[Flash-Next](RUN.md#launch-flash-next-with-fr-spec) is the default and supports up to **524,288 tokens** per request. Keep the original ModelOpt NVFP4 shard layout. User-repacked checkpoints are unsupported. The `next` profile uses the native NEXTN prediction head with FR-Spec. It drafts from 65,536 tokens and verifies against the full vocabulary. The 3.3 qualification used [our OrcaRouter ModelOpt NVFP4 conversion](https://huggingface.co/jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4). The native recipe also documents the [RadixArk checkpoint](BUILD.md#reference-and-measured-checkpoints).
 
 On one or two GPUs, strict thinking filters tool-call markers while the model reasons. Send images [inline or by URL](CONFIGURATION.md#image-urls). Rust uses the CPU by default. The native development preview adds [video input in chat](CONFIGURATION.md#video-input) and [GPU selection for media preprocessing](CONFIGURATION.md#image-preprocessing-device). The [image preprocessing cache](CONFIGURATION.md#shared-image-preprocessing-cache) defaults off.
 
@@ -90,7 +98,7 @@ On one GPU, the default FR-Spec setup uses medium reasoning, seven request slots
 
 ## Conversation cache and host memory
 
-Every tool call adds another turn. When a client sends the next turn, Penny can reuse the matching prefix and process only the new material. Flash-Next needs its recurrent state and sparse-attention index alongside the attention KV cache. Penny saves and restores those together.
+Every tool call adds another turn. When a client sends the next turn, Penny can reuse the matching prefix and process only the new material. Flash-Next needs its recurrent state and sparse-attention index alongside the attention KV cache. Penny saves and restores those together. The defaults below are for Flash-Next. [LeChonk](CONFIGURE.md#lechonk) uses 48 GB of host cache on one GPU and starts with disk caching off.
 
 | Tier | What it does |
 |---|---|
@@ -148,8 +156,8 @@ over what was actually worth keeping.
 
 | I want to… | Read |
 |---|---|
-| Install or upgrade | [Native build](BUILD.md) · [Container](docker/pennyroyal/README.md) |
-| Choose launch, cache, GPU, and context settings | [Run guide](RUN.md) · [Configuration reference](CONFIGURATION.md) |
+| Install or upgrade | [Native preview](BUILD.md#development-checkouts) · [Released build and Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch) |
+| Choose launch, cache, GPU, and context settings | [Flash-Next](CONFIGURE.md#flash-next) · [LeChonk](CONFIGURE.md#lechonk) · [Configuration reference](CONFIGURATION.md) |
 | Understand conversation caching | [HiCache and NIXL](#hicache-and-nixl) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) |
 | Try guided setup | [Beta configurator](CONFIGURE.md) |
 | Watch a running server in Grafana | [Optional Grafana Live push](configs/pennyroyal/GRAFANA-LIVE.md) |
