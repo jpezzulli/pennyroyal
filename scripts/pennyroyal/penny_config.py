@@ -1954,12 +1954,15 @@ def next_checkpoint_issue(path: Path) -> Optional[Issue]:
     return None
 
 
-def lechonk_layout_issue(path: Path) -> Optional[Issue]:
+def lechonk_layout_issue(
+    path: Path, loader_path: Optional[str] = None
+) -> Optional[Issue]:
     """Check the consolidated Mistral layout without loading any weights."""
-    if any(char in str(path) for char in "*?[]"):
+    visible_path = loader_path if loader_path is not None else str(path)
+    if any(char in visible_path for char in "*?[]"):
         return Issue(
             "error",
-            f"LeChonk TARGET_MODEL cannot contain glob characters: {path}",
+            f"LeChonk TARGET_MODEL cannot contain glob characters: {visible_path}",
             key="TARGET_MODEL",
         )
     required = (
@@ -2638,10 +2641,12 @@ def _adopt_generated_launch_settings(
         for name, value in runtime_values.items():
             if name in allowed_runtime:
                 frozen[name] = value
-    frozen.update(recipe_values)
     for name, value in startup_values.items():
         if name != "NIXL":
             frozen[name] = value
+    # run.sh appends its explicit recipe switches after the mounted startup
+    # assignments, so those switches are the effective values for this plan.
+    frozen.update(recipe_values)
     if "PENNYROYAL_IMAGE" not in frozen:
         frozen["PENNYROYAL_IMAGE"] = DEFAULT_IMAGE
 
@@ -3517,7 +3522,9 @@ def _plan_container(
                 plan.issues.append(issue)
             elif config.profile == LECHONK_PROFILE:
                 relative = target_path[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
-                layout_issue = lechonk_layout_issue(Path(models_root) / relative)
+                layout_issue = lechonk_layout_issue(
+                    Path(models_root) / relative, loader_path=target_path
+                )
                 if layout_issue is not None:
                     plan.issues.append(layout_issue)
             else:
