@@ -1099,6 +1099,24 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
             )
         return value
     if kind == "token":
+        if spec.name == "PENNYROYAL_IMAGE":
+            image, separator, digest = value.partition("@")
+            if separator and (
+                value.count("@") != 1
+                or not image
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            ):
+                raise ConfigError(
+                    f"{source}: {spec.name} digest pin requires a nonempty "
+                    "image reference and one @sha256: followed by 64 "
+                    "lowercase hex digits"
+                )
+            if not _TOKEN_RE.fullmatch(image):
+                raise ConfigError(
+                    f"{source}: {spec.name} may not contain spaces, "
+                    f"quotes, '$', or newlines, got {value!r}"
+                )
+            return value
         if not _TOKEN_RE.match(value):
             raise ConfigError(
                 f"{source}: {spec.name} may not contain spaces, "
@@ -3362,6 +3380,16 @@ def _plan_container(
         )
         disk_tier = plan.env.get("NIXL", disk_tier)
         image = plan.env.get("PENNYROYAL_IMAGE", image)
+    try:
+        image = validate_value(
+            specs_for(config.mode, config.profile)["PENNYROYAL_IMAGE"],
+            image,
+            plan.origins.get("PENNYROYAL_IMAGE", "the launch settings"),
+        )
+    except ConfigError as exc:
+        plan.issues.append(
+            Issue("error", str(exc), key="PENNYROYAL_IMAGE", overridable=False)
+        )
     # The shipped examples are the template for the generated launch; a missing
     # one is a broken checkout, and nothing here guesses a replacement. The NIXL
     # TOML is only part of the picture while the disk tier is mounted: requiring

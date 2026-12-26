@@ -248,7 +248,7 @@ _EXPLANATIONS = {
     "afterwards ./run.sh runs those files with no Python, "
     "Compose or checkout involved",
     "PENNYROYAL_IMAGE": "which container image to start; change it only to pin "
-    "a different published tag",
+    "a different published tag or an @sha256: digest pin",
     "PENNYROYAL_PORT": "the port on this machine the API listens on",
     "NIXL": "the persistent disk cache tier (the NIXL FILE backend). The "
     "selected profile's recipe default applies when blank; off drops only "
