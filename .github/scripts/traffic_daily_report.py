@@ -136,9 +136,7 @@ def subtree_entries(request, tree_sha, prefix):
     for part in prefix.split("/"):
         tree = request("git/trees/" + current)
         require(not tree.get("truncated"), f"Truncated optional tree: {tree_sha}")
-        entry = next(
-            (item for item in tree["tree"] if item["path"] == part), None
-        )
+        entry = next((item for item in tree["tree"] if item["path"] == part), None)
         if entry is None:
             return None
         require(entry.get("type") == "tree", f"Optional path is not a tree: {part}")
@@ -585,9 +583,7 @@ def report(github, branch):
     penny_current = None
     if penny_state == "present":
         try:
-            current = optional_package_latest(
-                pennyroyal, "Pennyroyal package", today
-            )
+            current = optional_package_latest(pennyroyal, "Pennyroyal package", today)
             if current["observed_at"] < required_cutoff(now()):
                 penny_state = "stale"
             else:
@@ -605,9 +601,7 @@ def report(github, branch):
         except Exception:
             baseline_penny = None
 
-    pennyroyal_line = pennyroyal_report_line(
-        penny_state, penny_current, baseline_penny
-    )
+    pennyroyal_line = pennyroyal_report_line(penny_state, penny_current, baseline_penny)
 
     values = {
         "stars": adoption["stars"],

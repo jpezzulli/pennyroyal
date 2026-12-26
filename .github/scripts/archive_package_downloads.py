@@ -217,8 +217,7 @@ def validate_history(history):
     require(
         published is None
         or (
-            isinstance(published, str)
-            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", published)
+            isinstance(published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", published)
         ),
         "Invalid package history publication date",
     )
@@ -440,9 +439,7 @@ def subtree_entries(request, tree_sha, prefix):
     for part in prefix.split("/"):
         tree = request("git/trees/" + current)
         require(not tree.get("truncated"), "Truncated package tree")
-        entry = next(
-            (item for item in tree["tree"] if item["path"] == part), None
-        )
+        entry = next((item for item in tree["tree"] if item["path"] == part), None)
         if entry is None:
             return None
         require(entry.get("type") == "tree", f"Package path is not a tree: {part}")
@@ -473,10 +470,7 @@ def require_first_evidence(entries, history):
         archive_path("raw/packages/first-run/metadata.json"),
     )
     require(
-        all(
-            path in entries and entries[path]["type"] == "blob"
-            for path in required
-        ),
+        all(path in entries and entries[path]["type"] == "blob" for path in required),
         "Incomplete first package raw/metadata evidence",
     )
     snapshot_prefix = archive_path(
