@@ -433,7 +433,7 @@ def _fork_routed(
     """This block's routed branch on *side_stream*; returns ``(local partial, main
     stream)`` for :func:`_join_routed`.
 
-    Only ``forward_routed_local`` runs on the side stream. This configuration
+    ``forward_routed_local`` runs on the side stream. This configuration
     needs no collectives. The expert kernels use per-call scratch and PyTorch
     manages the router and latent projection workspaces by stream. Keep shared
     scratch out of this branch unless its use is ordered across both streams.
@@ -456,13 +456,14 @@ def _join_routed(
     side_stream: torch.cuda.Stream,
 ) -> None:
     """Wait for the routed branch on the main stream, and tell the allocator the
-    partial (allocated on the side stream) is consumed here. Everything after this
-    point -- ``finish_routed``, the shared-expert add, the single residual write --
-    runs on the main stream with the serial path's order.
+    actual side-stream result (local partial or finished output) is consumed here.
+    Everything after this point -- any remaining ``finish_routed``, the shared-expert
+    add, the single residual write -- runs on the main stream with the serial path's
+    order.
 
     Reuse across calls needs no extra fence: the next block's fork makes the side
     stream wait on this one, so it cannot re-allocate -- and so cannot rewrite --
-    this partial while the main stream still reads it."""
+    this result while the main stream still reads it."""
     routed_local.record_stream(main_stream)
     main_stream.wait_stream(side_stream)
 
@@ -640,6 +641,11 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 routed_local, main_stream = _fork_routed(
                     self.moe, routed_input, side_stream
                 )
+                if wide is not None:
+                    # Re-enter the same stream for the selected W4 verify lane;
+                    # no new stream or fence is needed before the join.
+                    with torch.cuda.stream(side_stream):
+                        routed_local = self.moe.finish_routed(routed_local)
             if not forward_batch.forward_mode.is_idle():
                 mixer_update = mixer(mixer_input, forward_batch)
                 # Mixer write + the shared expert's read of the new streams in
@@ -676,7 +682,9 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 # routed experts do; the two are independent by construction.
                 shared_partial = self.moe.shared_experts(shared_input)
                 _join_routed(routed_local, main_stream, side_stream)
-                update = self.moe.finish_routed(routed_local) + shared_partial
+                if wide is None:
+                    routed_local = self.moe.finish_routed(routed_local)
+                update = routed_local + shared_partial
             if wide is None:
                 return self.moe_residual_connection.write(streams, update)
             # Write-only fast path for the terminal residual write; the helper
