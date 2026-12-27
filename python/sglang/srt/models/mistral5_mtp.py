@@ -589,6 +589,66 @@ class Mistral5ForCausalLMMTP(nn.Module):
         self.lm_head = target_lm_head
         torch.cuda.empty_cache()
 
+    def prepare_frspec_rejection(self, hot_token_id, target_vocab_size):
+        """Prepare the Nano W4 hot-vocabulary probability expansion."""
+        try:
+            spec = get_spec()
+            eligible = (
+                _native_tail_prefill_config(self.text_config)
+                and int(self.text_config.hidden_size) == 3072
+                and int(self.text_config.vocab_size) == 262144
+                and int(spec.speculative_num_steps) == 3
+                and int(spec.speculative_eagle_topk) == 1
+                and int(spec.speculative_num_draft_tokens) == 4
+                and not getattr(spec, "speculative_adaptive", False)
+                and self.quant_config.get_name() == "mistral5_mxfp4"
+            )
+        except (
+            AssertionError,
+            AttributeError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            ImportError,
+            KeyError,
+        ):
+            return None
+        if not eligible:
+            return None
+
+        target_vocab_size = int(target_vocab_size)
+        model_vocab_size = int(self.text_config.vocab_size)
+        if (
+            target_vocab_size != model_vocab_size
+            or int(self.logits_processor.vocab_size) != model_vocab_size
+            or int(self.lm_head.num_embeddings) != model_vocab_size
+        ):
+            raise ValueError(
+                "FR-Spec target vocabulary does not match the Mistral 5 model: "
+                f"target={target_vocab_size}, model={model_vocab_size}"
+            )
+        if (
+            not isinstance(hot_token_id, torch.Tensor)
+            or hot_token_id.dtype != torch.int64
+            or hot_token_id.shape != (65536,)
+        ):
+            raise ValueError(
+                "FR-Spec token map must be a 1D 65536-element torch.int64 tensor"
+            )
+        if torch.unique(hot_token_id).numel() != hot_token_id.numel():
+            raise ValueError("FR-Spec token map must not contain duplicate ids")
+        if bool(((hot_token_id < 0) | (hot_token_id >= target_vocab_size)).any()):
+            raise ValueError(f"FR-Spec token ids must be in [0, {target_vocab_size})")
+
+        def expand(draft_probs):
+            expanded = draft_probs.new_zeros(
+                (*draft_probs.shape[:-1], target_vocab_size)
+            )
+            expanded.index_copy_(-1, hot_token_id, draft_probs)
+            return expanded
+
+        return expand
+
     def get_mtp_flashinfer_draft_backends(self):
         if (
             getattr(self.text_config, "moe_router_bias_space", None) == "score"
