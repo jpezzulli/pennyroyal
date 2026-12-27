@@ -1,15 +1,17 @@
-"""Experimental Mistral 5 Nano GDP input projection on SM120, TP1.
+"""Experimental Mistral 5 Nano GDP input projection on SM120, TP1/TP2.
 
 The caller selects decode or target verification and keeps the original BF16
 linear for prefill and any call that returns None. This standalone candidate
 covers 1 to 64 physical rows including graph padding. At verification width
 four, 1, 6 and 16 requests occupy 4, 24 and 64 rows respectively.
 
-Both launches read BF16 activations and write directly into one BF16 output
-in Mistral5GDPMixer order [z, V, K, Q, b, a]. The first 18,432 columns use
-rowwise FP8 weights, FP32 accumulation and one FP32 scale per output channel.
-The final 96 columns use the original BF16 beta and decay weights in a
-separate projection with no split-K reduction.
+Both launches read BF16 activations and write directly into one BF16 physical
+output in Mistral5GDPMixer order [z, V, K, Q, b, a]. TP1 uses 18,432 rowwise-FP8
+bulk columns and 96 BF16 gate columns. Rank-local TP2 uses a 9,216-row bulk
+prefix and a 64-row suffix (36 beta, 12 decay and 16 zero physical-padding
+rows); only its bulk is quantized. The complete suffix stays BF16 so both gate
+paths retain full 32-column tiles. TP2 returns [M, 9280], including the padding
+the mixer strips.
 
 Warm each intended specialization before CUDA graph capture. Device parity,
 graph replay and speed need to be checked before enabling a serving caller.
@@ -37,17 +39,21 @@ __all__ = [
     "in_proj_fp8",
 ]
 
-#: Nano TP1 physical shapes, the same ``_GEMV_SHAPES["in_proj"]`` contract the
-#: GDP mixer checks its own geometry against: hidden 3072, 24 heads, 3
-#: householder reflections, value_dim 1536, key_dim 3072, conv_dim 16896. The
-#: packed row order is [z (1536), V_0..V_2 (4608), K_0..K_2 (9216), Q (3072),
-#: w_beta_0..w_beta_2 (72), w_decay (24)] -- ``gdp_in_proj_blocks``' first four
-#: blocks against its last two, gates last, so the bulk is one prefix and the
-#: gates one suffix and no row block is split between the two GEMMs.
+#: Nano physical shapes, the same ``_GEMV_SHAPES["in_proj"]`` contract the
+#: GDP mixer checks its own geometry against: hidden 3072, 3 householder
+#: reflections. TP1 has 24 heads, value_dim 1536, key_dim 3072 and conv_dim
+#: 16896; its packed row order is [z (1536), V_0..V_2 (4608), K_0..K_2 (9216),
+#: Q (3072), w_beta_0..w_beta_2 (72), w_decay (24)]. Rank-local TP2 has 12
+#: heads: z 768, V 2304, K 4608, Q 1536, then 36 beta and 12 decay rows, plus
+#: 16 zero physical-padding rows from the mixer's refresh. In both layouts the
+#: bulk is one prefix and the gate/padding suffix is one suffix.
 HIDDEN = 3072
 IN_PROJ_ROWS = 18528
 BULK_ROWS = 18432
 GATE_ROWS = IN_PROJ_ROWS - BULK_ROWS  # 96 = (num_householder + 1) * num_heads
+TP2_IN_PROJ_ROWS = 9280
+TP2_BULK_ROWS = 9216
+TP2_GATE_ROWS = TP2_IN_PROJ_ROWS - TP2_BULK_ROWS  # 64 = 48 gates + 16 padding
 
 # The narrow GEMV accepts up to 16 rows. The wide trial stops at 64.
 NARROW_MAX_ROWS = 16
@@ -56,23 +62,29 @@ MAX_ROWS = 64
 #: Single-launch tile plan for the gate GEMV -- (BLOCK_N, BLOCK_K, SPLITS,
 #: USE_DOT, W_KN, num_warps, num_stages) -- i.e. the plan Flash-Next pins for the
 #: GDN ``in_proj_ba`` gate projection, ``w8a16_gemv._BY_SHAPE``'s
-#: ``(2, False, 96, 2560)`` entry. K is the only thing that differs here (3072
-#: instead of 2560), and it only changes the trip count: 6 k-blocks of 512
-#: instead of 5, same tile, same smem.
+#: ``(2, False, 96, 2560)`` entry. TP1 uses 96 rows; TP2 reuses the plan for its
+#: 64-row suffix (48 gates + 16 padding). K is 3072 instead of 2560, changing
+#: only the trip count: 6 k-blocks of 512 instead of 5, same tile, same smem.
 #:
-#: Passed in rather than left to ``_plan`` because the fallback split-Ks this
-#: shape: at N = 96 the launch is 3 CTAs, so the planner buys occupancy by
-#: splitting K and pays a partial store, a counter atomic and a fixup pass
-#: inside the widest CTA's latency -- the trade the donor measured and rejected
-#: for 96x2560. Pinned to 1, the gates never touch the shared split-K scratch.
+#: Passed in rather than left to ``_plan`` because the fallback split-Ks these
+#: small-N shapes: at N = 96 the launch is 3 CTAs (2 at N = 64), so the planner
+#: buys occupancy by splitting K and pays a partial store, a counter atomic and
+#: a fixup pass inside the widest CTA's latency -- the trade the donor measured
+#: and rejected for 96x2560. Pinned to 1, the gates never touch the shared
+#: split-K scratch.
 GATE_CFG = (32, 512, 1, True, None, 4, 3)
 
-#: Tile for the >16-row gate kernel. 96 rows and K = 3072 are both multiples of
-#: it, so that kernel needs no column mask and no k mask at all.
+#: Tile for the >16-row gate kernel. Both accepted suffix widths (96 TP1 and
+#: 64 TP2 including padding) and K = 3072 are multiples of it, so that kernel
+#: needs no column mask and no k mask at all.
 GATE_BLOCK_M = 16
 GATE_BLOCK_N = 32
 GATE_BLOCK_K = 128
-assert GATE_ROWS % GATE_BLOCK_N == 0 and HIDDEN % GATE_BLOCK_K == 0
+assert (
+    GATE_ROWS % GATE_BLOCK_N == 0
+    and TP2_GATE_ROWS % GATE_BLOCK_N == 0
+    and HIDDEN % GATE_BLOCK_K == 0
+)
 
 
 class GdpFp8InProj(NamedTuple):
@@ -80,14 +92,15 @@ class GdpFp8InProj(NamedTuple):
 
     ``weight`` is the FP8 bulk (``quantize_rowwise_fp8``'s own fresh storage),
     ``scale`` its one FP32 row scale per output row, ``gates`` a compact detached
-    BF16 copy of the last 96 rows. Neither the BF16 weight they came from nor a
-    view of it is reachable from here, so holding one of these does not pin the
-    114 MB of BF16 backing through the whole load path.
+    BF16 copy of the full suffix (96 rows at TP1; 64 at TP2, including padding).
+    Neither the BF16 weight they came from nor a view of it is reachable from
+    here, so holding one of these does not pin the source BF16 backing through
+    the whole load path.
     """
 
-    weight: torch.Tensor  # [18432, 3072] float8_e4m3fn, k-contiguous
-    scale: torch.Tensor  # [18432] float32
-    gates: torch.Tensor  # [96, 3072] bfloat16, bit-for-bit, k-contiguous
+    weight: torch.Tensor  # [18432 or 9216, 3072] float8_e4m3fn, k-contiguous
+    scale: torch.Tensor  # [18432 or 9216] float32
+    gates: torch.Tensor  # [96 or 64, 3072] bfloat16, bit-for-bit, k-contiguous
 
 
 def _strided(t: object) -> bool:
@@ -96,10 +109,11 @@ def _strided(t: object) -> bool:
 
 
 def split_in_proj_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """(bulk view, gate copy) of a fully assembled [18528, 3072] BF16 ``in_proj``.
+    """(bulk view, full gate/padding suffix copy) of an exact BF16 source.
 
-    The detached bulk view keeps the original storage alive until released
-    after quantization. The gate copy owns only its 96 rows.
+    Accepts only TP1 [18528, 3072] and rank-local TP2 [9280, 3072], both
+    contiguous. The detached bulk view keeps the original storage alive until
+    released after quantization. The suffix copy owns only those rows.
     """
     if not _strided(weight):
         raise ValueError(
@@ -109,29 +123,32 @@ def split_in_proj_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     weight = weight.detach()
     if (
         weight.dim() != 2
-        or tuple(weight.shape) != (IN_PROJ_ROWS, HIDDEN)
         or weight.dtype is not torch.bfloat16
         or weight.stride() != (HIDDEN, 1)
+        or tuple(weight.shape)
+        not in ((IN_PROJ_ROWS, HIDDEN), (TP2_IN_PROJ_ROWS, HIDDEN))
     ):
         raise ValueError(
             "GDP in_proj preparation needs the whole assembled weight, contiguous "
-            f"and BF16 as [18528, 3072]; got {tuple(weight.shape)} {weight.dtype} "
-            f"strides {tuple(weight.stride())}"
+            "and BF16 as [18528, 3072] TP1 or [9280, 3072] TP2; got "
+            f"{tuple(weight.shape)} {weight.dtype} strides {tuple(weight.stride())}"
         )
-    return weight[:BULK_ROWS], weight[BULK_ROWS:].clone()
+    bulk_rows = BULK_ROWS if weight.shape[0] == IN_PROJ_ROWS else TP2_BULK_ROWS
+    return weight[:bulk_rows], weight[bulk_rows:].clone()
 
 
 def prepare_in_proj(weight: torch.Tensor) -> GdpFp8InProj:
-    """Quantize the bulk rows of a loaded ``in_proj`` and hold the gates in BF16.
+    """Quantize only the bulk rows and hold the full suffix in BF16.
 
     Call once per layer after all six components are in place and outside any
     CUDA graph capture (the FP8 buffers it returns must not come from a graph's
     private pool), on the device that will run it: a CUDA weight has to be on
     this thread's current device already, so the capture check is about that
-    device's stream rather than some other device's. Only rows 0..18431 are
-    quantized; the gate rows keep the checkpoint bits, because a beta/decay gate
-    goes through the FP32 gate math and the recurrence, where one e4m3 rounding
-    is a different decay, not a slightly off logit.
+    device's stream rather than some other device's. Only the bulk prefix is
+    quantized (rows 0..18431 at TP1, 0..9215 at TP2); the full gate/padding
+    suffix keeps the checkpoint bits, because a beta/decay gate goes through
+    the FP32 gate math and the recurrence, where one e4m3 rounding is a
+    different decay, not a slightly off logit.
     """
     if weight.device.type == "cuda":
         if weight.device.index != torch.cuda.current_device():
@@ -182,6 +199,13 @@ def _contract_ok(x: torch.Tensor, prepared: GdpFp8InProj) -> bool:
         return False
     weight, scale, gates = prepared
     device = x.device
+    weight_shape = tuple(weight.shape)
+    if weight_shape == (BULK_ROWS, HIDDEN):
+        gate_rows = GATE_ROWS
+    elif weight_shape == (TP2_BULK_ROWS, HIDDEN):
+        gate_rows = TP2_GATE_ROWS
+    else:
+        return False
     return (
         len(x.shape) == 2
         and x.dtype is torch.bfloat16
@@ -199,16 +223,14 @@ def _contract_ok(x: torch.Tensor, prepared: GdpFp8InProj) -> bool:
         and scale.device == device
         and gates.device == device
         and weight.dtype is torch.float8_e4m3fn
-        and tuple(weight.shape) == (BULK_ROWS, HIDDEN)
-        and weight.stride(0) == HIDDEN
-        and weight.stride(1) == 1
+        and weight.stride() == (HIDDEN, 1)
         and scale.dtype is torch.float32
-        and tuple(scale.shape) == (BULK_ROWS,)
+        and tuple(scale.shape) == (weight_shape[0],)
         and scale.is_contiguous()
+        and scale.stride() == (1,)
         and gates.dtype is torch.bfloat16
-        and tuple(gates.shape) == (GATE_ROWS, HIDDEN)
-        and gates.stride(0) == HIDDEN
-        and gates.stride(1) == 1
+        and tuple(gates.shape) == (gate_rows, HIDDEN)
+        and gates.stride() == (HIDDEN, 1)
     )
 
 
@@ -228,24 +250,30 @@ def supported(x: torch.Tensor, prepared: GdpFp8InProj) -> bool:
 
 
 def in_proj_fp8(x: torch.Tensor, prepared: GdpFp8InProj) -> Optional[torch.Tensor]:
-    """``x @ in_proj^T`` as [M, 18528] BF16, or ``None`` and the linear runs.
+    """``x @ in_proj^T`` as physical BF16 output, or ``None`` if linear runs.
 
     ``x`` is the [M, 3072] BF16 hidden state, M in 1..64; ``prepared`` is what
-    :func:`prepare_in_proj` returned for this layer. The activations are never
-    quantized and never modified: both kernels read ``x`` as it stands, the bulk
-    with FP32 accumulation and its per-output-row FP32 scale applied before the
-    BF16 store, the gates in plain BF16.
+    :func:`prepare_in_proj` returned for this layer. TP1 returns [M, 18528];
+    rank-local TP2 returns [M, 9280], including its trailing physical padding.
+    The activations are never quantized and never modified: both kernels read
+    ``x`` as it stands, the bulk with FP32 accumulation and its per-output-row
+    FP32 scale applied before the BF16 store, the gates in plain BF16.
     """
     if not supported(x, prepared):
         return None
     rows = x.shape[0]
-    out = torch.empty((rows, IN_PROJ_ROWS), dtype=torch.bfloat16, device=x.device)
+    bulk_rows = prepared.weight.shape[0]
+    gate_rows = prepared.gates.shape[0]
+    out = torch.empty(
+        (rows, bulk_rows + gate_rows), dtype=torch.bfloat16, device=x.device
+    )
     # Views, not buffers: each launch gets its own columns and the whole stride
-    # of the real output, which is this module's own 18528 -- bounded by MAX_ROWS
-    # rows, so the int32 row offsets the kernels compute cannot wrap -- and
-    # neither one writes a staging tensor that a later concatenation has to move.
-    bulk = out[:, :BULK_ROWS]
-    gates = out[:, BULK_ROWS:]
+    # of the real output, whose physical width is 18528 at TP1 or 9280 at TP2 --
+    # bounded by MAX_ROWS rows, so the int32 row offsets the kernels compute
+    # cannot wrap -- and neither one writes a staging tensor that a later
+    # concatenation has to move.
+    bulk = out[:, :bulk_rows]
+    gates = out[:, bulk_rows:]
     if rows <= NARROW_MAX_ROWS:
         from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv, w8a16_gemv
 
@@ -318,7 +346,12 @@ def _launch_wide_gates(
     """Launch :data:`_wide_gate_kernel` into ``out``, one launch, no scratch."""
     if triton is None:
         raise RuntimeError("the wide GDP gate GEMV needs triton")
-    grid = (triton.cdiv(x.shape[0], GATE_BLOCK_M), GATE_ROWS // GATE_BLOCK_N)
+    # TP2's suffix is 64 rows (48 gates + 16 padding), not 48. Using that full
+    # cloned suffix keeps every unmasked 32-column tile in bounds in both paths.
+    grid = (
+        triton.cdiv(x.shape[0], GATE_BLOCK_M),
+        weight.shape[0] // GATE_BLOCK_N,
+    )
     _wide_gate_kernel[grid](
         x,
         weight,
