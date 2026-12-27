@@ -1,6 +1,6 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-The default Penny Royal 3.5.0 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
+The default Penny Royal recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
 Use `next` on one or two RTX PRO 6000 Blackwell cards. For
 [LeChonk Nano](configs/pennyroyal/LECHONK.md), use its native
@@ -72,7 +72,7 @@ export NIXL_STORAGE_BASE="$HOME/.local/share/pennyroyal/nixl"
 bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
 ```
 
-The same launch on 3.5.0 puts the settings in one command.
+The same launch on 3.5.1 puts the settings in one command.
 
 ```bash
 export REPO_ROOT=/path/to/pennyroyal
@@ -261,8 +261,9 @@ Hosted OpenAI web search remains unsupported.
 
 ## Host memory and first start
 
-Allow **32 GB per rank** for HiCache by default (64 GB total on TP2), plus
+For Flash-Next, allow **32 GB per rank** for HiCache by default (64 GB total on TP2), plus
 about **47.68 GiB** for the RAM-backed PLE table on the measured checkpoint.
+For Nano, allow **48 GB total on one GPU or 32 GB total on two** for HiCache.
 Leave headroom for loading, the OS, drivers and the filesystem cache.
 [Moving PLE to NVMe](NVME-PLE.md) trades the table’s permanent RAM allocation
 for SSD reads. It works independently of the NIXL disk cache.
@@ -297,7 +298,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 - Check the banner and short source revision against the checkout or
   [image source](PROVENANCE.md#source-identity). Expect **Penny Royal DEV**
   for the [native preview](BUILD.md#development-checkouts) and
-  **Penny Royal 3.5.0** for the published release.
+  **Penny Royal 3.5.1** for the published release.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
@@ -314,9 +315,12 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 
 ### Choose HiCache RAM size
 
-`--hicache-size` (`PENNY_HICACHE_SIZE_GB`) sets the host pool in whole decimal GB per rank.
+`--hicache-size` (`PENNY_HICACHE_SIZE_GB`) uses whole decimal GB.
 Flash-Next defaults to 32 GB per rank. [Nano](configs/pennyroyal/LECHONK.md#two-gpus)
-defaults to 48 GB on one GPU or 32 GB per rank on two. A smaller pool holds less conversation history. GPU KV sizing,
+uses one budget across all ranks, 48 GB on one GPU or 32 GB on two.
+If you requested 32 GB for Nano on two GPUs, keep `--hicache-size 32`.
+3.5.1 fixes the double allocation in 3.5.0.
+A smaller pool holds less conversation history. GPU KV sizing,
 the PLE embedding table and the disk budget are separate. To give recurrent
 state a larger share of this budget, see [adjust the host Mamba pool](CONFIGURATION.md#adjust-the-host-mamba-pool).
 

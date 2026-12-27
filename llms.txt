@@ -1,6 +1,6 @@
 # Penny Royal DEV
 
-> Penny Royal is an SGLang runtime for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. This branch is a native development preview. The [3.5.0 results](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-350) cover the release. DEV has no image or full release qualification.
+> Penny Royal is an SGLang-derived inference engine for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. This branch is a native development preview. The [3.5.1 results](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-351) cover the release. Development builds run from source.
 
 ## Guided setup in this checkout
 
@@ -8,26 +8,27 @@
 
 - [Qwen3.8 Flash-Next](CONFIGURE.md#flash-next) uses the original ModelOpt NVFP4 shards. Run `./configure-penny --profile next` (default) or use the [native Flash-Next recipe](configs/pennyroyal/serve-flash-next-frspec.sh).
 - [Mistral 5 Nano (LeChonk)](CONFIGURE.md#lechonk) uses native MXFP4 weights for NemoChonk Nano 95B A7B or Heretic. Run `./configure-penny --profile lechonk` or use the [native LeChonk recipe](configs/pennyroyal/serve-lechonk.sh).
-- [Docker setup](CONFIGURE.md#container-setup) uses the released image by default. Add `--container` to either setup command. For manual setup use the 3.5.0 [Flash-Next](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#flash-next) or [LeChonk](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#lechonk-nano) launch files.
+- [Docker setup](CONFIGURE.md#container-setup) uses the released image by default. Add `--container` to either setup command. For manual setup use the 3.5.1 [Flash-Next](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#flash-next) or [LeChonk](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md#lechonk-nano) launch files.
 
-## Published 3.5.0 release
+## Published 3.5.1 release
 
-[Prebuilt 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Container verification](QUALIFICATION_3.5.0.md#container-verification) · [Launcher upgrade](RUN.md#upgrading-your-launcher)
+[3.5.1 upgrade](RELEASE_NOTES_3.5.1.md#upgrade) · [Test results](QUALIFICATION_3.5.1.md) · [Structured results](qualification-3.5.1.json) · [Package status](release-3.5.1.json)
 
-- [Guided setup](CONFIGURE.md#before-you-start) supports both profiles in the updated checkout. Add `--container` for Docker. The original 3.5.0 tag has both launchers and a Flash-Next-only wizard. Keep saved `next` files. For native setup, validate with `./run-penny --config PATH --check` and omit `--check` to start.
+- [Guided setup](CONFIGURE.md#before-you-start) supports both profiles in the updated checkout. Add `--container` for Docker. Keep saved `next` files. For native setup, validate with `./run-penny --config PATH --check` and omit `--check` to start.
 - Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
 - Pass recipe options directly to `configs/pennyroyal/serve-flash-next-frspec.sh` ([example](configs/pennyroyal/flash-next.sh.example)) or `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
 - Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
 
 ## Run Penny Royal
 
-- [Release notes](RELEASE_NOTES_3.5.0.md) · [Release record](release-3.5.0.json) · [Limits](LIMITATIONS.md)
+- [Release notes](RELEASE_NOTES_3.5.1.md) · [Release record](release-3.5.1.json) · [Limits](LIMITATIONS.md)
 - [Native installation](BUILD.md#fresh-install) and [upgrade](BUILD.md#update-an-existing-install). On 3.3.x update mistral-common to 1.13.0 and rebuild both the Rust HTTP server and Rust cache tree. For video install FFmpeg development headers first.
 - [Flash-Next](RUN.md). Use the original distributed checkpoint shards and native NEXTN with FR-Spec. TP1 uses fixed W4, strict thinking, packed scales, FP8 KV, seven requests and 36 Mamba slots. TP2 uses default scales, tiered width, four requests and 24 slots. Leave the total token cap unset for automatic sizing.
-- [Container](docker/pennyroyal/README.md). Use `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano) or use `./configure-penny --container --profile lechonk` to generate the folder.
+- [Container](docker/pennyroyal/README.md). The 3.5.1 release uses `ghcr.io/jpezzulli/pennyroyal:v3.5.1`. Use the [verified digest](docker/pennyroyal/README.md#start-and-verify) with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano) or use `./configure-penny --container --profile lechonk` to generate the folder.
 - [LeChonk](configs/pennyroyal/LECHONK.md). Run Mistral’s official Nano 95B A7B or Heretic with its native launcher or mounted startup file. Its own NEXTN head, FP8 KV, B12x indexer and MXFP8 expert prefill support eight configured requests and 40 device Mamba slots. Nano loads no draft map by default. For the recommended [coding map](scripts/pennyroyal/frspec/README.md#coding-map), build with `--variant coding` and launch with `--speculative-token-map PATH`. The December 25 Nano run used the coding map, NIXL FILE and sampling 1/1/0.005. December 24 used the original map.
 - [Client settings](CONFIGURATION.md#codex-and-claude-code). Both models support images in Chat Completions, Codex Responses and Claude Code Messages, including image token counts. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
-- [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB per rank at TP2 with disk caching off. An explicit size always applies per rank. A complete NIXL FILE read can refresh the age of a page group.
+- [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB total at TP2 with disk caching off. Nano 3.5.0 doubled the requested TP2 host budget. Keep 32 for 32 GB total in 3.5.1. If 16 was a workaround for the bug, restore 32. Explicit Nano sizes use decimal GB across the machine. NIXL FILE disk limits use GiB and allow temporary overruns.
+- [3.5.1 measurements](RESULTS.md#penny-royal-351) on one RTX PRO 6000. Official Nano with coding map averaged 196.87/646.96/759.00 tok/s at 1/6/8 active requests. Flash-Next averaged 225.84/661.44/735.33 tok/s at 1/6/7, with repeats of 227.82/683.29 at 1/6. The first Flash-Next batch of six reached median TTFT of 15.691 s versus 0.455 s on repeat. [Cache and first-token times](QUALIFICATION_3.5.1.md#cache-recovery). Heretic supplied separate multi-image and long-context evidence. Two-rank checks used CPU and Gloo.
 - [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 184.31 tok/s on Nano. Nano processed a million uncached tokens in 82.976 seconds of prefill, with a first token at 84.058 seconds over the LAN. [Full qualification](QUALIFICATION_3.5.0.md) · [Structured results](qualification-3.5.0.json). Two-GPU evidence is CPU and source only for 3.5.0.
 
 ## 3.3.1 client compatibility

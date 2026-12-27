@@ -1,6 +1,6 @@
 # Penny Royal configuration reference
 
-Penny Royal 3.5.0 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
+Penny Royal 3.5.1 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
 For Nano, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options)
@@ -44,7 +44,8 @@ or edit the startup files directly. Restart the server to apply changes.
 
 ## Profile defaults
 
-The host cache budget is per rank. An explicit `--hicache-size` overrides
+Set the host budget per rank for Flash-Next and once for the machine for Nano.
+An explicit `--hicache-size` overrides
 the saved size. Native recipes and mounted Nano use `PENNY_HICACHE_SIZE_GB`.
 The mounted Flash-Next script uses `HICACHE_SIZE_GB`.
 With no size supplied, the selected model and final
@@ -53,9 +54,12 @@ With no size supplied, the selected model and final
 | Model | TP1 | TP2 | Disk tier |
 |---|---:|---:|---|
 | Flash-Next | 32 GB | 32 GB per rank, 64 GB total | On by default |
-| [LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options) | 48 GB | 32 GB per rank, 64 GB total | Off by default |
+| [LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options) | 48 GB | 32 GB total | Off by default |
 
-For example, `--hicache-size 20` at TP2 sets a 40 GB total host cache budget.
+Nano TP2 in 3.5.0 doubled the requested budget. In 3.5.1,
+`--hicache-size 32` means 32 GB for the whole machine. The allocator
+rounds down to whole pages. Leave room for runtime overhead.
+
 Nano uses fixed W4 at both rank counts. The following settings apply to **Flash-Next**.
 
 | Setting | One GPU (TP1) | Two GPUs (TP2) |
@@ -122,9 +126,17 @@ sets both. The matching variables are `CACHE_BASE` and `NIXL_STORAGE_BASE`.
 
 ## Capacity and memory
 
+For **Nano**, see the [LeChonk capacity table](configs/pennyroyal/LECHONK.md#launch-options).
+The host budget covers both GPUs together. Nano defaults to 48 GB on one GPU
+or 32 GB on two, with a 2.34 GB shift toward recurrent state inside that
+budget. Both topologies use eight requests, 40 device Mamba slots and a
+1,048,576-token context limit. Disk caching starts off.
+
+The table and examples below apply to **Flash-Next**.
+
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNY_HICACHE_SIZE_GB` | 32 | Host RAM per rank for KV, sparse index keys and Mamba state. Use a positive integer in decimal GB. Allow about 48 GiB more for RAM-backed PLE on the tested model. |
+| `PENNY_HICACHE_SIZE_GB` | 32 per rank | Host RAM for KV, sparse index keys and recurrent state. Use a positive integer in decimal GB. Allow about 48 GiB more for Flash-Next with RAM-backed PLE. |
 | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | Unset | Shift part of that budget from KV and sparse index keys to host Mamba slots. [How to set it](#adjust-the-host-mamba-pool) |
 | `MAX_TOTAL_TOKENS` | Automatic | Leave blank for automatic GPU KV sizing. A manual cap must be a positive multiple of 64. The per-request limit stays at 524,288. |
 | `MAX_RUNNING_REQUESTS` | 7 at TP1, 4 at TP2 | Maximum number of active requests. |
@@ -141,12 +153,12 @@ If [NIXL writes fall short under load](MEMORY-AND-PERSISTENCE.md#host-mamba-slot
 you can give host Mamba more room at the cost of fewer cached KV tokens.
 The override leaves total HiCache RAM and GPU Mamba slots unchanged.
 
-A positive value requests extra decimal GB per rank. The transfer stops
+For Flash-Next, a positive value requests extra decimal GB per rank. The transfer stops
 when KV and sparse index keys together have 16 GB left. If they already
 have 16 GB or less, nothing moves. With a 16 GB HiCache budget, raise the
 total first if you have RAM available.
 
-In the [two-GPU example from #217](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506),
+In the [Flash-Next two-GPU example from #217](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506),
 each rank shifts 2 GB within its 20 GB budget. Total HiCache RAM is 40 GB.
 
 On the native recipe, or after `--` in the matching Docker wrapper, pass
@@ -222,7 +234,7 @@ controls the pinned HiCache pool in host RAM.
 ### Image preprocessing device
 
 The default is `cpu`. This is the path tested on both models for 3.5.0.
-For GPU preprocessing, use the 3.5.0 Rust extension and select a visible device.
+For GPU preprocessing, use the matching Rust extension and select a visible device.
 
 In the Flash-Next [launch command](configs/pennyroyal/flash-next.sh.example),
 set `--mm-preprocess-device cpu` or `--mm-preprocess-device cuda:N`.
@@ -492,7 +504,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.1` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |

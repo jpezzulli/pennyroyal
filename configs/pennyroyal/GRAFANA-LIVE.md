@@ -76,7 +76,7 @@ For a container the token path is a path **inside** the container, and you mount
 it yourself: no mount, service or port is added for it.
 
 The [Compose file](../../docker/pennyroyal/compose.yaml) defaults to the
-3.5.0 image and forwards both settings. Use a Compose override alongside
+3.5.1 image and forwards both settings. Use a Compose override alongside
 it to mount the token read-only.
 
 ```yaml
@@ -105,7 +105,7 @@ before the `exec docker` at the end:
 docker_args+=(--volume "/etc/pennyroyal/grafana-live.token:/run/secrets/grafana-live.token:ro")
 ```
 
-For a one-time override with the [3.5.0 launcher](../../docker/pennyroyal/README.md#recipe-switches),
+For a one-time override with the [3.5.1 launcher](../../docker/pennyroyal/README.md#recipe-switches),
 pass both switches after `--` and use the mounted path
 `/run/secrets/grafana-live.token`. The host still needs the read-only
 mount. The configurator's `--check` reads the saved settings in the
