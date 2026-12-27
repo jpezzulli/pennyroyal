@@ -29,9 +29,10 @@ step's final-normed hidden state and the next token's embedding are RMS-normed
 run through a single-residual NoPE MQA + MXFP4 Latent MoE block (with the
 pre-attention shortcut MoE on Nano, where ``mtp_shortcut_moe=True``), and finally
 RMS-normed via ``mtp_norm`` before the target's LM head. The draft reuses the
-target's ``embed_tokens`` and ``lm_head`` through the shared EAGLE hooks
-(:meth:`set_embed_and_head` / :meth:`set_lm_head_from_target`), so the checkpoint's
-``tok_embeddings`` / ``output`` tensors belong to the target and are skipped here.
+target's ``embed_tokens`` through the shared EAGLE hooks and shares ``lm_head``
+when no hot map is present. With FR-Spec, ``set_embed_and_head`` packs the ordered
+BF16 hot rows into a draft-local FP8 head; the target's full head and embedding
+remain untouched.
 
 The draft's attention is dense MQA (``use_dsa=False``): its KV pool has one
 physical block at layer 0 and no index cache, so the ``attention.indexer.*``
@@ -112,6 +113,9 @@ _QSCALE_BLOCK = 32
 # is built from (``mtp_n_layers == 1``: one physical block serves every
 # prediction step; ``depth`` is separate from the physical layer count).
 _TARGET_ONLY_PREFIXES = ("layers.", "mtp_layers.") + MISTRAL5_VISION_PREFIXES
+# Draft-local prepared head. The target uses PREPARED_ATTR on its own module;
+# keeping a separate attribute leaves unmapped target sharing untouched.
+_MTP_FP8_PREPARED_ATTR = "_mistral5_mtp_fp8_head"
 
 logger = logging.getLogger(__name__)
 _tail_prefill_logged_paths: set[str] = set()
@@ -534,6 +538,85 @@ def _effective_logits_width(lm_head, processor_vocab_size: int) -> int:
     return int(processor_vocab_size)
 
 
+class _Mistral5MTPLogitsProcessor(LogitsProcessor):
+    """Route the draft's packed hot head through the Nano FP32 kernel."""
+
+    def _compute_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        weight = getattr(lm_head, "weight", None)
+        prepared = getattr(lm_head, _MTP_FP8_PREPARED_ATTR, None)
+        use_lora = hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora")
+        if prepared is not None and not use_lora:
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import rowwise_scale_of
+
+            if (
+                prepared.weight is not weight
+                or rowwise_scale_of(weight) is not prepared.scale
+            ):
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 head has stale weight or row-scale metadata"
+                )
+        elif (
+            not use_lora and weight is not None and weight.dtype is torch.float8_e4m3fn
+        ):
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import rowwise_scale_of
+
+            if rowwise_scale_of(weight) is None:
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 lm_head weight is missing its rowwise scale"
+                )
+
+        if not (
+            self.use_fp32_lm_head
+            and embedding_bias is None
+            and not use_lora
+            and prepared is not None
+        ):
+            return super()._compute_lm_head(hidden_states, lm_head, embedding_bias)
+
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            MAX_ROWS,
+            lm_head_fp32_logits,
+        )
+
+        # The kernel is a 2-D, row-major BF16 contract. Reshape/contiguous
+        # preserves the normal processor's arbitrary leading dimensions; the
+        # row chunk bound is only the kernel's launch tile limit, not a new
+        # batch restriction. Empty batches still return FP32 logits.
+        shape = hidden_states.shape
+        x = hidden_states.reshape(-1, shape[-1]).contiguous()
+        if x.dtype is not torch.bfloat16:
+            x = x.to(torch.bfloat16)
+        vocab = prepared.weight.shape[0]
+        if x.shape[0] == 0:
+            return x.new_empty((0, vocab), dtype=torch.float32).reshape(
+                (*shape[:-1], vocab)
+            )
+        if x.shape[0] <= MAX_ROWS:
+            logits = lm_head_fp32_logits(x, prepared)
+            if logits is None:
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 head could not project "
+                    f"{x.shape[0]} rows with shape {tuple(x.shape)}"
+                )
+        else:
+            logits = x.new_empty((x.shape[0], vocab), dtype=torch.float32)
+            for start in range(0, x.shape[0], MAX_ROWS):
+                stop = min(start + MAX_ROWS, x.shape[0])
+                chunk = lm_head_fp32_logits(x[start:stop], prepared)
+                if chunk is None:
+                    raise RuntimeError(
+                        "Mistral 5 MTP FP8 head could not project "
+                        f"{x.shape[0]} rows with shape {tuple(x.shape)}"
+                    )
+                logits[start:stop].copy_(chunk)
+        return logits.reshape((*shape[:-1], vocab))
+
+
 class Mistral5MTPLayer(nn.Module):
     """``[enorm(e) ; hnorm(h)] -> eh_proj -> draft block -> final norm``."""
 
@@ -627,7 +710,16 @@ class Mistral5ForCausalLMMTP(nn.Module):
             use_attn_tp_group=get_parallel().config.enable_dp_lm_head,
             prefix=add_prefix("lm_head", prefix),
         )
-        self.logits_processor = LogitsProcessor(text_config)
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            fp8_lm_head_requested,
+        )
+
+        self._fp8_lm_head_opt_in = fp8_lm_head_requested()
+        self.logits_processor = (
+            _Mistral5MTPLogitsProcessor(text_config)
+            if self._fp8_lm_head_opt_in
+            else LogitsProcessor(text_config)
+        )
         self._native_tail_prefill: Optional[bool] = None
         self.nano_w4_recorder = None
         capture_dir = os.environ.get("SGLANG_NANO_W4_CAPTURE_DIR")
@@ -653,11 +745,52 @@ class Mistral5ForCausalLMMTP(nn.Module):
         return self.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
+        config = self.text_config
+        pack = (
+            getattr(self, "_fp8_lm_head_opt_in", False)
+            and head is not None
+            and tuple(head.shape) == (65536, 3072)
+            and head.dtype is torch.bfloat16
+            and _wide_native_draft(config)
+            and int(getattr(config, "mtp_n_layers", 0) or 0) == 1
+            and bool(getattr(config, "mtp_shortcut_moe", False))
+            and int(getattr(config, "hidden_size", 0)) == 3072
+            and int(getattr(config, "vocab_size", 0)) == 262144
+            and int(getattr(config, "num_key_value_heads", 0) or 0) == 1
+        )
+        packed_weight = None
+        if pack:
+            from sglang.srt.layers.quantization import mistral5_lm_head as fp8
+
+            # The source rows belong to the target/hot selection. Pack once into
+            # fresh draft-owned storage and keep their FP32 scales with it.
+            if getattr(
+                self.logits_processor, "do_tensor_parallel_all_gather", False
+            ) or getattr(
+                self.logits_processor,
+                "do_tensor_parallel_all_gather_dp_attn",
+                False,
+            ):
+                raise RuntimeError(
+                    "Mistral 5 MTP's replicated FP8 hot head requires the "
+                    "FR-Spec sharing path to disable TP logits gathering"
+                )
+            prepared = fp8.prepare_lm_head(head)
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import _SCALE_ATTR
+
+            packed_weight = nn.Parameter(prepared.weight, requires_grad=False)
+            setattr(packed_weight, _SCALE_ATTR, prepared.scale)
+            prepared = fp8.Mistral5Fp8Head(packed_weight, prepared.scale)
+
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
         if head is not None and hasattr(self.lm_head, "weight"):
             del self.lm_head.weight
-            self.lm_head.weight = head
+            self.lm_head.weight = packed_weight if pack else head
+            if hasattr(self.lm_head, _MTP_FP8_PREPARED_ATTR):
+                delattr(self.lm_head, _MTP_FP8_PREPARED_ATTR)
+            if pack:
+                setattr(self.lm_head, _MTP_FP8_PREPARED_ATTR, prepared)
         torch.cuda.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
