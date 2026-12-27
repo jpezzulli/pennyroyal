@@ -30,6 +30,9 @@ class EagleVerifyInput(SpecInput):
     # Stacked per-step draft proposal distribution q, shape (bs, num_steps,
     # vocab); only set under rejection sampling. Consumed by the verify kernel.
     draft_probs: torch.Tensor = None
+    # Opt in only when the Nano provider actually expanded compact draft q.
+    # All other verify inputs retain the serial rejection sampler.
+    split_rejection: bool = False
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
