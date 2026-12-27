@@ -17,6 +17,12 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --mem-fraction-static F           default 0.95
   --chunked-prefill-size N          default 5888
   --kv-cache-dtype TYPE             fp8_e4m3 (default) or auto
+  --speculative-adaptive            vary NEXTN width on TP1 or TP2 (default off)
+  --speculative-adaptive-config PATH
+                                    JSON policy for adaptive NEXTN
+  --speculative-num-steps N         NEXTN draft steps, 1–7 (fixed default 3)
+  --speculative-eagle-topk N        use 1 for the bundled draft
+  --speculative-num-draft-tokens N  fixed width, one more than the step count
   --dsa-indexer b12x|auto           default b12x
   --moe-prefill-backend mxfp8|triton  default mxfp8
   --speculative-token-map PATH      optional LeChonk map
@@ -31,7 +37,45 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --suppress-metrics-access-log     silence successful metrics polls
   --mm-preprocess-cache-dir DIR     shared processor cache (requires a budget)
   --mm-preprocess-cache-size-mb N   processor cache budget in MiB
+
+For fixed NEXTN, omit all three settings for W4 or supply all three together.
+Use 1–7 steps, top-k 1 and one more draft token than steps. For W2 use
+
+  --speculative-num-steps 1 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 2
+
+For adaptive NEXTN, pass both adaptive flags together. The built-in policy
+exceeds the default launch width. Set --speculative-num-steps to the largest
+candidate in your policy so every width fits the allocated buffers.
+
+  --speculative-adaptive \
+  --speculative-adaptive-config /path/to/policy.json \
+  --speculative-num-steps 3
+
+This example policy uses W4 for 1–3 requests and W2 for 4 or more.
+  {"1":{"candidate_steps":[3]},"4":{"candidate_steps":[1]}}
 HELP
+}
+
+pennyroyal_lechonk_check_fixed_width() {
+  # The option parser already split --name=value and rejected duplicates.
+  # Adaptive NEXTN resolves its own launch width from the policy.
+  local steps='' topk='' width=''
+  while (( $# )); do
+    case "$1" in
+      --speculative-adaptive) return 0 ;;
+      --speculative-num-steps) steps="$2" ;;
+      --speculative-eagle-topk) topk="$2" ;;
+      --speculative-num-draft-tokens) width="$2" ;;
+    esac
+    shift
+  done
+  [[ -n "$steps$topk$width" ]] || return 0
+  [[ "$steps" == [1-7] && "$topk" == 1 && "$width" == "$((steps + 1))" ]] && return 0
+  echo 'Fixed NEXTN requires all three settings together (1–7 steps, top-k 1, width = steps + 1). Omit all three for W4.' >&2
+  echo 'For W2 use --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2.' >&2
+  return 2
 }
 
 pennyroyal_prepare_lechonk() {
@@ -46,6 +90,7 @@ pennyroyal_prepare_lechonk() {
     SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
   source "$SCRIPT_DIR/flash-next-options.sh"
   pennyroyal_launch_options lechonk "$@"
+  pennyroyal_lechonk_check_fixed_width "${SERVER_OVERRIDES[@]}" || return $?
   # Pass the whole host budget to the server. TP2 uses Rust TreeCore for
   # coordinated restores. TP1 keeps the default Python tree.
   case "$TP_SIZE" in
