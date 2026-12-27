@@ -86,7 +86,7 @@ use super::{AppState, error_payload, openai_error, submit_generation, unix_secon
 use crate::api_server::frame::OutputAccumulator;
 use crate::api_server::guard::AbortGuard;
 use crate::message::ids::Rid;
-use crate::message::request::GenerateRequest;
+use crate::message::request::{GenerateRequest, apply_thinking_budget, parse_thinking_budget};
 use crate::message::response::{ChunkEvent, ResponseItem};
 
 mod tools;
@@ -97,13 +97,14 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 /// Accept Codex's `client_metadata` without forwarding it to chat or copying
 /// it into the response. The regular `metadata` field is echoed as usual.
-const SUPPORTED: [&str; 27] = [
+const SUPPORTED: [&str; 28] = [
     "background",
     "client_metadata",
     "include",
     "input",
     "instructions",
     "max_output_tokens",
+    "max_thinking_tokens",
     "metadata",
     "min_p",
     "model",
@@ -159,8 +160,9 @@ impl Failure {
 #[derive(Clone)]
 struct Plan {
     chat: CreateChatCompletionRequest,
-    /// The raw sampling value, which the typed chat request drops.
+    /// The raw sampling values, which the typed chat request drops.
     min_p: Option<f64>,
+    thinking_budget: Option<u64>,
     // The typed chat format requires an ID even for a standalone observation.
     // Preserve its origin by tool turn, since item IDs can equal real call IDs.
     standalone_outputs: Vec<bool>,
@@ -246,7 +248,7 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
     let tools_slice = tools.as_deref().unwrap_or_default();
     let (reasoning_parser, require_reasoning) =
         prompt.reasoning(state.server_args.reasoning_parser.as_deref());
-    let sampling = match chat_sampling(
+    let mut sampling = match chat_sampling(
         &chat,
         SamplingDefaults::RESPONSES,
         parser.as_deref(),
@@ -260,6 +262,13 @@ async fn create(state: Arc<AppState>, mut plan: Plan, stream: bool) -> Response 
         Ok(sampling) => sampling,
         Err(message) => return Failure::bad(message, None).respond(),
     };
+    if let Err(error) = apply_thinking_budget(&mut sampling, plan.thinking_budget) {
+        return Failure::bad(
+            format!("max_thinking_tokens: {error}"),
+            Some("max_thinking_tokens"),
+        )
+        .respond();
+    }
 
     // Every cheap rejection has run by now; fetch URL image sources once, on
     // the way to the one submission this route makes.
@@ -412,6 +421,18 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     }
     let min_p = body_lax_float(request, "min_p")
         .map_err(|()| Failure::bad("min_p must be a number", Some("min_p")))?;
+    let thinking_budget = match request
+        .get("max_thinking_tokens")
+        .filter(|value| !value.is_null())
+    {
+        None => None,
+        Some(value) => Some(parse_thinking_budget(value).map_err(|error| {
+            Failure::bad(
+                format!("max_thinking_tokens: {error}"),
+                Some("max_thinking_tokens"),
+            )
+        })?),
+    };
     let model = match request.get("model") {
         None | Some(Value::Null) => state.server_args.served_model_name.clone(),
         Some(Value::String(model)) if model.is_empty() => {
@@ -768,6 +789,7 @@ fn plan(state: &AppState, request: &Value) -> Result<Plan, Failure> {
     Ok(Plan {
         chat,
         min_p,
+        thinking_budget,
         standalone_outputs,
         initial_tools,
         response_id: format!("resp_{}", uuid::Uuid::new_v4().simple()),

@@ -65,6 +65,20 @@ class StreamingParseResult:
         self.reasoning_text = reasoning_text or ""
 
 
+def _single_token_id(tokenizer, marker: str) -> Optional[int]:
+    """Return a marker's native ID, never its ordinary BPE encoding."""
+    try:
+        token_id = tokenizer.convert_tokens_to_ids(marker)
+        if (
+            type(token_id) is int
+            and tokenizer.convert_ids_to_tokens(token_id) == marker
+        ):
+            return token_id
+    except (AttributeError, TypeError, ValueError, AssertionError):
+        pass
+    return None
+
+
 class BaseReasoningFormatDetector:
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
@@ -111,6 +125,18 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = True
         if self.think_end_token in self.previous_content:
             self._in_reasoning = False
+
+    def get_think_end_token_ids(self, tokenizer) -> List[int]:
+        token_id = _single_token_id(tokenizer, self.think_end_token)
+        if token_id is not None:
+            return [token_id]
+        return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def get_optional_think_start_token_id(self, tokenizer) -> Optional[int]:
+        return None
+
+    def get_think_start_token_id(self, tokenizer) -> Optional[int]:
+        return _single_token_id(tokenizer, self.think_start_token)
 
     def _maybe_apply_force_nonempty_content(
         self, ret: StreamingParseResult
@@ -458,8 +484,7 @@ class _ReasoningCodeQuotes:
             if self.run_marker == char:
                 self.run_length += 1
             elif char == "`" or (
-                not self.inline_ticks
-                and (self.fence == "~" or self.line_indent <= 3)
+                not self.inline_ticks and (self.fence == "~" or self.line_indent <= 3)
             ):
                 self.run_marker = char
                 self.run_length = 1
@@ -1196,6 +1221,23 @@ class MistralDetector(BaseReasoningFormatDetector):
             reasoning_default="mistral",
             force_nonempty_content=force_nonempty_content,
         )
+
+    native_tool_start_token = "[TOOL_CALLS]"
+
+    def get_think_end_token_ids(self, tokenizer) -> List[int]:
+        token_id = _single_token_id(tokenizer, self.think_end_token)
+        if token_id is not None:
+            return [token_id]
+        if getattr(tokenizer, "init_v15_tool_xgrammar", None) is not None:
+            # v15 emits structural controls, not their printed BPE spelling.
+            return []
+        return super().get_think_end_token_ids(tokenizer)
+
+    def get_optional_think_start_token_id(self, tokenizer) -> Optional[int]:
+        return _single_token_id(tokenizer, self.think_start_token)
+
+    def get_native_tool_start_token_id(self, tokenizer) -> Optional[int]:
+        return _single_token_id(tokenizer, self.native_tool_start_token)
 
 
 class HunyuanDetector(BaseReasoningFormatDetector):

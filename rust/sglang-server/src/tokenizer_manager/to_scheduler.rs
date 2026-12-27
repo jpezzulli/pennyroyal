@@ -8,7 +8,10 @@ use crate::message::config::ServerArgs;
 use crate::message::detok::{DetokMsg, TekkenDecodeMode};
 use crate::message::ids::Rid;
 use crate::message::io_struct::{AbortReq, ControlRequest};
-use crate::message::request::{GenerateRequest, MmRequest, Request, RequestKind, SchedulerRequest};
+use crate::message::request::{
+    GenerateRequest, MmRequest, Request, RequestKind, SchedulerRequest,
+    thinking_budget_from_custom_params, validate_thinking_budget,
+};
 use crate::message::response::ResponseItem;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::ToSchedulerTx;
@@ -670,10 +673,14 @@ fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> {
 /// opted into that.
 fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Result<(), Error> {
     let max_req_len = limits.context_len;
+    // Read the transport value once here. Routes only insert it; this is the
+    // single place that validates the combined output requirement.
+    let thinking_budget =
+        thinking_budget_from_custom_params(g.sampling_params.custom_params.as_ref())?;
     // Python counts the reserved slots as part of the input, so a request can be
     // rejected for them even when the prompt alone fits.
-    let input_len =
-        g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64 + limits.num_reserved_tokens;
+    let input_len = (g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64)
+        .saturating_add(limits.num_reserved_tokens);
 
     // Input length first, and unconditionally: `max_new_tokens: null` means "no
     // cap", which must not disable this. Python's comparison is `>=` — a prompt
@@ -689,15 +696,22 @@ fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Result<(), Er
             ids.truncate(max_req_len as usize);
         }
     }
-    let input_len =
-        g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64 + limits.num_reserved_tokens;
+    let input_len = (g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64)
+        .saturating_add(limits.num_reserved_tokens);
+    let remaining = max_req_len.saturating_sub(input_len);
 
     let Some(max_new_tokens) = g.sampling_params.max_new_tokens else {
-        return Ok(()); // no cap requested → nothing to add to the input length
+        // An omitted/null cap remains omitted on the wire, but a finite context
+        // still bounds how much room a budgeted response has.
+        return validate_thinking_budget(thinking_budget, g.require_reasoning, remaining);
     };
     let total = input_len.saturating_add(max_new_tokens.max(0) as u64);
     if total <= max_req_len {
-        return Ok(());
+        return validate_thinking_budget(
+            thinking_budget,
+            g.require_reasoning,
+            max_new_tokens.max(0) as u64,
+        );
     }
     if !limits.allow_auto_truncate {
         return Err(Error::Validation(format!(
@@ -708,7 +722,9 @@ fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Result<(), Er
              the completion to fit within the limit."
         )));
     }
-    let clamped = max_req_len.saturating_sub(input_len) as i64;
+    // The existing policy performs the clamp. Validate against that effective
+    // cap, rather than lowering it again to make the budget fit.
+    let clamped = i64::try_from(remaining).unwrap_or(i64::MAX);
     // Re-check what the clamp can break. `verify` already ran (in Normalizing), so
     // lowering `max_new_tokens` here can leave `min_new_tokens > max_new_tokens` —
     // and `is_normalized: true` stops the scheduler from re-verifying, so nothing
@@ -720,6 +736,7 @@ fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Result<(), Er
             g.sampling_params.min_new_tokens
         )));
     }
+    validate_thinking_budget(thinking_budget, g.require_reasoning, clamped as u64)?;
     g.sampling_params.max_new_tokens = Some(clamped);
     Ok(())
 }
