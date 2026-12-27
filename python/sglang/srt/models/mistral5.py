@@ -899,7 +899,10 @@ class Mistral5MTPDecoderLayer(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Same per-call proof as the shortcut block's routed branch, plus the
         # MTP-caller half of the draft-extension proof: this block's own
@@ -917,6 +920,12 @@ class Mistral5MTPDecoderLayer(nn.Module):
                 hidden_states = hidden_states + self.self_attn(
                     self.input_layernorm(hidden_states), forward_batch
                 )
+            if select_index is not None:
+                # Attention and its KV writes above still cover every physical
+                # row. Only the consumed tail needs the post-attention work.
+                if routed_input is not None:
+                    routed_input = routed_input[select_index]
+                hidden_states = hidden_states[select_index]
             shared_input = self.pre_moe_layernorm(hidden_states)
             if routed_input is None:
                 routed_input = shared_input
