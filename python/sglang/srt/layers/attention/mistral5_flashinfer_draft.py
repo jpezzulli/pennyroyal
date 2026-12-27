@@ -24,14 +24,39 @@ from sglang.srt.layers.attention.flashinfer_backend import (
 )
 
 
-class Mistral5FlashInferMultiStepDraftBackend(_FlashInferMultiStepDraftBackend):
-    """Retain the shared three-row decode gather.
+def _fa2_plan_workspace_bytes(bs, rows, updater, device):
+    kv_heads = updater.num_kv_heads
+    group_size = updater.num_qo_heads // kv_heads
+    num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    padded_tiles = max(
+        (2 * num_sm) // kv_heads,
+        (rows * group_size + 15) // 16 + bs - 1,
+    )
+    # FlashInfer 0.7.5.post1 scheduler.cuh PrefillPlanImpl: with wrapper
+    # page_size=1 and FA2 tensor-core tiles (T>=16), 13*P covers three
+    # int32 tile arrays plus the byte mask; the remaining terms cover
+    # offsets/scalars and seven 16-byte allocations' alignment slack.
+    # P bounds uniform/ragged rows using actual B/R/K/G/S and is independent
+    # of KV context at this fixed graph bucket.
+    required = 13 * padded_tiles + 4 * (bs + 1) + 4 * (rows + 1) + 8 + 7 * 15
+    quantum = 64 * 1024
+    return (required + quantum - 1) // quantum * quantum
 
-    Only two inner backends read the rows, but ``common_template`` launches
-    three rows in both the one-block and tiled launches.  Removing the third
-    row therefore needs a shared launch-interface change; until then the
-    stock graph storage and eager behavior remain intact.
-    """
+
+def _reset_fa2_int_workspaces(wrappers, workspace_bytes, *, require_tensor_cores=False):
+    for wrapper in wrappers:
+        if (
+            not wrapper.is_cuda_graph_enabled
+            or getattr(wrapper, "_backend", None) != "fa2"
+            or (require_tensor_cores and not wrapper.use_tensor_cores)
+            or getattr(wrapper, "_batch_invariant", None) is not None
+            or workspace_bytes >= wrapper._int_workspace_buffer.numel()
+        ):
+            continue
+        int_workspace = torch.empty(
+            workspace_bytes, dtype=torch.uint8, device=wrapper.device
+        )
+        wrapper.reset_workspace_buffer(wrapper._float_workspace_buffer, int_workspace)
 
 
 class Mistral5FlashInferAttnBackend(_FlashInferAttnBackend):
@@ -107,37 +132,33 @@ class Mistral5FlashInferAttnBackend(_FlashInferAttnBackend):
             return wrappers
 
         bs, rows = shape
-        updater = self.indices_updater_prefill
-        kv_heads = updater.num_kv_heads
-        group_size = updater.num_qo_heads // kv_heads
-        num_sm = torch.cuda.get_device_properties(
-            self.workspace_buffer.device
-        ).multi_processor_count
-        padded_tiles = max(
-            (2 * num_sm) // kv_heads,
-            (rows * group_size + 15) // 16 + bs - 1,
+        workspace_bytes = _fa2_plan_workspace_bytes(
+            bs, rows, self.indices_updater_prefill, self.workspace_buffer.device
         )
-        # FlashInfer 0.7.5.post1 scheduler.cuh PrefillPlanImpl: with wrapper
-        # page_size=1 and FA2 tensor-core tiles (T>=16), 13*P covers three
-        # int32 tile arrays plus the byte mask; the remaining terms cover
-        # offsets/scalars and seven 16-byte allocations' alignment slack.
-        # P bounds uniform/ragged rows using actual B/R/K/G/S and is independent
-        # of KV context at this fixed graph bucket.
-        required = 13 * padded_tiles + 4 * (bs + 1) + 4 * (rows + 1) + 8 + 7 * 15
-        quantum = 64 * 1024
-        workspace_bytes = (required + quantum - 1) // quantum * quantum
-        for wrapper in wrappers:
-            if (
-                not wrapper.is_cuda_graph_enabled
-                or getattr(wrapper, "_backend", None) != "fa2"
-                or getattr(wrapper, "_batch_invariant", None) is not None
-                or workspace_bytes >= wrapper._int_workspace_buffer.numel()
-            ):
-                continue
-            int_workspace = torch.empty(
-                workspace_bytes, dtype=torch.uint8, device=wrapper.device
-            )
-            wrapper.reset_workspace_buffer(
-                wrapper._float_workspace_buffer, int_workspace
-            )
+        _reset_fa2_int_workspaces(wrappers, workspace_bytes)
         return wrappers
+
+
+class _Mistral5FlashInferDecodeBackend(_FlashInferAttnBackend):
+    def _create_decode_wrappers(self, bs, num_tokens):
+        wrappers = super()._create_decode_wrappers(bs, num_tokens)
+        if (
+            self.decode_backend != "fa2"
+            or not self.decode_use_tensor_cores
+            or self.decode_uses_dequant_workspace
+            or self.dispatch_reason is not None
+            or self.num_wrappers != 1
+            or self.use_sliding_window_kv_pool
+        ):
+            return wrappers
+
+        workspace_bytes = _fa2_plan_workspace_bytes(
+            bs, num_tokens, self.indices_updater_decode, self.workspace_buffer.device
+        )
+        _reset_fa2_int_workspaces(wrappers, workspace_bytes, require_tensor_cores=True)
+        return wrappers
+
+
+class Mistral5FlashInferMultiStepDraftBackend(_FlashInferMultiStepDraftBackend):
+    draft_backend_cls = _Mistral5FlashInferDecodeBackend
+    gather_consumed_rows = True
