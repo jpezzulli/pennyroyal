@@ -208,6 +208,8 @@ from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
     Req,
     ScheduleBatch,
+    _compute_mamba_bigram_raw_limit,
+    _uses_mamba_bigram,
     retract_all,
 )
 from sglang.srt.managers.schedule_policy import (
@@ -2925,9 +2927,13 @@ class Scheduler(
                 )
             ):
                 matched_len = len(req.prefix_indices) + req.host_hit_length
-                match_end = req._compute_max_prefix_len(
-                    len(req.full_untruncated_fill_ids)
-                )
+                input_len = len(req.full_untruncated_fill_ids)
+                if _uses_mamba_bigram(tree_cache):
+                    match_end = _compute_mamba_bigram_raw_limit(
+                        req, input_len, tree_cache.swa_reprefill_tail_tokens()
+                    )
+                else:
+                    match_end = req._compute_max_prefix_len(input_len)
                 new_input_tokens = req.full_untruncated_fill_ids[matched_len:match_end]
                 prefix_keys = (
                     tree_cache.get_prefix_hash_values(last_host_node)

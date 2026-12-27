@@ -880,6 +880,35 @@ class ReqKvInfo:
     swa_evicted_seqlen: int
 
 
+def _uses_mamba_bigram(tree_cache) -> bool:
+    capability = getattr(tree_cache, "use_mamba_bigram", None)
+    return capability is not None and capability() is True
+
+
+def _known_raw_successor(req: Req, index: int):
+    """Return the one-token raw slice at index, or None if it is unknown."""
+    if index < 0:
+        return None
+    origin_ids = req.origin_input_ids
+    if index < len(origin_ids):
+        return origin_ids[index : index + 1]
+    output_index = index - len(origin_ids)
+    output_ids = req.output_ids
+    if 0 <= output_index < len(output_ids):
+        return output_ids[output_index : output_index + 1]
+    return None
+
+
+def _compute_mamba_bigram_raw_limit(
+    req: Req, input_len: int, reprefill_tail: int = 0
+) -> int:
+    logical_limit = req._compute_max_prefix_len(input_len)
+    if reprefill_tail:
+        logical_limit = min(logical_limit, max(0, input_len - reprefill_tail - 1))
+    # A logical N-row bigram key spans N+1 raw IDs, including its successor.
+    return logical_limit + 1
+
+
 class Req(ReqDllmMixin):
     """The input and output status of a request."""
 
@@ -1433,6 +1462,10 @@ class Req(ReqDllmMixin):
                 capped = max(0, input_len - reprefill_tail)
                 key_limit = capped if key_limit is None else min(key_limit, capped)
 
+        mamba_bigram = tree_cache is not None and _uses_mamba_bigram(tree_cache)
+        if mamba_bigram:
+            key_limit = _compute_mamba_bigram_raw_limit(self, input_len, reprefill_tail)
+
         # Disable prefix caching when embed overrides are present: same token IDs
         # with different override vectors must not share cached KV values.
         if self.positional_embed_overrides is not None:
@@ -1455,6 +1488,7 @@ class Req(ReqDllmMixin):
                     key=RadixKey(
                         token_ids=token_ids_to_match,
                         extra_key=self.extra_key,
+                        is_bigram=mamba_bigram,
                         limit=key_limit,
                         cache_salt=self.cache_salt,
                     ),
@@ -2207,12 +2241,17 @@ def compute_extend_logprob_start_len(
 def _compute_chunked_req_next_prompt_token(
     chunked_req: Optional[Req],
     vocab_size: int,
+    *,
+    use_raw_successor: bool = False,
 ) -> Optional[int]:
     """Return the next real prompt token after the fill boundary, skipping
     multimodal placeholder (hash) tokens that lie outside the model vocab."""
     if chunked_req is None:
         return None
     fill_len = chunked_req.extend_range.end
+    if use_raw_successor:
+        successor = _known_raw_successor(chunked_req, fill_len)
+        return None if successor is None else int(successor[0])
     origin_ids = chunked_req.origin_input_ids
     if fill_len >= len(origin_ids):
         return None
@@ -2444,6 +2483,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             chunked_req_next_prompt_token=_compute_chunked_req_next_prompt_token(
                 chunked_req,
                 model_config.vocab_size,
+                use_raw_successor=_uses_mamba_bigram(tree_cache),
             ),
             dllm_config=dllm_config,
         )
