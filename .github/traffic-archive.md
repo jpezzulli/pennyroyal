@@ -23,7 +23,9 @@ The repository moved from `jpezzulli/sglang-rtxpro6000` to
 (`1345516815`) so forks cannot run the jobs. The collectors accept both
 names and verify the ID and owner before writing. Historical records keep
 their original names. Use `jpezzulli/pennyroyal` for the watchdog and daily
-report. Package downloads still come from the original GHCR package.
+report. Legacy package downloads still come from
+`ghcr.io/jpezzulli/sglang-rtxpro6000`; the separate Pennyroyal package is
+`ghcr.io/jpezzulli/pennyroyal`.
 
 ## Files and data semantics
 
@@ -50,6 +52,9 @@ report. Package downloads still come from the original GHCR package.
   day-over-day changes. Package downloads are never added to repository clones.
 - `raw/packages/first-run/package.html` and `metadata.json`: immutable public
   package-page baseline, its hash, extracted counters and provenance.
+- `packages/pennyroyal/package-downloads.json`, `PACKAGE-DOWNLOADS.md`,
+  `package-snapshots/`, and `raw/packages/first-run/` below that prefix: the
+  independent Pennyroyal package archive, raw first capture and snapshots.
 - `huggingface-downloads.json`: date-keyed observations of public Hugging Face
   model download counters for `jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4`
   (all-time downloads, rolling 30-day downloads, likes). The collector reads only
@@ -88,10 +93,34 @@ fetch an index, platform manifests and layers, and builds/tests can contribute.
 GitHub's documented Packages REST responses expose metadata but do not include
 download counters. The package collector therefore validates the public HTML,
 tracks versions by stable GitHub version ID after discovery, and fails loudly if
-the representation becomes malformed. Package collection runs after repository
-traffic is safely committed, so a package-page failure cannot cost the expiring
-14-day traffic window. The failed workflow remains visible and is retried by the
-existing thegrid watchdog.
+the representation becomes malformed. Legacy package collection still runs after
+repository traffic is safely committed, so a package-page failure cannot cost the
+expiring 14-day traffic window. The failed workflow remains visible and is retried
+by the existing thegrid watchdog.
+
+The Pennyroyal package has a separate `archive-pennyroyal-package.yml` workflow.
+Its `workflow_run` follow-up is triggered only after a successful
+`Archive repository traffic` run on the exact default branch and repository
+identity. Its job is bounded to one minute. It fetches both collector scripts by the
+trusted commit through the Contents API, without checkout or artifacts, and uses
+the built-in `contents: write` token. `--seed-if-absent` atomically captures the
+first valid index, exact raw bytes/hash, UTC counts, version links and snapshot;
+an index 404 is pending only with `--seed-if-absent` and no existing package
+evidence. Legacy normal runs retain their required failure behavior and root-only
+reader. Pennyroyal canonical updates require the first raw/metadata/snapshot
+evidence, using one bounded recursive read of the small package tree; later
+malformed or missing indexes leave the prior archive untouched. Later runs never
+replace the first raw capture or snapshot. This optional archive is not a watchdog
+freshness input.
+The new package's publication date stays null unless explicitly supplied; the
+first capture date is not substituted for it. Releasing owns confirmation that
+this workflow and collector are on the actual default branch and host cutover
+before any possibly public Pennyroyal image push. An authorized first capture
+can be dispatched with:
+
+```sh
+gh workflow run archive-pennyroyal-package.yml --repo jpezzulli/pennyroyal --ref pennyroyal-main-sm120-final
+```
 
 The public Hugging Face model API (`https://huggingface.co/api/models/{id}?expand[]=...`)
 returns `downloads` (a rolling 30-day count representing GET/HEAD on designated
@@ -142,8 +171,10 @@ https://docs.github.com/en/rest/metrics/traffic
 
 ## Integrity and failure behavior
 
-A single repository-wide concurrency group serializes scheduled/manual runs;
-`cancel-in-progress: false` lets active collections finish. The collector reads
+The required scheduled/manual runs and optional Pennyroyal follow-up share
+`archive-repository-traffic` with `cancel-in-progress: false` and `queue: max`,
+which preserves queued required runs and serializes branch writes. The optional
+job is bounded to one minute. The collector reads
 history from an immutable commit SHA, creates a tree based on that history, checks
 that the branch has not moved, and updates the ref with `force: false`. A concurrent
 writer causes a loud failure; rerun to merge the new head. Never force-push history.
@@ -154,7 +185,8 @@ history, mismatched daily windows or totals, corrupt history,
 and branch conflicts fail before replacing the branch. Missing history cannot be
 silently recreated during a scheduled run. Empty referrer/path lists can be valid;
 they are stored as new snapshots and never delete previous snapshots. Original
-raw capture files are written only during the explicit seed operation.
+raw capture files are written only during an explicit or seed-if-absent first
+capture.
 
 The initial branch is an orphan archive-only commit. History commit messages also
 carry `[skip ci]`. Combined with built-in-token writes and no workflows on the
@@ -195,11 +227,14 @@ history tree) counts as overdue and triggers the same dispatch/recovery path;
 once established, a missing or corrupt canonical `huggingface-downloads.json`
 fails loudly instead of silently re-initializing. It adopts a queued/running
 collector instead of dispatching another, waits up to
-eight minutes, and verifies workflow success plus fresh `daily.json`,
+five minutes, and verifies workflow success plus fresh `daily.json`,
 `package-downloads.json`, and `huggingface-downloads.json` on `traffic-history`.
 Authentication, transport, archive, or workflow failures leave history untouched,
 skip the email, and mark the single daily service failed for the existing journal
-alert path. The existing GitHub workflow concurrency group serializes collectors.
+alert path. The existing GitHub workflow concurrency group serializes required collectors.
+The optional Pennyroyal archive is not a watchdog freshness input or part of its
+five-minute wait; pending, stale or unavailable optional data does not block the
+legacy email.
 
 The watchdog reuses the operator's `gh` login directly and does not copy or print
 a credential. It makes no Git clone/fetch requests and never writes history
@@ -214,9 +249,11 @@ The report uses the existing host `mail` → `msmtp` sender. It keeps no local
 report state or report history and never calls the live `traffic/*` endpoints:
 the report is a read-only view of one pinned `traffic-history` commit, reading the
 current canonical `daily.json`, `package-downloads.json`,
-`repository-metrics.json`, and `huggingface-downloads.json` plus the one traffic
-snapshot whose `collected_at` equals `daily.json`'s, which supplies the rolling
-totals, referrers, and popular paths. The snapshot's dated rows must agree with the canonical archive for
+`repository-metrics.json`, and `huggingface-downloads.json`, plus the optional
+`packages/pennyroyal/package-downloads.json` read only from its own path, plus
+the one traffic snapshot whose `collected_at` equals `daily.json`'s, which supplies
+the rolling totals, referrers, and popular paths. The snapshot's dated rows must
+agree with the canonical archive for
 every date at or after launch (legitimate prelaunch exposure stays out of
 lifetime totals), and the email names the actual first/last dates of the
 returned rolling window rather than assuming fourteen days, so a regressed
@@ -235,8 +272,15 @@ missing from the current archive, so lost history fails loudly instead of
 inventing growth or negative corrections. Cumulative views, clones, and summed daily unique cloners are
 current archive sums minus baseline sums, so delayed GitHub corrections to
 older dates and newly exposed backfilled dates are included; stars, forks, and
-container downloads compare that baseline's latest canonical records. All
-deltas are labeled once as `Changes since the <date> collection`, using the
+container downloads compare that baseline's latest canonical records. The
+Pennyroyal row uses only a strictly older observation with the same
+`first_collected_at`, and labels its actual UTC observation date. A stale row
+retains its last count and date marked stale with no delta. Equal/newer or
+different-first-capture prior observations leave the valid current count with no
+delta. Only an invalid or missing actual observation uses a fixed unavailable
+label; no evidence is pending. Optional reads use one bounded recursive read of
+the package subtree, never the whole archive or individual dated directories.
+Legacy deltas are labeled once as `Changes since the <date> collection`, using the
 baseline's actual collection date and never claiming a previous email. With no
 earlier commit the report says `Baseline unavailable` and shows no change
 figures instead of guessing `+0`. The body leads with the last recorded traffic

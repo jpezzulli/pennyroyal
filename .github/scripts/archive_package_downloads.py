@@ -38,6 +38,45 @@ PACKAGE_VERSION_BASE_URL = (
 )
 PACKAGE_SCHEMA_VERSION = 1
 USER_AGENT = "sglang-rtxpro6000-download-archive"
+ARCHIVE_PREFIX = ""
+
+
+def archive_path(path):
+    return f"{ARCHIVE_PREFIX}/{path}" if ARCHIVE_PREFIX else path
+
+
+def configure(package_name, archive_prefix="", published_date=None):
+    global PACKAGE_NAME, PACKAGE_PUBLISHED_DATE, PACKAGE_URL
+    global PACKAGE_VERSION_BASE_URL, USER_AGENT, ARCHIVE_PREFIX
+    require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", package_name), "Invalid package name")
+    prefix = archive_prefix.strip("/")
+    require(
+        not prefix
+        or (
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", prefix)
+            and all(part not in ("", ".", "..") for part in prefix.split("/"))
+        ),
+        "Invalid archive prefix",
+    )
+    if published_date is None and package_name == "sglang-rtxpro6000":
+        published_date = "2026-09-15"
+    if published_date is not None:
+        require(
+            re.fullmatch(r"\d{4}-\d{2}-\d{2}", published_date),
+            "Invalid package published date",
+        )
+        try:
+            dt.date.fromisoformat(published_date)
+        except ValueError:
+            raise ArchiveError("Invalid package published date") from None
+    PACKAGE_NAME = package_name
+    PACKAGE_PUBLISHED_DATE = published_date
+    PACKAGE_URL = f"https://github.com/users/{PACKAGE_OWNER}/packages/container/package/{PACKAGE_NAME}"
+    PACKAGE_VERSION_BASE_URL = (
+        f"https://github.com/users/{PACKAGE_OWNER}/packages/container/{PACKAGE_NAME}"
+    )
+    USER_AGENT = f"{PACKAGE_NAME}-download-archive"
+    ARCHIVE_PREFIX = prefix
 
 
 def fetch_page(url):
@@ -169,11 +208,28 @@ def validate_history(history):
         "schema_version": PACKAGE_SCHEMA_VERSION,
         "package": f"ghcr.io/{PACKAGE_OWNER}/{PACKAGE_NAME}",
         "package_html_url": PACKAGE_URL,
-        "package_published_date": PACKAGE_PUBLISHED_DATE,
     }
     for key, expected in required.items():
         require(
             history.get(key) == expected, f"Package history metadata mismatch: {key}"
+        )
+    published = history.get("package_published_date")
+    require(
+        published is None
+        or (
+            isinstance(published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", published)
+        ),
+        "Invalid package history publication date",
+    )
+    if published is not None:
+        try:
+            dt.date.fromisoformat(published)
+        except ValueError:
+            raise ArchiveError("Invalid package history publication date") from None
+    if PACKAGE_PUBLISHED_DATE is not None:
+        require(
+            published == PACKAGE_PUBLISHED_DATE,
+            "Package history metadata mismatch: package_published_date",
         )
     require(
         history.get("repository") in AUTHORIZED_REPOSITORIES,
@@ -286,6 +342,10 @@ def merge(history, collected, page_body, stamp):
     validate_observation(observation)
     days[stamp[:10]] = observation
     result = package_metadata(stamp, first)
+    if history is not None:
+        # Publication provenance is immutable once recorded; an omitted new-package
+        # date stays unknown rather than being replaced by the capture date.
+        result["package_published_date"] = history.get("package_published_date")
     result["days"] = dict(sorted(days.items()))
     return result, observation
 
@@ -298,11 +358,12 @@ def render(history):
     days = list(history["days"].items())
     latest_day, latest = days[-1]
     previous = days[-2][1] if len(days) > 1 else None
+    published = history.get("package_published_date") or "unknown"
     lines = [
         "# GHCR package download archive",
         "",
-        f'Package: [`{history["package"]}`]({PACKAGE_URL}).',
-        f'Published: **{PACKAGE_PUBLISHED_DATE}**. First captured: **{history["first_collected_at"]}**.',
+        f'Package: [`{history["package"]}`]({history["package_html_url"]}).',
+        f'Published: **{published}**. First captured: **{history["first_collected_at"]}**.',
         f'Latest capture: **{latest["collected_at"]}**.',
         "",
         "| Metric | Latest reported | Change from previous archived day |",
@@ -371,23 +432,86 @@ def render(history):
     return "\n".join(lines)
 
 
+def subtree_entries(request, tree_sha, prefix):
+    """Descend to prefix, then make one bounded recursive package-tree request."""
+    require(prefix, "Package subtree prefix required")
+    current = tree_sha
+    for part in prefix.split("/"):
+        tree = request("git/trees/" + current)
+        require(not tree.get("truncated"), "Truncated package tree")
+        entry = next((item for item in tree["tree"] if item["path"] == part), None)
+        if entry is None:
+            return None
+        require(entry.get("type") == "tree", f"Package path is not a tree: {part}")
+        current = entry["sha"]
+    tree = request("git/trees/" + current + "?recursive=1")
+    require(not tree.get("truncated"), "Truncated Pennyroyal package tree")
+    entries = {}
+    for item in tree["tree"]:
+        child = item["path"]
+        if child != prefix and not child.startswith(prefix + "/"):
+            child = f"{prefix}/{child}"
+        entries[child] = item
+    return entries
+
+
+def history_entries(api, tree_sha):
+    if ARCHIVE_PREFIX:
+        return subtree_entries(api.request, tree_sha, ARCHIVE_PREFIX) or {}
+    tree = api.request(f"git/trees/{tree_sha}")
+    require(not tree.get("truncated"), "Truncated history root tree")
+    return {entry["path"]: entry for entry in tree["tree"]}
+
+
+def require_first_evidence(entries, history):
+    first = history["first_collected_at"]
+    required = (
+        archive_path("raw/packages/first-run/package.html"),
+        archive_path("raw/packages/first-run/metadata.json"),
+    )
+    require(
+        all(path in entries and entries[path]["type"] == "blob" for path in required),
+        "Incomplete first package raw/metadata evidence",
+    )
+    snapshot_prefix = archive_path(
+        f"package-snapshots/{first[:10]}/{first.replace(':', '')}-"
+    )
+    require(
+        any(
+            path.startswith(snapshot_prefix) and entries[path]["type"] == "blob"
+            for path in entries
+        ),
+        "Missing first package snapshot",
+    )
+
+
 def read_history(api):
     head = api.request(f"git/ref/heads/{BRANCH}")["object"]["sha"]
     commit = api.request(f"git/commits/{head}")
     tree_sha = commit["tree"]["sha"]
-    tree = api.request(f"git/trees/{tree_sha}")
-    require(not tree.get("truncated"), "Truncated history root tree")
-    roots = {entry["path"]: entry for entry in tree["tree"]}
-    history = None
-    if "package-downloads.json" in roots:
-        blob = api.request("git/blobs/" + roots["package-downloads.json"]["sha"])
-        require(
-            blob["encoding"] == "base64", "Unsupported package history blob encoding"
-        )
-        import base64
+    entries = history_entries(api, tree_sha)
+    path = archive_path("package-downloads.json")
+    entry = entries.get(path)
+    if entry is None:
+        if ARCHIVE_PREFIX:
+            require(
+                not entries,
+                "Existing package artifacts found but canonical JSON missing; refusing to reset history",
+            )
+        return head, tree_sha, None
+    if ARCHIVE_PREFIX:
+        require(entry.get("type") == "blob", "Package canonical path is not a blob")
+    blob = api.request("git/blobs/" + entry["sha"])
+    require(blob["encoding"] == "base64", "Unsupported package history blob encoding")
+    import base64
 
+    try:
         history = json.loads(base64.b64decode(blob["content"], validate=False))
-        validate_history(history)
+    except (ValueError, UnicodeError):
+        raise ArchiveError("Malformed package history JSON") from None
+    validate_history(history)
+    if ARCHIVE_PREFIX:
+        require_first_evidence(entries, history)
     return head, tree_sha, history
 
 
@@ -434,36 +558,44 @@ def collect(index_body, prior_history=None, fetch=fetch_page):
     return {"total_downloads": index["total_downloads"], "versions": versions}
 
 
-def archive(api, index_body, stamp, seed=False):
+def archive(api, index_body, stamp, seed=False, seed_if_absent=False):
     head, tree_sha, previous = read_history(api)
+    seeding = seed or (seed_if_absent and previous is None)
+    if index_body is None:
+        if seed_if_absent and previous is None:
+            print("Package index not found; first capture pending")
+            return None
+        raise ArchiveError("Package index missing; retaining prior archive")
     require(
         not seed or previous is None,
         "Package seed is only allowed before package history exists",
     )
     require(
-        seed or previous is not None,
+        seed or previous is not None or seed_if_absent,
         "Package history must be initialized from the preserved first baseline",
     )
     # A seed must represent the preserved page at its capture time exactly.
     # Do not mix it with later version-detail requests.
-    collected = parse_index(index_body) if seed else collect(index_body, previous)
+    collected = parse_index(index_body) if seeding else collect(index_body, previous)
     history, observation = merge(previous, collected, index_body, stamp)
     run_id = os.environ.get("GITHUB_RUN_ID", "package-seed")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-    snapshot_path = (
+    snapshot_path = archive_path(
         f"package-snapshots/{stamp[:10]}/"
         f'{stamp.replace(":", "")}-{run_id}-{attempt}.json'
     )
     snapshot = package_metadata(stamp, history["first_collected_at"])
     snapshot.update(observation)
     files = {
-        "package-downloads.json": encode(history),
-        "PACKAGE-DOWNLOADS.md": render(history),
+        archive_path("package-downloads.json"): encode(history),
+        archive_path("PACKAGE-DOWNLOADS.md"): render(history),
         snapshot_path: encode(snapshot),
     }
-    if seed:
-        files["raw/packages/first-run/package.html"] = index_body.decode("utf-8")
-        files["raw/packages/first-run/metadata.json"] = encode(
+    if seeding:
+        files[archive_path("raw/packages/first-run/package.html")] = index_body.decode(
+            "utf-8"
+        )
+        files[archive_path("raw/packages/first-run/metadata.json")] = encode(
             {
                 **package_metadata(stamp, stamp),
                 "source_url": PACKAGE_URL,
@@ -472,6 +604,14 @@ def archive(api, index_body, stamp, seed=False):
                 "versions": observation["versions"],
                 "historical_counters_before_first_collection_available": False,
             }
+        )
+        required = (
+            archive_path("raw/packages/first-run/package.html"),
+            archive_path("raw/packages/first-run/metadata.json"),
+            snapshot_path,
+        )
+        require(
+            all(path in files for path in required), "Incomplete first package capture"
         )
     sha = publish(
         api, head, tree_sha, files, f"Archive package downloads collected {stamp}"
@@ -491,7 +631,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-page", type=Path)
     parser.add_argument("--collected-at")
+    parser.add_argument("--package-name", default=PACKAGE_NAME)
+    parser.add_argument("--package-published-date")
+    parser.add_argument("--archive-prefix", default="")
+    parser.add_argument("--seed-if-absent", action="store_true")
     args = parser.parse_args()
+    configure(args.package_name, args.archive_prefix, args.package_published_date)
     if args.seed_page:
         require(
             args.collected_at is not None, "--collected-at is required with --seed-page"
@@ -510,7 +655,12 @@ def main():
         return
     resolve_repository()
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    archive(API(os.environ.get("GITHUB_TOKEN")), fetch_page(PACKAGE_URL), stamp)
+    archive(
+        API(os.environ.get("GITHUB_TOKEN")),
+        fetch_page(PACKAGE_URL),
+        stamp,
+        seed_if_absent=args.seed_if_absent,
+    )
 
 
 if __name__ == "__main__":
