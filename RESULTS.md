@@ -11,6 +11,46 @@ keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
 
+## Penny Royal 3.5.1
+
+[Point-release qualification](QUALIFICATION_3.5.1.md) · [Structured results](qualification-3.5.1.json) · [Package record](release-3.5.1.json)
+
+### Long-form decode and cache reuse
+
+We repeated the 3.5.0 long-form writing tasks on December 27 with xhigh reasoning, fixed W4, 48 GB HiCache and NIXL FILE. The official Nano run used the 64K coding map. All 36 replies finished normally.
+
+| Model | Active requests | 3.5.0 mean tok/s | 3.5.1 mean / peak tok/s | Change | Samples | Median first token |
+|---|---:|---:|---:|---:|---:|---:|
+| Flash-Next | 1 | 208.46 | 225.84 / 333.94 | +8.34% | 175 | 2.957 s |
+| Flash-Next repeat | 1 | 208.46 | 227.82 / 333.77 | +9.29% | 174 | 0.366 s |
+| Flash-Next | 6 | 678.97 | 661.44 / 806.88 | -2.58% | 124 | 15.691 s |
+| Flash-Next repeat | 6 | 678.97 | 683.29 / 870.08 | +0.64% | 157 | 0.455 s |
+| Flash-Next | 7 | 758.43 | 735.33 / 935.28 | -3.05% | 158 | 0.774 s |
+| Nano | 1 | 184.31 | 196.87 / 287.23 | +6.81% | 169 | 0.199 s |
+| Nano | 6 | 627.97 | 646.96 / 775.09 | +3.02% | 178 | 0.694 s |
+| Nano | 8 | 735.77 | 759.00 / 947.41 | +3.16% | 153 | 0.516 s |
+
+Rates count complete intervals with every listed request generating. The first six-request Flash-Next batch saw a long delay as kernels loaded. Median time to first token fell from **15.691 s to 0.455 s** on repeat. The original batch reused zero tokens, the repeat 64 per request. At seven requests, throughput averaged **3.05% below** 3.5.0.
+
+**Returning to a 64K conversation.** After eviction from GPU memory, the first token arrived in **0.253 s on Flash-Next** and **0.290 s on Nano** from RAM. After restarting the server and loading from disk, those times were **3.676 s** and **1.321 s**. [Restore checks, edited turns and concurrent writes](QUALIFICATION_3.5.1.md#cache-recovery)
+
+**Starting with an uncached prompt.** Flash-Next processed 489,921 tokens in **35.421 s** and Nano processed 489,874 in **33.717 s**. The first token reached the LAN client in 37.487 s and 34.355 s respectively. Both found all three keys. [Exact timings and the disk limit comparison](QUALIFICATION_3.5.1.md#cold-prefix-prefill)
+
+### Images and a shorter restart check
+
+The December 27 checks used [`4ed38adee06a`](https://github.com/jpezzulli/pennyroyal/commit/4ed38adee06ab10e2c3a386004f3093b3110c2b8) on one 96 GB RTX PRO 6000 Blackwell. The table shows time from the LAN client. The first token includes reasoning. Total time includes the answer.
+
+| Workload | Input tokens | Reused | First token | Total |
+|---|---:|---:|---:|---:|
+| Heretic, 14 images | 247,155 | 0 | 17.701 s | 18.785 s |
+| Heretic, add a full-size image during three decodes | 250,274 | 247,168 | 2.588 s | 4.575 s |
+| Heretic, replace the last image during three decodes | 250,274 | 247,168 | 2.540 s | 3.046 s |
+| Flash-Next, FILE after restart | 31,903 | 31,872 | 4.865 s | 5.353 s |
+| Flash-Next, edit the longer branch | 63,908 | 28,672 | 8.464 s | 8.914 s |
+| Flash-Next, return to the original | 63,908 | 63,872 | 4.701 s | 5.069 s |
+
+Heretic used the 64K coding map with NIXL off. Flash-Next used RAM PLE, 48 GB of HiCache and NIXL FILE with a 96 GiB quota. [Input, output, cache tiers and concurrent load](QUALIFICATION_3.5.1.md#cache-recovery)
+
 ## Penny Royal 3.5.0
 
 [Full qualification report](QUALIFICATION_3.5.0.md) · [Structured measurements](qualification-3.5.0.json) · [Package record](release-3.5.0.json)

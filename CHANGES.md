@@ -2,6 +2,21 @@
 
 [Release notes and JSON records for 3.0.0 through 3.2.2](releases/README.md)
 
+## 3.5.1 — Nano vision memory, two-GPU cache sizing and decode
+
+Nano encodes images one at a time to keep large batches from exhausting
+memory. Nano TP2 now honors the requested host budget across both GPUs.
+A setting of 32 gives 32 GB total. Two ranks agree on the prefix to restore
+before scheduling prefill. The optimized Nano projection and recurrence
+paths handle two ranks, and single-GPU W4 verification can overlap expert work.
+
+Both profiles avoid unnecessary Mamba eviction. The FILE cleaner skips
+redundant scans and sorts and keeps Flash-Next PLE files with their pages.
+The 3.5.1 image moves to `ghcr.io/jpezzulli/pennyroyal`. Older versions
+keep their original names.
+
+[Release notes and upgrade steps](RELEASE_NOTES_3.5.1.md) · [Results](QUALIFICATION_3.5.1.md) · [JSON](qualification-3.5.1.json)
+
 ## 3.5.0 — LeChonk Nano, video and disk cache reuse
 
 Flash-Next remains the default. Both models share one installation or

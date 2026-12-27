@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM120 (RTX PRO 6000 / GB202) fused Gated Delta Product (GDP) TARGET VERIFY step
-// for Mistral 5 / LeChonk 95B TP1: replaces the per-draft-token ``n*T`` expanded
+// for Mistral 5 / LeChonk 95B TP1/TP2: replaces the per-draft-token ``n*T`` expanded
 // FLA recurrence of ``Mistral5GDPAttnBackend._forward_target_verify`` (one
 // ``gdp_expand_to_gdn`` + ``fused_recurrent_gated_delta_rule`` launch and one
 // snapshot copy PER draft token) with ONE kernel that walks the whole draft chain
@@ -38,12 +38,12 @@
 //     state), so the pool is never written and the snapshots go to the pool's
 //     separate per-draft ``intermediate_ssm`` scratch -- another tensor, with its
 //     own [row, step] pitch, its own row count and its own bounds check.
-//   * Fixed geometry: 24 heads, K=128, V=64, rank 3, exactly FOUR tokens (three
-//     draft tokens plus the token already decoded -- the Nano MTP width), one
-//     instantiation at 16 warps / 16 V rows per CTA. The donor's W==1 and generic
-//     W>4 kernels, its runtime ``W`` and its 8-vs-16-rows dispatch are gone: at 24
-//     heads ``B * H_heads`` is always past the donor's own ``<= 20`` branch, so only
-//     its wide instantiation applies to this model.
+//   * Fixed geometry: 24 local heads at TP1 or 12 at TP2, K=128, V=64, rank 3,
+//     exactly FOUR tokens (three draft tokens plus the token already decoded -- the
+//     Nano MTP width), with one instantiation at 16 warps / 16 V rows per CTA for
+//     each local-head count. The donor's W==1 and generic W>4 kernels, its runtime
+//     ``W`` and its 8-vs-16-rows dispatch are gone: this kernel always uses the wide
+//     instantiation for both geometries.
 //   * State-slot rules follow this repo's FLA kernels, not the donor: slot 0 is a
 //     real (pool-padding) row and IS read, and a slot that is not one -- a negative
 //     index (cuda-graph padding) or one past the end of the pool -- is not live: the
@@ -69,7 +69,8 @@
 //   * Launched through ``host::LaunchKernel``, i.e. on the calling thread's current
 //     device and stream, with no allocation, no sync and no error-check-and-retry.
 //
-// Grid: (B * 24 * 4) CTAs of 512 threads (16 warps). A CTA owns 16 rows of one
+// Grid: (B * kHeads * 4) CTAs of 512 threads (16 warps), with kHeads 24 or 12.
+// A CTA owns 16 rows of one
 // head's V dimension for one sequence and runs all four tokens of that sequence's
 // draft chain. The 16 warps are the donor's 4 tokens x 4 prep items: item 0 of each
 // token normalises its query and computes that token's decay / beta scalars, items
@@ -92,7 +93,11 @@
 namespace sglang {
 namespace gdp_sm120_verify {
 
-constexpr int kHeads = 24;                 // Mistral 5 Nano GDP heads at TP1: this kernel's shape
+#ifdef SGLANG_GDP_TP2
+constexpr int kHeads = 12;  // Nano GDP local heads at TP2
+#else
+constexpr int kHeads = 24;  // Mistral 5 Nano GDP heads at TP1: this kernel's shape
+#endif
 constexpr int kK = 128;                    // key / query head dim
 constexpr int kV = 64;                     // value head dim
 constexpr int kRank = 3;                   // Householder rewrites per token
@@ -289,18 +294,18 @@ __global__ void __launch_bounds__(kThreads) gdp_sm120_verify_kernel(
 // from their row pitch and nothing is copied or reshaped first.
 struct GdpSm120VerifyKernel {
   static void
-  run(const tvm::ffi::TensorView q,            // [B*4, 24, 128] bf16, q-block slice of the conv output
-      const tvm::ffi::TensorView k,            // [B*4, 3, 24, 128] bf16, Householder-major k block
-      const tvm::ffi::TensorView v,            // [B*4, 3, 24, 64] bf16, Householder-major v block
-      const tvm::ffi::TensorView a,            // [B*4, 24] bf16 decay input (already clamped)
-      const tvm::ffi::TensorView beta_logits,  // [B*4, 3 * 24] bf16, (householder, head)
-      const tvm::ffi::TensorView a_log,        // [24] fp32
-      const tvm::ffi::TensorView dt_bias,      // [24] fp32
-      const tvm::ffi::TensorView state,        // [slots, 24, 64, 128] fp32, READ ONLY, any slot pitch
+  run(const tvm::ffi::TensorView q,            // [B*4, kHeads, 128] bf16, q-block slice of the conv output
+      const tvm::ffi::TensorView k,            // [B*4, 3, kHeads, 128] bf16, Householder-major k block
+      const tvm::ffi::TensorView v,            // [B*4, 3, kHeads, 64] bf16, Householder-major v block
+      const tvm::ffi::TensorView a,            // [B*4, kHeads] bf16 decay input (already clamped)
+      const tvm::ffi::TensorView beta_logits,  // [B*4, 3 * kHeads] bf16, (householder, head)
+      const tvm::ffi::TensorView a_log,        // [kHeads] fp32
+      const tvm::ffi::TensorView dt_bias,      // [kHeads] fp32
+      const tvm::ffi::TensorView state,        // [slots, kHeads, 64, 128] fp32, READ ONLY, any slot pitch
       const tvm::ffi::TensorView read_slots,   // [B] int32, live pool slot per sequence (< 0 = padding)
       const tvm::ffi::TensorView snap_rows,    // [B] int32, scratch row per batch position
-      const tvm::ffi::TensorView snap,         // [rows, steps, 24, 64, 128] fp32, intermediate_ssm
-      const tvm::ffi::TensorView out) {        // [B, 4, 24, 64] bf16, dense
+      const tvm::ffi::TensorView snap,         // [rows, steps, kHeads, 64, 128] fp32, intermediate_ssm
+      const tvm::ffi::TensorView out) {        // [B, 4, kHeads, 64] bf16, dense
     using namespace host;
 
     auto Rows_ = SymbolicSize{"token_rows"};

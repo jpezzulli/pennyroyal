@@ -53,10 +53,12 @@ of conv state per slot), one ``24 x 64 x 128`` FP32 recurrent state
 (786432 B per slot per GDP layer) and an ``in_proj`` of
 ``1536 + 16896 + 72 + 24 = 18528`` local rows -- already a multiple of 32, so the
 block padding :meth:`Mistral5GDPMixer.__init__` applies is a no-op at this
-geometry). ``gdp_num_heads`` must be divisible by
-``attn_tp_size``; every block above shards head-wise with it.
+geometry. The exact native TP2 launch keeps that global geometry but shards it
+to 12 local heads: logical rows are ``768 + 8448 + 36 + 12 = 9264``, padded to
+9280 physical rows, and ``out_proj`` is ``[3072, 768]``. ``gdp_num_heads`` must
+be divisible by ``attn_tp_size``; every block above shards head-wise with it.
 
-MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
+MODES BOUNDED HERE (serial forward on TP1 and the exact native TP2 launch):
 
 * prefill / chunked continuation / decode on the default contiguous state pool:
   implemented, exact.
@@ -96,9 +98,10 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   (``kernels/ops/attention/gdp_sm120_decode``, adapted with credit from the
   published vLLM-Moet SM120 GDP decode kernel): one launch replaces
   ``gdp_gates`` + ``gdp_expand_to_gdn`` + the FLA update on an eligible step --
-  TP1 (24 local heads == the model's 24 GDP heads), K=128, V=64, rank 3, one
-  token per sequence, FP32 pool it can update in place -- and nothing else about
-  decode changes: the conv, the radix-track hook and the output shape are the
+  TP1's 24 local heads or exact native TP2's 12 local heads, K=128, V=64,
+  rank 3, one token per sequence, FP32 pool it can update in place -- and
+  nothing else about decode changes: the conv, the radix-track hook and the
+  output shape are the
   same. Availability is resolved lazily on the first decode step and refused
   (once, cached) for a machine or a batch it was not compiled for, so every other
   configuration, and a box without the JIT toolchain, keeps the FLA path above.
@@ -113,30 +116,33 @@ MODES BOUNDED HERE (first boot is TP1 text prefill + decode, serial):
   so the per-token ``gdp_gates`` / ``gdp_expand_to_gdn`` / FLA launch / snapshot
   copy quartet collapses to one kernel. It never writes the live pool row: the
   snapshot semantics, the commit and the rejection of a suffix are exactly the
-  loop's. Same rules as the decode kernel -- TP1, K=128, V=64, rank 3, an FP32 pool
-  and an FP32 scratch it can address at their real pitches, resolved lazily and
+  loop's. Same rules as the decode kernel -- TP1 or exact native TP2, K=128,
+  V=64, rank 3, an FP32 pool and an FP32 scratch it can address at their real
+  pitches, resolved lazily and
   refused once, so any other draft width, layout or machine keeps the per-token FLA
   loop (one launch and one snapshot copy per token, on a gathered state copy).
 * both mixer projections run through the resident donor BF16 skinny GEMV
   (``layers/quantization/w8a16_gemv.bf16_gemv``, the helper the draft MTP entry
   fusion already uses) on an eligible step instead of their linear. See
   :func:`_gdp_gemv_supported` for the eligibility (a positively identified Nano
-  config, the exact TP1 physical shapes, a plain unquantized bias-free BF16 linear,
-  rows the helper supports, ordinary decode and target verify only) and
+  config, the exact TP1 or native TP2 physical shapes, a plain unquantized
+  bias-free BF16 linear, rows the helper supports, ordinary decode and target
+  verify only; TP2 output is reduced once after its local GEMV) and
   :func:`_gdp_gemv_device_ok` for the graph-capture and shared-scratch lifetime.
   Every rejection keeps the original linear call untouched, and packing, the
   local-row padding, the FP32 gate math, the conv, the recurrence, the output gate,
   weight storage and projection order are the same on both paths.
-* for decode and target verification with 1–64 physical rows, eligible
-  Nano TP1 calls can use ``mistral5_gdp_fp8_in_proj``. The 18,432 bulk
-  weight rows use rowwise FP8. The 96 gate rows and activations stay BF16.
+* for decode and target verification with 1–64 physical rows, eligible Nano
+  TP1/TP2 calls can use ``mistral5_gdp_fp8_in_proj``. TP1 uses 18,432 bulk FP8
+  rows and 96 BF16 gate rows; TP2 uses 9,216 bulk FP8 rows and 64 BF16 gate rows
+  (including its 16 zero padding rows). Activations stay BF16.
   :meth:`Mistral5GDPMixer.refresh_cached_weights` prepares the weights
   outside graph capture after all six ``in_proj`` components load.
   Ineligible calls retain the original input projection. The output
   always uses the existing gated normalization and separate projection.
 * :meth:`Mistral5GDPMixer.forward_sp` (sequence parallel) needs the
-  wide-residual collectives module, which is not part of this serial TP1 scope;
-  it raises rather than half-working.
+  wide-residual collectives module, which is not part of this serial-forward
+  scope; it raises rather than half-working.
 * EAGLE/draft-worker GDP layers and HiCache/HiCSM state transfer are outside
   this module's scope (the track plan below covers the extra-buffer radix path).
 
@@ -404,10 +410,9 @@ def gdp_recurrent_step(
 # kernels/ops/attention/gdp_sm120_decode and .../gdp_sm120_verify)
 # ==============================================================================
 
-# Heads the fused kernels are compiled for == the model's GDP head count is what
-# makes the step TP1: heads shard head-wise across attn ranks, so 24 local heads
-# at 24 global heads means one rank.
-_FUSED_DECODE_HEADS = 24
+# TP1 admits 24 local heads; exact native TP2 admits 12. The wrappers still
+# validate the actual local shape (12 or 24), K/V, rank and state layout.
+_FUSED_DECODE_HEADS = 24  # TP1 local-head count; TP2 is admitted by the backend gate
 # Tri-state availability cache: None = not resolved yet, False = unavailable
 # (wrong arch, no kernel module, no JIT toolchain), module = usable. Resolved on
 # the first decode step, so a process that never runs one pays nothing, and a
@@ -692,11 +697,33 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = int(text_config.gdp_num_householder)
-        # The fused SM120 kernels take the heads unsharded, so they apply only
-        # where the local head count is the whole head count (TP1).
-        self.fused_decode_heads_are_local = (
-            int(text_config.gdp_num_heads) == _FUSED_DECODE_HEADS
+        # Resolve the launch topology once, outside capture. CPU/unit runners
+        # may not have a distributed context; retaining the old TP1 gate there
+        # keeps their FLA path unchanged. A real TP2 launch must prove the
+        # complete native topology before it can use the local-head kernels.
+        fallback_parallel = getattr(model_runner, "ps", None)
+        parallel = fallback_parallel
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            attn_tp_size = int(parallel.attn_tp_size)
+        except Exception:
+            parallel = fallback_parallel
+            try:
+                attn_tp_size = int(getattr(parallel, "attn_tp_size", 1))
+            except Exception:
+                attn_tp_size = 1
+        self.native_tp2 = (
+            attn_tp_size == 2
+            and _native_tp2_topology(parallel)
+            and _native_tp2_config(text_config)
         )
+        self.fused_decode_heads_are_local = int(
+            text_config.gdp_num_heads
+        ) == _FUSED_DECODE_HEADS and (attn_tp_size == 1 or self.native_tp2)
+        self.gdp_num_global_heads = int(text_config.gdp_num_heads)
+        self.gdp_num_local_heads = self.gdp_num_global_heads // attn_tp_size
         self.conv_states_shape = (
             model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape
         )
@@ -712,7 +739,7 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         )
         # Leaner target-verify conv staging (below) is proven only on the
         # positively identified Nano config -- the same discriminator the BF16
-        # GEMV screens with -- at the fused kernel's unsharded head count, with
+        # GEMV screens with -- at the admitted local head count, with
         # an int32 scratch-row table, on CUDA row state sitting on an SM120
         # device. All of it is static: it resolves once here, off the hot path,
         # through the cached is_sm120 query and the row tensor's own device --
@@ -729,7 +756,6 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
             and model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].is_cuda
             and is_sm120()
         )
-        self.gdp_num_global_heads = int(text_config.gdp_num_heads)
         self.track_plan: Optional[GDPTrackPlan] = None
         # Per-forward expanded varlen offsets (see gdp_expand_cu_seqlens).
         self.prefill_cu: Optional[torch.Tensor] = None
@@ -844,7 +870,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
         out = _fused_gdp_decode(
             self.num_householder,
-            self.fused_decode_heads_are_local,
+            self.fused_decode_heads_are_local
+            and (not self.native_tp2 or layer.num_v_heads == self.gdp_num_local_heads),
             query,
             key,
             value,
@@ -1053,19 +1080,32 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         # window nor its snapshot is written. Fixed shapes throughout, and the
         # sentinel comes from the base (``self.pad_slot_id``).
         # The lean staging is only taken on the eligible path: the proven
-        # uniform W4 chain (ragged layouts and trees were refused above), an
-        # unsharded head layout, int32 indices and a BF16 CUDA row block of
-        # unit channel stride. Every other step -- W3 / NEXTN-2, missing
-        # metadata, a wrong dtype, sharding, other devices -- keeps the
-        # original gather, table-built conv rows and empty_like(x) output.
+        # uniform W4 chain (ragged layouts and trees were refused above), the
+        # local head layout (24 at TP1, 12 at exact native TP2), int32 indices
+        # and a BF16 CUDA row block of unit channel stride. TP2 also proves the
+        # 8,448-channel conv view and its 9,280-row parent (or an already packed
+        # contiguous handoff). Every other step keeps the original gather,
+        # table-built conv rows and empty_like(x) output.
+        tp2_lean_layout = self.native_tp2 and (
+            layer.num_v_heads == 12
+            and layer.head_v_dim == 64
+            and layer.head_k_dim == 128
+            and layer.conv_weights.shape[0] == 8448
+            and layer.conv_weights.shape[-1] == 4
+            and mixed_qkv.dim() == 2
+            and mixed_qkv.shape[1] == 8448
+            and mixed_qkv.stride(1) == 1
+            and mixed_qkv.stride(0) in (9280, 8448)
+        )
         lean = (
             self.verify_lean_staging
             and num_draft_tokens == 4
-            and layer.num_v_heads == self.gdp_num_global_heads
+            and layer.num_v_heads == self.gdp_num_local_heads
             and slots.dtype is torch.int32
             and mixed_qkv.is_cuda
             and mixed_qkv.dtype is torch.bfloat16
             and mixed_qkv.stride(1) == 1
+            and (not self.native_tp2 or tp2_lean_layout)
         )
         if lean:
             # Advanced indexing takes int32 directly: gather the batch's
@@ -1129,7 +1169,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         fused = _fused_gdp_verify(
             n,
             num_draft_tokens,
-            self.fused_decode_heads_are_local,
+            self.fused_decode_heads_are_local
+            and (not self.native_tp2 or layer.num_v_heads == self.gdp_num_local_heads),
             query,
             key,
             value,
@@ -1264,13 +1305,12 @@ _GEMV_MAX_ROWS = 16
 #: the two GEMMs are measured independently; nothing below assumes which one pays.
 _GEMV_PROJECTIONS = frozenset(("in_proj", "out_proj"))
 
-#: The fixed [N, K] contract: the Nano TP1 physical weight shapes of the two mixer
-#: projections, and the single reference both the mixer's own geometry (checked in
-#: :class:`Mistral5GDPMixer.__init__`) and the weight actually handed over (checked
-#: in :func:`_gdp_gemv_supported`) are matched against. Deriving them from the config
-#: instead would let any other variant -- a score-router, unbounded-decay one at
-#: hidden 4096 -- compare its own widths against themselves and pass.
+#: The fixed [N, K] contracts: Nano TP1 and the separately audited native TP2
+#: physical shapes. TP2 has 9,264 logical local rows plus 16 padding rows;
+#: its output weight is row-parallel [3072, 768]. These literals, rather than
+#: dimensions derived from a config, keep partial and unrelated variants out.
 _GEMV_SHAPES = {"in_proj": (18528, 3072), "out_proj": (3072, 1536)}
+_GEMV_TP2_SHAPES = {"in_proj": (9280, 3072), "out_proj": (3072, 768)}
 
 #: Per-device answer to "exact SM120, and the donor's shared split-K scratch and
 #: scale of one exist", resolved once per device outside a stream capture (see
@@ -1290,6 +1330,58 @@ def _nano_bf16_gemv_config(config) -> bool:
     return (
         getattr(config, "moe_router_bias_space", None) == "score"
         and getattr(config, "gdp_decay_lower_bound", 0.0) is None
+    )
+
+
+def _native_tp2_topology(parallel) -> bool:
+    """Whether attention TP2 is the world's plain two-rank TP2 launch.
+
+    RowParallelLinear reduces on the world TP group, while the GDP weights are
+    sharded on the attention group. Those groups are interchangeable only when
+    their ranks and every other parallel mode match the native TP2 launch.
+    """
+    try:
+        parallel_config = parallel.config
+        split_sizes = (
+            parallel.pp_size,
+            parallel.moe_ep_size,
+            parallel.attn_cp_size,
+            parallel.attn_dcp_size,
+            parallel.attn_dp_size,
+            parallel.moe_dp_size,
+            parallel_config.dp_size,
+            parallel_config.dwdp_size,
+            parallel_config.pp_size,
+            parallel_config.ep_size,
+            parallel_config.moe_dp_size,
+            parallel_config.attn_cp_size,
+            parallel_config.dcp_size,
+        )
+        return (
+            parallel.world_size == 2
+            and parallel.tp_size == 2
+            and parallel.attn_tp_size == 2
+            and parallel.world_rank == parallel.tp_rank
+            and parallel.tp_rank in (0, 1)
+            and parallel.attn_tp_rank == parallel.tp_rank
+            and all(size == 1 for size in split_sizes)
+            and parallel_config.enable_dp_attention is False
+        )
+    except Exception:
+        return False
+
+
+def _native_tp2_config(config) -> bool:
+    """The exact Nano global geometry admitted for the TP2 fast paths."""
+    return (
+        _nano_bf16_gemv_config(config)
+        and getattr(config, "hidden_size", None) == 3072
+        and getattr(config, "gdp_num_heads", None) == 24
+        and getattr(config, "gdp_num_groups", None) == 24
+        and getattr(config, "gdp_num_householder", None) == 3
+        and getattr(config, "gdp_key_head_dim", None) == 128
+        and getattr(config, "gdp_head_dim", None) == 64
+        and getattr(config, "gdp_conv_kernel", None) == 4
     )
 
 
@@ -1341,12 +1433,12 @@ def _gdp_gemv_supported(
 
     Checks, all before anything launches and none of them on the GPU:
 
-    * the projection is screened in *and* this mixer's geometry is the fixed
-      :data:`_GEMV_SHAPES` contract for a positively identified Nano config at TP1
-      (:func:`_nano_bf16_gemv_config`), so any other variant, partial or fake config
-      -- which leaves the dict empty -- stops on this first line without even reading
-      the batch, with both original linear calls untouched; the weight is then
-      matched against the same literals.
+    * the projection is screened in *and* this mixer's geometry is one of the
+      fixed :data:`_GEMV_SHAPES` (TP1) or :data:`_GEMV_TP2_SHAPES` (exact native
+      TP2) contracts, so any other variant, partial or fake config -- which leaves
+      the dict empty -- stops on this first line without even reading the batch,
+      with both original linear calls untouched; the weight is then matched
+      against the same literals.
     * the physical row count, ``x.shape[0]``, CUDA-graph padding included (the helper
       has no row skip: padded rows are computed into the fresh output and discarded,
       exactly as the linear computes them today) is inside :data:`_GEMV_MAX_ROWS`, and
@@ -1359,11 +1451,11 @@ def _gdp_gemv_supported(
       ``UnquantizedLinearMethod`` *class* (resolved lazily, after the cheap checks
       above and before any device query): an altered or quantized method can keep
       BF16 weights of these shapes and still change what the module's forward
-      returns, and this bypass skips that forward. ``tp_size == 1`` and an inert
-      ``RowParallelLinear.use_decode_attn_tp`` are what make skipping it leave no
-      collective behind: at one rank both linears are a bare GEMM and the symmetric
-      memory context ``RowParallelLinear.forward`` enters is a nullcontext for a
-      world-size-1 group.
+      returns, and this bypass skips that forward. TP1 has no collective. Native
+      TP2 permits only the plain row-parallel output case: the local GEMV result
+      is allocated in RowParallelLinear's symmetric-memory context and reduced
+      once on the world TP group; gather, alternate reduction and caller-owned
+      partial cases keep the original linear.
     * one colocated CUDA device, exact SM120, with the donor's shared scratch present
       (:func:`_gdp_gemv_device_ok`). Nothing else on this box can be inside a split-K
       launch of that scratch: the split-K GEMVs are forward-stream only, because the
@@ -1393,12 +1485,45 @@ def _gdp_gemv_supported(
     device = x.device
     if device.type != "cuda" or getattr(weight, "device", None) != device:
         return False
-    if getattr(linear, "bias", None) is not None or getattr(linear, "tp_size", 0) != 1:
+    tp_size = getattr(linear, "tp_size", 0)
+    if shapes == _GEMV_SHAPES:
+        if tp_size != 1:
+            return False
+    elif shapes == _GEMV_TP2_SHAPES:
+        if tp_size != 2:
+            return False
+    else:
         return False
-    if projection == "out_proj" and (
-        skip_all_reduce or getattr(linear, "use_decode_attn_tp", False)
+    # A column-parallel gather is part of the original forward. In particular,
+    # do not replace it with a rank-local GEMV/FP8 result and lose that gather.
+    if (
+        getattr(linear, "gather_output", False)
+        or not getattr(linear, "input_is_parallel", True)
+        or getattr(linear, "bias", None) is not None
     ):
         return False
+    if projection == "out_proj":
+        if skip_all_reduce or getattr(linear, "use_decode_attn_tp", False):
+            return False
+        if tp_size == 2:
+            if not getattr(linear, "reduce_results", True) or getattr(
+                linear, "use_dp_attention_reduce", False
+            ):
+                return False
+            try:
+                from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+
+                if should_skip_mlp_all_reduce():
+                    return False
+                if forward_mode.is_target_verify():
+                    from sglang.srt.runtime_context import get_exec
+
+                    if get_exec().comm.enable_quant_communications:
+                        return False
+            except Exception:
+                # Without the published reduction flags, keep the linear's own
+                # semantics rather than guessing whether it should reduce.
+                return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     if not isinstance(getattr(linear, "quant_method", None), UnquantizedLinearMethod):
@@ -1409,22 +1534,22 @@ def _gdp_gemv_supported(
 def _gdp_fp8_source_weight_ok(weight: torch.Tensor) -> bool:
     """Whether ``prepare_in_proj`` may take this source weight at all.
 
-    The dense strided / non-nested / BF16 / exact [18528, 3072] / row-major
-    (3072, 1) screen that ``split_in_proj_weight`` enforces, run here on the
+    The dense strided / non-nested / BF16 / exact TP1 [18528, 3072] or TP2
+    [9280, 3072] / row-major (3072, 1) screen that ``split_in_proj_weight``
+    enforces, run here on the
     ACTUAL weight before any quantizing is attempted, so a Nano run in another
     dtype (``--dtype float16``) or a transposed/sliced source declines to the
     untouched BF16 path instead of hitting that helper's load-time ValueError.
     What passes and then fails inside the quantizer is a real error and stays
     visible -- nothing here is wrapped in try/except.
     """
-    rows, k = _GEMV_SHAPES["in_proj"]
     return (
         weight.layout is torch.strided
         and not weight.is_nested
         and weight.dtype is torch.bfloat16
         and weight.dim() == 2
-        and tuple(weight.shape) == (rows, k)
-        and weight.stride() == (k, 1)
+        and tuple(weight.shape) in ((18528, 3072), (9280, 3072))
+        and weight.stride() == (3072, 1)
     )
 
 
@@ -1481,8 +1606,14 @@ class Mistral5GDPMixer(nn.Module):
 
         del quant_config  # All GDP projections are pure BF16 in Nano and Flash.
         n = config.gdp_num_householder
-        tp_size = get_parallel().attn_tp_size
-        tp_rank = get_parallel().attn_tp_rank
+        parallel = get_parallel()
+        tp_size = parallel.attn_tp_size
+        tp_rank = parallel.attn_tp_rank
+        self.native_tp2 = (
+            tp_size == 2
+            and _native_tp2_topology(parallel)
+            and _native_tp2_config(config)
+        )
         if config.gdp_num_heads % tp_size != 0:
             raise ValueError(
                 f"Mistral 5 GDP heads ({config.gdp_num_heads}) must be divisible by "
@@ -1589,30 +1720,33 @@ class Mistral5GDPMixer(nn.Module):
             "q_conv1d": (v_all + k_all, v_all + k_all + self.key_dim, 1),
         }
         self.register_buffer("_a_upper", None, persistent=False)
-        # The fixed _GEMV_SHAPES contract, checked three ways: the config must be
-        # positively Nano, this mixer's own geometry must actually be that Nano TP1
-        # one (so a score-router, unbounded-decay variant at hidden 4096, or a sharded
-        # or padded projection, is not accepted just because its widths are
-        # self-consistent), and _gdp_gemv_supported then matches the weight actually
-        # handed over against the same literals. Anything else leaves this empty and
-        # both original linear calls in place; ``_GEMV_PROJECTIONS`` screens either
-        # projection out on its own.
+        # Match the selected projection contract. TP1 keeps its existing
+        # logical-row screen; TP2 checks padded physical rows and additionally
+        # needs the exact global config and native topology checked above.
+        # Anything else leaves both original linear calls in place.
         this_geometry = {
             "in_proj": (self._in_proj_local_size, config.hidden_size),
             "out_proj": (config.hidden_size, self.value_dim),
         }
+        tp2_geometry = dict(
+            this_geometry, in_proj=(in_proj_padded_local, config.hidden_size)
+        )
         self._gemv_shapes: dict[str, tuple[int, int]] = (
             _GEMV_SHAPES
             if tp_size == 1
             and _nano_bf16_gemv_config(config)
             and this_geometry == _GEMV_SHAPES
-            else {}
+            else (
+                _GEMV_TP2_SHAPES
+                if self.native_tp2 and tp2_geometry == _GEMV_TP2_SHAPES
+                else {}
+            )
         )
         self._gdp_fp8_in_proj = None
         # The strided verify handoff below (see _forward_projected) is only
-        # made once refresh_cached_weights has seen real weights: same
-        # positively identified Nano TP1 geometry as _GEMV_SHAPES, on an SM120
-        # device. Until then (meta, or a variant) the handoff stays packed.
+        # made once refresh_cached_weights has seen real weights on the selected
+        # TP1 or exact native TP2 geometry, on an SM120 device. Until then (meta,
+        # or a variant) the handoff stays packed.
         self._verify_lean_staging = False
 
     def refresh_cached_weights(self) -> None:
@@ -1639,18 +1773,20 @@ class Mistral5GDPMixer(nn.Module):
         self._a_upper = (upper - self.dt_bias.detach()).to(torch.float32)
 
     def _in_proj_linear_ok(self) -> bool:
-        """The ``in_proj`` source linear's semantics the FP8 path bypasses.
+        """The ``in_proj`` source linear's semantics the fast paths bypass.
 
-        Bias-free, single-rank, plain unquantized -- the same linear screening
-        :func:`_gdp_gemv_supported` applies, so neither preparing from the
-        source weight nor using the cache can skip what the linear's own
-        forward would have done.
+        Bias-free, plain unquantized, and without a column-output gather. TP2
+        also requires the exact native topology selected above; otherwise the
+        original linear remains responsible for its gather and rank semantics.
         """
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
+        tp_size = getattr(self.in_proj, "tp_size", 0)
         return (
             getattr(self.in_proj, "bias", None) is None
-            and getattr(self.in_proj, "tp_size", 0) == 1
+            and not getattr(self.in_proj, "gather_output", False)
+            and getattr(self.in_proj, "input_is_parallel", True)
+            and (tp_size == 1 or (tp_size == 2 and self.native_tp2))
             and isinstance(
                 getattr(self.in_proj, "quant_method", None), UnquantizedLinearMethod
             )
@@ -1682,6 +1818,7 @@ class Mistral5GDPMixer(nn.Module):
             return  # never pack, and never free captured storage, inside a capture
         if (
             not self._gemv_shapes
+            or tuple(weight.shape) != self._gemv_shapes["in_proj"]
             or weight.is_meta
             or weight.device.type != "cuda"
             or not self._in_proj_linear_ok()
@@ -1715,8 +1852,8 @@ class Mistral5GDPMixer(nn.Module):
     def _in_proj_fp8_eligible(self, x: torch.Tensor, forward_mode) -> bool:
         """Caller-side screen for using the FP8 input-projection cache.
 
-        The same positively identified Nano TP1 geometry the BF16 GEMV path
-        requires (``_GEMV_SHAPES["in_proj"]`` is the same [18528, 3072] the
+        The same positively identified Nano TP1 or exact native TP2 geometry the
+        BF16 GEMV path requires (the selected physical input shape is the one the
         preparation quantized and the mixer checked in ``__init__``), the same
         two proven forward modes, the source linear's own semantics (bias,
         rank, quantization method -- the cache does not re-earn them per call
@@ -1726,7 +1863,11 @@ class Mistral5GDPMixer(nn.Module):
         else -- layouts, the prepared tensors, colocated current SM120 device
         -- is the helper's own ``supported()`` check inside :func:`in_proj_fp8`.
         """
-        if self._gemv_shapes.get("in_proj") != _GEMV_SHAPES["in_proj"]:
+        in_proj_shape = self._gemv_shapes.get("in_proj")
+        if in_proj_shape not in (
+            _GEMV_SHAPES["in_proj"],
+            _GEMV_TP2_SHAPES["in_proj"],
+        ):
             return False
         if not (forward_mode.is_decode() or forward_mode.is_target_verify()):
             return False
@@ -1735,15 +1876,21 @@ class Mistral5GDPMixer(nn.Module):
         return (
             len(x.shape) == 2
             and x.dtype is torch.bfloat16
-            and x.shape[1] == _GEMV_SHAPES["in_proj"][1]
-            and x.stride(0) == _GEMV_SHAPES["in_proj"][1]
+            and x.shape[1] == in_proj_shape[1]
+            and x.stride(0) == in_proj_shape[1]
             and x.stride(1) == 1
             and 1 <= x.shape[0] <= 64
+            and tuple(self.in_proj.weight.shape) == in_proj_shape
         )
 
     def _get_fused_gdp_backend(self):
         backend = _current_attn_backend()
         linear_backend = getattr(backend, "linear_attn_backend", backend)
+        if self.native_tp2 and (
+            not getattr(linear_backend, "native_tp2", True)
+            or getattr(self.attn, "num_v_heads", None) != self.num_heads
+        ):
+            return None
         if getattr(linear_backend, "supports_mistral5_fused_gdp", False):
             return linear_backend
         return None
@@ -1780,6 +1927,24 @@ class Mistral5GDPMixer(nn.Module):
             return None
         from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
 
+        if projection == "out_proj" and getattr(linear, "tp_size", 0) == 2:
+            # Match RowParallelLinear.forward: allocate the local GEMV result in
+            # the same symmetric-memory context, then reduce that partial once
+            # on the world TP group. The caller-owned skip paths returned None
+            # above and therefore still use this linear's original forward.
+            from sglang.srt.distributed import (
+                get_tp_group,
+                tensor_model_parallel_all_reduce,
+            )
+            from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+                use_symmetric_memory,
+            )
+            from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+            group = get_tp_group()
+            with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+                partial = bf16_gemv(x, linear.weight)
+            return tensor_model_parallel_all_reduce(partial)
         return bf16_gemv(x, linear.weight)
 
     def _forward_projected(
@@ -1823,19 +1988,29 @@ class Mistral5GDPMixer(nn.Module):
             a = self._clamp_decay_input(a)
         # The fused backend takes the strided in_proj row view directly; so
         # does the lean target-verify handoff, once this mixer has cached the
-        # positive Nano TP1 geometry and the SM120 device fact and this step
-        # is a uniform W4 verify (the width the conv staging was screened at;
-        # W3 / NEXTN steps=2 and ragged layouts keep the packed block) on a
-        # BF16 CUDA projection at unit channel stride. A strided view that
-        # still finds an ineligible backend is re-packed by the verify conv
-        # itself, so no consumer ever sees an unexpected layout.
+        # selected Nano geometry and the SM120 device fact and this step is a
+        # uniform W4 verify (W3 / NEXTN steps=2 and ragged layouts keep the
+        # packed block) on a BF16 CUDA projection at unit channel stride. TP2
+        # additionally proves the trimmed logical view and its physical row
+        # stride. A strided view that finds an ineligible backend is re-packed
+        # by the verify conv itself, so no consumer sees an unexpected layout.
         spec_info = forward_batch.spec_info
+        tp2_handoff_layout = self.native_tp2 and (
+            getattr(self.attn, "num_v_heads", None) == self.num_heads
+            and projected.dim() == 2
+            and projected.shape[1] == 9264
+            and projected.stride() == (9280, 1)
+            and mixed_vkq.dim() == 2
+            and mixed_vkq.shape[1] == 8448
+            and mixed_vkq.stride() == (9280, 1)
+        )
         lean_verify_handoff = (
             self._verify_lean_staging
             and forward_batch.forward_mode.is_target_verify()
             and projected.is_cuda
             and projected.dtype is torch.bfloat16
             and mixed_vkq.stride(1) == 1
+            and (not self.native_tp2 or tp2_handoff_layout)
             and getattr(spec_info, "draft_token_num", 0) == 4
             and getattr(spec_info, "ragged_verify_layout", None) is None
         )
@@ -1844,23 +2019,32 @@ class Mistral5GDPMixer(nn.Module):
         # causal_conv1d_fn uses explicit strides on the transpose; empty_like
         # gives the dense token-major result after transpose. projected is not
         # mutated, and the exact layout gates keep all other paths packed.
+        if self.native_tp2:
+            extend_handoff_layout = tp2_handoff_layout
+        else:
+            extend_handoff_layout = (
+                projected.dim() == 2
+                and projected.shape[1] == 18528
+                and projected.stride() == (18528, 1)
+                and mixed_vkq.shape[1] == 16896
+                and mixed_vkq.stride() == (18528, 1)
+            )
         lean_extend_handoff = False
         if (
             self._verify_lean_staging
             and forward_batch.forward_mode == forward_batch.forward_mode.EXTEND
             and projected.is_cuda
             and projected.dtype is torch.bfloat16
-            and projected.dim() == 2
-            and projected.shape[1] == 18528
-            and projected.stride() == (18528, 1)
-            and mixed_vkq.shape[1] == 16896
-            and mixed_vkq.stride() == (18528, 1)
+            and extend_handoff_layout
         ):
             backend = _current_attn_backend()
             linear_backend = getattr(backend, "linear_attn_backend", backend)
             lean_extend_handoff = (
                 isinstance(linear_backend, Mistral5GDPAttnBackend)
                 and not linear_backend.is_draft_worker
+                and (
+                    not self.native_tp2 or getattr(linear_backend, "native_tp2", False)
+                )
             )
         core = self.attn(
             forward_batch,
@@ -1930,8 +2114,8 @@ class Mistral5GDPMixer(nn.Module):
     ) -> torch.Tensor:
         """Sequence-parallel entry point, kept for the wide-residual stack.
 
-        First boot is TP1 serial and calls :meth:`forward`; if the Mistral 5
-        collectives are not in the build this raises instead of half-working.
+        The serial path calls :meth:`forward`; if the Mistral 5 collectives are
+        not in the build this raises instead of half-working.
         """
         try:
             from sglang.srt.layers.mistral5_sp_collectives import (
@@ -1942,7 +2126,7 @@ class Mistral5GDPMixer(nn.Module):
             raise NotImplementedError(
                 "Mistral5GDPMixer.forward_sp needs the Mistral 5 sequence-parallel "
                 "collectives (layers/mistral5_sp_collectives and models/mistral5's "
-                "_sp_reduce_scatter); this scope is TP1 serial and uses forward()."
+                "_sp_reduce_scatter); this scope uses the serial forward path."
             ) from exc
 
         _, projected = sp_fused_all_gather_linear(

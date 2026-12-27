@@ -6,6 +6,10 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
+| 3.5.1 native source | [`4ed38adee06a`](https://github.com/jpezzulli/pennyroyal/commit/4ed38adee06ab10e2c3a386004f3093b3110c2b8) · [Qualification](QUALIFICATION_3.5.1.md) · [Package record](release-3.5.1.json) |
+| 3.5.1 container | [GitHub Actions build 52075207744](https://github.com/jpezzulli/pennyroyal/actions/runs/52075207744) · [GHCR package](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) · OCI index `sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58` |
+| 3.5.1 dependencies | The 231 external native distributions match the [3.5.0 baseline](docker/pennyroyal/native-baseline.json). The editable SGLang build identifies the candidate revision. |
+| 3.5.1 contributors | [alphabetc1’s upstream Mamba allocation fix](https://github.com/sgl-project/sglang/pull/38151) in [#458](https://github.com/jpezzulli/pennyroyal/pull/458) · [Changes and credits](RELEASE_NOTES_3.5.1.md) |
 | 3.5.0 native and image source | [`89b49877a94f`](https://github.com/jpezzulli/pennyroyal/commit/89b49877a94fa88b3561770e99c9be961df8723a) · [native qualification and reuse](QUALIFICATION_3.5.0.md#revisions-and-checks) · [structured results](qualification-3.5.0.json) |
 | 3.5.0 dependencies | [Pinned manifest](docker/pennyroyal/native-baseline.json) from `1d84dc23786c`. The refreshed 232-package native inventory on `89b49877a94f` differs only in SGLang’s checkout-derived version. [Versions and hashes](release-3.5.0.json) |
 | 3.5.0 container | [v3.5.0](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · OCI index `sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5` · [Build, verification and promotion](release-3.5.0.json) |

@@ -43,6 +43,7 @@ a missing QKV shard cannot boot silently.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterable
 from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
@@ -553,6 +554,22 @@ class Mistral5ForCausalLMMTP(nn.Module):
         )
         self.logits_processor = LogitsProcessor(text_config)
         self._native_tail_prefill: Optional[bool] = None
+        self.nano_w4_recorder = None
+        capture_dir = os.environ.get("SGLANG_NANO_W4_CAPTURE_DIR")
+        if capture_dir:
+            try:
+                from sglang.srt.models.mistral5_confidence_capture import (
+                    create_nano_w4_recorder,
+                )
+
+                self.nano_w4_recorder = create_nano_w4_recorder(
+                    capture_dir,
+                    text_config,
+                    quant_config,
+                    self.embed_tokens.weight.device,
+                )
+            except Exception:
+                logger.exception("Nano W4 confidence recorder initialization failed")
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens

@@ -1,0 +1,1761 @@
+{
+  "schema": "pennyroyal-qualification/3.5.1",
+  "release": "3.5.1",
+  "status": "native_and_hosted_image_pass",
+  "candidate_at_review": "4ed38adee06ab10e2c3a386004f3093b3110c2b8",
+  "candidate_tree": "776b75c166f7736bb2dbcde963ce7eda4798a739",
+  "final_candidate_qualified": true,
+  "timezone": "America/New_York",
+  "measurement_dates_local": [
+    "2026-12-27"
+  ],
+  "hardware": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120",
+  "server": "Rust HTTP",
+  "gpu_count": 1,
+  "units": {
+    "durations": "seconds",
+    "rates": "tokens/second",
+    "host_cache": "decimal GB",
+    "file_quota": "GiB"
+  },
+  "focused_native": {
+    "date": "2026-12-27",
+    "Nano Heretic": {
+      "topology": "TP1",
+      "kv": "FP8 E4M3",
+      "attention": "B12x",
+      "width": 4,
+      "coding_map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+      "coding_map_ids": 65536,
+      "slots": 8,
+      "mem_fraction_static": 0.95,
+      "prefill_chunk_tokens": 5888,
+      "gpu_kv_tokens": 4453184,
+      "nixl_file": false,
+      "capture": {
+        "rows": 23068,
+        "above_262144_tokens": 611,
+        "drops": 0
+      },
+      "branching": [
+        {
+          "case": "prefill-490k-needle",
+          "start": "2026-12-27T00:12:13.898-05:00",
+          "input_tokens": 489874,
+          "cached_tokens": 0,
+          "output_tokens": 158,
+          "lan_ttft_seconds": 35.142999,
+          "elapsed_seconds": 35.871477,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "edited-branch",
+          "start": "2026-12-27T00:12:49.858-05:00",
+          "input_tokens": 489874,
+          "cached_tokens": 241408,
+          "output_tokens": 126,
+          "lan_ttft_seconds": 18.335119,
+          "elapsed_seconds": 18.963296,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "original-branch",
+          "start": "2026-12-27T00:13:08.870-05:00",
+          "input_tokens": 489874,
+          "cached_tokens": 489856,
+          "output_tokens": 984,
+          "lan_ttft_seconds": 0.667072,
+          "elapsed_seconds": 6.322193,
+          "finish_reason": "stop",
+          "correct": true
+        }
+      ],
+      "vision_and_load": [
+        {
+          "case": "red-blue",
+          "start": "2026-12-27T00:13:42.784-05:00",
+          "input_tokens": 6203,
+          "cached_tokens": 0,
+          "output_tokens": 61,
+          "lan_ttft_seconds": 2.690893,
+          "elapsed_seconds": 2.951549,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "blue-red",
+          "start": "2026-12-27T00:13:45.748-05:00",
+          "input_tokens": 6203,
+          "cached_tokens": 0,
+          "output_tokens": 98,
+          "lan_ttft_seconds": 1.751063,
+          "elapsed_seconds": 2.160118,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "history-14",
+          "start": "2026-12-27T00:13:48.103-05:00",
+          "input_tokens": 247155,
+          "cached_tokens": 0,
+          "output_tokens": 153,
+          "lan_ttft_seconds": 17.700948,
+          "elapsed_seconds": 18.784743,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "text-followup",
+          "start": "2026-12-27T00:14:06.918-05:00",
+          "input_tokens": 247174,
+          "cached_tokens": 247104,
+          "output_tokens": 65,
+          "lan_ttft_seconds": 0.90497,
+          "elapsed_seconds": 1.236711,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "parallel-inventory",
+          "start": "2026-12-27T00:14:08.245-05:00",
+          "input_tokens": 68,
+          "cached_tokens": 0,
+          "output_tokens": 4096,
+          "lan_ttft_seconds": 0.219148,
+          "elapsed_seconds": 28.445587,
+          "finish_reason": "length",
+          "correct": false
+        },
+        {
+          "case": "parallel-purchase",
+          "start": "2026-12-27T00:14:08.245-05:00",
+          "input_tokens": 68,
+          "cached_tokens": 0,
+          "output_tokens": 4096,
+          "lan_ttft_seconds": 0.218604,
+          "elapsed_seconds": 27.918913,
+          "finish_reason": "length",
+          "correct": false
+        },
+        {
+          "case": "parallel-shipping",
+          "start": "2026-12-27T00:14:08.246-05:00",
+          "input_tokens": 69,
+          "cached_tokens": 0,
+          "output_tokens": 4096,
+          "lan_ttft_seconds": 0.217991,
+          "elapsed_seconds": 28.698043,
+          "finish_reason": "length",
+          "correct": false
+        },
+        {
+          "case": "history-plus-one",
+          "start": "2026-12-27T00:14:08.479-05:00",
+          "input_tokens": 250274,
+          "cached_tokens": 247168,
+          "output_tokens": 236,
+          "lan_ttft_seconds": 2.58832,
+          "elapsed_seconds": 4.575,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "retry-inventory",
+          "start": "2026-12-27T00:15:09.795-05:00",
+          "input_tokens": 68,
+          "cached_tokens": 64,
+          "output_tokens": 9176,
+          "lan_ttft_seconds": 0.218287,
+          "elapsed_seconds": 53.063618,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "retry-purchase",
+          "start": "2026-12-27T00:15:09.799-05:00",
+          "input_tokens": 68,
+          "cached_tokens": 64,
+          "output_tokens": 8270,
+          "lan_ttft_seconds": 0.214306,
+          "elapsed_seconds": 48.659447,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "retry-shipping",
+          "start": "2026-12-27T00:15:09.800-05:00",
+          "input_tokens": 69,
+          "cached_tokens": 64,
+          "output_tokens": 11321,
+          "lan_ttft_seconds": 0.214393,
+          "elapsed_seconds": 61.970627,
+          "finish_reason": "stop",
+          "correct": true
+        },
+        {
+          "case": "changed-last",
+          "start": "2026-12-27T00:15:10.096-05:00",
+          "input_tokens": 250274,
+          "cached_tokens": 247168,
+          "output_tokens": 71,
+          "lan_ttft_seconds": 2.540044,
+          "elapsed_seconds": 3.0459,
+          "finish_reason": "stop",
+          "correct": true
+        }
+      ],
+      "image_mask_mib": {
+        "ten_896_square_before": 3200,
+        "ten_896_square_after": 32,
+        "one_1540_square_approximate": 279
+      }
+    },
+    "Flash-Next": {
+      "topology": "TP1",
+      "slots": 7,
+      "mem_fraction_static": 0.97,
+      "ple": "RAM",
+      "width": 4,
+      "host_cache_gb": 48,
+      "nixl_file": true,
+      "posix": "io_uring and O_DIRECT",
+      "soft_quota_gib": 96,
+      "groups_before_restart": 28,
+      "files_per_group": 7,
+      "restore": [
+        {
+          "case": "prime-cold",
+          "start": "2026-12-27T00:21:37.464-05:00",
+          "input_tokens": 31903,
+          "cached_tokens": 0,
+          "output_tokens": 189,
+          "lan_ttft_seconds": 22.493466,
+          "elapsed_seconds": 23.057592,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": null
+        },
+        {
+          "case": "prime-partial",
+          "start": "2026-12-27T00:22:17.939-05:00",
+          "input_tokens": 63908,
+          "cached_tokens": 0,
+          "output_tokens": 197,
+          "lan_ttft_seconds": 6.791753,
+          "elapsed_seconds": 7.425658,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": null
+        },
+        {
+          "case": "warm",
+          "start": "2026-12-27T00:22:25.385-05:00",
+          "input_tokens": 31903,
+          "cached_tokens": 31872,
+          "output_tokens": 219,
+          "lan_ttft_seconds": 0.359556,
+          "elapsed_seconds": 1.076351,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": null
+        },
+        {
+          "case": "fresh-process",
+          "start": "2026-12-27T00:25:15.947-05:00",
+          "input_tokens": 31903,
+          "cached_tokens": 31872,
+          "output_tokens": 149,
+          "lan_ttft_seconds": 4.86512,
+          "elapsed_seconds": 5.353273,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": 31872
+        },
+        {
+          "case": "edited-branch",
+          "start": "2026-12-27T00:25:21.334-05:00",
+          "input_tokens": 63908,
+          "cached_tokens": 28672,
+          "output_tokens": 140,
+          "lan_ttft_seconds": 8.463689,
+          "elapsed_seconds": 8.91441,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": 28672
+        },
+        {
+          "case": "original-branch",
+          "start": "2026-12-27T00:25:30.279-05:00",
+          "input_tokens": 63908,
+          "cached_tokens": 63872,
+          "output_tokens": 112,
+          "lan_ttft_seconds": 4.700536,
+          "elapsed_seconds": 5.068582,
+          "finish_reason": "stop",
+          "correct": true,
+          "file_hit_increment_tokens": 31936,
+          "device_tokens": 28672,
+          "host_tokens": 35200
+        }
+      ]
+    }
+  },
+  "engineering_checks": {
+    "host_passes": 132,
+    "host_subtests": 57,
+    "host_exclusions": [
+      "OBJ fixture"
+    ],
+    "vision_passes": 14,
+    "vision_cuda_skips": 1,
+    "setup_passes": 350,
+    "setup_subtests": 377,
+    "compose_cli_skips": 3,
+    "tp2": {
+      "method": "CPU, two Gloo ranks, simulated transfers",
+      "nano_default_host_gb_total": 32,
+      "hardware": false,
+      "local_output_shapes": 6
+    }
+  },
+  "previous_measurements": {
+    "version": "3.5.0",
+    "dates_local": [
+      "2026-12-24",
+      "2026-12-25"
+    ],
+    "models": "OrcaRouter Flash-Next and official Mistral Nano with coding map",
+    "generation": {
+      "method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate. Omit warmup, prefill, partial, fill and drain intervals. Count only intervals with all specified requests generating. TTFT is client time to first token including reasoning.",
+      "temperature": 1,
+      "max_tokens": 32768,
+      "rows": [
+        {
+          "model": "Flash-Next",
+          "active": 1,
+          "mean_tokens_per_second": 208.46,
+          "peak_tokens_per_second": 323.44,
+          "intervals": 197,
+          "median_client_ttft_seconds": 0.243,
+          "generated_tokens": 15884,
+          "natural_stops": 1,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "batch_elapsed_seconds": 76.423029
+        },
+        {
+          "model": "Flash-Next",
+          "active": 4,
+          "mean_tokens_per_second": 548.77,
+          "peak_tokens_per_second": 681.96,
+          "intervals": 147,
+          "median_client_ttft_seconds": 0.768,
+          "generated_tokens": 67026,
+          "natural_stops": 4,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "batch_elapsed_seconds": 136.185183
+        },
+        {
+          "model": "Flash-Next",
+          "active": 6,
+          "mean_tokens_per_second": 678.97,
+          "peak_tokens_per_second": 1077.52,
+          "intervals": 160,
+          "median_client_ttft_seconds": 0.876,
+          "generated_tokens": 91236,
+          "natural_stops": 6,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "batch_elapsed_seconds": 145.009202
+        },
+        {
+          "model": "Flash-Next",
+          "active": 7,
+          "mean_tokens_per_second": 758.43,
+          "peak_tokens_per_second": 934.07,
+          "intervals": 130,
+          "median_client_ttft_seconds": 0.439,
+          "generated_tokens": 108870,
+          "natural_stops": 7,
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "batch_elapsed_seconds": 157.585867
+        },
+        {
+          "model": "Nano",
+          "active": 1,
+          "mean_tokens_per_second": 184.31,
+          "peak_tokens_per_second": 262.4,
+          "intervals": 159,
+          "median_client_ttft_seconds": 0.189,
+          "generated_tokens": 12663,
+          "natural_stops": 1,
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "batch_elapsed_seconds": 68.850614
+        },
+        {
+          "model": "Nano",
+          "active": 4,
+          "mean_tokens_per_second": 497.81,
+          "peak_tokens_per_second": 686.21,
+          "intervals": 162,
+          "median_client_ttft_seconds": 0.196,
+          "generated_tokens": 56530,
+          "natural_stops": 4,
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "batch_elapsed_seconds": 130.0232
+        },
+        {
+          "model": "Nano",
+          "active": 6,
+          "mean_tokens_per_second": 627.97,
+          "peak_tokens_per_second": 781.99,
+          "intervals": 143,
+          "median_client_ttft_seconds": 0.539,
+          "generated_tokens": 85302,
+          "natural_stops": 6,
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "batch_elapsed_seconds": 155.527778
+        },
+        {
+          "model": "Nano",
+          "active": 8,
+          "mean_tokens_per_second": 735.77,
+          "peak_tokens_per_second": 946.48,
+          "intervals": 170,
+          "median_client_ttft_seconds": 0.55,
+          "generated_tokens": 128937,
+          "natural_stops": 8,
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "batch_elapsed_seconds": 190.055951
+        }
+      ],
+      "sampling": {
+        "Flash-Next": {
+          "temperature": 1,
+          "top_p": 0.95
+        },
+        "Nano": {
+          "temperature": 1,
+          "top_p": 1,
+          "top_k": -1,
+          "min_p": 0.005
+        }
+      }
+    },
+    "prefill": {
+      "method": "Zero-hit prompts with warm kernels. Input tokens from HTTP usage divided by the change in the scheduler prefill_forward timer. LAN TTFT includes the rest of the request path.",
+      "rows": [
+        {
+          "model": "Flash-Next",
+          "input_tokens": 63906,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 5.222539,
+          "input_tokens_per_second": 12236.58,
+          "lan_ttft_seconds": 5.457032,
+          "result": "Readiness marker",
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "elapsed_seconds": 5.664702
+        },
+        {
+          "model": "Flash-Next",
+          "input_tokens": 489921,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 38.936055,
+          "input_tokens_per_second": 12582.71,
+          "lan_ttft_seconds": 40.426516,
+          "result": "3/3 keys",
+          "revision": "bb950072a3fc8adfd886240bfcb771d6965a7a85",
+          "elapsed_seconds": 41.316719
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 63870,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 3.992038,
+          "input_tokens_per_second": 15999.35,
+          "lan_ttft_seconds": 4.133471,
+          "result": "Readiness marker",
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "server_ttft_seconds": 4.043571,
+          "elapsed_seconds": 4.430808
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 489874,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 33.983105,
+          "input_tokens_per_second": 14415.22,
+          "lan_ttft_seconds": 34.60164,
+          "result": "3/3 keys",
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "server_ttft_seconds": 34.25589,
+          "elapsed_seconds": 35.568245
+        },
+        {
+          "model": "Nano",
+          "input_tokens": 1000000,
+          "cached_tokens": 0,
+          "native_prefill_seconds": 82.976018,
+          "input_tokens_per_second": 12051.67,
+          "lan_ttft_seconds": 84.057603,
+          "result": "3/3 keys",
+          "server_ttft_seconds": 83.474543,
+          "output_tokens": 208,
+          "reasoning_tokens": 178,
+          "finish_reason": "stop",
+          "retrieval": {
+            "keys_present": 3,
+            "keys_found": 3
+          },
+          "revision": "89b49877a94fa88b3561770e99c9be961df8723a",
+          "elapsed_seconds": 85.449356
+        }
+      ]
+    },
+    "source": "qualification-3.5.0.json"
+  },
+  "links": {
+    "report": "QUALIFICATION_3.5.1.md",
+    "release": "release-3.5.1.json",
+    "previous": "QUALIFICATION_3.5.0.md"
+  },
+  "pending": [],
+  "native_qualification_passed": true,
+  "generation": {
+    "rows": [
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "active": 1,
+        "observed": 1,
+        "mean_tokens_per_second": 225.839625,
+        "peak_tokens_per_second": 333.94,
+        "intervals": 175,
+        "eligible_seconds": 65.156643,
+        "median_client_ttft_seconds": 2.957128,
+        "generated_tokens": 14779,
+        "batch_elapsed_seconds": 68.347595,
+        "natural_stops": 1,
+        "batch_cached_tokens": 0,
+        "reference_mean": 208.46,
+        "reference_peak": 323.44,
+        "mean_change_pct": 8.337151,
+        "mean_change_tokens_per_second": 17.379625
+      },
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "active": 6,
+        "observed": 6,
+        "mean_tokens_per_second": 661.436341,
+        "peak_tokens_per_second": 806.88,
+        "intervals": 124,
+        "eligible_seconds": 90.070826,
+        "median_client_ttft_seconds": 15.691052,
+        "generated_tokens": 92010,
+        "batch_elapsed_seconds": 181.436063,
+        "natural_stops": 6,
+        "batch_cached_tokens": 0,
+        "reference_mean": 678.97,
+        "reference_peak": 1077.52,
+        "mean_change_pct": -2.582391,
+        "mean_change_tokens_per_second": -17.533659
+      },
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "active": 7,
+        "observed": 7,
+        "mean_tokens_per_second": 735.329969,
+        "peak_tokens_per_second": 935.28,
+        "intervals": 158,
+        "eligible_seconds": 123.668192,
+        "median_client_ttft_seconds": 0.773521,
+        "generated_tokens": 128285,
+        "batch_elapsed_seconds": 189.527143,
+        "natural_stops": 7,
+        "batch_cached_tokens": 448,
+        "reference_mean": 758.43,
+        "reference_peak": 934.07,
+        "mean_change_pct": -3.04577,
+        "mean_change_tokens_per_second": -23.100031
+      },
+      {
+        "run": "flash96-warm",
+        "model": "Flash-Next",
+        "active": 1,
+        "observed": 1,
+        "mean_tokens_per_second": 227.820391,
+        "peak_tokens_per_second": 333.77,
+        "intervals": 174,
+        "eligible_seconds": 64.783382,
+        "median_client_ttft_seconds": 0.36597,
+        "generated_tokens": 14839,
+        "batch_elapsed_seconds": 65.44131,
+        "natural_stops": 1,
+        "batch_cached_tokens": 64,
+        "reference_mean": 208.46,
+        "reference_peak": 323.44,
+        "mean_change_pct": 9.287341,
+        "mean_change_tokens_per_second": 19.360391
+      },
+      {
+        "run": "flash96-warm",
+        "model": "Flash-Next",
+        "active": 6,
+        "observed": 6,
+        "mean_tokens_per_second": 683.290164,
+        "peak_tokens_per_second": 870.08,
+        "intervals": 157,
+        "eligible_seconds": 114.424688,
+        "median_client_ttft_seconds": 0.455352,
+        "generated_tokens": 96754,
+        "batch_elapsed_seconds": 152.739026,
+        "natural_stops": 6,
+        "batch_cached_tokens": 384,
+        "reference_mean": 678.97,
+        "reference_peak": 1077.52,
+        "mean_change_pct": 0.636282,
+        "mean_change_tokens_per_second": 4.320164
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "active": 1,
+        "observed": 1,
+        "mean_tokens_per_second": 196.869384,
+        "peak_tokens_per_second": 287.23,
+        "intervals": 169,
+        "eligible_seconds": 66.90724,
+        "median_client_ttft_seconds": 0.198695,
+        "generated_tokens": 13207,
+        "batch_elapsed_seconds": 67.24915,
+        "natural_stops": 1,
+        "batch_cached_tokens": 0,
+        "reference_mean": 184.31,
+        "reference_peak": 262.4,
+        "mean_change_pct": 6.814272,
+        "mean_change_tokens_per_second": 12.559384
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "active": 6,
+        "observed": 6,
+        "mean_tokens_per_second": 646.963117,
+        "peak_tokens_per_second": 775.09,
+        "intervals": 178,
+        "eligible_seconds": 126.993051,
+        "median_client_ttft_seconds": 0.694337,
+        "generated_tokens": 94747,
+        "batch_elapsed_seconds": 152.72688,
+        "natural_stops": 6,
+        "batch_cached_tokens": 384,
+        "reference_mean": 627.97,
+        "reference_peak": 781.99,
+        "mean_change_pct": 3.024526,
+        "mean_change_tokens_per_second": 18.993117
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "active": 8,
+        "observed": 8,
+        "mean_tokens_per_second": 759.001134,
+        "peak_tokens_per_second": 947.41,
+        "intervals": 153,
+        "eligible_seconds": 124.149898,
+        "median_client_ttft_seconds": 0.515535,
+        "generated_tokens": 118421,
+        "batch_elapsed_seconds": 163.407196,
+        "natural_stops": 8,
+        "batch_cached_tokens": 512,
+        "reference_mean": 735.77,
+        "reference_peak": 946.48,
+        "mean_change_pct": 3.157391,
+        "mean_change_tokens_per_second": 23.231134
+      }
+    ],
+    "method": "Elapsed-weighted mean and peak from complete native decode intervals at the listed active concurrency. Concurrent values are aggregate. Omit warmup, prefill, partial, fill and drain intervals. Count only intervals with all specified requests generating. TTFT is client time to first token including reasoning."
+  },
+  "prefill": {
+    "rows": [
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "fixture": "prefill-64k",
+        "input_tokens": 63906,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 4.067777,
+        "input_tokens_per_second": 15710.300509,
+        "lan_ttft_seconds": 4.238085,
+        "elapsed_seconds": 4.434613,
+        "generated_tokens": 57,
+        "correct": true,
+        "quota_gib": 96,
+        "reference_seconds": 5.222539,
+        "seconds_change": -1.154761,
+        "reference_input_rate": 12236.57794,
+        "rate_change_pct": 28.388023,
+        "rate_change_tokens_per_second": 3473.722569
+      },
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "fixture": "prefill-490k-needle",
+        "input_tokens": 489921,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 35.4205,
+        "input_tokens_per_second": 13831.566609,
+        "lan_ttft_seconds": 37.486929,
+        "elapsed_seconds": 38.133611,
+        "generated_tokens": 187,
+        "correct": true,
+        "quota_gib": 96,
+        "reference_seconds": 38.936055,
+        "seconds_change": -3.515555,
+        "reference_input_rate": 12582.707865,
+        "rate_change_pct": 9.925199,
+        "rate_change_tokens_per_second": 1248.858745
+      },
+      {
+        "run": "flash96",
+        "model": "Flash-Next",
+        "fixture": "prefill-490k-needle-b",
+        "input_tokens": 489921,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 36.970674,
+        "input_tokens_per_second": 13251.611282,
+        "lan_ttft_seconds": 38.763732,
+        "elapsed_seconds": 39.65187,
+        "generated_tokens": 256,
+        "correct": true,
+        "quota_gib": 96
+      },
+      {
+        "run": "flash0",
+        "model": "Flash-Next",
+        "fixture": "prefill-64k",
+        "input_tokens": 63906,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 4.038623,
+        "input_tokens_per_second": 15823.709102,
+        "lan_ttft_seconds": 4.205768,
+        "elapsed_seconds": 4.38241,
+        "generated_tokens": 44,
+        "correct": true,
+        "quota_gib": 0
+      },
+      {
+        "run": "flash0",
+        "model": "Flash-Next",
+        "fixture": "prefill-490k-needle",
+        "input_tokens": 489921,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 35.74376,
+        "input_tokens_per_second": 13706.476401,
+        "lan_ttft_seconds": 37.784432,
+        "elapsed_seconds": 38.3904,
+        "generated_tokens": 162,
+        "correct": true,
+        "quota_gib": 0
+      },
+      {
+        "run": "flash0",
+        "model": "Flash-Next",
+        "fixture": "prefill-490k-needle-b",
+        "input_tokens": 489921,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 34.942192,
+        "input_tokens_per_second": 14020.900632,
+        "lan_ttft_seconds": 36.646752,
+        "elapsed_seconds": 37.294406,
+        "generated_tokens": 187,
+        "correct": true,
+        "quota_gib": 0
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "fixture": "prefill-64k",
+        "input_tokens": 63870,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 3.950178,
+        "input_tokens_per_second": 16168.891662,
+        "lan_ttft_seconds": 4.092318,
+        "elapsed_seconds": 4.350414,
+        "generated_tokens": 65,
+        "correct": true,
+        "quota_gib": 96,
+        "reference_seconds": 3.992038,
+        "seconds_change": -0.04186,
+        "reference_input_rate": 15999.345429,
+        "rate_change_pct": 1.059707,
+        "rate_change_tokens_per_second": 169.546233
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "fixture": "prefill-490k-needle",
+        "input_tokens": 489874,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 33.71743,
+        "input_tokens_per_second": 14528.806232,
+        "lan_ttft_seconds": 34.355183,
+        "elapsed_seconds": 35.355778,
+        "generated_tokens": 176,
+        "correct": true,
+        "quota_gib": 96,
+        "reference_seconds": 33.983105,
+        "seconds_change": -0.265675,
+        "reference_input_rate": 14415.222023,
+        "rate_change_pct": 0.787946,
+        "rate_change_tokens_per_second": 113.58421
+      },
+      {
+        "run": "nano96",
+        "model": "Nano",
+        "fixture": "prefill-490k-needle-b",
+        "input_tokens": 489874,
+        "cached_tokens": 0,
+        "native_prefill_seconds": 33.748369,
+        "input_tokens_per_second": 14515.486747,
+        "lan_ttft_seconds": 34.341571,
+        "elapsed_seconds": 34.84521,
+        "generated_tokens": 95,
+        "correct": true,
+        "quota_gib": 96
+      }
+    ],
+    "method": "Zero-hit prompts with warm kernels. Input tokens from HTTP usage divided by the change in the scheduler prefill_forward timer. LAN TTFT includes the rest of the request path."
+  },
+  "startup": [
+    {
+      "run": "flash96",
+      "model": "Flash-Next",
+      "rust_listen_seconds": 131.287829,
+      "lan_models_seconds": 132.778202,
+      "unplanned_restarts": 0
+    },
+    {
+      "run": "flash96-restart",
+      "model": "Flash-Next",
+      "rust_listen_seconds": 129.429812,
+      "lan_models_seconds": 130.809406,
+      "unplanned_restarts": 0
+    },
+    {
+      "run": "flash96b-restart",
+      "model": "Flash-Next",
+      "rust_listen_seconds": 130.391554,
+      "lan_models_seconds": 132.295404,
+      "unplanned_restarts": 0
+    },
+    {
+      "run": "flash0",
+      "model": "Flash-Next",
+      "rust_listen_seconds": 129.126627,
+      "lan_models_seconds": 130.158212,
+      "unplanned_restarts": 0
+    },
+    {
+      "run": "nano96",
+      "model": "Nano",
+      "rust_listen_seconds": 231.067413,
+      "lan_models_seconds": 233.854812,
+      "unplanned_restarts": 0
+    },
+    {
+      "run": "nano96-restart",
+      "model": "Nano",
+      "rust_listen_seconds": 114.723742,
+      "lan_models_seconds": 116.06648,
+      "unplanned_restarts": 0
+    }
+  ],
+  "tools_and_vision": [
+    {
+      "model": "Flash-Next",
+      "tools_elapsed_seconds": 5.005724,
+      "vision_elapsed_seconds": 4.824629,
+      "dependent_tool_calls": [
+        "lookup_customer",
+        "list_orders"
+      ],
+      "order": "O-9",
+      "charge_usd": "42.50",
+      "vision": "two-comment transcription passed"
+    },
+    {
+      "model": "Nano",
+      "tools_elapsed_seconds": 1.11146,
+      "vision_elapsed_seconds": 4.37191,
+      "dependent_tool_calls": [
+        "lookup_customer",
+        "list_orders"
+      ],
+      "order": "O-9",
+      "charge_usd": "42.50",
+      "vision": "two-comment transcription passed"
+    }
+  ],
+  "cache": {
+    "rows": [
+      {
+        "model": "Flash-Next",
+        "run": "flash96",
+        "operation": "Prime",
+        "input_tokens": 63911,
+        "cached_tokens": 0,
+        "output_tokens": 141,
+        "lan_ttft_seconds": 4.326495,
+        "elapsed_seconds": 4.807237,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96",
+        "operation": "Device",
+        "input_tokens": 63911,
+        "cached_tokens": 63872,
+        "output_tokens": 194,
+        "lan_ttft_seconds": 3.025936,
+        "elapsed_seconds": 3.643144,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 63872,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 63872,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96",
+        "operation": "RAM",
+        "input_tokens": 63911,
+        "cached_tokens": 63872,
+        "output_tokens": 145,
+        "lan_ttft_seconds": 0.253303,
+        "elapsed_seconds": 0.727648,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 63872,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 63872,
+            "mamba_host": 1,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96",
+        "operation": "RAM edit",
+        "input_tokens": 63911,
+        "cached_tokens": 28672,
+        "output_tokens": 129,
+        "lan_ttft_seconds": 3.701621,
+        "elapsed_seconds": 4.117746,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 28672,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 31936
+          },
+          {
+            "device": 0,
+            "host_hit": 28672,
+            "mamba_host": 1,
+            "full_kv": 31936
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96",
+        "operation": "RAM original",
+        "input_tokens": 63911,
+        "cached_tokens": 63872,
+        "output_tokens": 156,
+        "lan_ttft_seconds": 0.280694,
+        "elapsed_seconds": 0.753404,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 63872,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 63872,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "FILE after restart",
+        "input_tokens": 63911,
+        "cached_tokens": 63872,
+        "output_tokens": 162,
+        "lan_ttft_seconds": 3.676195,
+        "elapsed_seconds": 4.287149,
+        "correct": true,
+        "storage_hit_delta": 63872,
+        "prefetched_tokens": 63872,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 63872,
+            "mamba_host": 1,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "FILE 32K",
+        "input_tokens": 31906,
+        "cached_tokens": 31872,
+        "output_tokens": 184,
+        "lan_ttft_seconds": 0.501775,
+        "elapsed_seconds": 1.088429,
+        "correct": true,
+        "storage_hit_delta": 31872,
+        "prefetched_tokens": 31872,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 31872,
+            "mamba_host": 1,
+            "full_kv": 31872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "Write alone",
+        "input_tokens": 31905,
+        "cached_tokens": 0,
+        "output_tokens": 185,
+        "lan_ttft_seconds": 5.959279,
+        "elapsed_seconds": 6.560886,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "Concurrent write",
+        "input_tokens": 31905,
+        "cached_tokens": 0,
+        "output_tokens": 214,
+        "lan_ttft_seconds": 2.344935,
+        "elapsed_seconds": 3.145165,
+        "correct": true,
+        "storage_hit_delta": null,
+        "prefetched_tokens": null
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "Concurrent read",
+        "input_tokens": 31906,
+        "cached_tokens": 31872,
+        "output_tokens": 138,
+        "lan_ttft_seconds": 2.346688,
+        "elapsed_seconds": 2.96676,
+        "correct": true,
+        "storage_hit_delta": null,
+        "prefetched_tokens": null
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "FILE edit",
+        "input_tokens": 63911,
+        "cached_tokens": 28672,
+        "output_tokens": 127,
+        "lan_ttft_seconds": 2.843864,
+        "elapsed_seconds": 3.257986,
+        "correct": true,
+        "storage_hit_delta": 28672,
+        "prefetched_tokens": 28672,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 28672,
+            "mamba_host": 1,
+            "full_kv": 28672
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96b-restart",
+        "operation": "FILE original",
+        "input_tokens": 63918,
+        "cached_tokens": 63872,
+        "output_tokens": 219,
+        "lan_ttft_seconds": 0.650054,
+        "elapsed_seconds": 1.322452,
+        "correct": true,
+        "storage_hit_delta": 31936,
+        "prefetched_tokens": 31936,
+        "device_hit_delta": 31936,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 28672,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 31936
+          },
+          {
+            "device": 28672,
+            "host_hit": 35200,
+            "mamba_host": 1,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96",
+        "operation": "Prime",
+        "input_tokens": 63863,
+        "cached_tokens": 0,
+        "output_tokens": 96,
+        "lan_ttft_seconds": 4.108526,
+        "elapsed_seconds": 4.585415,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96",
+        "operation": "Device",
+        "input_tokens": 63863,
+        "cached_tokens": 63808,
+        "output_tokens": 100,
+        "lan_ttft_seconds": 0.318605,
+        "elapsed_seconds": 0.716757,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 63808,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 63808,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 63808
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96",
+        "operation": "RAM",
+        "input_tokens": 63863,
+        "cached_tokens": 63808,
+        "output_tokens": 118,
+        "lan_ttft_seconds": 0.290148,
+        "elapsed_seconds": 0.874963,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 63808,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 63808,
+            "mamba_host": 1,
+            "full_kv": 63808
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96",
+        "operation": "RAM edit",
+        "input_tokens": 63864,
+        "cached_tokens": 29440,
+        "output_tokens": 119,
+        "lan_ttft_seconds": 2.689026,
+        "elapsed_seconds": 3.184309,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 29440,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 31872
+          },
+          {
+            "device": 0,
+            "host_hit": 29440,
+            "mamba_host": 1,
+            "full_kv": 31872
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96",
+        "operation": "RAM original",
+        "input_tokens": 63869,
+        "cached_tokens": 63808,
+        "output_tokens": 129,
+        "lan_ttft_seconds": 0.295566,
+        "elapsed_seconds": 0.857742,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 63808,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 63808,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 63808
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "FILE after restart",
+        "input_tokens": 63863,
+        "cached_tokens": 63808,
+        "output_tokens": 90,
+        "lan_ttft_seconds": 1.321052,
+        "elapsed_seconds": 1.727764,
+        "correct": true,
+        "storage_hit_delta": 63808,
+        "prefetched_tokens": 63808,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 63808,
+            "mamba_host": 1,
+            "full_kv": 63808
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "FILE 32K",
+        "input_tokens": 31884,
+        "cached_tokens": 31872,
+        "output_tokens": 90,
+        "lan_ttft_seconds": 0.735196,
+        "elapsed_seconds": 1.113999,
+        "correct": true,
+        "storage_hit_delta": 31872,
+        "prefetched_tokens": 31872,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 31872,
+            "mamba_host": 1,
+            "full_kv": 31872
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "Write alone",
+        "input_tokens": 31883,
+        "cached_tokens": 0,
+        "output_tokens": 110,
+        "lan_ttft_seconds": 3.4337,
+        "elapsed_seconds": 3.903629,
+        "correct": true,
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 0,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "Concurrent write",
+        "input_tokens": 31883,
+        "cached_tokens": 0,
+        "output_tokens": 196,
+        "lan_ttft_seconds": 2.316754,
+        "elapsed_seconds": 3.305215,
+        "correct": true,
+        "storage_hit_delta": null,
+        "prefetched_tokens": null
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "Concurrent read",
+        "input_tokens": 31884,
+        "cached_tokens": 31872,
+        "output_tokens": 706,
+        "lan_ttft_seconds": 2.315477,
+        "elapsed_seconds": 5.838593,
+        "correct": true,
+        "storage_hit_delta": null,
+        "prefetched_tokens": null
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "FILE edit",
+        "input_tokens": 63865,
+        "cached_tokens": 29440,
+        "output_tokens": 121,
+        "lan_ttft_seconds": 2.656193,
+        "elapsed_seconds": 3.174088,
+        "correct": true,
+        "storage_hit_delta": 29440,
+        "prefetched_tokens": 29440,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 29440,
+            "mamba_host": 1,
+            "full_kv": 29440
+          }
+        ]
+      },
+      {
+        "model": "Nano",
+        "run": "nano96-restart",
+        "operation": "FILE original",
+        "input_tokens": 63870,
+        "cached_tokens": 63808,
+        "output_tokens": 82,
+        "lan_ttft_seconds": 0.724818,
+        "elapsed_seconds": 1.062602,
+        "correct": true,
+        "storage_hit_delta": 31936,
+        "prefetched_tokens": 31936,
+        "device_hit_delta": 31872,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 29440,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 31872
+          },
+          {
+            "device": 29440,
+            "host_hit": 34368,
+            "mamba_host": 1,
+            "full_kv": 63808
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96-restart",
+        "operation": "FILE after restart",
+        "input_tokens": 63911,
+        "cached_tokens": 63872,
+        "output_tokens": 189,
+        "lan_ttft_seconds": 3.660008,
+        "elapsed_seconds": 4.231677,
+        "correct": true,
+        "storage_hit_delta": 63872,
+        "prefetched_tokens": 63872,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 63872,
+            "mamba_host": 1,
+            "full_kv": 63872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96-restart",
+        "operation": "FILE 32K",
+        "input_tokens": 31906,
+        "cached_tokens": 31872,
+        "output_tokens": 202,
+        "lan_ttft_seconds": 0.582477,
+        "elapsed_seconds": 1.227282,
+        "correct": true,
+        "storage_hit_delta": 31872,
+        "prefetched_tokens": 31872,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 31872,
+            "mamba_host": 1,
+            "full_kv": 31872
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96-restart",
+        "operation": "FILE edit",
+        "input_tokens": 63911,
+        "cached_tokens": 28672,
+        "output_tokens": 121,
+        "lan_ttft_seconds": 7.990883,
+        "elapsed_seconds": 8.3756,
+        "correct": true,
+        "storage_hit_delta": 28672,
+        "prefetched_tokens": 28672,
+        "device_hit_delta": 0,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 0,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 0
+          },
+          {
+            "device": 0,
+            "host_hit": 28672,
+            "mamba_host": 1,
+            "full_kv": 28672
+          }
+        ]
+      },
+      {
+        "model": "Flash-Next",
+        "run": "flash96-restart",
+        "operation": "FILE original",
+        "input_tokens": 63918,
+        "cached_tokens": 63872,
+        "output_tokens": 123,
+        "lan_ttft_seconds": 0.586615,
+        "elapsed_seconds": 0.982883,
+        "correct": true,
+        "storage_hit_delta": 31936,
+        "prefetched_tokens": 31936,
+        "device_hit_delta": 31936,
+        "host_hit_delta": 0,
+        "matches": [
+          {
+            "device": 28672,
+            "host_hit": 0,
+            "mamba_host": 0,
+            "full_kv": 31936
+          },
+          {
+            "device": 28672,
+            "host_hit": 35200,
+            "mamba_host": 1,
+            "full_kv": 63872
+          }
+        ]
+      }
+    ],
+    "concurrent_pair_counters": [
+      {
+        "run": "flash96b-restart",
+        "model": "Flash-Next",
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 31872,
+        "device_hit_delta": 31872
+      },
+      {
+        "run": "nano96-restart",
+        "model": "Nano",
+        "storage_hit_delta": 0,
+        "prefetched_tokens": 31872,
+        "device_hit_delta": 31872
+      }
+    ],
+    "tiers": "Request total includes matches across tiers. Storage-hit counts are counter deltas. Concurrent requests share one counter window.",
+    "pressure_conversations_passed": 18,
+    "complete_checkpoint_groups": {
+      "Flash-Next": 586,
+      "Nano": 860
+    }
+  },
+  "configuration": {
+    "common": {
+      "width": 4,
+      "kv": "FP8 E4M3",
+      "host_cache_gb": 48,
+      "nixl": "1.4 POSIX FILE",
+      "soft_quota_gib": 96,
+      "map_size": 65536,
+      "temperature": 1,
+      "max_output_tokens": 32768,
+      "reasoning_effort": "xhigh",
+      "workload": "3.5.0 long-form writing prompts and seeds"
+    },
+    "Flash-Next": {
+      "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+      "ple": "RAM",
+      "top_p": 0.95,
+      "max_running_requests": 7,
+      "gpu_kv_tokens": 1513408,
+      "prefill_chunk": 4096,
+      "mem_fraction_static": 0.97,
+      "host_mamba_shift_gb": 6.77,
+      "map": "Flash-Next"
+    },
+    "Nano": {
+      "checkpoint": "Mistral official NemoChonk Nano MXFP4",
+      "attention": "B12x",
+      "top_p": 1,
+      "min_p": 0.005,
+      "top_k": "unrestricted",
+      "max_running_requests": 8,
+      "gpu_kv_tokens": 4453184,
+      "prefill_chunk": 5888,
+      "mem_fraction_static": 0.95,
+      "host_mamba_shift_gb": 2.34,
+      "map": "coding",
+      "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f"
+    }
+  },
+  "timing_caveats": [
+    "First Flash-Next C6 used zero cached prompt tokens. The repeat and the published baseline each reused 64 tokens per stream. Kernel loads coincided with a roughly 13 second scheduling gap.",
+    "Flash-Next C7 mean was lower than 3.5.0.",
+    "flash0 used a zero byte limit with FILE and filesystem pressure cleaning still active. Matched quota screens reversed direction with an alternate prompt and different process histories.",
+    "Startup includes existing native and compiler caches.",
+    "TP2 used CPU and Gloo only."
+  ],
+  "container_verification": {
+    "local": {
+      "status": "pass",
+      "smoke": [
+        {
+          "profile": "Official Nano",
+          "cache": "fresh",
+          "gpu_kv_tokens": 4453184,
+          "page_replay_seconds": 0.455702,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "generation_seconds": 31.00359,
+          "vp9_webm_seconds": 12.879044,
+          "h264_baseline_mp4_seconds": 1.469768,
+          "switch_to_health_seconds": 289.766486,
+          "dependent_tools_seconds": 3.691411,
+          "vision_seconds": 4.6333
+        },
+        {
+          "profile": "Flash-Next",
+          "cache": "fresh",
+          "gpu_kv_tokens": 1513408,
+          "page_replay_seconds": 5.158812,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "generation_seconds": 40.538298,
+          "vp9_webm_seconds": 21.720529,
+          "h264_baseline_mp4_seconds": 0.661178,
+          "switch_to_health_seconds": 412.306668,
+          "dependent_tools_seconds": 9.917217,
+          "vision_seconds": 5.598829
+        },
+        {
+          "profile": "Flash-Next",
+          "cache": "warm",
+          "gpu_kv_tokens": 1513408,
+          "page_replay_seconds": 7.198259,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "packed_scale_files_reused": 48,
+          "bulk_plan_reused": true,
+          "switch_to_health_seconds": 179.713276
+        }
+      ],
+      "timing": "From service switch request to first successful LAN health check including shutdown of previous service. Probe interval about one second.",
+      "source": "4ed38adee06ab10e2c3a386004f3093b3110c2b8",
+      "image_id": "sha256:7472228fbe008e33d016f9a5bb95b40ced680c6b695eba9e426de801d4f8ef9c"
+    },
+    "hosted": {
+      "status": "pass",
+      "smoke": [
+        {
+          "profile": "Official Nano",
+          "cache": "fresh",
+          "gpu_kv_tokens": 4453184,
+          "page_replay_seconds": 1.401868,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "generation_seconds": 31.995627,
+          "vp9_webm_seconds": 12.632777,
+          "h264_baseline_mp4_seconds": 1.002789,
+          "switch_to_health_seconds": 472.269604,
+          "dependent_tools_seconds": 3.496214,
+          "vision_seconds": 5.044333
+        },
+        {
+          "profile": "Flash-Next",
+          "cache": "fresh",
+          "gpu_kv_tokens": 1513408,
+          "page_replay_seconds": 7.062458,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "generation_seconds": 45.919856,
+          "vp9_webm_seconds": 27.526149,
+          "h264_baseline_mp4_seconds": 0.75817,
+          "switch_to_health_seconds": 503.350123,
+          "dependent_tools_seconds": 14.312826,
+          "vision_seconds": 8.101413
+        },
+        {
+          "profile": "Flash-Next",
+          "cache": "warm",
+          "gpu_kv_tokens": 1513408,
+          "page_replay_seconds": 10.357723,
+          "http_health": "pass",
+          "nixl_posix_direct_io": true,
+          "packed_scale_files_reused": 48,
+          "bulk_plan_reused": true,
+          "switch_to_health_seconds": 241.98776
+        }
+      ],
+      "timing": "From service switch request to first successful LAN health check including shutdown of previous service. Probe interval about one second.",
+      "index_digest": "sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58",
+      "source": "4ed38adee06ab10e2c3a386004f3093b3110c2b8",
+      "package_record": "release-3.5.1.json",
+      "healthcheck_override": "Restored the exact registry health check on Podman import."
+    }
+  },
+  "source_release": "pennyroyal-v3.5.1"
+}

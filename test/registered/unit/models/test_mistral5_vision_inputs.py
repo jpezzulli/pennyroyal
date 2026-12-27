@@ -555,6 +555,15 @@ class TestMistral5VisionInputs(unittest.TestCase):
         stacked items used to interleave inside the merge, and a stacked item
         beside a single one never reached the encoder at all."""
         model = self._tower()
+        encoder_image_counts = []
+
+        def count_encoder_images(_module, args):
+            encoder_image_counts.append(
+                sum(image.shape[0] if image.dim() == 4 else 1 for image in args[0])
+            )
+
+        hook = model.vision_encoder.register_forward_pre_hook(count_encoder_images)
+        self.addCleanup(hook.remove)
         torch.manual_seed(3)
         stacked_a, stacked_b = torch.randn(2, 3, 56, 56), torch.randn(2, 3, 28, 28)
         got = model.get_image_feature(
@@ -578,6 +587,7 @@ class TestMistral5VisionInputs(unittest.TestCase):
             ]
         )
         self.assertEqual(tuple(mixed.shape), (9, 32))
+        self.assertEqual(encoder_image_counts, [1] * 7)
 
     def test_odd_patch_grid_drops_the_trailing_line(self):
         """A feature whose grid is not a multiple of the merge size loses the

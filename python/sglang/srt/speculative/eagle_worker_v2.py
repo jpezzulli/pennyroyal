@@ -93,6 +93,7 @@ from sglang.srt.speculative.eagle_worker_common import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
+    SIMULATE_ACC_LEN,
     draft_tp_context,
     fast_sample,
     get_plan_stream,
@@ -820,6 +821,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             device=self.device,
         )
 
+    def _nano_w4_recorder(self, mode, batch_size: int):
+        recorder = getattr(self.draft_runner.model, "nano_w4_recorder", None)
+        if (
+            recorder is not None
+            and mode.is_decode()
+            and batch_size > 0
+            # An idle DP rank can replay a nonempty decode graph for its peers.
+            and self.ps.dp_size == 1
+            and self.speculative_algorithm == SpeculativeAlgorithm.EAGLE
+            and self.topk == 1
+            and self.speculative_num_steps == 3
+            and self.speculative_num_draft_tokens == 4
+            and not get_spec().speculative_use_rejection_sampling
+            and not get_spec().speculative_adaptive
+            and SIMULATE_ACC_LEN <= 0
+        ):
+            return recorder
+        return None
+
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -873,6 +893,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
 
+        recorder = self._nano_w4_recorder(
+            forward_batch.forward_mode, forward_batch.batch_size
+        )
         # Forward multiple steps
         scores = None
         with IndexTopKShareState.mtp_iteration(
@@ -921,6 +944,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits_output = self.draft_runner.forward(
                         forward_batch
                     ).logits_output
+                if recorder is not None and i == self.speculative_num_steps - 2:
+                    # Capture proposal C before the graph reuses its output buffers.
+                    recorder.stage(
+                        logits_output.hidden_states, logits_output.next_token_logits
+                    )
                 maybe_detect_nan(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
@@ -1536,8 +1564,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             if self.speculative_num_steps == 0:
                 # Drafting disabled (high batch size). _draft_extend below still
                 # runs, keeping draft KV warm for when the batch shrinks.
+                recorder = None
                 verify_input = self._build_trivial_verify_input(batch)
             else:
+                # Verify switches the live batch to TARGET_VERIFY. Select on
+                # decode, before the draft graph can pad its own input.
+                recorder = self.draft_worker._nano_w4_recorder(
+                    batch.forward_mode, len(batch.seq_lens)
+                )
                 with (
                     self.draft_worker.draft_tp_context(
                         self.draft_worker.draft_runner.tp_group
@@ -1550,6 +1584,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
             batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            if recorder is not None:
+                # Only live rows have counts. Keep the bonus and pre-advance lengths.
+                recorder.commit(batch, batch_output.accept_lens)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)

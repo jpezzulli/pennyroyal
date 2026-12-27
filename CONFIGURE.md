@@ -21,33 +21,29 @@ Have Python 3 and a Penny Royal checkout. For native use, finish the
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
-**Already on 3.5.0?** Guided LeChonk setup arrived after the
-`pennyroyal-v3.5.0` tag. The original tag supports both launchers and
-includes the Flash-Next wizard. The updated wizard uses the same native
-installation and Docker image.
+## Upgrading from 3.5.0
 
-You can [download the updated source with both profiles and image pin support](https://github.com/jpezzulli/pennyroyal/archive/a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73.zip)
-or switch a clean Git checkout to the same revision.
+Use the wizard from the [3.5.1 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.1.zip)
+or the checkout used for your [native upgrade](BUILD.md#update-an-existing-install).
+It includes both model profiles and accepts image pins by tag or digest.
 
-```bash
-git fetch origin a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73
-git switch --detach a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73
-./configure-penny --help
-```
-
-If you have the source archive, run the wizard from the extracted directory.
-For an existing native install,
-use that directory as the Penny Royal folder and point `VENV_PATH` at your
-existing Python environment. This keeps `configure-penny` and `run-penny` together.
+- **LeChonk on two GPUs.** A request for 32 GB gave you 64 GB in 3.5.0.
+  Keep 32 or leave the field blank for 32 GB total. If you saved 16 as
+  a workaround to get 32 GB, put it back to 32.
+- **Docker.** Clear the old image pin to follow the new default, or replace
+  it with a pin for the new package. [Regenerate the launch folder](#update-the-setup-files)
+  so the saved settings and the scripts you actually run agree.
+- **Staying on 3.5.0?** Keep your old image and its
+  [matching wizard](https://github.com/jpezzulli/pennyroyal/archive/a2e1a5ffb6596b25ba24fcc304c829f9dc7bad73.zip).
 
 ## Upgrading from 3.3.1
 
-| How you start Penny | What to do on 3.5.0 |
+| How you start Penny | What to do on 3.5.1 |
 |---|---|
 | Native `./run-penny --config` | Keep the saved `next` file. After the [native rebuild](BUILD.md#from-331-or-330), run the same command with `--check`. |
 | Native script you maintain | Follow the [before and after example](RUN.md#before-and-after). The new recipe accepts options directly. |
 | Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
-| Docker folder you maintain | Download the [3.5.0 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
+| Docker folder you maintain | Download the [3.5.1 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
 
 On native installs, `run-penny` reads the saved file. To pass switches
 such as `--model-path` and `--hicache-size` directly, use the
@@ -92,12 +88,12 @@ The checkout's `.venv` is the default.
 ```
 
 To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
-Both profiles default to `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0`.
+Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.1`.
 
 To keep a specific build, enter the full image reference under **Advanced**
 (`PENNYROYAL_IMAGE`). Copy the name and the entire `@sha256:` digest from
-the [3.5.0 container guide](docker/pennyroyal/README.md#start-and-verify).
-This works for both profiles. Setup checks the format locally. Docker
+the [3.5.1 container guide](docker/pennyroyal/README.md#start-and-verify).
+Both profiles accept the same digest. Setup checks the format locally. Docker
 checks availability when you pull the image.
 
 When you change the pin, [regenerate the launch folder](#update-the-setup-files).
@@ -113,7 +109,7 @@ with Docker. Keep the settings file for `--check` and future edits.
 From that folder, use `./run.sh --help` for host options and
 `./run.sh -- --help` for the image's recipe options. For example,
 `./run.sh --port 9000 -- --hicache-size 40` publishes port 9000
-and uses 40 GB of RAM per rank for HiCache for this run. The files stay unchanged.
+and allocates 40 GB total to Nano or 40 GB per rank to Flash-Next for this run.
 
 If your model lives at `/srv/models/Heretic` and you mount `/srv/models`
 at `/models`, the checkpoint path inside Docker is `/models/Heretic`.
@@ -150,8 +146,8 @@ choose a different one. The new copy saves a single device setting.
 
 HiCache uses decimal GB of system RAM. For two GPUs, check their IDs with
 `nvidia-smi -L`. Choose manual GPU entry, type both IDs (for example,
-`0,1`), then select **Advanced** and set `TP_SIZE` to `2`. Both profiles
-default to 32 GB per rank on two GPUs, or 64 GB total.
+`0,1`), then select **Advanced** and set `TP_SIZE` to `2`. On two GPUs, Nano
+defaults to 32 GB total and Flash-Next to 32 GB per rank (64 GB total).
 Leave `MAX_TOTAL_TOKENS` blank for automatic GPU cache sizing.
 
 ### LeChonk
@@ -160,7 +156,7 @@ Leave `MAX_TOTAL_TOKENS` blank for automatic GPU cache sizing.
 |---|---|---|
 | Verification policy | Fixed W4 | Fixed W4 |
 | Active requests / device Mamba slots | 8 / 40 | 8 / 40 |
-| Host cache | 48 GB | 32 GB per rank, 64 GB total |
+| Host cache | 48 GB | 32 GB total |
 
 The checkpoint includes its own NEXTN prediction head. To use the
 [65,536-entry coding map](configs/pennyroyal/LECHONK.md#lechonk-64k-map),
@@ -222,7 +218,7 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Run this from the 3.5.0 checkout.
+even if your shell exports an older pin. Run this from the 3.5.1 checkout or extracted 3.5.1 archive.
 
 ```bash
 ./configure-penny --container --config /path/to/copied.env

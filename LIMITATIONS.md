@@ -2,7 +2,7 @@
 
 ## Evidence scope
 
-Penny Royal 3.5.0 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
+Penny Royal 3.5.1 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
 Nano MXFP4 with native NEXTN on RTX PRO 6000 Blackwell. Use the distributed checkpoint
 shards in their original layout. Both models share the same native installation
 or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-coverage)
@@ -14,7 +14,7 @@ or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-c
 | Nano TP1 | Fixed W4, B12x, MXFP8 prefill, FP8 KV and an optional 64K draft map. |
 | Nano TP2 | [Native](configs/pennyroyal/LECHONK.md#two-gpus) and [container](docker/pennyroyal/README.md#nano-on-two-gpus) launch settings verified on CPU. |
 
-[3.5.0 results](RESULTS.md#penny-royal-350) separate the live runs, focused tests
+[3.5.1 results](RESULTS.md#penny-royal-351) separate the live runs, focused tests
 and dated reuse. The eight slots share the GPU token pool. The million-token result used a single request.
 
 ### Nano on two GPUs
@@ -28,8 +28,8 @@ Leave room above the configured host cache budget. Recurrent state stays
 private to each rank. Shifting too much of the budget to recurrent state
 can leave too little room for aligned KV pages. A startup failure on one
 rank after pool setup can leave the other waiting. Check both workers’ logs.
-A cold lookup can also read metadata for the index and scales before a miss
-is confirmed.
+A disk lookup checks the index and scale files only for the contiguous
+KV prefix. A missing companion file can shorten that prefix further.
 
 ### Client history
 
@@ -59,12 +59,12 @@ preprocessing. Python cache settings do not control the Rust image cache.
   available for KV. Check the capacity reported at startup.
 - **Allow room for the model and the cache.** The tested Flash-Next FP8
   embedding table alone occupies 47.68 GiB of host RAM. Its default HiCache
-  budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB per
-  rank at TP2. Both recipes reserve host Mamba state within the HiCache budget.
+  budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB total
+  at TP2. Nano 3.5.0 doubled the requested TP2 budget. Both recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
 - **Both recipes require the Rust HTTP server.** Flash-Next also requires
   the Rust cache tree, which rejects a buffer-only host cache. Nano uses
-  UnifiedTreeCore. The offline engine interface cannot start the Rust
+  UnifiedTreeCore on one GPU and Rust TreeCore on two. The offline engine interface cannot start the Rust
   frontend.
 - **Packed expert scales require one GPU.** Two-GPU FR-Spec uses the model’s
   default scales. The packed backend cannot use CPU weight offload, CUDA IPC

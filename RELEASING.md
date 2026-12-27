@@ -60,7 +60,7 @@ settings used. Separate CPU launch checks from hardware results.
 - [ ] Every new user setting appears where needed: native instructions, host container startup files, environment examples and configurator.
 - [ ] Verify the configurator saves, reloads and passes settings to the launched process. Identify which models it supports and check the direct commands for the others.
 - [ ] Defaults agree across native, container and generated launches. For Flash-Next, check strict thinking on TP1 and TP2 with every width policy and supported scale backend. TP1 defaults to fixed W4 and 7 requests with 36 Mamba slots. TP2 defaults to tiered and 4 requests with 24 slots. Verify explicit overrides and keep diagnostics off by default.
-- [ ] Check both Nano launchers with fixed W4, explicit and omitted draft maps, and NIXL on and off. Check the two-device grant, Rust tree and 32 GB per rank on TP2, and the 48 GB default on TP1.
+- [ ] Check both Nano launchers with fixed W4, explicit and omitted draft maps, and NIXL on and off. Check the two-device grant, Rust tree and 32 GB total on Nano TP2, and the 48 GB default on TP1.
 - [ ] Check the RTX PRO 6000 Blackwell launch settings for TP1 and TP2. Record which GPU configurations ran, the actual image identity and its size. The image retains Ampere and Ada build targets. Rust Chat processes images on CPU.
 - [ ] Fresh-install and upgrade instructions fetch the correct files, including setup updates made after a runtime release.
 - [ ] Version references, image defaults and compatibility hashes are updated.

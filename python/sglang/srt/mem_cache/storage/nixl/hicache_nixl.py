@@ -443,12 +443,16 @@ class HiCacheNixl(HiCacheStorage):
     ) -> PoolTransferResult:
         """Choose the last fully sized checkpoint in the common prefix."""
         kv_valid = self._shared_page_validity(keys)
-        if kv_valid is None:
+        kv_prefix = self._shared_prefix(kv_valid) if kv_valid is not None else 0
+        if not kv_prefix:
             return PoolTransferResult(0, {})
 
+        # No companion file can extend a restore past the first KV gap.
+        if kv_prefix < len(keys):
+            keys = keys[:kv_prefix]
         validity = {PoolName.KV: kv_valid}
-        prefix_lengths = {PoolName.KV: self._shared_prefix(kv_valid)}
-        common_prefix = prefix_lengths[PoolName.KV]
+        prefix_lengths = {PoolName.KV: kv_prefix}
+        common_prefix = kv_prefix
         for transfer in pool_transfers:
             ctx = self._hybrid_pool_ctx.get(transfer.name)
             if ctx is None or transfer.name not in self.registered_pools:
@@ -485,8 +489,7 @@ class HiCacheNixl(HiCacheStorage):
                 selected = prefix
                 break
 
-        kv_prefix = prefix_lengths[PoolName.KV]
-        hit_count = {PoolName.KV: kv_prefix} if kv_prefix else {}
+        hit_count = {PoolName.KV: kv_prefix}
         if selected:
             for transfer in pool_transfers:
                 hit_count[transfer.name] = selected

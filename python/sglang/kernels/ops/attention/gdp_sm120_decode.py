@@ -1,4 +1,4 @@
-"""SM120 fused GDP decode step (Mistral 5 / LeChonk 95B, TP1, one token per row).
+"""SM120 fused GDP decode step (Mistral 5 / LeChonk 95B, TP1/TP2, one token per row).
 
 One kernel replaces the FP32 gate math and the ``n*T`` expanded FLA recurrence of
 ``Mistral5GDPAttnBackend.forward_decode``: ``gdp_gates`` + ``gdp_expand_to_gdn`` +
@@ -9,13 +9,14 @@ kernel exactly as the conv output and ``in_proj`` lay them out (real strides, no
 
 Kernel body: ``csrc/attention/gdp_sm120_decode.cuh``, adapted with credit from the
 published vLLM-Moet SM120 GDP decode kernel (Apache-2.0; provenance, pinned
-revision and the list of modifications are in that file). It is compiled for one
-shape -- 24 heads, K=128, V=64, rank 3, ``W = 1`` -- which is the Nano GDP
-geometry at TP1 (the 95B target this path exists for), so ``covered()`` (here) and
-the ``TensorMatcher`` (there) hold the line and everything else keeps the portable
-FLA path.
+revision and the list of modifications are in that file). It is compiled for two
+shapes -- 24 heads at TP1 and 12 local heads at Nano TP2, both with K=128, V=64,
+rank 3 and ``W = 1`` -- so ``covered()`` (here) and the
+``TensorMatcher`` (there) hold the line and everything else keeps the portable FLA
+path.
 
-Availability is resolved on the first decode step and cached, failure included:
+Availability is resolved independently for each head specialization on the first
+decode step and cached, failure included:
 no build is attempted while a CUDA graph capture is in progress, and the launch
 itself is never retried on the fallback path (it may already have advanced the
 state pool). Nothing here costs a process that never runs a GDP decode.
@@ -35,8 +36,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The compiled geometry (see csrc/attention/gdp_sm120_decode.cuh).
-HEADS = 24
+# The compiled geometries (see csrc/attention/gdp_sm120_decode.cuh).
+HEADS = 24  # TP1 default: all 24 heads
+TP2_HEADS = 12  # Nano TP2: 12 local of 24 heads
 HEAD_K = 128
 HEAD_V = 64
 RANK = 3
@@ -46,7 +48,8 @@ RANK = 3
 _STATE_BYTES = 16
 _BF16_ROW_BYTES = 8
 
-_kernel_run = None  # None = not tried, False = unavailable, callable = ready
+_kernel_run = None  # TP1: None = not tried, False = unavailable, callable = ready
+_kernel_run_tp2 = None  # TP2 has an independent build/launch cache
 
 
 @cache_once
@@ -58,6 +61,18 @@ def _jit_gdp_sm120_decode_module() -> Module:
         cuda_files=["attention/gdp_sm120_decode.cuh"],
         cuda_wrappers=[("run", "gdp_sm120::GdpSm120DecodeKernel::run")],
         extra_cuda_cflags=["-O3"],
+    )
+
+
+@cache_once
+def _jit_gdp_sm120_decode_tp2_module() -> Module:
+    # The same body with kHeads fixed to 12; a separate identity and cache key
+    # keep TP1 and TP2 builds (and their failures) independent.
+    return load_jit(
+        "gdp_sm120_decode_tp2",
+        cuda_files=["attention/gdp_sm120_decode.cuh"],
+        cuda_wrappers=[("run", "gdp_sm120::GdpSm120DecodeKernel::run")],
+        extra_cuda_cflags=["-O3", "-DSGLANG_GDP_TP2"],
     )
 
 
@@ -80,15 +95,18 @@ def covered(
     ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,
 ) -> bool:
-    """Do these tensors describe the one thing the kernel is compiled for: a
-    rank-3 GDP decode step at 24 heads of K=128 / V=64, one token per sequence, on
-    an FP32 ``[slots, 24, 64, 128]`` state pool it can update in place, addressed by
-    an int32 slot table?
+    """Do these tensors describe one compiled decode geometry: rank 3, K=128 /
+    V=64, one token per sequence, at 24 heads (TP1) or 12 local heads (Nano TP2),
+    on an FP32 ``[slots, heads, 64, 128]`` state pool it can update in place,
+    addressed by an int32 slot table?
 
     Host-side metadata only -- shapes, strides, dtypes, devices -- so this never
     reads a device tensor and never syncs. The slot table's *values* are not checked
     here (that would be a device read); the kernel bounds them against the pool."""
+    if query.ndim != 3 or query.shape[1] not in (HEADS, TP2_HEADS):
+        return False
     rows = query.shape[0]
+    heads = query.shape[1]
 
     def as_expected(t: torch.Tensor, shape, dtype, contiguous: bool) -> bool:
         if t.dtype is not dtype or t.device != query.device or tuple(t.shape) != shape:
@@ -98,13 +116,13 @@ def covered(
         return t.is_contiguous() if contiguous else t.stride(-1) == 1
 
     if not (
-        as_expected(query, (rows, HEADS, HEAD_K), torch.bfloat16, False)
-        and as_expected(key, (rows, RANK, HEADS, HEAD_K), torch.bfloat16, False)
-        and as_expected(value, (rows, RANK, HEADS, HEAD_V), torch.bfloat16, False)
-        and as_expected(a, (rows, HEADS), torch.bfloat16, False)
-        and as_expected(beta_logits, (rows, RANK * HEADS), torch.bfloat16, False)
-        and as_expected(A_log, (HEADS,), torch.float32, True)
-        and as_expected(dt_bias, (HEADS,), torch.float32, True)
+        as_expected(query, (rows, heads, HEAD_K), torch.bfloat16, False)
+        and as_expected(key, (rows, RANK, heads, HEAD_K), torch.bfloat16, False)
+        and as_expected(value, (rows, RANK, heads, HEAD_V), torch.bfloat16, False)
+        and as_expected(a, (rows, heads), torch.bfloat16, False)
+        and as_expected(beta_logits, (rows, RANK * heads), torch.bfloat16, False)
+        and as_expected(A_log, (heads,), torch.float32, True)
+        and as_expected(dt_bias, (heads,), torch.float32, True)
     ):
         return False
     # int32 ONLY, and contiguous: the kernel reads the slot table itself, so
@@ -129,7 +147,7 @@ def covered(
         ssm_states.dtype is torch.float32
         and ssm_states.device == query.device
         and ssm_states.ndim == 4
-        and tuple(ssm_states.shape[1:]) == (HEADS, HEAD_V, HEAD_K)
+        and tuple(ssm_states.shape[1:]) == (heads, HEAD_V, HEAD_K)
         and ssm_states.stride(-3) == HEAD_V * HEAD_K
         and ssm_states.stride(-2) == HEAD_K
         and ssm_states.stride(-1) == 1
@@ -163,49 +181,78 @@ def fused_decode(
     tensors, no kernel, no build during capture, build failed) — decided before
     anything is mutated, so the caller may still take the FLA path.
 
-    Returns the BF16 ``[rows, 24, 64]`` core-attention output; ``ssm_states`` is
-    updated in place at ``cache_indices``: a slot outside the pool -- a negative
+    Returns the BF16 ``[rows, 24 or 12, 64]`` core-attention output; ``ssm_states``
+    is updated in place at ``cache_indices``: a slot outside the pool -- a negative
     cuda-graph padding index, or one past its end -- computes its output from the
     zero state and reads and writes no state.
     """
-    global _kernel_run
-    if (
-        _kernel_run is False
-        or not query.is_cuda
-        or not covered(
-            query, key, value, a, beta_logits, A_log, dt_bias, ssm_states, cache_indices
-        )
+    global _kernel_run, _kernel_run_tp2
+    if not query.is_cuda or not covered(
+        query, key, value, a, beta_logits, A_log, dt_bias, ssm_states, cache_indices
     ):
         # ``query.is_cuda`` first: the capture probe below needs a CUDA build, and
         # the gate is structural, so a CPU caller just does not get here.
         return None
-    if _kernel_run is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None  # never record a first compile
-        try:
-            _kernel_run = _jit_gdp_sm120_decode_module().run
-        except Exception:
-            _kernel_run = False
-            logger.warning(
-                "SM120 fused GDP decode is unavailable; using the FLA path.",
-                exc_info=True,
-            )
+    heads = query.shape[1]
+    if heads == HEADS:
+        if _kernel_run is False:
             return None
+        if _kernel_run is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None  # never record a first compile
+            try:
+                _kernel_run = _jit_gdp_sm120_decode_module().run
+            except Exception:
+                _kernel_run = False
+                logger.warning(
+                    "SM120 fused GDP decode is unavailable; using the FLA path.",
+                    exc_info=True,
+                )
+                return None
+    else:
+        if _kernel_run_tp2 is False:
+            return None
+        if _kernel_run_tp2 is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None  # never record a first compile
+            try:
+                _kernel_run_tp2 = _jit_gdp_sm120_decode_tp2_module().run
+            except Exception:
+                _kernel_run_tp2 = False
+                logger.warning(
+                    "SM120 fused GDP decode TP2 is unavailable; using the FLA path.",
+                    exc_info=True,
+                )
+                return None
     out = torch.empty(
-        (query.shape[0], HEADS, HEAD_V), dtype=torch.bfloat16, device=query.device
+        (query.shape[0], heads, HEAD_V), dtype=torch.bfloat16, device=query.device
     )
     # A launch error propagates: the kernel may have advanced the pool already, so
     # re-running the step on the FLA path would double-apply the recurrence.
-    _kernel_run(
-        query,
-        key,
-        value,
-        a,
-        beta_logits,
-        A_log,
-        dt_bias,
-        ssm_states,
-        cache_indices,  # int32 and contiguous, guaranteed by covered()
-        out,
-    )
+    if heads == HEADS:
+        _kernel_run(
+            query,
+            key,
+            value,
+            a,
+            beta_logits,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,  # int32 and contiguous, guaranteed by covered()
+            out,
+        )
+    else:
+        _kernel_run_tp2(
+            query,
+            key,
+            value,
+            a,
+            beta_logits,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,  # int32 and contiguous, guaranteed by covered()
+            out,
+        )
     return out

@@ -352,8 +352,16 @@ class TestHiCacheL3CleanerQuota(CustomTestCase):
         self.assertFalse(os.path.exists(sparse))
 
     def test_whole_hybrid_group_across_dirs_evicted_for_quota(self):
-        """TP ranks and hybrid components leave together when quota drives."""
-        suffixes = ["", "_k", "_v", "_mamba_temporal", "_mamba_conv_0"]
+        """A KV refresh protects every rank/component, including PLE files."""
+        suffixes = [
+            "",
+            "_k",
+            "_v",
+            "_mamba_temporal",
+            "_mamba_conv_0",
+            "_mamba_ple_short_conv",
+            "_mamba_ple_ngram",
+        ]
         old_paths = [
             self._write_key(f"page-old_model_{rank}_2{sfx}", mtime=100.0)
             for rank in range(2)
@@ -364,14 +372,15 @@ class TestHiCacheL3CleanerQuota(CustomTestCase):
             for rank in range(2)
             for sfx in suffixes
         ]
-        per_group = sum(_allocated_bytes(os.stat(p)) for p in old_paths)
+        # Refresh only rank 0's K representative, making page-old newest.
+        refreshed_path = self.file_manager.get_file_path("page-old_model_0_2_k")
+        os.utime(refreshed_path, (300.0, 300.0))
 
-        cleaner = self._make_cleaner(
-            max_cache_bytes=2 * per_group - 1, unlink_workers=4
-        )
+        allocated = sum(_allocated_bytes(os.stat(p)) for p in old_paths + new_paths)
+        cleaner = self._make_cleaner(max_cache_bytes=allocated - 1, unlink_workers=4)
         self.assertTrue(cleaner._tick())
-        self.assertFalse(any(os.path.exists(p) for p in old_paths))
-        self.assertTrue(all(os.path.exists(p) for p in new_paths))
+        self.assertTrue(all(os.path.exists(p) for p in old_paths))
+        self.assertFalse(any(os.path.exists(p) for p in new_paths))
 
     def test_quota_does_not_touch_sibling_namespaces(self):
         """Only the cleaner's configured storage dirs are scanned or evicted."""
