@@ -2351,38 +2351,47 @@ class Mistral5ForConditionalGeneration(Mistral5ForCausalLM):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        # One encoder entry per image. ``VisionTransformer`` returns
-        # ``(B, sum(patches), D)`` so its flattened rows are batch-major, while
-        # ``img_patch_dims`` below and the caller's per-item split (mm_schedule
-        # ``torch.split(..., token_counts)`` / ``get_embedding_chunk``) are
-        # item-major. A stacked ``(B, C, H, W)`` feature therefore has to be
-        # un-stacked here: otherwise the 2x2 merge cuts the wrong row boundaries
-        # (and mixed batch sizes never reach the encoder at all, because its
-        # ``torch.cat(dim=1)`` requires an equal leading dim). Costs one conv
-        # launch per image instead of per item; the attention is per image
-        # either way, since the block-diagonal mask separates them. A feature
-        # that pads images to a common size stays ambiguous -- the grid is
-        # derived from the tensor shape, as in the Pixtral port.
+        # Unpack stacked features in item-major order. The complete pipeline is
+        # run per image below so attention masks and rotary intermediates are
+        # bounded to one image. A padded feature's grid remains ambiguous and is
+        # derived from its tensor shape, as in the Pixtral port.
         images = []
         for item in items:
             feature = item.feature
             batch = feature if feature.dim() == 4 else feature.unsqueeze(0)
             images.extend(batch[i : i + 1] for i in range(batch.shape[0]))
-        image_features = self.vision_encoder(images)
-        if self.pre_mm_projector_norm is not None:
-            image_features = self.pre_mm_projector_norm(
-                image_features.view(-1, image_features.shape[-1])
-            )
-        if self.patch_merger is not None:
-            patch_size = self.vision_args.patch_size
-            img_patch_dims = [
-                (img.shape[-2] // patch_size, img.shape[-1] // patch_size)
-                for img in images
-            ]
-            image_features = self.patch_merger(
-                image_features, image_sizes=img_patch_dims
-            )
-        return self.vision_language_adapter(image_features)
+        # Run the complete vision pipeline separately so no encoder call sees
+        # multiple images and full-width intermediates do not accumulate.
+        projected = []
+        for image in images:
+            image_features = self.vision_encoder([image])
+            if self.pre_mm_projector_norm is not None:
+                image_features = self.pre_mm_projector_norm(
+                    image_features.view(-1, image_features.shape[-1])
+                )
+            if self.patch_merger is not None:
+                # PatchMerger consumes flattened patch rows even when the
+                # optional pre-projector norm is absent.
+                if image_features.dim() != 2:
+                    image_features = image_features.view(-1, image_features.shape[-1])
+                patch_size = self.vision_args.patch_size
+                image_features = self.patch_merger(
+                    image_features,
+                    image_sizes=[
+                        (
+                            image.shape[-2] // patch_size,
+                            image.shape[-1] // patch_size,
+                        )
+                    ],
+                )
+            projected.append(self.vision_language_adapter(image_features))
+            # Release the full-width intermediates before the next encoder call.
+            del image_features
+        if len(projected) == 1:
+            return projected[0]
+        # The unnormalized, unmerged path retains the encoder's batch axis.
+        concat_dim = 1 if projected[0].dim() == 3 else 0
+        return torch.cat(projected, dim=concat_dim)
 
     @torch.no_grad()
     def forward(
