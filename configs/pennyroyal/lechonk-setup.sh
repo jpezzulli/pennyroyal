@@ -26,6 +26,9 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --dsa-indexer b12x|auto           default b12x
   --moe-prefill-backend mxfp8|triton  default mxfp8
   --speculative-token-map PATH      optional LeChonk map
+  --speculative-use-rejection-sampling
+                                    sample draft proposals (default off)
+                                    with a 64K map, use fixed NEXTN W4 on TP1 or TP2
   --mm-preprocess-device cpu|cuda:N default cpu
   --hicache-size GB                 total host cache in decimal GB (PENNY_HICACHE_SIZE_GB)
                                     default 48 on TP1, 32 across both GPUs on TP2

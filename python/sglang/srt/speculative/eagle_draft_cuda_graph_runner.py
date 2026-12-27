@@ -191,14 +191,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             extend_seq_lens = torch.ones((self.max_bs,), dtype=torch.int32)
             topk_p = torch.zeros((self.max_bs, self.topk), dtype=torch.float32)
             topk_index = torch.zeros((self.max_bs, self.topk), dtype=torch.int64)
-            draft_probs = (
-                torch.zeros(
-                    (self.max_bs, self.model_runner.model_config.vocab_size),
-                    dtype=torch.float32,
+            draft_probs = None
+            if self.model_runner.server_args.speculative_use_rejection_sampling:
+                draft_vocab_size = self.model_runner.model_config.vocab_size
+                hot_token_id = getattr(self.eagle_worker, "hot_token_id", None)
+                if hot_token_id is not None:
+                    draft_vocab_size = len(hot_token_id)
+                draft_probs = torch.zeros(
+                    (self.max_bs, draft_vocab_size), dtype=torch.float32
                 )
-                if self.model_runner.server_args.speculative_use_rejection_sampling
-                else None
-            )
             _hidden_size, _hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 model_runner
             )

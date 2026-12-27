@@ -112,6 +112,15 @@ pennyroyal_launch_options() {
         SERVER_OVERRIDES+=("$1")
         shift
         continue ;;
+      --speculative-use-rejection-sampling)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        [[ -z "${seen[--speculative-use-rejection-sampling]+set}" ]] || {
+          echo "$1 was given more than once" >&2; return 2
+        }
+        seen[--speculative-use-rejection-sampling]=1
+        SERVER_OVERRIDES+=("$1")
+        shift
+        continue ;;
       --*=*) name="${1%%=*}"; value="${1#*=}"; shift ;;
       --*)
         name="$1"; value="${2-}"; shift
