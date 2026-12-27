@@ -3002,9 +3002,7 @@ def run_fp8_grouped_decode(
     )
     if launcher_sink is not None:
         sink_suffix = (
-            "_stable"
-            if stable_ties
-            else ("_c1w4_long" if long_context else "")
+            "_stable" if stable_ties else ("_c1w4_long" if long_context else "")
         )
         launcher_sink["fp8_grouped_build" + sink_suffix] = l_build
         launcher_sink["fp8_grouped_score" + sink_suffix] = l_score
