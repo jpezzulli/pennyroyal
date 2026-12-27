@@ -862,6 +862,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return recorder
         return None
 
+    def _agree_rejection_proposal(self, probs, topk_p, topk_index):
+        if getattr(self, "_frspec_rejection_expander", None) is None:
+            return topk_p, topk_index
+        tp_group = self.draft_runner.tp_group
+        if tp_group.world_size == 1:
+            return topk_p, topk_index
+        tp_group.broadcast(topk_index, src=0)
+        return probs.gather(-1, topk_index), topk_index
+
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -981,6 +990,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
+                    )
+                    topk_p, topk_index = self._agree_rejection_proposal(
+                        probs, topk_p, topk_index
                     )
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
@@ -1187,6 +1199,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if use_rejection_sampling:
             topk_p, topk_index = fast_sample(probs, num_samples=1)
+            topk_p, topk_index = self._agree_rejection_proposal(
+                probs, topk_p, topk_index
+            )
         else:
             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
         return EagleDraftInput(
@@ -1329,6 +1344,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
+            )
+            ret_topk_p, ret_topk_index = self._agree_rejection_proposal(
+                ret_draft_probs, ret_topk_p, ret_topk_index
             )
         elif self.topk == 1 and not _is_hip:
             # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
