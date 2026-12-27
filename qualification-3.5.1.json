@@ -519,9 +519,7 @@
     "release": "release-3.5.1.json",
     "previous": "QUALIFICATION_3.5.0.md"
   },
-  "pending": [
-    "Release approval and publication"
-  ],
+  "pending": [],
   "native_qualification_passed": true,
   "generation": {
     "rows": [
@@ -1758,5 +1756,6 @@
       "package_record": "release-3.5.1.json",
       "healthcheck_override": "Restored the exact registry health check on Podman import."
     }
-  }
+  },
+  "source_release": "pennyroyal-v3.5.1"
 }

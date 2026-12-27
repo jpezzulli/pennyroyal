@@ -1,16 +1,22 @@
 {
   "schema": "release-notes/3.5.1",
   "version": "3.5.1",
-  "status": "ready_for_review",
+  "status": {
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.1",
+    "published_date": "2026-12-27"
+  },
   "source": {
     "candidate": "4ed38adee06ab10e2c3a386004f3093b3110c2b8",
     "tree": "776b75c166f7736bb2dbcde963ce7eda4798a739",
     "dev_base": "29a2280c5e973ba75f5ca96b3b092569f0a4fafe",
-    "planned_tag": "pennyroyal-v3.5.1",
-    "published": false,
+    "published": true,
     "merge_preview_tree_before_release_docs": "776b75c166f7736bb2dbcde963ce7eda4798a739",
-    "package_differences": "The review copy adds release documentation, structured results, host-side wizard messages and startup script comments. Both images use the exact native candidate source.",
-    "main_at_merge_preview": "4eea629be29d4ae73820f220fbcfcbf097fd4c02"
+    "package_differences": "The release adds documentation, structured results, host-side wizard messages and startup script comments to the qualified source. Both images use the same qualified runtime.",
+    "main_at_merge_preview": "4eea629be29d4ae73820f220fbcfcbf097fd4c02",
+    "release_tag": "pennyroyal-v3.5.1"
   },
   "qualification_report": "QUALIFICATION_3.5.1.md",
   "qualification_data": "qualification-3.5.1.json",
@@ -66,12 +72,13 @@
     "nano_tp2_fix": "3.5.0 doubled the requested budget. Keep 32 for 32 GB total. Revert a workaround of 16 to 32.",
     "flash_next_default_gb_per_rank": 32,
     "host_guide": "CONFIGURE.md#upgrading-from-350",
-    "docker_guide": "docker/pennyroyal/README.md#get-the-launch-files"
+    "docker_guide": "docker/pennyroyal/README.md#get-the-launch-files",
+    "setup_revision": "pennyroyal-v3.5.1",
+    "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.1.zip"
   },
   "container": {
     "repository": "ghcr.io/jpezzulli/pennyroyal",
-    "planned_tag": "v3.5.1",
-    "published": false,
+    "published": true,
     "hosted": {
       "size_bytes": 16981936117,
       "image_id": "sha256:5d53694a8a9ab648d26bd06120b6e798fc5fb5c85955c4a40e201cf9cbe3a2e7",
@@ -156,15 +163,15 @@
       "workflow_duration_seconds": 5804,
       "anonymous_pull": true,
       "build_tag": "build-4ed38adee06ab10e2c3a386004f3093b3110c2b8",
-      "promotion_step": "skipped",
       "healthcheck_proof": "Registry command and timings verified. Podman dropped them on import. We supplied the identical check to each test container.",
       "setup_digest_roundtrip_profiles": [
         "next",
         "lechonk"
       ],
-      "podman_version": "5.8.11"
+      "podman_version": "5.8.11",
+      "build_run_promotion_step": "skipped"
     },
-    "promoted_digest": null,
+    "promoted_digest": "sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58",
     "profiles": [
       "Flash-Next",
       "LeChonk"
@@ -254,11 +261,15 @@
         }
       ]
     },
-    "status": "verified_pending_promotion",
+    "status": "published",
     "package_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822",
     "verified_reference": "ghcr.io/jpezzulli/pennyroyal@sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58",
     "verified_on": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120 TP1",
-    "previous_index_digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5"
+    "previous_index_digest": "sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5",
+    "tag": "ghcr.io/jpezzulli/pennyroyal:v3.5.1",
+    "promoted": true,
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/52098671215",
+    "rebuilt_during_promotion": false
   },
   "pull_requests": {
     "438": "https://github.com/jpezzulli/pennyroyal/pull/438",
@@ -337,5 +348,6 @@
     ],
     "hosted_anonymous_pull": true,
     "version_promotion_skipped": true
-  }
+  },
+  "publication_pr": "https://github.com/jpezzulli/pennyroyal/pull/481"
 }
