@@ -320,14 +320,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if self.hot_token_id is not None
                 else target_vocab_size
             )
-            # FIXME: support reduced (hot) draft vocab by scattering draft probs
-            # into the target vocab via the d2t map before the sampling kernel.
+            # The provider owns expansion of compact draft probabilities.
             if draft_vocab_size != target_vocab_size:
-                raise ValueError(
-                    "--speculative-use-rejection-sampling requires the draft and "
-                    f"target to share one vocab, but the draft vocab "
-                    f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
-                )
+                # Presence memoizes both a callable and a provider-returned None.
+                if not hasattr(self, "_frspec_rejection_expander"):
+                    prepare = getattr(
+                        getattr(self.draft_runner, "model", None),
+                        "prepare_frspec_rejection",
+                        None,
+                    )
+                    self._frspec_rejection_expander = (
+                        prepare(self.hot_token_id, target_vocab_size)
+                        if prepare is not None
+                        else None
+                    )
+                if self._frspec_rejection_expander is None:
+                    raise ValueError(
+                        "--speculative-use-rejection-sampling requires the draft and "
+                        f"target to share one vocab, but the draft vocab "
+                        f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
+                    )
 
     def init_attention_backends(self):
         with (
@@ -805,6 +817,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(forward_batch)
                 )
+
+        expander = getattr(self, "_frspec_rejection_expander", None)
+        if (
+            expander is not None
+            and draft_probs is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            # The execution path has already unpadded its outputs; expand
+            # only live rows before the full-width verifier consumes q.
+            draft_probs = expander(draft_probs)
 
         return build_eagle_verify_input(
             batch,
