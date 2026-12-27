@@ -12,7 +12,7 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 ## What you need
 
 - The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
-  or a [native Penny Royal 3.5.0 build](../../BUILD.md#fresh-install) with its
+  or a [native Penny Royal 3.5.1 build](../../BUILD.md#fresh-install) with its
   compiled Rust server. The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
@@ -130,8 +130,10 @@ recurrent state. The allocator rounds down to whole cache pages. Allow
 additional RAM for runtime overhead. `--max-total-tokens` limits GPU KV
 capacity and `--nixl-max-cache-gb` controls the optional FILE disk quota.
 
-Nano TP2 in **3.5.0** counted the configured amount twice. To retain the
-old default of 64 GB total after upgrading, set `--hicache-size 64`.
+**Upgrading from 3.5.0?** Nano counted the request twice on two GPUs.
+Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1, keep
+`--hicache-size 32` or leave it unset for 32 GB total. If you halved the
+setting to 16 to work around the bug, change it back to 32.
 
 TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
 [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)

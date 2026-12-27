@@ -637,8 +637,8 @@ LECHONK_KEY_SPECS: dict[str, KeySpec] = {
     ),
     "PENNY_HICACHE_SIZE_GB": replace(
         KEY_SPECS["PENNY_HICACHE_SIZE_GB"],
-        description="host-RAM HiCache tier in decimal GB per rank (blank = 48 GB at TP1, 32 GB at TP2)",
-        prompt="RAM (HiCache) cache size in GB per rank (blank = recipe default: 48 GB at TP1 or 32 GB at TP2).",
+        description="total host RAM for HiCache in decimal GB (blank = 48 GB at TP1, 32 GB at TP2)",
+        prompt="Total RAM for HiCache in decimal GB across all GPUs (blank keeps 48 GB at TP1 or 32 GB at TP2).",
     ),
 }
 for _spec in (
@@ -2756,14 +2756,14 @@ def _hicache_size_line(chosen: str, profile: str = PROFILE, tp_ranks: int = 0) -
             "48 GB at TP1"
             if tp_ranks == 1
             else (
-                "32 GB per rank at TP2"
+                "32 GB total at TP2"
                 if tp_ranks == 2
-                else "48 GB at TP1 or 32 GB per rank at TP2"
+                else "48 GB at TP1 or 32 GB total at TP2"
             )
         )
         if chosen:
             return (
-                f"RAM cache (HiCache): {chosen} GB as --hicache-size "
+                f"RAM cache (HiCache): {chosen} GB total as --hicache-size "
                 f"(1 GB = 1e9 bytes, not GiB; the recipe default "
                 f"{qualified} is not used)"
             )

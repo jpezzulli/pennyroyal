@@ -368,8 +368,8 @@ def _explain(
     text = _EXPLANATIONS.get(name, "")
     if profile == pc.LECHONK_PROFILE and name == "PENNY_HICACHE_SIZE_GB":
         text = (
-            "how much system RAM the KV cache's RAM tier may use per rank, "
-            "in decimal GB; the selected profile and TP size determine the default"
+            "how much system RAM the cache may use across all GPUs, "
+            "in decimal GB. A value of 32 gives both GPUs one 32 GB budget"
         )
     if extra:
         text = f"{text} — {extra}" if text else extra
@@ -832,7 +832,7 @@ def run_session(
         extra = ""
         if name == "PENNY_HICACHE_SIZE_GB":
             if profile == pc.LECHONK_PROFILE:
-                extra = "blank keeps 48 GB at TP1 or 32 GB per rank at TP2"
+                extra = "blank keeps 48 GB at TP1 or 32 GB total at TP2"
             else:
                 extra = (
                     "blank keeps the qualified default "

@@ -14,13 +14,15 @@ off NIXL leaves the embedding table, startup caches and RAM tier in place.
 ## Planning a single-GPU installation
 
 For [LeChonk Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts),
-the one-GPU host cache defaults to 48 GB and disk caching starts off.
+the host cache defaults to 48 GB on one GPU or 32 GB total on two and disk
+caching starts off. In 3.5.0, Nano doubled the two-GPU budget. Keep a
+setting of 32 for 32 GB total in 3.5.1.
 For both models, use `--hicache-size` for the host budget and
 `--nixl-storage-base` for the native FILE storage root when disk caching
 is on. [Launcher upgrade](RUN.md#upgrading-your-launcher)
 
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
-native NEXTN and FR-Spec, in Penny Royal 3.5.0. The conversation cache runs on
+native NEXTN and FR-Spec, in Penny Royal 3.5.1. The conversation cache runs on
 the Rust cache tree; a buffer-only host tier is not supported there and stops
 startup before any pool is mounted.
 
@@ -182,11 +184,13 @@ refreshes. A filesystem call already in progress can finish later.
 With the default zero budget, the cleaner skips the full scan while filesystem
 usage stays below 85% with the supplied settings. In the published 3.5.0
 release, a positive budget caused a scan and an age sort on every check.
-On `dev`, the cleaner skips the sort when the cache is within budget and
+In 3.5.1 the cleaner skips the sort when the cache is within budget and
 no page group sits on a filesystem under pressure.
 See the [Flash-Next prefill measurements](RESULTS.md#flash-next-prefill-slowdown).
 
-#### Disk limits on `dev`
+<a id="disk-limits-on-dev"></a>
+
+#### Disk limits in 3.5.1
 
 Two limits can trigger cleanup. The supplied [FR-Spec configuration](configs/pennyroyal/nixl-posix-frspec.toml)
 starts cleanup at **85%** filesystem use and targets **80%**.
@@ -212,6 +216,9 @@ checks the space actually allocated to cache files before evicting any
 pages for the budget. Leave enough free space for temporary overruns.
 
 ## Restart evidence
+
+[3.5.1 cache checks](QUALIFICATION_3.5.1.md#cache-recovery) distinguish a RAM
+restore on a running server from a FILE restore after a process restart.
 
 [3.5.0 restore tests](RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.
 
