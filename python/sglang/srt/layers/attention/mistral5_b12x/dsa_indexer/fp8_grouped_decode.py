@@ -74,6 +74,8 @@ _STEP_TOKENS = _PAGES_PER_STEP * _PAGE_SIZE
 _TOPK_MAX = 2048
 _MAX_HEADS = 14
 _MAX_SPLITS = 24
+_MAX_SPLITS_C1W4 = 47
+_C1W4_LONG_MIN_LEN = 262144
 _MERGE_SMEM_CAP = 3072
 _BUILD_SMEM_GROUPS = 512
 # Per-group descriptor layout in group_meta (after 2 header words):
@@ -833,9 +835,16 @@ def _issue_4page_step_range(
 class _FP8GroupBuildKernel:
     """Group query rows by request_id (<= carry_slots per tile) and choose split-K."""
 
-    def __init__(self, carry_slots: int, max_splits: int = _MAX_SPLITS):
+    def __init__(
+        self,
+        carry_slots: int,
+        max_splits: int = _MAX_SPLITS,
+        *,
+        long_context: bool = False,
+    ):
         self.carry_slots = int(carry_slots)
         self.max_splits = int(max_splits)
+        self.long_context = bool(long_context)
 
     @cute.jit
     def __call__(
@@ -1081,8 +1090,21 @@ class _FP8GroupBuildKernel:
             splits = Int32(1)
             if num_groups > Int32(0) and max_pages > Int32(8):
                 splits = num_ctas // num_groups
-                if splits > Int32(self.max_splits):
-                    splits = Int32(self.max_splits)
+                split_cap = Int32(self.max_splits)
+                if cutlass.const_expr(self.long_context):
+                    split_cap = Int32(_MAX_SPLITS)
+                    # C1 W4 verification: use live device lengths, not a padded
+                    # page-table width, and retain the existing grid bound.
+                    if (
+                        carry_slots == Int32(1)
+                        and q_rows == Int32(4)
+                        and num_requests == Int32(1)
+                        and num_groups == Int32(4)
+                        and global_max_len >= Int32(_C1W4_LONG_MIN_LEN)
+                    ):
+                        split_cap = Int32(self.max_splits)
+                if splits > split_cap:
+                    splits = split_cap
                 # Keep at least 32 pages (2048 tokens) per split so merge volume stays bounded.
                 max_by_pages = (max_pages + Int32(31)) // Int32(32)
                 if splits > max_by_pages:
@@ -2606,8 +2628,14 @@ class _FP8GroupedStableMergeKernel(_FP8GroupedMergeKernel):
 
 
 @lru_cache(maxsize=64)
-def _build_group_kernel(carry_slots: int) -> _FP8GroupBuildKernel:
-    return _FP8GroupBuildKernel(carry_slots=carry_slots)
+def _build_group_kernel(
+    carry_slots: int, long_context: bool = False
+) -> _FP8GroupBuildKernel:
+    return _FP8GroupBuildKernel(
+        carry_slots=carry_slots,
+        max_splits=_MAX_SPLITS_C1W4 if long_context else _MAX_SPLITS,
+        long_context=long_context,
+    )
 
 
 @lru_cache(maxsize=64)
@@ -2827,6 +2855,21 @@ def run_fp8_grouped_decode(
     has_aw = 1 if active_width is not None else 0
     aw_tensor = active_width.view(-1) if active_width is not None else seqlens[:1]
     num_requests = int(page_table.shape[0])
+    # Native C1 W4 verification has one request, four heads/top-2048 and
+    # one-row carry groups. Non-stable decode uses mode "decode", so this
+    # grouped geometry is W4 verification; the device kernel applies the gate.
+    long_context = (
+        not stable_ties
+        and q_rows == 4
+        and num_heads == 4
+        and topk == 2048
+        and eff_slots == 1
+        and num_requests == 1
+    )
+    if q_rows == 4:
+        # Four-row grouped calls use independent one-row builders; never reuse
+        # a prepared tuple from another carry/split variant.
+        launchers = None
     pt_width = int(page_table.shape[1])
     pt_row_stride = int(page_table.stride(0))
     pt_flat = page_table.view(-1)
@@ -2886,7 +2929,7 @@ def run_fp8_grouped_decode(
         run_compiled(l_merge, merge_args)
         return out_indices, out_scores
 
-    k_build = _build_group_kernel(eff_slots)
+    k_build = _build_group_kernel(eff_slots, long_context=long_context)
     if stable_ties:
         k_score = _build_score_kernel(
             num_heads, topk, eff_slots, carry_cap, stable_ties=True
@@ -2896,11 +2939,17 @@ def run_fp8_grouped_decode(
         k_score = _build_score_kernel(num_heads, topk, eff_slots, carry_cap)
         k_merge = _build_merge_kernel(topk, eff_slots, carry_cap)
 
+    build_key = (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS)
+    build_labels = ("carry_slots", "max_splits", "smem_groups")
+    if long_context:
+        build_key = (eff_slots, _MAX_SPLITS_C1W4, _BUILD_SMEM_GROUPS, True)
+        build_labels = build_labels + ("long_context",)
+    # The nested build kernel changed; invalidate both compile identities.
     build_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_build",
-        3,
-        (eff_slots, _MAX_SPLITS, _BUILD_SMEM_GROUPS),
-        labels=("carry_slots", "max_splits", "smem_groups"),
+        4,
+        build_key,
+        labels=build_labels,
     )
     score_key = (
         num_heads,
@@ -2952,7 +3001,11 @@ def run_fp8_grouped_decode(
         compile_spec=merge_spec,
     )
     if launcher_sink is not None:
-        sink_suffix = "_stable" if stable_ties else ""
+        sink_suffix = (
+            "_stable"
+            if stable_ties
+            else ("_c1w4_long" if long_context else "")
+        )
         launcher_sink["fp8_grouped_build" + sink_suffix] = l_build
         launcher_sink["fp8_grouped_score" + sink_suffix] = l_score
         launcher_sink["fp8_grouped_merge" + sink_suffix] = l_merge
