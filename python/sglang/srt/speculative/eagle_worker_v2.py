@@ -819,6 +819,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
 
         expander = getattr(self, "_frspec_rejection_expander", None)
+        split_rejection = False
         if (
             expander is not None
             and draft_probs is not None
@@ -827,6 +828,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # The execution path has already unpadded its outputs; expand
             # only live rows before the full-width verifier consumes q.
             draft_probs = expander(draft_probs)
+            split_rejection = True
 
         return build_eagle_verify_input(
             batch,
@@ -841,6 +843,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            split_rejection=split_rejection,
         )
 
     def _nano_w4_recorder(self, mode, batch_size: int):
