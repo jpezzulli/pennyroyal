@@ -61,3 +61,7 @@ class CacheInitParams:
     # itself has no sliding-window layers.
     draft_swa_device_pool: object = None
     draft_swa_window: Optional[int] = None
+
+    # Internal opt-in for the bundled Mistral5 NEXTN draft's packed KV path.
+    # Mamba otherwise keeps the plain key view.
+    enable_mamba_bigram: bool = False

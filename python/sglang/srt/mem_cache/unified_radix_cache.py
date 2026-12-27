@@ -1069,6 +1069,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
             # components prepare insert data + return effective cache_len
             effective_cache_len = len(token_ids)
+            mamba_cache_len = None
             for comp in self._components_tuple:
                 cl = comp.prepare_for_caching_req(
                     req=req,
@@ -1076,8 +1077,23 @@ class UnifiedRadixCache(BasePrefixCache):
                     token_ids_len=len(token_ids),
                     is_finished=True,
                 )
+                if comp.component_type == ComponentType.MAMBA:
+                    mamba_cache_len = cl
                 if cl is not None:
                     effective_cache_len = min(effective_cache_len, cl)
+
+            nano_bigram = self.use_mamba_bigram()
+            nano_key = (
+                self._mamba_bigram_key(
+                    req,
+                    token_ids,
+                    mamba_cache_len,
+                    effective_cache_len,
+                )
+                if nano_bigram
+                else None
+            )
+            nano_valid = nano_key is not None
 
             # Truncate if needed; the tail free is deferred and batched with
             # the unaligned tail below so a shared boundary page is emitted once.
@@ -1088,24 +1104,36 @@ class UnifiedRadixCache(BasePrefixCache):
                 token_ids = token_ids[:effective_cache_len]
                 kv_indices = kv_indices[:effective_cache_len]
 
-            radix_key = RadixKey(
-                token_ids,
-                req.extra_key,
-                is_bigram=self.tree_core.is_eagle,
-                cache_salt=req.cache_salt,
-            ).page_aligned(self.page_size)
-            page_aligned_len = len(radix_key)
-            values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+            if nano_bigram and not nano_valid:
+                # Do not re-depth a GDP checkpoint onto a shorter bigram key.
+                self.token_to_kv_pool_allocator.free_segment(
+                    kv_indices_full[req.cache_protected_len :],
+                    start_pos=req.cache_protected_len,
+                )
+            else:
+                if nano_valid:
+                    radix_key = nano_key.page_aligned(self.page_size)
+                else:
+                    radix_key = RadixKey(
+                        token_ids,
+                        req.extra_key,
+                        is_bigram=self.tree_core.is_eagle,
+                        cache_salt=req.cache_salt,
+                    ).page_aligned(self.page_size)
+                page_aligned_len = len(radix_key)
+                values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
-            insert_params.key = radix_key
-            insert_params.value = values
-            result = self.insert(insert_params)
+                insert_params.key = radix_key
+                insert_params.value = values
+                result = self.insert(insert_params)
 
-            # Free unaligned tail (+ deferred truncation tail)
-            segments = [(kv_indices[page_aligned_len:], page_aligned_len)]
-            if tail_free_start is not None:
-                segments.append((kv_indices_full[tail_free_start:], tail_free_start))
-            self.token_to_kv_pool_allocator.free_segments(segments)
+                # Free unaligned tail (+ deferred truncation tail)
+                segments = [(kv_indices[page_aligned_len:], page_aligned_len)]
+                if tail_free_start is not None:
+                    segments.append(
+                        (kv_indices_full[tail_free_start:], tail_free_start)
+                    )
+                self.token_to_kv_pool_allocator.free_segments(segments)
         else:
             self.token_to_kv_pool_allocator.free_segment(
                 kv_indices[req.cache_protected_len :],
@@ -1155,6 +1183,7 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=getattr(req, "priority", 0) or 0,
         )
         effective_cache_len = len(token_ids)
+        mamba_cache_len = None
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
@@ -1162,15 +1191,28 @@ class UnifiedRadixCache(BasePrefixCache):
                 token_ids_len=len(token_ids),
                 is_finished=False,
             )
+            if comp.component_type == ComponentType.MAMBA:
+                mamba_cache_len = cl
             if cl is not None:
                 effective_cache_len = min(effective_cache_len, cl)
 
-        radix_key = RadixKey(
-            token_ids[:effective_cache_len],
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
+        nano_bigram = self.use_mamba_bigram()
+        nano_key = (
+            self._mamba_bigram_key(req, token_ids, mamba_cache_len, effective_cache_len)
+            if nano_bigram
+            else None
         )
+        nano_valid = nano_key is not None
+
+        if nano_valid:
+            radix_key = nano_key
+        else:
+            radix_key = RadixKey(
+                token_ids[:effective_cache_len],
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            )
 
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
@@ -1181,7 +1223,7 @@ class UnifiedRadixCache(BasePrefixCache):
             for comp in self._components_tuple:
                 comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
 
-        if effective_cache_len <= 0:
+        if effective_cache_len <= 0 or (nano_bigram and not nano_valid):
             req.prefix_indices = kv_indices_orig.to(dtype=torch.int64, copy=True)
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
@@ -1257,6 +1299,40 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
     # ---- Internal Helpers ----
+
+    def _mamba_bigram_key(
+        self,
+        req: Req,
+        token_ids,
+        checkpoint_len: Optional[int],
+        effective_cache_len: int,
+    ) -> Optional[RadixKey]:
+        """Build an exact-depth key only when its raw successor is known."""
+        if (
+            checkpoint_len is None
+            or checkpoint_len != effective_cache_len
+            or checkpoint_len < 0
+            or checkpoint_len > len(token_ids)
+            or checkpoint_len % self.page_size
+        ):
+            return None
+
+        raw_token_ids = token_ids[: checkpoint_len + 1]
+        if checkpoint_len == len(token_ids):
+            from sglang.srt.managers.schedule_batch import _known_raw_successor
+
+            next_token = _known_raw_successor(req, checkpoint_len)
+            if next_token is None:
+                return None
+            raw_token_ids = token_ids + next_token
+
+        return RadixKey(
+            raw_token_ids,
+            req.extra_key,
+            is_bigram=True,
+            limit=checkpoint_len + 1,
+            cache_salt=req.cache_salt,
+        )
 
     def _apply_cache_actions(
         self, actions: list[CacheAction | ComponentAction]
@@ -2526,7 +2602,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 ct,
                 last_host_node_id,
                 CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
+                token_ids=prefetch_key.raw_token_ids(),
                 prefetch_tokens=len(prefetch_key),
                 last_hash=last_hash,
                 host_indices=prep.host_indices,
@@ -4317,6 +4393,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def supports_mamba(self) -> bool:
         return self.is_mamba_enabled
+
+    def use_mamba_bigram(self) -> bool:
+        return self.is_mamba_enabled and self.tree_core.is_eagle
 
     # ---- Session radix cache API (delegates to composed UnifiedSessionRefTracker) ----
 

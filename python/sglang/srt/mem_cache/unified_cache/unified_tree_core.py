@@ -391,7 +391,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
-        self.is_eagle = params.is_eagle and ComponentType.MAMBA not in components
+        self.is_eagle = params.is_eagle and (
+            ComponentType.MAMBA not in components or params.enable_mamba_bigram
+        )
         self.enable_hicache = False
         self.enable_storage = False
         self.write_through_threshold = 256
@@ -1861,7 +1863,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 comp_xfers[comp.component_type] = transfers
         return StorageBackupSpec(
             host_value=node.component_data[BASE_COMPONENT_TYPE].host_value,
-            token_ids=node.key.token_ids,
+            token_ids=node.key.raw_token_ids(),
             hash_value=node.hash_value,
             prefix_keys=prefix_keys,
             comp_xfers=comp_xfers,

@@ -427,6 +427,13 @@ def build_kv_cache(
     if model_config.is_multimodal and uses_transformers_backend:
         effective_chunked_prefill_size = None
 
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    enable_mamba_bigram = (
+        architectures[0] in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration")
+        and getattr(model_config.hf_text_config, "mtp_shortcut_moe", None) is True
+        and spec_algorithm is SpeculativeAlgorithm.EAGLE
+    )
     params = CacheInitParams(
         disable=disable_radix_cache,
         req_to_token_pool=req_to_token_pool,
@@ -440,6 +447,7 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        enable_mamba_bigram=enable_mamba_bigram,
         tp_cache_group=(
             attn_tp_cpu_group
             if get_parallel().config.enable_dp_attention
