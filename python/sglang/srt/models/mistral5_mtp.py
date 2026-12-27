@@ -123,8 +123,13 @@ def _is_native_eagle(algorithm) -> bool:
     return algorithm is SpeculativeAlgorithm.EAGLE
 
 
-def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
-    """Whether this is the bundled Nano draft eligible for tail prefill."""
+def _native_tail_prefill_config(
+    config: PretrainedConfig, *, allow_tp2: bool = False
+) -> bool:
+    """Whether this is the bundled Nano draft eligible for tail prefill.
+
+    ``allow_tp2`` is used only by the FR-Spec rejection provider.
+    """
     try:
         if not _is_native_eagle(get_spec().speculative_algorithm):
             return False
@@ -135,15 +140,27 @@ def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
         )
 
         parallel = get_parallel()
+        tp2 = False
+        if allow_tp2 and parallel.tp_size == 2:
+            from sglang.srt.layers.attention.mistral5_gdp_backend import (
+                _native_tp2_topology,
+            )
+
+            tp2 = _native_tp2_topology(parallel)
         # Heretic Nano has mtp_n_layers=1 (one physical block); depth=3
         # prediction steps reuse it.
         return (
             int(getattr(config, "mtp_n_layers", 0) or 0) == 1
             and bool(getattr(config, "mtp_shortcut_moe", False))
             and int(getattr(config, "num_key_value_heads", 0) or 0) == 1
-            and parallel.attn_tp_size == 1
-            and parallel.tp_size == 1
-            and _single_rank_without_replicas()
+            and (
+                (
+                    parallel.attn_tp_size == 1
+                    and parallel.tp_size == 1
+                    and _single_rank_without_replicas()
+                )
+                or tp2
+            )
             and is_sm120()
         )
     except (
@@ -594,7 +611,7 @@ class Mistral5ForCausalLMMTP(nn.Module):
         try:
             spec = get_spec()
             eligible = (
-                _native_tail_prefill_config(self.text_config)
+                _native_tail_prefill_config(self.text_config, allow_tp2=True)
                 and int(self.text_config.hidden_size) == 3072
                 and int(self.text_config.vocab_size) == 262144
                 and int(spec.speculative_num_steps) == 3
