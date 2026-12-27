@@ -19,7 +19,9 @@ The draft math is unchanged. Upstream PR #59465 slices after attention, which
 still pays full dense attention; this tree instead keeps the optional
 sequence-parallel branch out of the TP1 build and, for eligible eager draft
 EXTEND batches, writes every K/V but runs dense attention only on
-finishing tails. Other modes retain the full unsliced path.
+finishing tails. DRAFT_EXTEND_V2 keeps dense attention and KV writes for every
+physical row, then computes only consumed rows after attention; other modes
+retain the full unsliced path.
 
 One repeated layer (``mtp_layers.0``) serves every speculative step: the previous
 step's final-normed hidden state and the next token's embedding are RMS-normed
@@ -128,7 +130,7 @@ def _native_tail_prefill_config(
 ) -> bool:
     """Whether this is the bundled Nano draft eligible for tail prefill.
 
-    ``allow_tp2`` is used only by the FR-Spec rejection provider.
+    ``allow_tp2`` admits the native two-rank topology for FR-Spec paths.
     """
     try:
         if not _is_native_eagle(get_spec().speculative_algorithm):
@@ -173,6 +175,61 @@ def _native_tail_prefill_config(
         KeyError,
     ):
         return False
+
+
+def _native_decode_tail_select_index(
+    forward_batch: ForwardBatch,
+    config: PretrainedConfig,
+    lm_head: nn.Module,
+    logits_processor: LogitsProcessor,
+) -> Optional[torch.Tensor]:
+    """Device indices for the consumed row of each fixed-width request."""
+    if forward_batch.forward_mode != ForwardMode.DRAFT_EXTEND_V2:
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return None
+    spec = get_spec()
+    if (
+        getattr(spec, "enable_multi_layer_eagle", False)
+        or spec.speculative_eagle_topk != 1
+        or spec.speculative_num_draft_tokens != 4
+        or getattr(spec, "speculative_adaptive", False)
+        or not _native_tail_prefill_config(config, allow_tp2=True)
+    ):
+        return None
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or weight.ndim != 2
+        or weight.shape[0] != 65536
+        or logits_processor.do_tensor_parallel_all_gather
+        or logits_processor.do_tensor_parallel_all_gather_dp_attn
+    ):
+        return None
+    spec_info = forward_batch.spec_info
+    accept = getattr(spec_info, "num_accept_tokens", None)
+    if (
+        not isinstance(accept, torch.Tensor)
+        or accept.ndim != 1
+        or accept.dtype not in (torch.int32, torch.int64)
+        or accept.device != forward_batch.input_ids.device
+        or getattr(spec_info, "num_tokens_per_req", None) != 4
+        or accept.shape[0] * 4 != forward_batch.input_ids.shape[0]
+    ):
+        return None
+    # Zero is the eager padding sentinel; graph padding already uses the
+    # physical width. Normalize only that sentinel so both paths gather the
+    # same rows. Valid accept lengths are 1..4 and remain unchanged.
+    accept = torch.where(accept == 0, 4, accept)
+    # All arithmetic stays on device: graph replay updates this same accept
+    # buffer, and eager batches never need a host readback to gather rows.
+    return (
+        torch.arange(accept.shape[0], dtype=torch.long, device=accept.device) * 4
+        + accept.to(torch.long)
+        - 1
+    )
 
 
 def _cpu_ints(value) -> Optional[list[int]]:
@@ -518,6 +575,7 @@ class Mistral5MTPLayer(nn.Module):
         input_embeds: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if input_embeds.shape[0] == 0:
             # Idle (0-token) batch: the fusion projection has no rows to quantize,
@@ -526,7 +584,7 @@ class Mistral5MTPLayer(nn.Module):
         x, _ = self.eh_proj(
             torch.cat((self.enorm(input_embeds), self.hnorm(hidden_states)), dim=-1)
         )
-        x = self.block(x, forward_batch)
+        x = self.block(x, forward_batch, select_index=select_index)
         return self.final_layernorm(x)
 
 
@@ -847,6 +905,50 @@ class Mistral5ForCausalLMMTP(nn.Module):
                 finishing_queries,
                 marker_supplied,
             )
+            return output
+        select_index = _native_decode_tail_select_index(
+            forward_batch,
+            self.text_config,
+            self.lm_head,
+            self.logits_processor,
+        )
+        if select_index is not None:
+            compact_hidden = self.mtp(
+                input_embeds,
+                forward_batch.spec_info.hidden_states,
+                forward_batch,
+                select_index=select_index,
+            )
+            metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            # The block and final norm already returned compact rows. Let the
+            # processor project them directly instead of indexing them again.
+            metadata.draft_extend_select_index = None
+            output = self.logits_processor(
+                input_ids, compact_hidden, self.lm_head, metadata
+            )
+            if metadata.capture_hidden_mode.need_capture():
+                hidden = compact_hidden.new_zeros(
+                    (forward_batch.input_ids.shape[0], compact_hidden.shape[1])
+                )
+                hidden.index_copy_(0, select_index, compact_hidden)
+                output.hidden_states = hidden
+            logits = output.next_token_logits
+            if logits is not None:
+                full_logits = forward_batch.next_token_logits_buffer
+                expected_shape = (forward_batch.input_ids.shape[0], logits.shape[-1])
+                if (
+                    full_logits is None
+                    or full_logits.device != logits.device
+                    or full_logits.dtype != logits.dtype
+                    or tuple(full_logits.shape) != expected_shape
+                ):
+                    full_logits = logits.new_zeros(expected_shape)
+                else:
+                    # The graph buffer is full-width; define every unselected
+                    # row instead of leaving values from an earlier replay.
+                    full_logits.zero_()
+                full_logits.index_copy_(0, select_index, logits)
+                output.next_token_logits = full_logits
             return output
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
