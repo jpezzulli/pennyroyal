@@ -76,9 +76,9 @@ namespace sglang {
 namespace gdp_sm120 {
 
 #ifdef SGLANG_GDP_TP2
-constexpr int kHeads = 12;                 // Nano TP2: 12 local of 24 heads
+constexpr int kHeads = 12;  // Nano TP2: 12 local of 24 heads
 #else
-constexpr int kHeads = 24;                 // Nano TP1: all 24 heads
+constexpr int kHeads = 24;  // Nano TP1: all 24 heads
 #endif
 constexpr int kK = 128;                    // key / query head dim
 constexpr int kV = 64;                     // value head dim

@@ -94,9 +94,9 @@ namespace sglang {
 namespace gdp_sm120_verify {
 
 #ifdef SGLANG_GDP_TP2
-constexpr int kHeads = 12;                 // Nano GDP local heads at TP2
+constexpr int kHeads = 12;  // Nano GDP local heads at TP2
 #else
-constexpr int kHeads = 24;                 // Mistral 5 Nano GDP heads at TP1: this kernel's shape
+constexpr int kHeads = 24;  // Mistral 5 Nano GDP heads at TP1: this kernel's shape
 #endif
 constexpr int kK = 128;                    // key / query head dim
 constexpr int kV = 64;                     // value head dim
