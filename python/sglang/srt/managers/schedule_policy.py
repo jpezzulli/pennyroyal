@@ -111,6 +111,23 @@ def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
 
 
+def _running_request_output_reservation(req: Req, new_token_ratio: float) -> float:
+    ratio = 1.0 if req.sampling_params.ignore_eos else new_token_ratio
+    return (
+        min(
+            (req.sampling_params.max_new_tokens - len(req.output_ids)),
+            CLIP_MAX_NEW_TOKENS,
+        )
+        * ratio
+    )
+
+
+def running_output_reservation(reqs: List[Req], new_token_ratio: float) -> float:
+    return sum(
+        _running_request_output_reservation(req, new_token_ratio) for req in reqs
+    )
+
+
 def estimate_prefill_extend_tile_metrics(
     extend_lens: List[int], block_m: int
 ) -> Dict[str, Union[int, float, List[int], None]]:
@@ -666,14 +683,7 @@ class PrefillAdder:
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
-        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
-        return (
-            min(
-                (req.sampling_params.max_new_tokens - len(req.output_ids)),
-                CLIP_MAX_NEW_TOKENS,
-            )
-            * ratio
-        )
+        return _running_request_output_reservation(req, self.new_token_ratio)
 
     @property
     def rem_total_tokens(self):

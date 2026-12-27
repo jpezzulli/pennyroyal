@@ -216,6 +216,7 @@ from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
+    running_output_reservation,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -1234,6 +1235,9 @@ class Scheduler(
         self.waiting_queue: List[Req] = []
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
+        # Token-refusal retry: (reservation, batch, active requests, active IDs,
+        # refused Req).
+        self._prefill_retry = None
         # The current forward batch
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         # The last forward batch
@@ -3055,6 +3059,7 @@ class Scheduler(
             req_to_abort,
         )
         req_to_abort.time_stats.trace_ctx.abort(abort_info={"reason": message})
+        self._invalidate_prefill_retry(req_to_abort)
         return req_to_abort.rid == recv_req.rid
 
     def _release_aborted_prefetch(self, req: Req) -> None:
@@ -3093,6 +3098,8 @@ class Scheduler(
             self.waiting_queue = [
                 req for req in self.waiting_queue if req not in deleted_reqs
             ]
+            for req in deleted_reqs:
+                self._invalidate_prefill_retry(req)
 
     def handle_embedding_request(
         self,
@@ -3425,6 +3432,57 @@ class Scheduler(
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
+    def _invalidate_prefill_retry(self, req: Req) -> None:
+        retry = getattr(self, "_prefill_retry", None)
+        if retry is not None and retry[4] is req:
+            retry[1].batch_is_full = False
+            self._prefill_retry = None
+
+    def _maybe_reopen_prefill_after_token_refusal(
+        self, running_batch: ScheduleBatch
+    ) -> None:
+        retry = getattr(self, "_prefill_retry", None)
+        if retry is None:
+            return
+
+        reservation, retry_batch, retry_reqs, retry_req_ids, _ = retry
+        if retry_batch is not running_batch:
+            self._prefill_retry = None
+            return
+        if not self.waiting_queue:
+            # The queue drained while this batch's token latch was set.
+            # Other full reasons disarm the retry when they are latched.
+            running_batch.batch_is_full = False
+            self._prefill_retry = None
+            return
+        if (
+            not running_batch.batch_is_full
+            or running_batch.is_empty()
+            or getattr(running_batch, "is_prefill_only", False)
+            or self.chunked_req is not None
+            or getattr(self, "is_mixed_chunk", False)
+        ):
+            self._prefill_retry = None
+            return
+
+        current_ratio = self.new_token_ratio_tracker.current
+        current_reqs = running_batch.reqs
+        if len(current_reqs) != len(retry_reqs) or not all(
+            id(req) in retry_req_ids for req in current_reqs
+        ):
+            current_req_ids = {id(req) for req in current_reqs}
+            if len(current_reqs) != len(retry_reqs) or current_req_ids != retry_req_ids:
+                # A real membership change gets one normal admission attempt.
+                # Reordering the same requests keeps the cumulative baseline.
+                running_batch.batch_is_full = False
+                self._prefill_retry = None
+                return
+
+        current_reservation = running_output_reservation(current_reqs, current_ratio)
+        if reservation - current_reservation >= self.page_size:
+            running_batch.batch_is_full = False
+            self._prefill_retry = None
+
     def get_num_allocatable_reqs(self, running_bs, num_held_rows: int = 0):
         res = get_parallel().config.pp_max_micro_batch_size - running_bs
         # Requests the caller counts that already hold a row (a continuing
@@ -3480,6 +3538,8 @@ class Scheduler(
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
 
+        self._maybe_reopen_prefill_after_token_refusal(running_batch)
+
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -3508,6 +3568,7 @@ class Scheduler(
             and not self.enable_priority_preemption
         ):
             running_batch.batch_is_full = True
+            self._prefill_retry = None
             return None, running_batch
 
         # Get priority queue
@@ -3595,6 +3656,7 @@ class Scheduler(
                     running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
+                self._prefill_retry = None
                 if (
                     not self.enable_priority_preemption
                     or not adder.preempt_to_schedule(req, self.server_args)
@@ -3678,6 +3740,31 @@ class Scheduler(
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+                if (
+                    res == AddReqResult.NO_TOKEN
+                    and not added
+                    and running_batch.batch_is_full
+                    and self.waiting_queue
+                    and not running_batch.is_empty()
+                    and not getattr(running_batch, "is_prefill_only", False)
+                    and self.chunked_req is None
+                    and not getattr(self, "is_mixed_chunk", False)
+                    and getattr(adder, "new_chunked_req", None) is None
+                    and self.enable_hierarchical_cache
+                    and getattr(adder, "is_hybrid_ssm_cache", False)
+                    and not getattr(adder, "is_hybrid_swa", False)
+                ):
+                    self._prefill_retry = (
+                        running_output_reservation(
+                            running_batch.reqs, self.new_token_ratio_tracker.current
+                        ),
+                        running_batch,
+                        tuple(running_batch.reqs),
+                        frozenset(id(req) for req in running_batch.reqs),
+                        req,
+                    )
+                else:
+                    self._prefill_retry = None
                 if not added:
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
@@ -4923,6 +5010,7 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
+            self._invalidate_prefill_retry(req)
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
                 self._release_aborted_prefetch(req)
