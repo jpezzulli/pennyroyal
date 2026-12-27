@@ -2284,6 +2284,9 @@ class FlashInferMultiStepDraftBackend:
     draft decoding steps.
     """
 
+    draft_backend_cls = FlashInferAttnBackend
+    gather_consumed_rows = False
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -2295,12 +2298,16 @@ class FlashInferMultiStepDraftBackend:
         self.generate_draft_decode_kv_indices = generate_draft_decode_kv_indices
         self.page_size = model_runner.page_size
 
+        num_rows = self.speculative_num_steps
+        if self.gather_consumed_rows and self.topk == 1:
+            num_rows -= 1
+
         max_bs = get_cuda_graph_max_batch_size(
             model_runner.req_to_token_pool.size * self.topk
         )
         self.kv_indptr = torch.zeros(
             (
-                self.speculative_num_steps,
+                num_rows,
                 max_bs + 1,
             ),
             dtype=torch.int32,
@@ -2312,7 +2319,7 @@ class FlashInferMultiStepDraftBackend:
         self.attn_backends: List[FlashInferAttnBackend] = []
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends.append(
-                FlashInferAttnBackend(
+                self.draft_backend_cls(
                     model_runner,
                     skip_prefill=True,
                     kv_indptr_buf=self.kv_indptr[i],
@@ -2461,9 +2468,10 @@ class FlashInferMultiStepDraftBackend:
         num_seqs = forward_batch.batch_size
         bs = self.topk * num_seqs
         seq_lens_sum = forward_batch.seq_lens_sum
+        num_rows = self.kv_indptr.shape[0]
 
         required_kv_indices_len = draft_kv_indices_used_len(
-            seq_lens_sum, self.topk, bs, self.speculative_num_steps
+            seq_lens_sum, self.topk, bs, num_rows
         )
         assert_buffer_fits(
             required_kv_indices_len,
@@ -2477,16 +2485,14 @@ class FlashInferMultiStepDraftBackend:
             table_width=self.pool_len,
             kv_lens_sum=seq_lens_sum,
             batch_size=num_seqs,
-            base_programs=self.speculative_num_steps * num_seqs * self.topk,
+            base_programs=num_rows * num_seqs * self.topk,
         )
         draft_grid = (
-            self.speculative_num_steps * num_token_blocks,
+            num_rows * num_token_blocks,
             num_seqs,
             self.topk,
         )
-        draft_launch_kwargs = (
-            {"NUM_STEPS": self.speculative_num_steps} if num_token_blocks > 1 else {}
-        )
+        draft_launch_kwargs = {"NUM_STEPS": num_rows} if num_token_blocks > 1 else {}
         self.generate_draft_decode_kv_indices[draft_grid](
             forward_batch.req_pool_indices,
             self.req_to_token_pool.req_to_token,
@@ -2498,7 +2504,7 @@ class FlashInferMultiStepDraftBackend:
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
-            next_power_of_2(self.speculative_num_steps),
+            next_power_of_2(num_rows),
             next_power_of_2(bs),
             self.page_size,
             **draft_launch_kwargs,
@@ -2534,7 +2540,7 @@ class FlashInferMultiStepDraftBackend:
             forward_batch.batch_size, self.topk, self.max_context_len
         )
         kv_indices = torch.empty(
-            (self.speculative_num_steps, kv_indices_width),
+            (self.kv_indptr.shape[0], kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )
@@ -2558,7 +2564,7 @@ class FlashInferMultiStepDraftBackend:
             max_bs, self.topk, self.max_context_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
-            (self.speculative_num_steps, kv_indices_width),
+            (self.kv_indptr.shape[0], kv_indices_width),
             dtype=torch.int32,
             device="cuda",
         )
