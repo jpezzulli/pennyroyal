@@ -1895,9 +1895,9 @@ class _Mistral5TargetLogitsProcessor(LogitsProcessor):
     logprobs all stay the shared class's; a head with no derived buffer, a
     LoRA-wrapped head (the shared precedence, kept), a call with an embedding
     bias and any row count above this kernel's ceiling fall straight through to
-    the operator this path replaced. The draft's processor is the shared class,
-    so FR-Spec's
-    hot-vocabulary rows keep their BF16 interpretation.
+    the operator this path replaced. Unmapped draft sharing keeps the shared
+    processor and BF16 rows; the mapped Nano draft uses its own processor for
+    its packed hot head.
     """
 
     def _compute_lm_head(
@@ -2300,7 +2300,7 @@ class Mistral5ForCausalLM(nn.Module):
             logger.info(
                 "Mistral 5: FP8 target output head prepared for %d vocabulary rows "
                 "of %d hidden; %d MiB of FP8 values and row scales resident next to "
-                "the BF16 weight the draft and the control path keep reading",
+                "the full BF16 weight the control and unmapped draft keep reading",
                 weight.shape[0],
                 weight.shape[1],
                 derived_bytes // (1 << 20),
