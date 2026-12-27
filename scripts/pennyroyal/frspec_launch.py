@@ -273,6 +273,12 @@ def native_namespace(cfg, repo: Path, lechonk: bool) -> str:
         "cuda_arch": "12.0",
     }
     if lechonk:
+        for key in (
+            "speculative_num_steps",
+            "speculative_num_draft_tokens",
+            "speculative_adaptive",
+        ):
+            fields.pop(key)
         slug = "lechonk_nano_nextn"
         fields.update(
             target=cfg.quantization,
