@@ -1,13 +1,20 @@
 # Run Penny Royal from the prebuilt container
 
-[Verified 3.5.0 image](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · [Get the launch files](#get-the-launch-files) · [Upgrade from 3.3.x](#start-and-verify) · [Container checks](../../QUALIFICATION_3.5.0.md#container-verification)
+[Get the launch files](#get-the-launch-files) · [Start and verify](#start-and-verify) · [Container checks](../../QUALIFICATION_3.5.1.md#container-verification)
+
+[Penny Royal 3.5.1](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) passed the [local and hosted checks](../../QUALIFICATION_3.5.1.md#container-verification) on both profiles. [Pin the tested digest](#start-and-verify).
+The [published 3.5.0 image and launch files](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.0/docker/pennyroyal/README.md) stay together.
 
 **One image runs both models.** The image supplies Penny Royal and its
 dependencies. You supply the checkpoint and choose a startup file on the
 host. To switch models, stop the server and select the other startup file.
 The image stays the same.
 
-**Upgrading from 3.3.1? Replace the host launch files too.** Download the
+**Upgrading to 3.5.1?** Our image moves from `ghcr.io/jpezzulli/sglang-rtxpro6000`
+to `ghcr.io/jpezzulli/pennyroyal`. Check saved tags and digests in the wizard,
+`run.sh` and Compose. A saved pin continues to select the old build.
+
+**Replace the host launch files too.** Download the
 [matching files](#get-the-launch-files) in a new folder or [regenerate
 them from saved settings](../../CONFIGURE.md#update-the-setup-files).
 Keep the old folder paired with the old image for rollback. Pulling a new
@@ -58,17 +65,17 @@ is copied out of the image and no image rebuild is needed.
   and write to `/nixl` when the disk tier is enabled.
 - Flash-Next uses 32 GB of host cache per rank (64 GB on TP2) and about
   48 GiB for the RAM-backed PLE embedding table. Nano defaults to 48 GB of host
-  cache on one GPU or 32 GB per rank on two. Leave room for loading and the OS.
+  cache on one GPU or 32 GB total on two. Leave room for loading and the OS.
 - If using NIXL, a local filesystem supporting its O_DIRECT/io_uring path.
 
 <a id="configure-and-start"></a>
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.0 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.0.md) · [Release record](../../release-3.5.0.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.1 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.1.md) · [Release record](../../release-3.5.1.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.5.0'
+RELEASE_REF='pennyroyal-v3.5.1'
 BASE="https://raw.githubusercontent.com/jpezzulli/pennyroyal/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -147,10 +154,13 @@ for attention, expert prefill, cache budgets and request limits.
 #### Nano on two GPUs
 
 Grant two devices with `--gpu` before the separator. Request two ranks with
-`--tp-size` or `--tp` after it. Each rank uses 32 GB of host cache by default.
+`--tp-size` or `--tp` after it. Nano uses a single 32 GB host cache budget
+across both GPUs. In 3.5.0 a request for 32 GB gave you 64 GB. Keep 32
+or leave the size unset in 3.5.1. If you set 16 as a workaround, restore 32.
+
 For a persistent override, set `PENNY_HICACHE_SIZE_GB` in
 `config/start-lechonk.sh`. For one launch, `--hicache-size` after the
-separator takes precedence. A value of 20 uses 40 GB across both ranks.
+separator takes precedence.
 
 ```bash
 ./run.sh \
@@ -230,11 +240,11 @@ and do not enable the Rust cache.
 
 ### Video on both models
 
-The 3.5.0 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
+The 3.5.1 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
 built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
-Both the local and hosted images decoded VP9 in WebM and H.264 Baseline in
-MP4. Neither includes an HEVC decoder. Check the codec if an MP4 works on
-the host but fails in the container.
+The [3.5.0 image tests](../../QUALIFICATION_3.5.0.md#container-verification)
+covered VP9 in WebM and H.264 Baseline in MP4. Check the codec if an MP4
+works on the host but fails in the container.
 
 ## Start and verify
 
@@ -242,18 +252,20 @@ Start from your launch folder. Run one model at a time. This command
 uses Flash-Next. For Nano, use the [Nano command above](#lechonk-nano).
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0'
+IMAGE='ghcr.io/jpezzulli/pennyroyal:v3.5.1'
 ./run.sh --image "$IMAGE"
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-To pin the exact image we verified, use this reference in place of the tag.
+To use the exact [3.5.1 build](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822),
+copy the entire reference below into `PENNYROYAL_IMAGE` or pass it to
+`./run.sh --image`. Both profiles use this digest.
 
 ```text
-ghcr.io/jpezzulli/sglang-rtxpro6000@sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5
+ghcr.io/jpezzulli/pennyroyal@sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58
 ```
 
-[Build and verification record](../../release-3.5.0.json)
+[Build and verification record](../../release-3.5.1.json)
 
 **Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
 user IDs and cache settings. Update any saved image tag or digest. Keep the
@@ -353,7 +365,7 @@ such as an external PLE snapshot, must be mounted in `run.sh` as well.
 With Python 3 and the [updated checkout](../../CONFIGURE.md#before-you-start),
 run `./configure-penny --container`. Choose Flash-Next or LeChonk and enter
 your model and cache paths. Setup writes a new timestamped launch folder
-and prints the command to start it. The same 3.5.0 image runs either profile.
+and prints the command to start it. The same 3.5.1 image runs either profile.
 
 <a id="manual-setup"></a>
 <a id="guided-setup"></a>
