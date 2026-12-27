@@ -17,6 +17,12 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --mem-fraction-static F           default 0.95
   --chunked-prefill-size N          default 5888
   --kv-cache-dtype TYPE             fp8_e4m3 (default) or auto
+  --speculative-adaptive            vary NEXTN width on TP1 or TP2 (default off)
+  --speculative-adaptive-config PATH
+                                    JSON policy for adaptive NEXTN
+  --speculative-num-steps N         NEXTN draft steps, 1–7 (fixed default 3)
+  --speculative-eagle-topk N        use 1 for the bundled draft
+  --speculative-num-draft-tokens N  fixed width, one more than the step count
   --dsa-indexer b12x|auto           default b12x
   --moe-prefill-backend mxfp8|triton  default mxfp8
   --speculative-token-map PATH      optional LeChonk map
@@ -31,6 +37,17 @@ with CUDA_VISIBLE_DEVICES or run.sh --gpu 0,1 before the -- separator.
   --suppress-metrics-access-log     silence successful metrics polls
   --mm-preprocess-cache-dir DIR     shared processor cache (requires a budget)
   --mm-preprocess-cache-size-mb N   processor cache budget in MiB
+
+For adaptive NEXTN, pass both flags together. The built-in policy exceeds
+the default launch width. Set --speculative-num-steps to the largest
+candidate in your policy so every width fits the allocated buffers.
+
+  --speculative-adaptive \
+  --speculative-adaptive-config /path/to/policy.json \
+  --speculative-num-steps 3
+
+This example policy uses W4 for 1–3 requests and W2 for 4 or more.
+  {"1":{"candidate_steps":[3]},"4":{"candidate_steps":[1]}}
 HELP
 }
 
