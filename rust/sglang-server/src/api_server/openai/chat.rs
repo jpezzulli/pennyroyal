@@ -47,7 +47,8 @@ use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
 use crate::message::request::{
-    GenerateRequest, HeapBytes, MediaKind, MmData, VideoPlan, check_broadcast_budget,
+    GenerateRequest, HeapBytes, MediaKind, MmData, VideoPlan, apply_thinking_budget,
+    check_broadcast_budget, thinking_budget_from_custom_params,
 };
 use crate::message::response::{ChunkExtras, ResponseItem};
 use crate::message::sampling::SamplingParams;
@@ -298,6 +299,13 @@ async fn chat_completions(
         Err(rejection) => {
             return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
         }
+    };
+    // Chat has no top-level budget alias. Read only the upstream custom key
+    // before the typed request drops unknown fields; other custom parameters
+    // remain template/unrelated data and are not forwarded here.
+    let thinking_budget = match thinking_budget_from_custom_params(body.get("custom_params")) {
+        Ok(budget) => budget,
+        Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
     let mut request_template_kwargs = match body
         .as_object_mut()
@@ -569,7 +577,7 @@ async fn chat_completions(
         ..SamplingDefaults::CHAT
     }
     .with_model_defaults(model_defaults);
-    let sampling =
+    let mut sampling =
         match chat_sampling_params(&request, &defaults, request_top_k).and_then(|mut sampling| {
             generation_controls.apply(&mut sampling);
             finish_chat_sampling(
@@ -586,6 +594,9 @@ async fn chat_completions(
                 return openai_error(StatusCode::BAD_REQUEST, message, false);
             }
         };
+    if let Err(error) = apply_thinking_budget(&mut sampling, thinking_budget) {
+        return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false);
+    }
 
     let stream = request.stream.unwrap_or(false);
     if let Some(message) =

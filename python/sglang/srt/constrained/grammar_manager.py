@@ -119,18 +119,51 @@ class GrammarManager:
         if not isinstance(custom_params, dict):
             return None
         thinking_budget = custom_params.get("thinking_budget")
-        return thinking_budget if isinstance(thinking_budget, int) else None
+        return (
+            thinking_budget
+            if type(thinking_budget) is int and thinking_budget >= 0
+            else None
+        )
 
     def _apply_request_reasoning_budget(self, req: Req) -> None:
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is None:
             return
-        if isinstance(req.grammar, ReasonerGrammarObject):
-            req.grammar.max_think_tokens = thinking_budget
+        grammar = req.grammar
+        if not isinstance(grammar, ReasonerGrammarObject):
+            req.set_finish_with_abort(
+                "thinking_budget requires a reasoning grammar backend"
+            )
+            return
+        if grammar.token_filter_fn is None:
+            if (
+                self.grammar_backend is None
+                or not self.grammar_backend.is_support_token_filter
+            ):
+                req.set_finish_with_abort(
+                    "thinking_budget requires a grammar backend with token filtering"
+                )
+                return
+            grammar.token_filter_fn = self.grammar_backend.set_token_filter
+        grammar.set_thinking_budget(
+            thinking_budget,
+            max_new_tokens=req.sampling_params.max_new_tokens,
+        )
 
     def process_req_with_grammar(self, req: Req) -> bool:
         # Init grammar cache for this request
         add_to_grammar_queue = False
+        thinking_budget = self._get_request_thinking_budget(req)
+        if thinking_budget is not None:
+            max_new_tokens = req.sampling_params.max_new_tokens
+            required_tokens = thinking_budget + (1 if req.require_reasoning else 2) + 1
+            if isinstance(max_new_tokens, int) and max_new_tokens < required_tokens:
+                req.set_finish_with_abort(
+                    f"thinking_budget={thinking_budget} needs {required_tokens} "
+                    f"output tokens including delimiters and an answer token, "
+                    f"but max_new_tokens={max_new_tokens}"
+                )
+                return False
         if (
             req.sampling_params.json_schema is not None
             or req.sampling_params.regex is not None
@@ -168,13 +201,37 @@ class GrammarManager:
                         req.set_finish_with_abort(error_msg)
                     else:
                         self._apply_request_reasoning_budget(req)
-        elif self._enable_strict_thinking:
-            grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
-                req.require_reasoning
-            )
-            if grammar_obj is not None:
-                req.grammar = grammar_obj
-                self._apply_request_reasoning_budget(req)
+        elif self._enable_strict_thinking or thinking_budget is not None:
+            if self.grammar_backend is None:
+                req.set_finish_with_abort(
+                    "thinking_budget requires a reasoning grammar backend"
+                )
+            else:
+                try:
+                    if thinking_budget is None:
+                        grammar_obj = (
+                            self.grammar_backend.init_strict_reasoning_grammar(
+                                req.require_reasoning
+                            )
+                        )
+                    else:
+                        grammar_obj = (
+                            self.grammar_backend.init_strict_reasoning_grammar(
+                                req.require_reasoning, thinking_budget
+                            )
+                        )
+                except (ValueError, TypeError) as e:
+                    if thinking_budget is None:
+                        raise
+                    req.set_finish_with_abort(str(e))
+                else:
+                    if grammar_obj is not None:
+                        req.grammar = grammar_obj
+                        self._apply_request_reasoning_budget(req)
+                    elif thinking_budget is not None:
+                        req.set_finish_with_abort(
+                            "thinking_budget requires a reasoning grammar backend"
+                        )
 
         if add_to_grammar_queue:
             self.grammar_queue.append(req)

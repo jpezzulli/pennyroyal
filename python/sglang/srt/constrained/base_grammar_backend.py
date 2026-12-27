@@ -234,8 +234,10 @@ class BaseGrammarBackend:
         """Set or clear specific tokens in the vocab mask. No-op by default."""
         pass
 
-    def init_strict_reasoning_grammar(self, reasoning: bool):
-        """Create a grammar object for strict token filtering only. Returns None by default."""
+    def init_strict_reasoning_grammar(
+        self, reasoning: bool, thinking_budget: Optional[int] = None
+    ):
+        """Create a reasoning filter, or None when it is not requested."""
         return None
 
     def dispatch_fallback(self, key_type: str, key_string: str) -> BaseGrammarObject:
@@ -440,6 +442,7 @@ def create_grammar_backend(
             reasoning_parser,
             tokenizer,
             enable_strict_thinking=get_serving().enable_strict_thinking,
+            eos_token_ids=eos_token_ids,
         )
 
     return grammar_backend

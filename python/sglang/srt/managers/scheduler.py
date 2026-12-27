@@ -916,8 +916,16 @@ class Scheduler(
                 stream_reasoning=False,
                 tokenizer=self.tokenizer,
             )
-            think_end_ids = self.tokenizer.encode(
-                reasoning_parser.detector.think_end_token, add_special_tokens=False
+            get_think_end_ids = getattr(
+                reasoning_parser.detector, "get_think_end_token_ids", None
+            )
+            think_end_ids = (
+                get_think_end_ids(self.tokenizer)
+                if get_think_end_ids is not None
+                else self.tokenizer.encode(
+                    reasoning_parser.detector.think_end_token,
+                    add_special_tokens=False,
+                )
             )
             if think_end_ids:
                 self.model_config.think_end_ids = think_end_ids
