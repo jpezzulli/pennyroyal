@@ -98,6 +98,15 @@ pennyroyal_launch_options() {
       -h|--help)
         if [[ "$caller" == lechonk ]]; then pennyroyal_lechonk_help; else pennyroyal_flash_next_help; fi
         exit 0 ;;
+      --speculative-adaptive)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        if [[ -n "${seen[$1]+set}" ]]; then
+          echo "$1 was given more than once" >&2; return 2
+        fi
+        seen[$1]=1
+        SERVER_OVERRIDES+=("$1")
+        shift
+        continue ;;
       --suppress-metrics-access-log)
         [[ "$caller" != mounted ]] || { echo "Unknown option: $1" >&2; return 2; }
         SERVER_OVERRIDES+=("$1")
@@ -129,6 +138,8 @@ pennyroyal_launch_options() {
         --mtp-policy|--online-fp8|--ple-*|--reasoning-effort|--qsa-stall-diagnostics)
           echo "$name is a Flash-Next option" >&2; return 2 ;;
         --moe-runner-backend) SERVER_OVERRIDES+=("$name" "$value"); continue ;;
+        --speculative-adaptive-config|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens)
+          SERVER_OVERRIDES+=("$name" "$value"); continue ;;
       esac
     fi
     case "$name" in
