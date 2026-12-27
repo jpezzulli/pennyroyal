@@ -1,5 +1,5 @@
-"""SM120 fused GDP target-verify chain (Mistral 5 / LeChonk 95B, TP1, four draft
-tokens per row).
+"""SM120 fused GDP target-verify chain (Mistral 5 / LeChonk 95B, TP1/TP2, four
+draft tokens per row).
 
 One kernel replaces the whole per-token loop of
 ``Mistral5GDPAttnBackend._forward_target_verify``: the ``gdp_expand_to_gdn`` +
@@ -22,16 +22,18 @@ Kernel body: ``csrc/attention/gdp_sm120_verify.cuh``, adapted with credit from t
 published vLLM-Moet SM120 GDP speculative-verify kernel (Apache-2.0; provenance,
 pinned revision and the list of modifications are in that file), with the live /
 scratch split cross-checked against upstream SGLang PR 59418's ``_gdp_verify_kernel``.
-It is compiled for one shape -- 24 heads, K=128, V=64, rank 3, FOUR tokens (three
-draft tokens plus the token already decoded), which is the Nano GDP geometry and
-MTP width at TP1 (the 95B target this path exists for) -- so ``covered()`` (here)
-and the ``TensorMatcher`` (there) hold the line and everything else keeps the FLA
-loop: any other draft width, a sharded head layout, a non-FP32 state or scratch, a
-layout the vector loads cannot take, and every machine without the kernel.
+It is compiled for two local-head shapes -- 24 at TP1 and 12 local of 24 at TP2 --
+with K=128, V=64, rank 3 and FOUR tokens (three draft tokens plus the token already
+decoded), which are the Nano GDP geometry and MTP width (the 95B target this path
+exists for) -- so ``covered()`` (here) and the ``TensorMatcher`` (there) hold the
+line and everything else keeps the FLA loop: any other draft width, any other local
+head count, a non-FP32 state or scratch, a layout the vector loads cannot take, and
+every machine without the kernel.
 
-Availability is resolved on the first verify step and cached, failure included: no
-build is attempted while a CUDA graph capture is in progress, and the launch itself
-is never retried on the fallback path (it may already have written snapshots).
+Availability is resolved independently for TP1 and TP2 on the first verify step and
+cached, failure included: no build is attempted while a CUDA graph capture is in
+progress, and the launch itself is never retried on the fallback path (it may already
+have written snapshots).
 Nothing here costs a process that never runs a GDP verify step.
 """
 
@@ -51,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 # The compiled geometry (see csrc/attention/gdp_sm120_verify.cuh).
 HEADS = 24
+TP2_HEADS = 12  # TP2 local heads
 HEAD_K = 128
 HEAD_V = 64
 RANK = 3
@@ -62,17 +65,18 @@ _STATE_BYTES = 16
 _BF16_ROW_BYTES = 8
 
 _kernel_run = None  # None = not tried, False = unavailable, callable = ready
+_kernel_run_tp2 = None  # TP2 has an independent build and availability cache
 
 
 @cache_once
-def _jit_gdp_sm120_verify_module() -> Module:
+def _jit_gdp_sm120_verify_module(tp2: bool = False) -> Module:
     # No --use_fast_math: the gates are FP32 and must stay close to the torch gate
     # math of the unfused path, and the kernel is bandwidth-bound anyway.
     return load_jit(
-        "gdp_sm120_verify",
+        "gdp_sm120_verify_tp2" if tp2 else "gdp_sm120_verify",
         cuda_files=["attention/gdp_sm120_verify.cuh"],
         cuda_wrappers=[("run", "gdp_sm120_verify::GdpSm120VerifyKernel::run")],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=["-O3"] + (["-DSGLANG_GDP_TP2"] if tp2 else []),
     )
 
 
@@ -108,9 +112,10 @@ def covered(
     scratch: torch.Tensor,
 ) -> bool:
     """Do these tensors describe the one thing the kernel is compiled for: a rank-3
-    GDP verify chain of four tokens at 24 heads of K=128 / V=64 on an FP32
-    ``[slots, 24, 64, 128]`` state pool it may only READ, snapshotting into an FP32
-    ``[rows, steps, 24, 64, 128]`` scratch at the positional rows of an int32 table?
+    GDP verify chain of four tokens at 24 (TP1) or 12 (TP2) local heads of K=128 /
+    V=64 on an FP32 ``[slots, heads, 64, 128]`` state pool it may only READ,
+    snapshotting into an FP32 ``[rows, steps, heads, 64, 128]`` scratch at the
+    positional rows of an int32 table?
 
     ``num_draft_tokens`` is the caller's own draft width, and must be the four tokens
     this kernel walks: the token blocks are flat and row-major, so a batch of two
@@ -121,10 +126,13 @@ def covered(
     reads a device tensor and never syncs. Neither index table's *values* are
     checked here (that would be a device read); the kernel bounds the pool slot
     against the pool and the scratch row against the scratch."""
+    if query.ndim != 3 or query.shape[1] not in (HEADS, TP2_HEADS):
+        return False
     rows = query.shape[0]
     if num_draft_tokens != TOKENS or rows == 0 or rows % TOKENS != 0:
         return False
     batch = rows // TOKENS
+    heads = query.shape[1]
 
     def as_expected(t: torch.Tensor, shape, dtype, contiguous: bool) -> bool:
         if t.dtype is not dtype or t.device != query.device or tuple(t.shape) != shape:
@@ -134,23 +142,23 @@ def covered(
         return t.is_contiguous() if contiguous else t.stride(-1) == 1
 
     if not (
-        as_expected(query, (rows, HEADS, HEAD_K), torch.bfloat16, False)
-        and as_expected(key, (rows, RANK, HEADS, HEAD_K), torch.bfloat16, False)
-        and as_expected(value, (rows, RANK, HEADS, HEAD_V), torch.bfloat16, False)
-        and as_expected(a, (rows, HEADS), torch.bfloat16, False)
-        and as_expected(beta_logits, (rows, RANK * HEADS), torch.bfloat16, False)
-        and as_expected(A_log, (HEADS,), torch.float32, True)
-        and as_expected(dt_bias, (HEADS,), torch.float32, True)
+        as_expected(query, (rows, heads, HEAD_K), torch.bfloat16, False)
+        and as_expected(key, (rows, RANK, heads, HEAD_K), torch.bfloat16, False)
+        and as_expected(value, (rows, RANK, heads, HEAD_V), torch.bfloat16, False)
+        and as_expected(a, (rows, heads), torch.bfloat16, False)
+        and as_expected(beta_logits, (rows, RANK * heads), torch.bfloat16, False)
+        and as_expected(A_log, (heads,), torch.float32, True)
+        and as_expected(dt_bias, (heads,), torch.float32, True)
     ):
         return False
-    # The scratch is ``layer_cache.intermediate_ssm``: [rows, steps, 24, 64, 128]
+    # The scratch is ``layer_cache.intermediate_ssm``: [rows, steps, heads, 64, 128]
     # FP32 with the inner [heads, V, K] contiguous (float4 snapshot stores) and any
     # row / step pitch, and at least one step per token of the chain.
     if not (
         scratch.dtype is torch.float32
         and scratch.device == query.device
         and scratch.ndim == 5
-        and tuple(scratch.shape[2:]) == (HEADS, HEAD_V, HEAD_K)
+        and tuple(scratch.shape[2:]) == (heads, HEAD_V, HEAD_K)
         and scratch.shape[1] >= TOKENS
         and scratch.stride(-3) == HEAD_V * HEAD_K
         and scratch.stride(-2) == HEAD_K
@@ -185,7 +193,7 @@ def covered(
         ssm_states.dtype is torch.float32
         and ssm_states.device == query.device
         and ssm_states.ndim == 4
-        and tuple(ssm_states.shape[1:]) == (HEADS, HEAD_V, HEAD_K)
+        and tuple(ssm_states.shape[1:]) == (heads, HEAD_V, HEAD_K)
         and ssm_states.stride(-3) == HEAD_V * HEAD_K
         and ssm_states.stride(-2) == HEAD_K
         and ssm_states.stride(-1) == 1
@@ -220,54 +228,62 @@ def fused_verify(
     (unsupported tensors, no kernel, no build during capture, build failed) --
     decided before anything is mutated, so the caller may still run its loop.
 
-    Returns the BF16 ``[batch, 4, 24, 64]`` core-attention output, one row per
+    Returns the BF16 ``[batch, 4, heads, 64]`` core-attention output, one row per
     (request, draft token) in the order the verify batch lays its rows out. The
     ``ssm_states`` pool is NOT touched; ``scratch`` is written at
     ``scratch[scratch_rows[b], token]``: a pool slot outside the pool -- a negative
     cuda-graph padding index, or one past its end -- computes its outputs from the
     zero state, reads no state, and writes no snapshot."""
-    global _kernel_run
-    if (
-        _kernel_run is False
-        or not query.is_cuda
-        or not covered(
-            num_draft_tokens,
-            query,
-            key,
-            value,
-            a,
-            beta_logits,
-            A_log,
-            dt_bias,
-            ssm_states,
-            cache_indices,
-            scratch_rows,
-            scratch,
-        )
+    global _kernel_run, _kernel_run_tp2
+    if not query.is_cuda or not covered(
+        num_draft_tokens,
+        query,
+        key,
+        value,
+        a,
+        beta_logits,
+        A_log,
+        dt_bias,
+        ssm_states,
+        cache_indices,
+        scratch_rows,
+        scratch,
     ):
         # ``query.is_cuda`` first: the capture probe below needs a CUDA build, and
         # the gate is structural, so a CPU caller just does not get here.
         return None
-    if _kernel_run is None:
+    tp2 = query.shape[1] == TP2_HEADS
+    kernel_run = _kernel_run_tp2 if tp2 else _kernel_run
+    if kernel_run is False:
+        return None
+    if kernel_run is None:
         if torch.cuda.is_current_stream_capturing():
             return None  # never record a first compile
         try:
-            _kernel_run = _jit_gdp_sm120_verify_module().run
+            if tp2:
+                kernel_run = _jit_gdp_sm120_verify_module(True).run
+                _kernel_run_tp2 = kernel_run
+            else:
+                kernel_run = _jit_gdp_sm120_verify_module().run
+                _kernel_run = kernel_run
         except Exception:
-            _kernel_run = False
+            if tp2:
+                _kernel_run_tp2 = False
+            else:
+                _kernel_run = False
             logger.warning(
                 "SM120 fused GDP verify is unavailable; using the FLA verify path.",
                 exc_info=True,
             )
             return None
     out = torch.empty(
-        (query.shape[0] // TOKENS, TOKENS, HEADS, HEAD_V),
+        (query.shape[0] // TOKENS, TOKENS, query.shape[1], HEAD_V),
         dtype=torch.bfloat16,
         device=query.device,
     )
     # A launch error propagates: the kernel may already have written snapshots, so
     # re-running the step on the FLA path would mix the two.
-    _kernel_run(
+    kernel_run(
         query,
         key,
         value,
