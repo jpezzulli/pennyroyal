@@ -2175,7 +2175,7 @@ def test_lechonk_file_cache_uses_the_bundled_draft_and_resolved_context(tmp_path
     assert namespace.parent == disk
     manifest = json.loads((namespace / "namespace-identity.json").read_text())
     fields = manifest["identity"]["fields"]
-    assert fields["cache_layout"] == "packed_kv_gdp_index_scales_v1"
+    assert fields["cache_layout"] == "packed_kv_gdp_index_kv_exp8_v2"
     assert fields["target_kv_dtype"] == fields["draft_kv_dtype"] == "fp8_e4m3"
     assert fields["context_length"] == "8192"
     assert Path(native_startup(argv + ["--context-length", "4096"], env)) != namespace

@@ -127,6 +127,21 @@ def _decode_bytes(raw: torch.Tensor) -> torch.Tensor:
     return sign * fraction * weight
 
 
+def _decode_exponents(raw: torch.Tensor) -> torch.Tensor:
+    """Decode biased binary32 exponent bytes without the production reader."""
+    exponent = raw.to(torch.int32)
+    values = torch.ldexp(torch.ones_like(exponent, dtype=torch.float64), exponent - 127)
+    return torch.where(
+        exponent == 0,
+        torch.zeros_like(values),
+        torch.where(
+            exponent == 255,
+            torch.full_like(values, float("inf")),
+            values,
+        ),
+    )
+
+
 def _block_exponents(i, low, salt):
     """The four power-of-two exponents token ``i`` must store, six octaves apart.
 
@@ -155,8 +170,9 @@ class _Rows:
 
     ``k`` / ``v`` / ``index_key`` are the values the model wrote, ``k_bytes`` /
     ``v_bytes`` / ``index_bytes`` the codes those values must be stored as, and
-    ``scales`` / ``index_scales`` the exponents that must sit beside them. Every code
-    is a grid point and every scale a power of two, and each block's largest
+    ``scales`` are the raw uint8 exponent fields and ``index_scales`` the FP32
+    multipliers that must sit beside them. Every code is a grid point and every scale
+    is a power of two, and each block's largest
     coordinate is pinned to exactly 448, so the writer has nothing left to round and
     no room to disagree about which token owns which bytes.
 
@@ -193,7 +209,11 @@ class _Rows:
         full = codes * exponents.view(count, 5, 1)
         self.count = count
         self.exp4 = exp4
-        self.scales = scales
+        # KV stores the biased binary32 exponent field, not its FP32 multiplier.
+        self.scales = torch.tensor(
+            [[exponent + 127 for exponent in row] for row in exp4],
+            dtype=torch.uint8,
+        )
         self.index_scales = index_scales
         self.k = full[:, :2].reshape(count, KV_HEAD_DIM).contiguous()
         self.v = full[:, 2:4].reshape(count, KV_HEAD_DIM).contiguous()
@@ -557,7 +577,7 @@ class _Fixture:
     # ------------------------------------------------------------------- reads
 
     def stored(self, layer_id, slot):
-        """(k bytes, v bytes, 4 scale floats, index bytes, index scale) at ``slot``."""
+        """Raw K/V/exponent/index bytes and the FP32 index scale at ``slot``."""
         k_cache, v_cache = self.pool.get_kv_buffer(layer_id)
         packed = self.pool.get_index_k_packed_buffer(layer_id)
         keys, key_scales = K.index_key_views(packed, index_head_dim=INDEX_HEAD_DIM)
@@ -565,7 +585,7 @@ class _Fixture:
         return (
             k_cache[slot, 0].view(torch.uint8).clone(),
             v_cache[slot, 0].view(torch.uint8).clone(),
-            self.pool.get_kv_scale_rows(layer_id)[slot].clone(),
+            self.pool.get_kv_scale_rows(layer_id)[slot].view(torch.uint8).clone(),
             keys[page, offset].clone(),
             key_scales[page, offset].clone(),
         )
@@ -601,10 +621,10 @@ class _Fixture:
         return bad
 
     def decoded(self, layer_id, slots):
-        """(keys, values) for ``slots``, decoded from the pool's stored bytes."""
+        """Decode stored payload and exponent bytes without the production reader."""
         k_cache, v_cache = self.pool.get_kv_buffer(layer_id)
         rows = torch.as_tensor(list(slots), dtype=torch.long)
-        scales = self.pool.get_kv_scale_rows(layer_id)[rows].double()
+        scales = _decode_exponents(self.pool.get_kv_scale_rows(layer_id)[rows])
         out = []
         for cache, part in ((k_cache, slice(0, 2)), (v_cache, slice(2, 4))):
             codes = _decode_bytes(cache[rows, 0].view(torch.uint8)).view(

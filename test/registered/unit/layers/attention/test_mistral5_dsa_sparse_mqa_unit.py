@@ -602,8 +602,9 @@ class TestIndexCacheLayout(unittest.TestCase):
         _, _, _, scales_cpu = fp8_pool.get_cpu_copy(
             torch.tensor([64, 127]), mamba_indices=None
         )
-        # One row per requested slot; four UE8M0 floats each (K/V, two blocks).
+        # One row per requested slot; four raw exponent bytes each (K/V, two blocks).
         self.assertEqual(tuple(scales_cpu.shape), (len(DSA_LAYERS[:1]), 2, 4))
+        self.assertEqual(scales_cpu.dtype, torch.uint8)
         self.assertEqual(scales_cpu.device.type, "cpu")
 
     def test_a_store_touches_only_its_own_page(self):
@@ -1911,13 +1912,13 @@ class TestPoolSizing(unittest.TestCase):
             0,
         )
 
-    # ---- the E4M3 pool's other per-token buffer: FP32 K/V block scales ------
+    # ---- the E4M3 pool's other per-token buffer: raw K/V exponent bytes -----
     #
-    # Four of them per token per full-attention layer (16 bytes), on the price.
+    # Four of them per token per full-attention layer (4 bytes), on the price.
     # Everything below is measured against the real allocation, so the numbers
     # are the pool's rather than a formula restated next to the formula.
 
-    SCALE_BYTES = 16  # 4 FP32 block scales per token per layer
+    SCALE_BYTES = 4  # 4 uint8 exponent bytes per token per layer
 
     def _charged_sidecar(self, dtype, layers):
         return DefaultPoolConfigurator._compute_mistral5_dsa_cell_size(
@@ -2019,11 +2020,11 @@ class TestPoolSizing(unittest.TestCase):
         self.assertEqual(
             pool.kv_scales.nbytes if pool.kv_scales is not None else 0,
             scales * len(layers) * slots,
-            "the scale buffer is not 4 FP32 per token per layer",
+            "the scale buffer is not 4 uint8 exponent bytes per token per layer",
         )
         if pool.kv_scales_page_pool:
             # The transfer view is the same bytes under the same names: one row
-            # of page_size * 16 uint8 per KV page, totalling the buffer. PD
+            # of page_size * 4 uint8 per KV page, totalling the buffer. PD
             # disagg hands these widths to the wire, so they are not free to
             # move just because the price now mentions the scales.
             self.assertEqual(
@@ -2032,15 +2033,15 @@ class TestPoolSizing(unittest.TestCase):
             )
             self.assertEqual(
                 {tuple(b.shape) for b in pool.kv_scales_page_pool},
-                {(slots // INDEX_PAGE, INDEX_PAGE * 16)},
+                {(slots // INDEX_PAGE, INDEX_PAGE * 4)},
             )
 
     def test_the_price_covers_the_kv_scales_the_pool_allocates(self):
         """The sidecar the pool allocates is the sidecar the profiler charges.
 
         Before this the price stopped at the index cache, so an E4M3 run was
-        charged 5152 B/token against a pool that occupies 5280, and the missing
-        128 B/token came out of memory the run had already promised elsewhere.
+        charged 5152 B/token against a pool that occupies 5184, and the missing
+        32 B/token came out of memory the run had already promised elsewhere.
         """
         for label, dtype in (("bf16", torch.bfloat16), ("e4m3", torch.float8_e4m3fn)):
             for layers in (DSA_LAYERS, DSA_LAYERS[:3]):
@@ -2093,8 +2094,8 @@ class TestPoolSizing(unittest.TestCase):
         e4m3 = self._cell_size(torch.float8_e4m3fn)
         # KV (8 x 512 x 2) + index cache (8 x 132); no scale buffer allocated.
         self.assertEqual(bf16, 9248)
-        # Same shape at 1 B/element, and 8 x 16 of scales the E4M3 pool allocates.
-        self.assertEqual(e4m3, 5280)
+        # Same shape at 1 B/element, and 8 x 4 exponent bytes the E4M3 pool allocates.
+        self.assertEqual(e4m3, 5184)
         self.assertEqual(
             e4m3 - (256 + 256) * len(DSA_LAYERS) - (HEAD_DIM + 4) * len(DSA_LAYERS),
             self.SCALE_BYTES * len(DSA_LAYERS),
@@ -2140,24 +2141,24 @@ class TestPoolSizing(unittest.TestCase):
     def test_the_unpriced_scales_would_have_granted_pages_that_do_not_exist(self):
         """The boundary the missing charge caused: too many tokens, too few pages.
 
-        A budget that holds exactly 1,179,648 real E4M3 tokens (144 MiB more than
-        the index-cache-only price accounts for) priced 1,208,896 tokens, and a
+        A budget that holds exactly 4,718,592 real E4M3 tokens (144 MiB more than
+        the index-cache-only price accounts for) priced 4,747,840 tokens, and a
         pool that big needs more memory than the budget is.
         """
-        tokens = 1_179_648
-        # 16 B / token / attention layer -> exactly Nano's 8 full layers.
-        self.assertEqual(self.SCALE_BYTES * len(DSA_LAYERS), 128)
+        tokens = 4_718_592
+        # 4 B / token / attention layer -> exactly Nano's 8 full layers.
+        self.assertEqual(self.SCALE_BYTES * len(DSA_LAYERS), 32)
         self.assertEqual(self.SCALE_BYTES * len(DSA_LAYERS) * tokens, 144 * 2**20)
-        # 5280 stays the budget's independent footing: it is the per-token
+        # 5184 stays the budget's independent footing: it is the per-token
         # footprint measured off the real CPU pool, not this task's price. The
         # grant is priced by _compute_cell_size, and 5152 is the historical
         # control -- the price as it stood before the scales were accounted for.
-        budget = 5280 * tokens
+        budget = 5184 * tokens
         cell_size = self._cell_size(torch.float8_e4m3fn)
         self.assertEqual(self._grants(cell_size, budget), tokens)
         over_granted = self._grants(5152, budget)
         self.assertGreater(over_granted, tokens)
-        self.assertGreater(over_granted * 5280, budget, "the over-grant actually fits")
+        self.assertGreater(over_granted * 5184, budget, "the over-grant actually fits")
         self.assertEqual(
             (over_granted - tokens) % INDEX_PAGE,
             0,
@@ -2504,7 +2505,7 @@ class TestQfnImportIsolation(unittest.TestCase):
                     kv_cache_dtype=torch.float8_e4m3fn,
                 )
             ),
-            (HEAD_DIM + 4 + 16) * len(DSA_LAYERS),
+            (HEAD_DIM + 4 + 4) * len(DSA_LAYERS),
             "pricing the FP8 scales must not reach for the FP8 kernels",
         )
         self.assertEqual(
