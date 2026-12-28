@@ -13,9 +13,22 @@ The older H3PO raw table remains at its existing link.
 
 ## Penny Royal 3.5.2
 
-**245.88 tokens/s on the 98K coding workload at concurrency one.** We ran two coding tasks on official Nano, one at a time, on a 96 GB RTX PRO 6000. Aggregate rates reached 798.66 tokens/s at six requests and 961.85 at eight. The concurrent runs reused 97,920 tokens per request and reached their output caps. [Coding measurements](QUALIFICATION_3.5.2.md#coding-at-98k)
-
 [Native qualification](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) · [Release notes](RELEASE_NOTES_3.5.2.md)
+
+### Coding at 98K
+
+**LeChonk averaged 245.88 tok/s at C1 and 1,261 tok/s at C16** on one 96 GB RTX PRO 6000. The [first runs](QUALIFICATION_3.5.2.md#coding-at-98k) averaged 798.66 tok/s across six requests and 961.85 across eight. Each concurrent request reused 97,920 prompt tokens and reached its 2,048-token cap. On December 28 we extended the series to 16 concurrent requests with fixed W4, the 64K coding map, rejection sampling and xhigh reasoning.
+
+| Concurrency | Aggregate tok/s | Peak tok/s | Median tok/s per stream | Intervals |
+|---|---:|---:|---:|---:|
+| C10 | 998 | 1,104 | 98–101 | 37 |
+| C12 | 1,086 | 1,203 | 92 | 37 |
+| C14 | 1,185 | 1,307 | 85–86 | 36 |
+| C16 | **1,261** | **1,372** | **79** | 37 |
+
+At C10, C12, C14 and C16 we ran two batches, one per shared-prefix coding task (98,026 and 98,003 input tokens). All 104 requests reached the 2,048-token output cap. The client measured each stream after its first token. Ranges show the two tasks’ medians.
+
+The aggregate rate is the time-weighted mean over complete intervals with every stream generating. The peak comes from the same intervals. All 147 intervals used CUDA graphs, with no retractions.
 
 ### Long-form writing
 
