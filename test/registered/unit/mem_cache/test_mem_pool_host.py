@@ -44,12 +44,14 @@ class TestTorchPinnedHostAllocator(CustomTestCase):
             )
             return torch.zeros(dims, dtype=dtype)
 
-        with unittest.mock.patch.dict(
-            os.environ, {"SGLANG_HICACHE_TORCH_PINNED_ALLOC": env_value}
-        ), unittest.mock.patch.object(
-            common, "_cuda_host_register", lambda buf: register_calls.append(buf)
-        ), unittest.mock.patch.object(
-            common.torch, "empty", side_effect=fake_empty
+        with (
+            unittest.mock.patch.dict(
+                os.environ, {"SGLANG_HICACHE_TORCH_PINNED_ALLOC": env_value}
+            ),
+            unittest.mock.patch.object(
+                common, "_cuda_host_register", lambda buf: register_calls.append(buf)
+            ),
+            unittest.mock.patch.object(common.torch, "empty", side_effect=fake_empty),
         ):
             return common.alloc_with_host_register(
                 (4,), torch.float16, "cpu", True, allocator
@@ -117,15 +119,77 @@ class TestTorchPinnedHostAllocator(CustomTestCase):
                 self._destroyed = False
 
         for env_value, expect_calls in (("0", 1), ("1", 0)):
-            with unittest.mock.patch.dict(
-                os.environ, {"SGLANG_HICACHE_TORCH_PINNED_ALLOC": env_value}
-            ), unittest.mock.patch.object(base, "_is_cuda", True), unittest.mock.patch.object(
-                base, "_cuda_host_unregister"
-            ) as unregister:
+            with (
+                unittest.mock.patch.dict(
+                    os.environ, {"SGLANG_HICACHE_TORCH_PINNED_ALLOC": env_value}
+                ),
+                unittest.mock.patch.object(base, "_is_cuda", True),
+                unittest.mock.patch.object(base, "_cuda_host_unregister") as unregister,
+            ):
                 pool = _Pool()
                 base.HostKVCache.destroy(pool)
             self.assertEqual(unregister.call_count, expect_calls, env_value)
             self.assertIsNone(pool.kv_buffer)
+
+
+class TestSharedHostTensorAllocatorRegistration(CustomTestCase):
+    def test_register_retry_consumes_only_matching_status(self):
+        from sglang.srt.mem_cache.pool_host import common, shared
+
+        for pending in (1, 713):
+            with self.subTest(pending=pending):
+                allocator = shared.SharedHostTensorAllocator()
+                buffer = torch.zeros(4, dtype=torch.float16)
+                group = unittest.mock.Mock(rank_in_group=0, world_size=2)
+                runtime = unittest.mock.Mock()
+                runtime.cudaHostRegister.side_effect = [1, 0]
+                runtime.cudaHostUnregister.return_value = 0
+                runtime.cudaGetErrorString.return_value = "invalid argument"
+                cdll = unittest.mock.Mock()
+                cdll.cudaPeekAtLastError.side_effect = [0, pending]
+                cdll.cudaGetLastError.return_value = 1
+                gathered = []
+
+                def gather(output, failure, group):
+                    output[:] = [failure, None]
+                    gathered.append(failure)
+
+                patch = unittest.mock.patch.object
+                with (
+                    patch(shared, "_share_group", return_value=group),
+                    patch(torch.cuda, "cudart", return_value=runtime),
+                    patch(common.ctypes, "CDLL", return_value=cdll) as cdll_open,
+                    patch(torch.distributed, "all_gather_object", side_effect=gather),
+                    patch(shared.time, "sleep"),
+                ):
+                    try:
+                        if pending == 1:
+                            allocator.register(buffer)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                allocator.register(buffer)
+                        final_outcome = gathered[-1]
+                        if pending == 1:
+                            self.assertIsNone(final_outcome)
+                            cdll.cudaGetLastError.assert_called_once_with()
+                            runtime.cudaHostUnregister.assert_not_called()
+                        else:
+                            self.assertIn("713", final_outcome)
+                            cdll.cudaGetLastError.assert_not_called()
+                            runtime.cudaHostUnregister.assert_called_once_with(
+                                buffer.data_ptr()
+                            )
+                        register_calls = runtime.cudaHostRegister.call_args_list
+                        self.assertEqual(
+                            [call.args[0] for call in register_calls],
+                            [buffer.data_ptr()] * 2,
+                        )
+                    finally:
+                        allocator.release()
+                    runtime.cudaHostUnregister.assert_called_once_with(
+                        buffer.data_ptr()
+                    )
+                    self.assertEqual(cdll_open.call_args.args[0], torch._C.__file__)
 
 
 class TestHostKVCache(CustomTestCase):
@@ -317,10 +381,11 @@ class TestHostMemoryBudget(CustomTestCase):
         # Deliberate single-accessor stub: isolates the budget math from the
         # topology derivation, which the ranks_per_host case below covers.
         fake_mem = unittest.mock.Mock(available=self._AVAILABLE)
-        with unittest.mock.patch.object(
-            base, "ranks_per_host", return_value=ranks
-        ), unittest.mock.patch.object(
-            base.psutil, "virtual_memory", return_value=fake_mem
+        with (
+            unittest.mock.patch.object(base, "ranks_per_host", return_value=ranks),
+            unittest.mock.patch.object(
+                base.psutil, "virtual_memory", return_value=fake_mem
+            ),
         ):
             return base.host_memory_budget_bytes()
 
@@ -339,9 +404,15 @@ class TestHostMemoryBudget(CustomTestCase):
         # The launcher slices ranks uniformly across nodes, so the co-located
         # rank count is world_size // nnodes — no hostname collective.
         fake_group = unittest.mock.Mock(world_size=16)
-        with get_context().override_server_args(nnodes=2), unittest.mock.patch.object(
-            torch.distributed, "is_initialized", return_value=True
-        ), unittest.mock.patch.object(base, "get_world_group", return_value=fake_group):
+        with (
+            get_context().override_server_args(nnodes=2),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ),
+            unittest.mock.patch.object(
+                base, "get_world_group", return_value=fake_group
+            ),
+        ):
             self.assertEqual(base.ranks_per_host(), 8)
 
 
