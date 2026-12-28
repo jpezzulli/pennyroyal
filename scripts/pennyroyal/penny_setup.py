@@ -445,6 +445,14 @@ def _ask_default_off(
     decision survive a save for a key the previous file never mentioned, where a
     bare omission would keep inheriting the value the operator just rejected.
     """
+    if spec.name == "SPECULATIVE_TOKEN_MAP" and default.strip().lower() in (
+        "none",
+        "full",
+    ):
+        # The CLI and saved file use none for full vocabulary. At this widget
+        # boundary, offer full so Enter preserves that choice; typing none or
+        # clear still deliberately returns to the bundled default.
+        default = "full"
     _explain(
         prompt,
         spec.name,
