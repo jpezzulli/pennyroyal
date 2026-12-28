@@ -3,8 +3,8 @@
 # ./run.sh mounts this directory at /config. Use container paths here.
 # Default: TP1 on SM120, bundled NEXTN, 8 requests/40 Mamba slots, automatic KV.
 # NIXL=off pairs with ./run.sh --no-nixl. For NIXL=on, use --nixl-root and
-# pass --nixl on after --. No token map is implicit; explicit matching maps
-# remain recipe overrides.
+# pass --nixl on after --. The bundled 64K map is the default; use
+# --speculative-token-map none after -- for full vocabulary.
 set -euo pipefail
 
 # --- Saved settings ---------------------------------------------------------
@@ -52,6 +52,13 @@ if [[ -n "${PENNYROYAL_DERIVED_TILELANG_DIR:-}" &&
 fi
 unset PENNYROYAL_DERIVED_TILELANG_DIR
 pennyroyal_prepare_lechonk "$@"
+# Only mapped drafts can share the hot vocabulary before KV sizing.
+for option in "${SERVER_OVERRIDES[@]}"; do
+  if [[ "$option" == --speculative-token-map ]]; then
+    export SGLANG_PENNY_EARLY_DRAFT_SHARE=1
+    break
+  fi
+done
 
 # The native helper has resolved saved settings and CLI overrides. Refuse an
 # enabled disk tier when run.sh used --no-nixl, before SGLang can use the
@@ -63,7 +70,7 @@ fi
 
 # Keep this command aligned with configs/pennyroyal/serve-lechonk.sh. The native
 # helper selects the cache identity and performs checkpoint, media and NIXL
-# preflights; SERVER_OVERRIDES carries only explicit recipe switches.
+# preflights; SERVER_OVERRIDES carries explicit switches plus resolved defaults.
 exec "$SGLANG_EXE" serve \
   --model-path "$TARGET_MODEL" \
   --tokenizer-path "$TARGET_MODEL" \

@@ -2120,6 +2120,7 @@ def lechonk_launch(tmp_path, *options, **settings):
 
 
 def test_lechonk_native_cli_and_startup_report(tmp_path, capsys):
+    bundled_map = str(RECIPES / "frspec" / "lechonk-coding-64k.pt")
     for overrides in (False, True):
         options = (
             (
@@ -2144,6 +2145,11 @@ def test_lechonk_native_cli_and_startup_report(tmp_path, capsys):
         with native_args(argv, env) as args:
             assert args.model_config_parser == "mistral"
             assert args.speculative_algorithm == "NEXTN"
+            assert args.speculative_token_map == bundled_map
+            assert args.speculative_use_rejection_sampling is True
+            assert args.speculative_num_steps == 3
+            assert args.speculative_eagle_topk == 1
+            assert args.speculative_num_draft_tokens == 4
             assert args.context_length == (32768 if overrides else None)
             assert args.max_total_tokens == (65536 if overrides else None)
             assert args.mem_fraction_static == (0.9 if overrides else 0.95)
@@ -2159,7 +2165,7 @@ def test_lechonk_native_cli_and_startup_report(tmp_path, capsys):
             )
             assert "Requests: 8 | Mamba slots: 40" in report
             assert "Host tier: 48 GB" in report and "NIXL FILE: off" in report
-            assert "NEXTN: 3 steps, 4 tokens | FR-Spec: off" in report
+            assert f"NEXTN: 3 steps, 4 tokens | FR-Spec: {bundled_map}" in report
             assert len(report.splitlines()) <= 20
             assert "consolidated.00.00.pt" not in report
             assert "HF_HOME" not in report
