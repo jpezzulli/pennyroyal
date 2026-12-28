@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -136,12 +137,24 @@ def _cuda_host_register(buffer: torch.Tensor) -> None:
     n_bytes = buffer.numel() * buffer.element_size()
     rc = cudart.cudaHostRegister(buffer.data_ptr(), n_bytes, 0)
     if int(rc) != 0:
-        raise RuntimeError(
+        error = RuntimeError(
             f"cudaHostRegister failed (rc={int(rc)}, "
             f"{cudart.cudaGetErrorString(rc)}) for ptr={buffer.data_ptr():#x} "
             f"size={n_bytes}; host buffer is not pinned and device transfers "
             f"may silently return stale data."
         )
+        # Keep the status structured for the shared TP2 retry path.
+        error.rc = int(rc)
+        raise error
+
+
+def _cuda_last_error(consume: bool = False) -> int:
+    """Read this thread's CUDA runtime error without guessing a library path."""
+    cudart = ctypes.CDLL(torch._C.__file__)
+    name = "cudaGetLastError" if consume else "cudaPeekAtLastError"
+    func = getattr(cudart, name)
+    func.restype = ctypes.c_int
+    return int(func())
 
 
 def _cuda_host_unregister(buffer: torch.Tensor) -> None:
