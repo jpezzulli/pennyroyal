@@ -28,16 +28,17 @@ not reproduce that *allocation*. Pennyroyal already stores the full-attention K/
 payload in the MHA pool's own per-slot row buffers (``MHATokenToKVPool`` with
 ``dtype=float8_e4m3fn``, hence ``store_dtype=uint8``) and the DSA pool already
 allocates the block scales beside them
-(``Mistral5DsaTokenToKVPool.kv_scales``, ``[layers, slots, 4]`` fp32), so one native
-row is split three ways here::
+(``Mistral5DsaTokenToKVPool.kv_scales``, ``[layers, slots, 4]`` uint8), so the
+payload and exponent bytes are split three ways here::
 
     k_buffer[layer][slot][:256]       row[0:256]
     v_buffer[layer][slot][:256]       row[256:512]
-    kv_scales[layer][slot][:4]        row[512:528]
+    kv_scales[layer][slot][:4]        row[512:516]
 
 Three strided buffers instead of one contiguous row is the whole adaptation, and it
 is not free: the payload costs what an FP8 KV cache costs anywhere else in the tree
-and the exponents cost 16 more bytes per token per attention layer.
+and the exponents cost 4 more bytes per token per attention layer. The donor's
+528-byte native row is therefore 516 bytes in this stored representation.
 
 Why a BF16 workspace loses nothing: E4M3 carries 3 explicit mantissa bits and BF16
 carries 7, both share FP32's exponent range, and every scale here is an exact power
@@ -71,7 +72,8 @@ MISTRAL5_FP8_SCALE_GROUP = 128
 # Scales per physical slot for the released shape: head_dim 256, one KV head, K and
 # V -> [sk0, sk1, sv0, sv1]. ``kv_scales_per_slot`` is the general form.
 MISTRAL5_FP8_KV_SCALES_PER_SLOT = 4
-MISTRAL5_FP8_KV_SCALE_BYTES = MISTRAL5_FP8_KV_SCALES_PER_SLOT * 4
+# One uint8 biased IEEE-754 exponent byte per scale.
+MISTRAL5_FP8_KV_SCALE_BYTES = MISTRAL5_FP8_KV_SCALES_PER_SLOT
 _FP8_E4M3_MAX = 448.0
 # The smallest scale a block can carry once it is rounded up: 1.0 / 448 / 2**126,
 # i.e. the reciprocal of E4M3's maximum times FP32's minimum normal exponent.
@@ -117,7 +119,7 @@ def kv_scales_per_slot(
     if v_head_dim != head_dim:
         raise ValueError(
             "the E4M3 Mistral 5 K/V cache stores K and V scale blocks in one row of "
-            f"{MISTRAL5_FP8_KV_SCALES_PER_SLOT} floats sized for equal K/V; got "
+            f"{MISTRAL5_FP8_KV_SCALES_PER_SLOT} exponent bytes sized for equal K/V; got "
             f"head_dim={head_dim}, v_head_dim={v_head_dim}"
         )
     blocks = head_num * (head_dim // group)
@@ -200,8 +202,8 @@ def quantize_kv(
     ``key``/``value`` are ``[tokens, head_num, head_dim]`` (the shape the model's K/V
     split gives, and a zero-row batch is fine — a padded step calls it with none);
     the returned payload has that shape and dtype ``torch.float8_e4m3fn``, and the
-    scales are ``[tokens, 4]`` FP32 in the donor's row order: K blocks (head-major)
-    then V blocks.
+    scales are ``[tokens, 4]`` uint8 biased IEEE-754 exponent bytes in the donor's
+    row order: K blocks (head-major) then V blocks.
 
     ``scale_floor`` is ``text_config.dsa_fp8_kv_cache_scale_floor`` widened by the
     E4M3 maximum, exactly as the donor's writer does it (``amax_floor = 448 *
@@ -226,6 +228,9 @@ def quantize_kv(
     # ``flatten`` rather than ``reshape(-1)`` on the trailing axes: a zero-row batch
     # has no size for ``-1`` to infer.
     scales = torch.cat([k_scale.flatten(1), v_scale.flatten(1)], dim=-1)
+    # Keep the raw biased exponent field; zero and every power of two round-trip
+    # exactly when the gathered bytes are widened and shifted back into FP32 bits.
+    scales = (scales.view(torch.int32) >> 23).to(torch.uint8)
     return k_fp8, v_fp8, scales.contiguous()
 
 
@@ -268,7 +273,8 @@ def dequantize_rows(
     """Gather ``slots`` from a slot-row E4M3 cache and dequantize to ``out_dtype``.
 
     ``k_rows``/``v_rows`` are ``[num_slots, head_num * head_dim]`` E4M3 (the pool's
-    own buffers viewed as rows) and ``scale_rows`` is ``[num_slots, 4]`` FP32.
+    own buffers viewed as rows) and ``scale_rows`` is ``[num_slots, 4]`` uint8
+    biased IEEE-754 exponent bytes.
     ``slots`` is any int shape; the keys and values come back as
     ``(*slots.shape, dim)`` and ``valid`` as ``(*slots.shape)``.
 
@@ -285,11 +291,18 @@ def dequantize_rows(
             f"expected {MISTRAL5_FP8_KV_SCALES_PER_SLOT} scales per slot, got "
             f"{tuple(scale_rows.shape)}"
         )
+    if scale_rows.dtype is not torch.uint8:
+        raise TypeError(f"expected uint8 exponent rows, got {scale_rows.dtype}")
     num_slots = min(k_rows.shape[0], v_rows.shape[0], scale_rows.shape[0])
     valid = physical_slot_mask(slots, page_size=page_size, num_slots=num_slots)
     safe = torch.where(valid, slots, torch.zeros_like(slots)).reshape(-1).long()
     invalid = (~valid).reshape(-1, 1, 1)
-    scales = scale_rows.index_select(0, safe).to(out_dtype)
+    # Unpack only the gathered rows. Widening before the shift reconstructs the
+    # exact FP32 bit pattern (including zero) without a numerical scale conversion.
+    scales = scale_rows.index_select(0, safe).to(torch.int32)
+    # In-place keeps the widened row as the only int32 workspace.
+    scales <<= 23
+    scales = scales.view(torch.float32).to(out_dtype)
     blocks = scale_rows.shape[-1] // 2
     tail = (k_rows.shape[-1],)
     k = _dequantize_one_side(
@@ -336,10 +349,12 @@ def dequant_workspace_bytes(
     """What one chunk of :func:`dequantize_rows` allocates, in bytes.
 
     Per selected value, K and V each: its E4M3 row (1 byte) and its BF16 workspace
-    row (2 bytes) — 6 bytes for the pair. Per selected slot: the gathered scale row
-    (16 bytes FP32), its BF16 cast (8 bytes), the two broadcast masks (1 + 1), the
-    slot remap (4) and the int32 indices it becomes (4) — 34 bytes. The block
-    exponents multiply by broadcast, so they do not scale with ``head_dim`` here.
+    row (2 bytes) — 6 bytes for the pair. Per selected slot: the gathered uint8 row
+    (4 bytes) is widened to int32 (16 bytes) and shifted in place, then cast to
+    BF16 (8 bytes); the widened/cast peak is 24 bytes, as for the former FP32
+    gather/cast. The two broadcast masks (1 + 1), the slot remap (4) and the int32
+    indices it becomes (4) bring the bound to 34 bytes. The block exponents multiply
+    by broadcast, so they do not scale with ``head_dim`` here.
 
     It counts this function's per-slot and per-value allocations and nothing else:
     the kernel's own score and accumulator tiles are priced by

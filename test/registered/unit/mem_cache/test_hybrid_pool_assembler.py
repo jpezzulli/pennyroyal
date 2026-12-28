@@ -514,7 +514,7 @@ class TestFixedSharedHostPools(CustomTestCase):
         device_pool = attention_pool((20_000_000_000, 20_000_000_000))
         device_pool.mistral5_index_head_dim = 128
         device_pool.index_k_buffer_pool = (SimpleNamespace(shape=(1, 64 * 132)),)
-        device_pool.kv_scales_page_pool = (SimpleNamespace(shape=(1, 64 * 16)),)
+        device_pool.kv_scales_page_pool = (SimpleNamespace(shape=(1, 64 * 4)),)
         kv_pool = attention_pool((0, 0))
         draft_pool = attention_pool((4_000_000_000, 4_000_000_000))
 
@@ -575,8 +575,8 @@ class TestFixedSharedHostPools(CustomTestCase):
         remaining = 32_000_000_000 - 2 * private_bytes
 
         # One target and one draft layer give 1024 KV bytes/token. The
-        # target-only index and scales add 128 + 4 and 4 * 4 bytes/token.
-        widths = (1024, 132, 16)
+        # target-only index and scales add 128 + 4 and 4 exponent bytes/token.
+        widths = (1024, 132, 4)
 
         def mapped_bytes(tokens):
             return sum(

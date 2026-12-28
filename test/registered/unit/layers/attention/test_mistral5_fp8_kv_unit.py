@@ -13,11 +13,11 @@
 """Mistral 5's explicitly selectable E4M3 attention K/V cache ("LeChonk FP8 KV").
 
 CPU-only by design, like the DSA suite it sits beside: what has to be pinned before
-any SM120 run is the *contract* — one E4M3 code per value and one power-of-two FP32
-scale per 128 values, four of them per physical slot in K0 K1 V0 V1 order, written
-exactly once per store, moved with the row they belong to, and read back through a
-dequantization that matches an oracle computed from the stored bytes rather than from
-the values that went in. All of that is plain-torch arithmetic.
+any SM120 run is the *contract* — one E4M3 code per value and one raw uint8
+binary32 exponent byte per 128 values, four per physical slot in K0 K1 V0 V1
+order, written exactly once per store, moved with the row they belong to, and read
+back through a dequantization that matches an oracle computed from the stored bytes
+rather than from the values that went in. All of that is plain-torch arithmetic.
 
 The one thing CPU coverage cannot settle is the Triton sparse-GQA kernel reading the
 dequantized workspace; those cases are here too, skipped with the device, and they
@@ -83,9 +83,26 @@ def _reference_scale(amax: float) -> float:
     return 0.0  # rounds up past the subnormal range -> flushed
 
 
+def _reference_exponent(scale: float) -> int:
+    """Raw binary32 exponent field for an independent power-of-two scale."""
+    if scale == 0.0:
+        return 0
+    # frexp returns (0.5, e) for 2**(e-1); binary32 stores e + 126.
+    return math.frexp(scale)[1] + 126
+
+
+def _exponent_to_float(byte: int) -> float:
+    """Decode a raw binary32 exponent field without the production reader."""
+    if byte == 0:
+        return 0.0
+    if byte == 255:
+        return float("inf")
+    return math.ldexp(1.0, byte - 127)
+
+
 def _reference_row(values, group=128):
-    """Independent (e4m3 bytes, scales) for one flat K or V row."""
-    codes, scales = [], []
+    """Independent (e4m3 bytes, raw exponent bytes) for one flat K or V row."""
+    codes, exponents = [], []
     for start in range(0, len(values), group):
         block = [float(v) for v in values[start : start + group]]
         scale = _reference_scale(max((abs(v) for v in block), default=0.0))
@@ -93,8 +110,8 @@ def _reference_row(values, group=128):
         for v in block:
             q = max(-448.0, min(448.0, v * inv))
             codes.append(_e4m3_byte(q))
-        scales.append(scale)
-    return codes, scales
+        exponents.append(_reference_exponent(scale))
+    return codes, exponents
 
 
 def _e4m3_byte(x: float) -> int:
@@ -143,8 +160,9 @@ def _index_inputs(rows, query="zeros", device=None):
     )
 
 
-def _decode_reference(k_bytes, v_bytes, scales, group=128):
-    """Dequantize stored bytes with the reference's own rule (fp32, exact)."""
+def _decode_reference(k_bytes, v_bytes, exponents, group=128):
+    """Dequantize stored bytes with an independent raw-exponent oracle."""
+    scales = [_exponent_to_float(b) for b in exponents]
     per_part = len(scales) // 2
     k = [
         _torch_e4m3_to_float(b) * scales[i // group]
@@ -479,18 +497,21 @@ def _write(pool, layer_id, loc, k, v):
 
 
 class TestNativeFormat(unittest.TestCase):
-    """One code per value, one power-of-two FP32 scale per 128, K0 K1 V0 V1."""
+    """One code per value, one raw exponent byte per 128, K0 K1 V0 V1."""
 
     def setUp(self):
         torch.manual_seed(3)
         self.k = _kv(6, seed=11).to(torch.bfloat16)
         self.v = _kv(6, seed=12).to(torch.bfloat16)
 
-    def test_four_fp32_scales_per_token_in_k0_k1_v0_v1_order(self):
+    def test_four_uint8_exponents_per_token_in_k0_k1_v0_v1_order(self):
         k_fp8, v_fp8, scales = KV.quantize_kv(self.k, self.v)
         self.assertEqual(k_fp8.dtype, torch.float8_e4m3fn)
         self.assertEqual(tuple(scales.shape), (6, 4))
-        self.assertEqual(scales.dtype, torch.float32)
+        self.assertEqual(scales.dtype, torch.uint8)
+        # The raw field has the binary32 bias: zero is zero and 127 is 1.0.
+        self.assertEqual(_exponent_to_float(0), 0.0)
+        self.assertEqual(_exponent_to_float(127), 1.0)
         # K's two blocks first, then V's: each half prices head_dim / 128 of them.
         for row in range(6):
             for part, tensor in ((0, self.k), (2, self.v)):
@@ -499,15 +520,15 @@ class TestNativeFormat(unittest.TestCase):
                         tensor[row, 0, block * 128 : (block + 1) * 128].abs().amax()
                     )
                     self.assertEqual(
-                        float(scales[row, part + block]),
-                        _reference_scale(amax),
-                        "scale is not ceil_to_pow2(amax / 448) of its own block",
+                        scales[row, part + block].item(),
+                        _reference_exponent(_reference_scale(amax)),
+                        "exponent is not ceil_to_pow2(amax / 448) of its own block",
                     )
 
     def test_every_scale_is_a_power_of_two(self):
         _, _, scales = KV.quantize_kv(self.k * 1e6, self.v / 1e6)
         for value in scales.reshape(-1).tolist():
-            mantissa, _ = math.frexp(value)
+            mantissa, _ = math.frexp(_exponent_to_float(value))
             self.assertEqual(mantissa, 0.5, f"{value!r} is not 2**n")
 
     def test_a_zero_block_stores_scale_zero_and_reads_back_zero(self):
@@ -515,11 +536,17 @@ class TestNativeFormat(unittest.TestCase):
         v = self.v.clone()
         k[2, 0, :128] = 0.0
         k_fp8, _, scales = KV.quantize_kv(k, v)
-        self.assertEqual(scales[2, 0].item(), 0.0)
+        self.assertEqual(scales[2, 0].item(), 0)
         self.assertEqual(float(k_fp8[2, 0, :128].float().abs().max()), 0.0)
-        k_dq, _, _ = _dequantize(
-            k_fp8.reshape(6, -1), k_fp8.reshape(6, -1), scales, torch.arange(6)
+        rows = FIRST_SLOT + 6
+        k_rows = torch.zeros(rows, KV_HEAD_DIM, dtype=torch.float8_e4m3fn)
+        scale_rows = torch.zeros(rows, 4, dtype=torch.uint8)
+        k_rows[FIRST_SLOT:] = k_fp8.reshape(6, -1)
+        scale_rows[FIRST_SLOT:] = scales
+        k_dq, _, valid = _dequantize(
+            k_rows, k_rows, scale_rows, torch.arange(FIRST_SLOT, rows)
         )
+        self.assertTrue(bool(valid.all()))
         self.assertEqual(float(k_dq[2, :128].abs().max()), 0.0)
 
     def test_the_amax_floor_widens_the_block_before_the_exponent(self):
@@ -529,22 +556,23 @@ class TestNativeFormat(unittest.TestCase):
         floored = KV.quantize_kv(tiny, tiny, scale_floor=1e-6)[2]
         self.assertGreater(float(floored.min()), float(plain.min()))
         # 448 * 1e-6 is the amax floor, so no exponent goes below its ceil_to_pow2.
-        floor = _reference_scale(448 * 1e-6)
+        floor = _reference_exponent(_reference_scale(448 * 1e-6))
         for row in floored.reshape(-1).tolist():
             self.assertGreaterEqual(row, floor)
-            self.assertEqual(math.frexp(row)[0], 0.5)
+            self.assertEqual(math.frexp(_exponent_to_float(row))[0], 0.5)
 
     def test_range_the_block_must_not_overflow(self):
         k = torch.full((1, 1, KV_HEAD_DIM), 700.0)  # amax / 448 = 1.5625 -> scale 2
         v = torch.full((1, 1, KV_HEAD_DIM), 448.0)
         k_fp8, _, scales = KV.quantize_kv(k, v)
-        self.assertEqual(scales[0, :2].tolist(), [2.0, 2.0])
+        self.assertEqual(scales[0, :2].tolist(), [128, 128])  # binary32 exponent for 2
+        self.assertEqual(_exponent_to_float(128), 2.0)
         # 700 / 2 = 350, and the E4M3 grid at that magnitude steps by 32.
         self.assertEqual(float(k_fp8.float().abs().max()), 352.0)
         self.assertLessEqual(float(k_fp8.float().abs().max()), 448.0)
         # An exact power-of-two amax needs no rounding up at all.
         _, _, exact = KV.quantize_kv(torch.full((1, 1, KV_HEAD_DIM), 448.0), v)
-        self.assertEqual(exact[0, :2].tolist(), [1.0, 1.0])
+        self.assertEqual(exact[0, :2].tolist(), [127, 127])
 
     def test_quantizing_the_same_values_twice_gives_the_same_bytes(self):
         first = KV.quantize_kv(self.k, self.v)
@@ -676,12 +704,15 @@ class TestPoolStore(unittest.TestCase):
         )
 
     def test_the_scale_buffer_is_page_viewable_and_counted(self):
-        """The scale rows are allocated, transfer-viewable, sized like the payload."""
+        """Four uint8 exponent bytes per token; 256 bytes per 64-token page/layer."""
         rows, page_rows = self.pool.kv_scales, self.pool.kv_scales_page_pool
-        self.assertEqual(tuple(page_rows[0].shape)[1], INDEX_PAGE * 16)
+        self.assertEqual(rows.dtype, torch.uint8)
+        self.assertEqual(rows.shape[-1], 4)
+        self.assertEqual(tuple(page_rows[0].shape)[1], INDEX_PAGE * 4)
+        self.assertEqual(page_rows[0].shape[1], 256)
         ptrs, lens, item_lens = self.pool.get_kv_scale_state_buf_infos()
         self.assertEqual(len(ptrs), len(DSA_LAYERS))
-        self.assertEqual(item_lens, [INDEX_PAGE * 16] * len(DSA_LAYERS))
+        self.assertEqual(item_lens, [INDEX_PAGE * 4] * len(DSA_LAYERS))
         self.assertEqual(lens, [rows.nbytes // len(DSA_LAYERS)] * len(DSA_LAYERS))
         # get_kv_size_bytes counts them, so the pool's own reported memory does.
         k_size, _ = self.pool.get_kv_size_bytes()
@@ -742,7 +773,7 @@ class TestMovementAndRetraction(unittest.TestCase):
         _, _, _, scales_cpu = cpu
         self.assertEqual(tuple(scales_cpu.shape), (len(DSA_LAYERS), 2, 4))
         k_cache, v_cache = self.pool.get_kv_buffer(DSA_LAYERS[0])
-        self.pool.kv_scales[:, self.loc] = 0.0
+        self.pool.kv_scales[:, self.loc] = 0
         k_cache[self.loc] = 0
         v_cache[self.loc] = 0
         self.assertEqual(float(self._read(self.loc)[0].abs().max()), 0.0)
@@ -754,6 +785,29 @@ class TestMovementAndRetraction(unittest.TestCase):
         after = self._read(self.loc)
         self.assertTrue(torch.equal(before[0], after[0]))
         self.assertTrue(torch.equal(before[1], after[1]))
+
+    def test_old_fp32_scale_snapshot_is_refused_before_mutation(self):
+        cpu = self.pool.get_cpu_copy(self.loc, mamba_indices=None)
+        old_cpu = (*cpu[:3], torch.ones_like(cpu[3], dtype=torch.float32))
+        k_cache, v_cache = self.pool.get_kv_buffer(DSA_LAYERS[0])
+        old_k = k_cache[self.loc].view(torch.uint8).clone()
+        old_v = v_cache[self.loc].view(torch.uint8).clone()
+        k_cache[self.loc] = torch.bitwise_not(old_k).view(torch.float8_e4m3fn)
+        v_cache[self.loc] = torch.bitwise_not(old_v).view(torch.float8_e4m3fn)
+        self.assertFalse(torch.equal(k_cache[self.loc].view(torch.uint8), old_k))
+        self.assertFalse(torch.equal(v_cache[self.loc].view(torch.uint8), old_v))
+        before = (
+            k_cache.view(torch.uint8).clone(),
+            v_cache.view(torch.uint8).clone(),
+            self.pool.kv_scales.clone(),
+        )
+        with self.assertRaisesRegex(TypeError, "uint8"):
+            self.pool.load_cpu_copy(old_cpu, self.loc, mamba_indices=None)
+        for current, previous in zip(
+            (k_cache.view(torch.uint8), v_cache.view(torch.uint8), self.pool.kv_scales),
+            before,
+        ):
+            self.assertTrue(torch.equal(current, previous))
 
 
 # ------------------------------------------------------------------- the reader
@@ -851,12 +905,17 @@ class TestScaleAwareAttention(unittest.TestCase):
             .reshape(1, 1, KV_HEAD_DIM)
             .repeat(1, Q_HEADS, 1)
         )
-        k_dq, v_dq, _ = _dequantize(
-            self.pool.get_kv_buffer(DSA_LAYERS[0])[0].reshape(-1, KV_HEAD_DIM),
-            self.pool.get_kv_buffer(DSA_LAYERS[0])[1].reshape(-1, KV_HEAD_DIM),
-            self.pool.get_kv_scale_rows(DSA_LAYERS[0]),
-            loc,
-        )
+        k_cache, v_cache = self.pool.get_kv_buffer(DSA_LAYERS[0])
+        scale_rows = self.pool.get_kv_scale_rows(DSA_LAYERS[0])
+        keys, values = [], []
+        for slot in loc.tolist():
+            decoded = _decode_reference(
+                k_cache[slot, 0].view(torch.uint8).tolist(),
+                v_cache[slot, 0].view(torch.uint8).tolist(),
+                scale_rows[slot].tolist(),
+            )
+            keys.append(decoded[0].to(torch.bfloat16))
+            values.append(decoded[1].to(torch.bfloat16))
         out = KV.sparse_mqa_attention_fp8(
             q,
             self.pool.get_kv_buffer(DSA_LAYERS[0])[0],
@@ -868,10 +927,7 @@ class TestScaleAwareAttention(unittest.TestCase):
             page_size=INDEX_PAGE,
         )
         expected = _dense_attention(
-            q[0],
-            k_dq.reshape(-1, KV_HEAD_DIM),
-            v_dq.reshape(-1, KV_HEAD_DIM),
-            self.layer.scaling,
+            q[0], torch.stack(keys), torch.stack(values), self.layer.scaling
         )
         self.assertLess((out[0] - expected).abs().max(), 1e-2)
 
@@ -901,7 +957,7 @@ class TestScaleAwareAttention(unittest.TestCase):
 
         A masked slot is steered to row 0, which is the allocator's scratch page and
         is therefore whatever the last padded step wrote -- here deliberately the one
-        byte pattern (E4M3 NaN, non-finite scale) that turns ``0 * garbage`` into NaN
+        byte pattern (E4M3 NaN, non-finite exponent) that turns ``0 * garbage`` into NaN
         and a masked column into a NaN output.
         """
         k_cache, v_cache = self.pool.get_kv_buffer(DSA_LAYERS[0])
@@ -916,7 +972,7 @@ class TestScaleAwareAttention(unittest.TestCase):
         k_cache[0] = torch.full(
             (1, 1, KV_HEAD_DIM), float("nan"), dtype=torch.float32
         ).to(torch.float8_e4m3fn)
-        scales[0] = float("nan")
+        scales[0] = 255  # binary32 exponent field for infinity
         k, v, _ = _dequantize(
             k_cache.reshape(k_cache.shape[0], -1),
             v_cache.reshape(v_cache.shape[0], -1),
@@ -970,7 +1026,7 @@ class TestTransientWorkspace(unittest.TestCase):
             torch.zeros(2, heads, dim),
             torch.zeros(128, 1, dim, dtype=torch.float8_e4m3fn),
             torch.zeros(128, 1, dim, dtype=torch.float8_e4m3fn),
-            torch.ones(128, 4),
+            torch.full((128, 4), 127, dtype=torch.uint8),
             (torch.arange(2 * width).reshape(2, width) % 64) + INDEX_PAGE,
             sm_scale=0.1,
             kv_lens=torch.tensor([width, width // 2], dtype=torch.int32),
@@ -1316,9 +1372,10 @@ class TestChunkedExtensionAcrossTopK(unittest.TestCase):
 class TestSlotValidity(unittest.TestCase):
     """A slot that names no row is dropped, not attended as an innocuous zero.
 
-    The reviewer's case, exactly: 130 E4M3 rows of ones; scale 1 on every real row,
-    scale 9.0 on the rest of the allocator's reserved page so a leak shows as a value,
-    and a non-finite scale on row 0 so a leak shows as NaN. A query of zeros scores
+    The reviewer's case, exactly: 130 E4M3 rows of ones; exponent 127 (scale 1) on
+    every real row, exponent 130 (scale 8) on the rest of the allocator's reserved
+    page so a leak shows as a value, and a non-finite exponent on row 0 so a leak
+    shows as NaN. A query of zeros scores
     every column the same, so whatever survives the mask decides the answer outright:
     one row means the reference value, two means it was diluted, and the poisoned row
     would poison the whole output.
@@ -1327,10 +1384,10 @@ class TestSlotValidity(unittest.TestCase):
     NUM_SLOTS = 130
 
     def _cache(self, page_size, num_slots=NUM_SLOTS):
-        """E4M3 ones: real rows scaled by 1, padding by 9, row 0 NaN.
+        """E4M3 ones: real rows scaled by 1, padding by 8, row 0 poisoned.
 
         Row ``page_size + 1`` carries V = 3 so a pair of real rows averages to 2, and
-        an attended padding row averages to 5 -- a dropped column and a diluted one
+        an attended padding row averages to 4.5 -- a dropped column and a diluted one
         cannot be confused, and neither can a poisoned one.
         """
         pool = _pool(
@@ -1343,9 +1400,9 @@ class TestSlotValidity(unittest.TestCase):
         k_cache[:] = torch.tensor(1.0).to(torch.float8_e4m3fn)
         v_cache[:] = torch.tensor(1.0).to(torch.float8_e4m3fn)
         v_cache[page_size + 1] = torch.tensor(3.0).to(torch.float8_e4m3fn)
-        scales[:] = 9.0
-        scales[0] = float("nan")
-        scales[page_size:] = 1.0
+        scales[:] = 130  # raw binary32 exponent for scale 8
+        scales[0] = 255  # raw binary32 exponent for infinity
+        scales[page_size:] = 127  # raw binary32 exponent for scale 1
         return pool, k_cache, v_cache, scales
 
     def _row(
@@ -1382,8 +1439,8 @@ class TestSlotValidity(unittest.TestCase):
                     self.assertTrue(
                         bool(torch.isfinite(got)), f"decoy {decoy} leaked a NaN"
                     )
-                    # Only the real row survived: an attended one would average to 5
-                    # (padding, V = 1 * 9) or 0.5 (past the pool, zeroed here).
+                    # Only the real row survived: an attended one would average to
+                    # 4.5 (padding, V = 1 * 8) or 0.5 (past the pool, zeroed here).
                     self.assertAlmostEqual(float(got), 1.0, places=6)
 
     def _spy_kernel(self, seen):

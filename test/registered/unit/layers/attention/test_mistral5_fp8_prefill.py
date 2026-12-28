@@ -60,8 +60,8 @@ the softmax is exactly uniform, and the answer is fixed by the stored bytes alon
 Comparing a kernel to the raw oracle with a bound paid for by the contract check is
 the triangle inequality of the latter, not a second check.
 
-Nano's shape throughout: 16 Q heads / 1 KV head / head_dim 256, 4 x 128 block
-scales per slot in K0 K1 V0 V1 order, reserved padding page [0, page_size).
+Nano's shape throughout: 16 Q heads / 1 KV head / head_dim 256, four raw uint8
+binary32 exponent bytes per slot in K0 K1 V0 V1 order, reserved padding page [0, page_size).
 """
 
 import ast
@@ -111,7 +111,17 @@ TOLERANCE = 3e-2
 # here rather than imported so this file's oracle cannot drift with a fixture.
 
 
-def _decode_stored_row(k_bytes, v_bytes, scales, group=128):
+def _exponent_to_float(byte: int) -> float:
+    """Decode a raw binary32 exponent field without either production reader."""
+    if byte == 0:
+        return 0.0
+    if byte == 255:
+        return float("inf")
+    return math.ldexp(1.0, byte - 127)
+
+
+def _decode_stored_row(k_bytes, v_bytes, exponents, group=128):
+    scales = [_exponent_to_float(b) for b in exponents]
     per_part = len(scales) // 2
     k = [
         torch.tensor([b], dtype=torch.uint8)
@@ -448,7 +458,7 @@ def _guard_args(
     q = q or _fake_tensor((rows, Q_HEADS, KV_HEAD_DIM), torch.bfloat16)
     k_cache = k_cache or _fake_tensor((1000, 1, KV_HEAD_DIM), torch.float8_e4m3fn)
     v_cache = v_cache or _fake_tensor((1000, 1, KV_HEAD_DIM), torch.float8_e4m3fn)
-    scales = scales or _fake_tensor((1000, 4), torch.float32)
+    scales = scales or _fake_tensor((1000, 4), torch.uint8)
     slots = slots or _fake_tensor((rows, 64), torch.int32)
     kv_lens = kv_lens or _fake_tensor((rows,), torch.int32)
     return q, k_cache, v_cache, scales, slots, kv_lens
@@ -560,10 +570,13 @@ class TestGeometryGuard(unittest.TestCase):
                 k_cache=_fake_tensor((1000, 1, KV_HEAD_DIM), torch.bfloat16)
             ),
             "an FP8 V against FP32 scales": dict(
-                scales=_fake_tensor((1000, 4), torch.float64)
+                scales=_fake_tensor((1000, 4), torch.float32)
             ),
-            "three scales per slot": dict(
-                scales=_fake_tensor((1000, 3), torch.float32)
+            "three exponent bytes per slot": dict(
+                scales=_fake_tensor((1000, 3), torch.uint8)
+            ),
+            "interleaved exponent features": dict(
+                scales=_fake_tensor((1000, 4), torch.uint8, strides=(8, 2))
             ),
             "two KV heads": dict(
                 k_cache=_fake_tensor((1000, 2, KV_HEAD_DIM), torch.float8_e4m3fn),
@@ -593,7 +606,7 @@ class TestGeometryGuard(unittest.TestCase):
             ),
             "slots for another batch": dict(slots=_fake_tensor((3, 64), torch.int32)),
             "scales with no rows behind them": dict(
-                scales=_fake_tensor((999, 4), torch.float32)
+                scales=_fake_tensor((999, 4), torch.uint8)
             ),
             "a host-side cache": dict(
                 k_cache=_fake_tensor(
@@ -619,6 +632,9 @@ class TestGeometryGuard(unittest.TestCase):
             (1000, 1, KV_HEAD_DIM), torch.float8_e4m3fn, strides=(512, 512, 1)
         )
         self.assertTrue(self._claim(*_guard_args(k_cache=strided, v_cache=strided)))
+        # A strided row pitch is also allowed when the feature axis stays contiguous.
+        strided_scales = _fake_tensor((1000, 4), torch.uint8, strides=(8, 1))
+        self.assertTrue(self._claim(*_guard_args(scales=strided_scales)))
 
     def test_the_device_clause_demands_hardware_e4m3(self):
         """SM120 qualifies; anything older than Ada keeps the prior reader."""
@@ -1039,7 +1055,7 @@ class TestTileReaderNumerics(unittest.TestCase):
         self.assertTrue(bool((written != 0).all()))
         self.assertGreater(len(set(written.reshape(-1).tolist())), 8)
         for value in written.reshape(-1).tolist():
-            self.assertEqual(math.frexp(value)[0], 0.5)
+            self.assertEqual(math.frexp(_exponent_to_float(value))[0], 0.5)
         backend = B.Mistral5DsaAttnBackend(
             _runner(pool, table, device=device), _FakeDense()
         )
@@ -1207,7 +1223,7 @@ class TestTileReaderNumerics(unittest.TestCase):
                 reference = torch.stack([side[1] for side in decoded[:8]]).mean(0)
                 # ...and it is not somewhere a wrong read also lands.
                 unscaled = torch.stack(
-                    [_decode_stored_row(k, v, [1.0] * 4)[1] for k, v, _ in stored[:8]]
+                    [_decode_stored_row(k, v, [127] * 4)[1] for k, v, _ in stored[:8]]
                 ).mean(0)
                 with_tail = torch.stack([side[1] for side in decoded]).mean(0)
                 reference, unscaled, with_tail = (
@@ -1283,8 +1299,8 @@ class TestTileReaderNumerics(unittest.TestCase):
         assertions hold on both paths and break on neither.
 
         Rows of ones (and one of threes) with the reserved page poisoned to a non-
-        finite scale: whatever survives the mask decides the mean outright, so 2.0
-        means the padding stayed out and 5.0 or NaN means it did not.
+        finite exponent: whatever survives the mask decides the mean outright, so 2.0
+        means the padding stayed out and 4.5 or NaN means it did not.
         """
         for device in self.devices():
             with self.subTest(device=device):
@@ -1294,9 +1310,9 @@ class TestTileReaderNumerics(unittest.TestCase):
                 k_cache[:] = torch.tensor(1.0).to(torch.float8_e4m3fn)
                 v_cache[:] = torch.tensor(1.0).to(torch.float8_e4m3fn)
                 v_cache[FIRST_SLOT + 1] = torch.tensor(3.0).to(torch.float8_e4m3fn)
-                scales[:] = 9.0
-                scales[0] = float("nan")  # reserved-page residue: NaN scale
-                scales[FIRST_SLOT:] = 1.0
+                scales[:] = 130  # raw binary32 exponent for scale 8
+                scales[0] = 255  # reserved-page residue: exponent for infinity
+                scales[FIRST_SLOT:] = 127  # raw binary32 exponent for scale 1
                 q = torch.zeros(1, Q_HEADS, KV_HEAD_DIM, device=device).to(
                     torch.bfloat16
                 )

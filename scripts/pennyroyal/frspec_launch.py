@@ -283,7 +283,7 @@ def native_namespace(cfg, repo: Path, lechonk: bool) -> str:
         fields.update(
             target=cfg.quantization,
             draft_kv_dtype=cfg.speculative_draft_kv_cache_dtype or cfg.kv_cache_dtype,
-            cache_layout="packed_kv_gdp_index_scales_v1",
+            cache_layout="packed_kv_gdp_index_kv_exp8_v2",
             tokenizer_sha256=namespace._sha256_file(
                 Path(cfg.tokenizer_path) / "tekken.json"
             ),

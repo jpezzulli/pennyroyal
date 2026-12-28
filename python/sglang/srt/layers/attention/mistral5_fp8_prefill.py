@@ -23,11 +23,11 @@ model's DSA layers (34 sub-calls for a long prefill; 280 sparse launches for a
 motivated this module: 54,465 input tokens at 17.29 s TTFT (E4M3) against 13.27 s
 (BF16), with an SM120 trace showing the gather / mask / dequant trio repeated per
 query row. This module fuses the dequantization into the attention tile: the kernel
-loads the selection's raw E4M3 bytes and their four FP32 power-of-two scales from
-the pool's own buffers, scales them in FP32, casts the product to BF16 — the same
-values the workspace held, exactly — and runs the BF16 dot with FP32 accumulation
-the current path runs. Nothing is expanded; the only device-side temporaries are
-the cleaned int32 slot ids (one per selection entry) and the output.
+loads the selection's raw E4M3 bytes and their four packed exponent bytes from
+the pool's own buffers, reconstructs the FP32 multipliers, and scales in FP32
+before casting to BF16. The dot product keeps its FP32 accumulation. Only the
+cleaned int32 slot IDs (one per selection entry) and the output need separate
+device buffers.
 
 Decode, prefill and target verification use the same selection contract.
 The guard checks device and tensor geometry before launch. Rejected inputs
@@ -53,8 +53,9 @@ host sync). The single-row-group machinery (``cu_q`` bookkeeping, the ``visible`
 derivation through it, and the ``.item()`` that sized it) is gone: this grid is one
 program per query row, which is the same shape the old path's launcher already sent
 it. The checkpoint's scales are never bypassed: a stored block is read against the
-exponents stored beside it, which are powers of two, so the FP32 scale-times-code
-product is exact and the BF16 cast of it is exact up to BF16's exponent range —
+raw exponent bytes stored beside it, reconstructed as the same FP32 powers of
+two, so the FP32 scale-times-code product is exact and the BF16 cast of it is
+exact up to BF16's exponent range —
 the same argument :mod:`mistral5_fp8_kv` makes for its workspace, moved into the
 kernel.
 """
@@ -148,9 +149,8 @@ def supports_fp8_extend_tile(
     """Whether :func:`sparse_mqa_attention_fp8_extend` will run its kernel, or delegate.
 
     The released shape and nothing else: an E4M3 MQA cache of one contiguous row per
-    slot, exactly ``MISTRAL5_FP8_KV_SCALES_PER_SLOT`` FP32 exponents beside each row
-    (which for the writer's own geometry prices ``head_dim == 2 *
-    MISTRAL5_FP8_SCALE_GROUP``), a BF16 query of that head width, int slot rows of
+    slot, exactly ``MISTRAL5_FP8_KV_SCALES_PER_SLOT`` raw uint8 exponent bytes beside
+    each row, two blocks per K or V head, a BF16 query of that head width, int slot rows of
     the query count, integer lengths, one device for all of it, and a CUDA device
     whose architecture has hardware E4M3 — everything else falls to the reference
     reader. Slot-row strides may be anything (the kernel takes them explicitly);
@@ -178,7 +178,7 @@ def supports_fp8_extend_tile(
         all(checks)
         and q.dtype is torch.bfloat16
         and head_dim == 2 * MISTRAL5_FP8_SCALE_GROUP
-        and kv_scales.dtype is torch.float32
+        and kv_scales.dtype is torch.uint8
         and kv_scales.shape[1] == MISTRAL5_FP8_KV_SCALES_PER_SLOT
         and kv_scales.stride(1) == 1
         and kv_scales.shape[0] == num_slots == v_cache.shape[0]
@@ -266,13 +266,16 @@ def _fp8_extend_tile(
         # Clamp before the addressing (the paged index tile's trick): masked lanes
         # read nothing, but the -1 must not steer a *computed* address off the map.
         slot = tl.maximum(token, 0).to(tl.int64)
-        # Four FP32 exponents per slot row, K blocks then V blocks — the checkpoint's
-        # own, multiplied in never bypassed. A masked lane loads no byte and no
-        # scale, so reserved-page residue (including its NaN) cannot leak.
-        sk0 = tl.load(s_ptr + slot * s_row_stride, mask=valid, other=0.0)
-        sk1 = tl.load(s_ptr + slot * s_row_stride + 1, mask=valid, other=0.0)
-        sv0 = tl.load(s_ptr + slot * s_row_stride + 2, mask=valid, other=0.0)
-        sv1 = tl.load(s_ptr + slot * s_row_stride + 3, mask=valid, other=0.0)
+        # Rebuild the four FP32 scales from their exponent fields, K then V.
+        # Mask the byte loads so reserved-page residue cannot leak.
+        sk0 = tl.load(s_ptr + slot * s_row_stride, mask=valid, other=0)
+        sk1 = tl.load(s_ptr + slot * s_row_stride + 1, mask=valid, other=0)
+        sv0 = tl.load(s_ptr + slot * s_row_stride + 2, mask=valid, other=0)
+        sv1 = tl.load(s_ptr + slot * s_row_stride + 3, mask=valid, other=0)
+        sk0 = (sk0.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        sk1 = (sk1.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        sv0 = (sv0.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        sv1 = (sv1.to(tl.int32) << 23).to(tl.float32, bitcast=True)
         k_base = k_ptr + slot[None, :] * k_row_stride
         v_base = v_ptr + slot[:, None] * v_row_stride
         # Raw E4M3 bytes, bitcast, scaled in FP32 (an exact product: the exponents
