@@ -12,7 +12,7 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 ## What you need
 
 - The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
-  or a [native Penny Royal 3.5.1 build](../../BUILD.md#fresh-install) with its
+  or a [native Penny Royal 3.5.2 build](../../BUILD.md#fresh-install) with its
   compiled Rust server. The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
@@ -72,7 +72,13 @@ with a dash with `./`.
 | `--kv-cache-dtype` | None | `fp8_e4m3` |
 | `--dsa-indexer` | recipe setting | `b12x` |
 | `--moe-prefill-backend` | recipe setting | `mxfp8` |
-| `--speculative-token-map` | None | No map. To use the [recommended coding map](#lechonk-64k-map), supply its path. |
+| `--speculative-token-map` | `SPECULATIVE_TOKEN_MAP` | [Bundled coding map](#lechonk-64k-map) with 65,536 entries. Use a path for another map or `none` for the full vocabulary. |
+| `--speculative-use-rejection-sampling` | `SPECULATIVE_USE_REJECTION_SAMPLING` | On for mapped fixed W4. Use `--speculative-use-rejection-sampling=false` to turn it off. |
+| `--speculative-adaptive` | `SPECULATIVE_ADAPTIVE` | Off. Enable it to vary NEXTN width on TP1 or TP2. |
+| `--speculative-adaptive-config` | `SPECULATIVE_ADAPTIVE_CONFIG` | Optional JSON policy path for adaptive mode. |
+| `--speculative-num-steps` | `SPECULATIVE_NUM_STEPS` | 3 for fixed W4. Adaptive uses the widest step count in the policy. |
+| `--speculative-eagle-topk` | `SPECULATIVE_EAGLE_TOPK` | 1 for a fixed configuration. |
+| `--speculative-num-draft-tokens` | `SPECULATIVE_NUM_DRAFT_TOKENS` | 4 by default. For a custom fixed configuration, use steps plus one. |
 | `--mm-preprocess-device` | `SGLANG_MM_PREPROCESS_DEVICE` | `cpu` |
 | `--hicache-size` | `PENNY_HICACHE_SIZE_GB` | 48 GB total on TP1, 32 GB total on TP2 |
 | `--hicache-mamba-extra-gb` | `SGLANG_HICACHE_MAMBA_EXTRA_GB` | `2.34` GB within the host budget |
@@ -131,7 +137,7 @@ additional RAM for runtime overhead. `--max-total-tokens` limits GPU KV
 capacity and `--nixl-max-cache-gb` controls the optional FILE disk quota.
 
 **Upgrading from 3.5.0?** Nano counted the request twice on two GPUs.
-Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1, keep
+Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1 and later, keep
 `--hicache-size 32` or leave it unset for 32 GB total. If you halved the
 setting to 16 to work around the bug, change it back to 32.
 
@@ -140,29 +146,39 @@ TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
 
 ## Qualified profile
 
-On December 25, 2026 we tested the official checkpoint on one 96 GB RTX PRO
-6000 Blackwell with NEXTN W4, eight concurrent requests and 40 Mamba slots.
-The [measured runs](../../RESULTS.md#penny-royal-350) also enabled two options
-that are off by default, the **64K coding map** and NIXL FILE. The December 24
-results used the original map and different sampling settings.
+**The 3.5.2 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
+
+```bash
+configs/pennyroyal/serve-lechonk.sh --model-path "$MODEL_PATH" --cache-base "$CACHE_BASE"
+```
+
+We measured [245.88 tokens/s on the 98K coding workload](../../QUALIFICATION_3.5.2.md#coding-at-98k) with one active request on the official checkpoint. The runs used one 96 GB RTX PRO 6000 Blackwell, eight request slots and 40 device Mamba slots.
+
+For the disk tests we also passed `--nixl on --nixl-storage-base DIR --nixl-max-cache-gb 96`. Use a writable storage directory. The [Docker example](../../docker/pennyroyal/README.md#lechonk-nano) uses paths inside the container. The launcher shares the mapped vocabulary before measuring available KV capacity. Keep automatic sizing to let Penny use that space.
+
+### Choosing a width
+
+Fixed W4 verifies three proposals plus one position. For a custom fixed width, supply all three options together. For example, W2 uses `--speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2`.
+
+For a variable width, pass `--speculative-adaptive`. The built-in policy goes up to seven steps. If you saved fixed-width settings or explicitly enabled rejection sampling, clear those overrides before switching.
+
+For W4 at one to three requests and W2 at four or more, save the following JSON and add `--speculative-adaptive --speculative-adaptive-config /path/to/policy.json`. The launcher reads the policy and selects three steps for startup. For guided Docker setup, use a file under the models mount, such as `/models/policy.json`. Restart after changing the policy.
+
+```json
+{"1":{"candidate_steps":[3]},"4":{"candidate_steps":[1]}}
+```
+
+To return to fixed W4 for one launch, override the saved adaptive policy with `--speculative-adaptive=false --speculative-adaptive-config none --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`. A change of width alone preserves compatible cached history. A change of map or GPU count selects a different cache.
 
 ## LeChonk 64K map
 
-We recommend the **coding map** for Nano in 3.5. It gives common code tokens
-such as `_kernel` and `torch` a place in the draft vocabulary. The target still
-checks proposals against all 262,144 tokens.
+The bundled **coding map** gives common code tokens such as `_kernel` and `torch` a place in the 65,536-token draft vocabulary. The target checks proposals against all 262,144 tokens.
 
-[Build the map](../../scripts/pennyroyal/frspec/README.md#coding-map) with
-`--variant coding` and the checkpoint's original tokenizer. To use it, add
-`--speculative-token-map /path/to/lechonk-coding-64k.pt` to the native launch
-command or [pass the container path](../../docker/pennyroyal/README.md#lechonk-nano).
-
-Omitting `--variant` builds the original map. Omitting `--speculative-token-map`
-launches Nano without a map. To reproduce the December 24 runs, select the
-original `lechonk-64k.pt` explicitly. Changing maps requires a restart and
-changes the NIXL FILE cache identity. Flash-Next uses its own map.
+You can [rebuild the map](../../scripts/pennyroyal/frspec/README.md#coding-map) from its pinned inputs. To use another matching map, supply `--speculative-token-map PATH`. For Docker, the override uses a path inside the container. Changing maps changes the NIXL FILE identity. Flash-Next uses its own map.
 
 ## Data and cache restarts
+
+**Upgrading from 3.5.1.** Nano now stores each of four KV scales as an exponent byte in `packed_kv_gdp_index_kv_exp8_v2`. The disk cache starts cold in a separate namespace. Keep the old files in their original directory for rollback. Moving pages between layouts would mix incompatible scale formats.
 
 Keep the checkpoint layout and keep `CACHE_BASE` writable. Compiler, runtime and
 startup caches remain active with NIXL off. Keep conversation history in your
@@ -211,7 +227,7 @@ Both image orders and an MP4 passed in Chat Completions. Nano sees
 
 Keep FP8 E4M3 for both target and draft KV. Nano’s HiCache path requires it.
 The `auto` control can select BF16 for the target, which that path refuses.
-The FP8 scales count against the cache budget. Checkpoint weights stay unchanged.
+Four power-of-two KV scales use four bytes per row, down from sixteen. The indexer keeps FP32 scales. Checkpoint files stay unchanged.
 
 <a id="opt-in-bundled-indexer"></a>
 ## Bundled sparse indexer

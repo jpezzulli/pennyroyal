@@ -1,0 +1,544 @@
+{
+  "schema": "release-notes/3.5.2",
+  "version": "3.5.2",
+  "status": {
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.2",
+    "published_date": "2026-12-28"
+  },
+  "source": {
+    "candidate": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+    "tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+    "dev_base": "d75c039e6d4f582c133b434bdbbcc4f8bffb4832",
+    "published": true,
+    "baseline": "pennyroyal-v3.5.1",
+    "release_tag": "pennyroyal-v3.5.2",
+    "package_differences": "The release adds documentation, structured results and a comment in the Flash-Next startup script to the verified image source."
+  },
+  "qualification_report": "QUALIFICATION_3.5.2.md",
+  "qualification_data": "qualification-3.5.2.json",
+  "release_notes": "RELEASE_NOTES_3.5.2.md",
+  "native_qualification": {
+    "passed": true,
+    "scope": "Focused point release, single RTX PRO 6000. CPU and Gloo for two ranks.",
+    "local_date": "2026-12-27",
+    "profiles": {
+      "tp": 1,
+      "nextn": "fixed W4",
+      "fr_spec_entries": 65536,
+      "kv": "FP8 E4M3",
+      "hicache_total_gb": 48,
+      "nixl": "1.4.0 POSIX FILE",
+      "quota_gib": 96,
+      "reasoning_effort": "xhigh",
+      "temperature": 1,
+      "writing_max_tokens": 32768,
+      "flash_next": {
+        "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+        "attention": "QSA",
+        "ple": "RAM",
+        "map": "flash-next-64k.pt",
+        "top_p": 0.95,
+        "memory_fraction": 0.97,
+        "chunk": 4096,
+        "slots": 7,
+        "mamba_slots": 36,
+        "host_mamba_shift_gb": 6.77
+      },
+      "nano": {
+        "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "weights": "MXFP4",
+        "attention": "B12x",
+        "prefill": "MXFP8",
+        "map": "coding",
+        "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "speculative_use_rejection_sampling": true,
+        "early_sharing": true,
+        "draft_head": "FP8",
+        "top_p": 1,
+        "min_p": 0.005,
+        "top_k": "unrestricted",
+        "memory_fraction": 0.95,
+        "chunk": 5888,
+        "slots": 8,
+        "mamba_slots": 40,
+        "host_mamba_shift_gb": 2.34
+      }
+    },
+    "inventory": {
+      "python": "3.12.13",
+      "sglang_installed_version": "0.5.24.dev1663+gdc92239bb",
+      "native_packages_sha256": "548cef8b5e1d8679f81dc5617068ef219916f795edc9ccc7c5643549080ce46c",
+      "checked_in_baseline_sha256": "25b66f397a52dad0ca69e5d921a73850c50d02edbfa2b2d21c293143e7825099",
+      "serving_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "eae6d972534378b5a8f8a0a76c3dd06ca83901a3bbe0922170ac38e214939283",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298eee61925a3d585d20d605888b3917e2181940eafee8ab532e90dc21346850",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
+      },
+      "cargo_lock_sha256": {
+        "rust/Cargo.lock": "6a1e51746e3433bd443347dcac0f01c537763a8130214efa2fa141a1cdbce9cf",
+        "rust/mem-cache/Cargo.lock": "1981a006a8ecb66b416413af5c6c1bb3b03080c616321d6e8584b8bfd6c3ef8b"
+      },
+      "local_binary_sha256": {
+        ".nixl_cu13.mesonpy.libs/liburing.so.2.14": "96321bdef73a815ca7ad5183b8e22865c9fef38f96e8398d064b7328ab8c11bd",
+        ".nixl_cu13.mesonpy.libs/libnixl_common.so": "495b475b56be10dc5d29149fcac8d9b5b20b2bb9c682aa85129a0ffcef225c8e",
+        ".nixl_cu13.mesonpy.libs/libserdes.so": "5f7bbf9bf759f33fbbddadc0b5e44c05eec817541df5e0e201b45407659e9964",
+        ".nixl_cu13.mesonpy.libs/libstream.so": "f0259ad3866c3c7280c691243dc5a3b731e4da51b7ee35bdcbcb33b4af8bc6a4",
+        ".nixl_cu13.mesonpy.libs/libfile_utils.so": "304bad3cefbf0b1a843146ea9ebe002fedd459e8f840303d2cdcd7c26e35c61c",
+        ".nixl_cu13.mesonpy.libs/libnixl_build.so": "ea46134fc6eb699161ceaa5e21c4174f3fa4676dddf91a0e20428a9a5920cc4f",
+        ".nixl_cu13.mesonpy.libs/libcore.so.1.3.0": "b5fc975d429b3115cc6f30afbcd48eb15dbc693ed4cc241b759f11c97c285edf",
+        ".nixl_cu13.mesonpy.libs/libpull.so.1.3.0": "006c9c45ba17c18aa7c8a61816e2ad51936a8bd5d60b337f88d1030cd02b3888",
+        ".nixl_cu13.mesonpy.libs/libnixl.so": "0d0c13a87454cb89617f6f2738f08f7a15628ded48fbfbad1bb31a662ebb1876",
+        ".nixl_cu13.mesonpy.libs/libnixl_test_utils.so": "22fe9c599d7599a31c59f4f273e54fbcb46a8ee603edaf02fef3b53485aa91eb",
+        ".nixl_cu13.mesonpy.libs/libnixl_capi.so": "1484ae10d4f466f4ecd10e5fc652a75a288c64d9a91066c5163c8698d69d4dc2",
+        "nixl_cu13/_bindings.cpython-312-x86_64-linux-gnu.so": "214a695017aad3db095d2f915141fdf2aebd9f5ff1464cbc13388c1358e44ca2",
+        "nixl_cu13/_utils.cpython-312-x86_64-linux-gnu.so": "a7b97cf9a4868663d4569918951f0cd644e836a2fb52caa4a71e7a374d8a892d",
+        "flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de"
+      }
+    },
+    "native_distributions": 232,
+    "external_versions_matching_3_5_1": 231,
+    "timed_source": {
+      "commit": "dc92239bb8a27cb3f3a404712db4dae753a29826",
+      "tree": "951e869d80c4cc3760a40eb274de6bc29d89fa2b",
+      "date_local": "2026-12-27",
+      "nano_explicit_map_and_rejection": true
+    },
+    "launch_verification": {
+      "revision": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+      "date_local": "2026-12-27",
+      "native_passed": true,
+      "explicit_map_rejection_width": false,
+      "external_versions_unchanged": 231,
+      "sglang_version": "0.5.24.dev1667+gaaeb185ea",
+      "native_packages_sha256": "100f2e579a084d3d6bc7fc4c9e92ae8e91d0623c1c678a79a7cd3e9be71dd284",
+      "early_sharing_before_sizing": true,
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "profiles": {
+        "nano": {
+          "map": "coding-64k",
+          "rejection": true,
+          "width": 4,
+          "kv_gpu": 5047360,
+          "kv_host": 7419392,
+          "lan_answer_correct": true,
+          "capped_coding_replay": {
+            "prompt_tokens": 98026,
+            "completion_tokens": 512,
+            "finish": "length",
+            "ttft_s": 7.88484,
+            "wall_s": 9.98996,
+            "stream_complete": true
+          }
+        },
+        "flash_next": {
+          "map": "flash-next-64k",
+          "rejection": false,
+          "width": 4,
+          "kv_gpu": 1513408,
+          "kv_host": 2591680,
+          "lan_answer_correct": true
+        }
+      }
+    }
+  },
+  "launcher_upgrade": {
+    "native": "Rebuild Rust HTTP and use the matching native launcher. Keep the checkpoint. An explicit token map overrides the bundle.",
+    "docker": "Refresh launch files and update saved image pins together. Use container paths after --.",
+    "nano_measured_options": [
+      "--speculative-token-map",
+      "/models/lechonk-coding-64k.pt",
+      "--speculative-use-rejection-sampling"
+    ],
+    "nano_layout": "packed_kv_gdp_index_kv_exp8_v2",
+    "setup_guide": "CONFIGURE.md#update-the-setup-files",
+    "nano_defaults": {
+      "profile": "lechonk",
+      "draft_width": 4,
+      "coding_map": "configs/pennyroyal/frspec/lechonk-coding-64k.pt",
+      "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+      "ids_sha256": "9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb",
+      "speculative_use_rejection_sampling": true,
+      "early_sharing": true,
+      "adaptive": false,
+      "verification": "native_and_local_image_passed"
+    },
+    "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.2.zip"
+  },
+  "container": {
+    "repository": "ghcr.io/jpezzulli/pennyroyal",
+    "published": true,
+    "status": "published",
+    "profiles": [
+      "next",
+      "lechonk"
+    ],
+    "expected_distributions": 219,
+    "expected_shared_external": 217,
+    "omitted_native_dev": 14,
+    "index_pins": 216,
+    "image_only": {
+      "types-pyyaml": "6.0.12.20260906"
+    },
+    "source_revision": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+    "local_verification": {
+      "status": "passed",
+      "tested_local_dates": [
+        "2026-12-27",
+        "2026-12-28"
+      ],
+      "platform": "linux/amd64",
+      "engine": "Podman",
+      "source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "source_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+      "local_image_id": "sha256:a6ec406e24f029fbe28bbbdfd4f06ccf072fe6fae291e367d874f56c153e8afd",
+      "bytes": 16982541380,
+      "build_time_seconds": 1837,
+      "artifact_sha256": "53b294d1f7d5318be125d8b33139aa0b5b4f8b1b1ac46f59d85ffe8ac24d0dec",
+      "python": "3.12.13",
+      "sglang": "0.5.19+gaaeb185ea3f8",
+      "installed_distributions": 219,
+      "matching_shared_external": 217,
+      "excluded_native_dev": 14,
+      "image_only": {
+        "types-pyyaml": "6.0.12.20260906"
+      },
+      "nixl_posix": "passed",
+      "mounted_launchers": true,
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "startup_clock": "systemd start event to first successful LAN GET /v1/models",
+      "time_unit": "s",
+      "initial_compiler_cache": "empty",
+      "healthcheck": "Both passed from the service context. First rootless Nano probe failed at RLIMIT_MEMLOCK with the calling shell limited to 8 MiB. The service context had unlimited locked memory.",
+      "profiles": {
+        "nano": {
+          "map": "coding-64k",
+          "width": 4,
+          "rejection": true,
+          "kv_gpu": 5047360,
+          "kv_host": 7419392,
+          "lan_answer_correct": true,
+          "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+          "startup_s": 356.961854,
+          "short_answer_ttft_s": 23.14326,
+          "short_answer_wall_s": 23.2511,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 3.933399
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 5.031717
+          },
+          "in_container_health_http": 200,
+          "warm_restart_s": 150.404927,
+          "warm_answer_ttft_s": 0.3312,
+          "warm_answer_wall_s": 0.42819,
+          "capped_coding_replay": {
+            "prompt_tokens": 98026,
+            "completion_tokens": 512,
+            "ttft_s": 22.7404,
+            "wall_s": 24.84653,
+            "stream_complete": true,
+            "finish": "length"
+          }
+        },
+        "flash_next": {
+          "map": "flash-next-64k",
+          "width": 4,
+          "rejection": false,
+          "kv_gpu": 1513408,
+          "kv_host": 2591680,
+          "lan_answer_correct": true,
+          "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+          "startup_s": 428.757287,
+          "short_answer_ttft_s": 4.52279,
+          "short_answer_wall_s": 4.62224,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 32.346287
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 9.969398
+          },
+          "in_container_health_http": 200
+        }
+      }
+    },
+    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614",
+    "tag": "ghcr.io/jpezzulli/pennyroyal:v3.5.2",
+    "hosted": {
+      "platform": "linux/amd64",
+      "tested_local_date": "2026-12-28",
+      "source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "source_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+      "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614",
+      "digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+      "linux_amd64_manifest": "sha256:c9f71d3836586b590fcf618e9d37dbdd7952be8d8c972f5016da45990e13648e",
+      "image_id": "sha256:ee56c2977217975a8032cea03c783d53676e5939635d1e843b66c1ca2fdf34fb",
+      "size_bytes": 16982432752,
+      "version_banner": "Penny Royal 3.5.2 | source aaeb185ea3",
+      "anonymous_pull": true,
+      "python": "3.12.13",
+      "sglang": "0.5.19+gaaeb185ea3f8",
+      "installed_distributions": 219,
+      "matching_shared_external": 217,
+      "excluded_native_dev": 14,
+      "flashinfer_sm120_sha256": "cdcf50668db70ca4e108e766bc812ea3809f33fb44c7e2f8298dcef4b2518902",
+      "nixl_posix": true,
+      "mounted_launchers": true,
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "startup_clock": "Start of service process to first successful LAN GET /v1/models",
+      "time_unit": "seconds",
+      "initial_compiler_cache": "empty",
+      "healthcheck": "Podman omitted the image health metadata on import. We passed the Dockerfile command and intervals at launch and ran the check under the service memory limit.",
+      "profiles": {
+        "nano": {
+          "startup_s": 464.195362,
+          "short_answer_ttft_s": 1.32469,
+          "short_answer_wall_s": 1.44456,
+          "lan_answer_correct": true,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 4.595622
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 6.270278
+          },
+          "in_container_health_http": 200,
+          "capped_coding_replay": {
+            "prompt_tokens": 98026,
+            "completion_tokens": 512,
+            "ttft_s": 25.43632,
+            "wall_s": 27.79782,
+            "stream_complete": true,
+            "finish": "length"
+          },
+          "map": "coding-64k",
+          "width": 4,
+          "rejection": true,
+          "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+          "kv_gpu": 5047360,
+          "kv_host": 7419392
+        },
+        "flash_next": {
+          "startup_s": 509.748262,
+          "short_answer_ttft_s": 30.0246,
+          "short_answer_wall_s": 30.327,
+          "lan_answer_correct": true,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 48.382657
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 12.95556
+          },
+          "in_container_health_http": 200,
+          "map": "flash-next-64k",
+          "width": 4,
+          "rejection": false,
+          "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+          "kv_gpu": 1513408,
+          "kv_host": 2591680
+        }
+      }
+    },
+    "promoted_digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+    "verified_reference": "ghcr.io/jpezzulli/pennyroyal@sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+    "verified_on": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120 TP1",
+    "promoted": true,
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/52283627390",
+    "rebuilt_during_promotion": false
+  },
+  "pull_requests": {
+    "483": {
+      "title": "[P2][Bug] Per-request thinking budgets on both models",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/483",
+      "status": "merged"
+    },
+    "484": {
+      "title": "[P2][Bug] Reuse committed Nano checkpoints across draft widths",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/484",
+      "status": "merged"
+    },
+    "485": {
+      "title": "[Enhancement] Adaptive and custom Nano NEXTN widths",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/485",
+      "status": "merged"
+    },
+    "486": {
+      "title": "[P2][Bug] Back off stale Nano draft state on edited prefixes",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/486",
+      "status": "merged"
+    },
+    "487": {
+      "title": "[P2][Performance] Agree on mapped Nano proposals across workers",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/487",
+      "status": "merged"
+    },
+    "489": {
+      "title": "[P2][Performance] Size Nano W4 planning buffers to the active graph",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/489",
+      "status": "merged"
+    },
+    "490": {
+      "title": "[P2][Performance] Compute draft expert rows and logits where consumed",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/490",
+      "status": "merged"
+    },
+    "491": {
+      "title": "[P2][Performance] Split the final mapped rejection draw",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/491",
+      "status": "merged"
+    },
+    "494": {
+      "title": "[P2][Performance] FP8 mapped draft head with FP32 logits",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/494",
+      "status": "merged"
+    },
+    "495": {
+      "title": "[P1][Bug] Retry a failed TP2 shared host registration once",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/495",
+      "status": "merged"
+    },
+    "496": {
+      "title": "[P2][Performance] Share the mapped vocabulary before GPU cache sizing",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/496",
+      "status": "merged"
+    },
+    "497": {
+      "title": "[P2][Performance] Store exact KV exponent bytes and separate disk layouts",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/497",
+      "status": "merged"
+    },
+    "498": {
+      "title": "[P2][Performance] Enable the coding map, rejection sampling and early sharing in Nano launchers",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/498",
+      "status": "merged"
+    }
+  },
+  "reuse": [
+    "2026-12-27 3.5.1 4ed38adee06a writing and cold-prefix fixtures, unaffected long image sequence.",
+    "2026-12-24 and 2026-12-25 3.5.0 client and reasoning checks on unchanged paths.",
+    "2026-12-27 CPU and Gloo checks for #484, #485, #487, #495 and #497. Mapped rejection uses fixed W4. Adaptive coverage is separate."
+  ],
+  "changes": {
+    "coding_98k": {
+      "model": "official Nano",
+      "gpu_count": 1,
+      "coding_map": true,
+      "mapped_rejection": true,
+      "native_means_tps": {
+        "1": 245.88,
+        "6": 798.66,
+        "8": 961.85
+      },
+      "scope": "Two prompts. Single request included a cold and a warm prefix. Concurrent prompts reused 97,920 tokens and reached the 2,048-token output cap."
+    },
+    "capacity": {
+      "Flash-Next": {
+        "gpu": 1513408,
+        "host": 2591680,
+        "per_request": 524288,
+        "free_after_capture_gib": 2.15,
+        "min_sampled_free_mib": 551
+      },
+      "Nano": {
+        "gpu": 5047360,
+        "host": 7419392,
+        "per_request": 1048576,
+        "free_after_capture_gib": 3.48,
+        "min_sampled_free_mib": 709,
+        "previous_gpu": 4453184,
+        "previous_host": 7232704,
+        "gpu_change_pct": 13.34,
+        "host_change_pct": 2.58,
+        "layout": "packed_kv_gdp_index_kv_exp8_v2"
+      }
+    },
+    "native_writing": [
+      {
+        "model": "Flash-Next",
+        "concurrency": 1,
+        "mean": 221.480023,
+        "peak": 351.51,
+        "mean_change_pct": -1.930397
+      },
+      {
+        "model": "Flash-Next",
+        "concurrency": 6,
+        "mean": 667.950817,
+        "peak": 816.39,
+        "mean_change_pct": 0.984898
+      },
+      {
+        "model": "Flash-Next",
+        "concurrency": 7,
+        "mean": 748.991436,
+        "peak": 1006.35,
+        "mean_change_pct": 1.857869
+      },
+      {
+        "model": "Nano",
+        "concurrency": 1,
+        "mean": 207.477373,
+        "peak": 306.5,
+        "mean_change_pct": 5.388338
+      },
+      {
+        "model": "Nano",
+        "concurrency": 6,
+        "mean": 683.852728,
+        "peak": 833.74,
+        "mean_change_pct": 5.701965
+      },
+      {
+        "model": "Nano",
+        "concurrency": 8,
+        "mean": 805.993216,
+        "peak": 1037.16,
+        "mean_change_pct": 6.191306
+      }
+    ],
+    "issues": [
+      {
+        "number": 492,
+        "fix": 495,
+        "field_check": "Two-GPU startup followed by generation"
+      }
+    ]
+  },
+  "publication_pr": "https://github.com/jpezzulli/pennyroyal/pull/500",
+  "release_checks": {
+    "setup_and_launcher_passes": 373,
+    "setup_and_launcher_subtests": 397,
+    "docker_compose_cli_skips": 3,
+    "hosted_anonymous_pull": true,
+    "version_digest_matches": true
+  }
+}

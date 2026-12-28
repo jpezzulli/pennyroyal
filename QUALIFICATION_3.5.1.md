@@ -256,7 +256,7 @@ Both models returned 391 for 17 × 23, used a customer lookup to retrieve order 
 
 ### Hosted image on one RTX PRO 6000
 
-The [GitHub build](https://github.com/jpezzulli/pennyroyal/actions/runs/52075207744) took 1h 36m 44s from workflow start to completion. We pulled the Linux amd64 image anonymously by its [registry digest](docker/pennyroyal/README.md#start-and-verify). Both images used the same revision. Each image matched all 219 expected package versions. The two Rust modules matched byte for byte. The separately compiled W4 samplers and FlashInfer module had different binary hashes. The [package record](release-3.5.1.json) lists all five for each build.
+The [GitHub build](https://github.com/jpezzulli/pennyroyal/actions/runs/52075207744) took 1h 36m 44s from workflow start to completion. We pulled the Linux amd64 image anonymously by its [registry digest](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/docker/pennyroyal/README.md#start-and-verify). Both images used the same revision. Each image matched all 219 expected package versions. The two Rust modules matched byte for byte. The separately compiled W4 samplers and FlashInfer module had different binary hashes. The [package record](release-3.5.1.json) lists all five for each build.
 
 The registry configuration includes the Docker health check. Podman 5.8.11 dropped it on import. We applied its exact command, interval, timeout, start period and retry count at launch. The health check and direct in-container request both passed.
 

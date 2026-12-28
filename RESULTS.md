@@ -11,6 +11,38 @@ keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
 
+## Penny Royal 3.5.2
+
+**245.88 tokens/s on the 98K coding workload at concurrency one.** We ran two coding tasks on official Nano, one at a time, on a 96 GB RTX PRO 6000. Aggregate rates reached 798.66 tokens/s at six requests and 961.85 at eight. The concurrent runs reused 97,920 tokens per request and reached their output caps. [Coding measurements](QUALIFICATION_3.5.2.md#coding-at-98k)
+
+[Native qualification](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) · [Release notes](RELEASE_NOTES_3.5.2.md)
+
+### Long-form writing
+
+December 27, 2026. Native Rust, one RTX PRO 6000, TP1 fixed W4, xhigh, 48 GB HiCache, NIXL FILE with a 96 GiB soft quota. Each rate uses complete intervals at the indicated concurrency. Nano used the official checkpoint, 64K coding map and mapped rejection sampling on 3.5.2. The first concurrent Flash-Next run included kernel loads.
+
+| Model | Active requests | 3.5.1 mean tok/s | 3.5.2 mean / peak tok/s | Change | Samples | Median first token |
+|---|---:|---:|---:|---:|---:|---:|
+| Flash-Next | 1 | 225.84 | 221.48 / 351.51 | -1.93% | 260 | 2.920 s |
+| Flash-Next | 6 | 661.44 | 667.95 / 816.39 | +0.98% | 160 | 15.097 s |
+| Flash-Next | 7 | 735.33 | 748.99 / 1,006.35 | +1.86% | 139 | 3.174 s |
+| Nano | 1 | 196.87 | 207.48 / 306.50 | +5.39% | 231 | 0.250 s |
+| Nano | 6 | 646.96 | 683.85 / 833.74 | +5.70% | 137 | 0.708 s |
+| Nano | 8 | 759.00 | 805.99 / 1,037.16 | +6.19% | 154 | 0.518 s |
+
+The same writing requests supplied the 3.5.1 reference. Flash-Next also had warmer 3.5.1 runs of 227.82 and 683.29 tok/s at one and six requests. [Exact intervals, wall time and input processing](QUALIFICATION_3.5.2.md#generation)
+
+[Previous results and launch details](QUALIFICATION_3.5.1.md#generation)
+
+### KV capacity and restore
+
+| Model | GPU slots | Host slots | Per-request limit | 64K RAM TTFT | 64K restart FILE TTFT |
+|---|---:|---:|---:|---:|---:|
+| Flash-Next | 1,513,408 | 2,591,680 | 524,288 | 0.192229 s | 4.820441 s |
+| Nano | 5,047,360 | 7,419,392 | 1,048,576 | 0.293893 s | 1.426187 s |
+
+Nano gained 594,176 GPU and 186,688 host slots over 3.5.1. Flash-Next reused 63,872 tokens and Nano reused 63,808 on both replays. [Edited prefixes, original forks and concurrent I/O](QUALIFICATION_3.5.2.md#cache-recovery)
+
 ## Penny Royal 3.5.1
 
 [Point-release qualification](QUALIFICATION_3.5.1.md) · [Structured results](qualification-3.5.1.json) · [Package record](release-3.5.1.json)
