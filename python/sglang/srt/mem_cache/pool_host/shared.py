@@ -26,6 +26,7 @@ import math
 import mmap
 import os
 import sys
+import time
 
 import torch
 
@@ -262,6 +263,29 @@ class SharedHostTensorAllocator(HostTensorAllocator):
             buffer = None
             raise
         failures = [outcome for outcome in outcomes if outcome is not None]
+        if size == 2 and len(failures) == 1:
+            if failure is not None:
+                initial_failure = failure
+                # Keep the peer's pin alive while this rank retries the same buffer.
+                time.sleep(1)
+                try:
+                    _cuda_host_register(buffer)
+                except Exception as exc:
+                    failure = f"{initial_failure}; retry rank {rank}: {exc!r}"
+                else:
+                    failure = None
+            outcomes = [None] * size
+            try:
+                torch.distributed.all_gather_object(
+                    outcomes, failure, group=group.cpu_group
+                )
+            except BaseException:
+                if failure is None:
+                    _cuda_host_unregister(buffer)
+                self.release()
+                buffer = None
+                raise
+            failures = [outcome for outcome in outcomes if outcome is not None]
         if failures:
             # A successful local registration must not survive a peer failure.
             if failure is None:
