@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     HostTensorAllocator,
     _cuda_host_register,
     _cuda_host_unregister,
+    _cuda_last_error,
 )
 from sglang.srt.mem_cache.storage.mmap import alloc_shm
 
@@ -238,10 +239,29 @@ class SharedHostTensorAllocator(HostTensorAllocator):
         group = _share_group()
         rank, size = group.rank_in_group, group.world_size
         failure = None
+        registered = False
+        attempted = False
+        first_rc = None
         try:
-            _cuda_host_register(buffer)
+            if size == 2:
+                previous_error = _cuda_last_error()
+                if previous_error != 0:
+                    failure = f"rank {rank}: preexisting CUDA error rc={previous_error}"
+                else:
+                    attempted = True
+                    _cuda_host_register(buffer)
+                    registered = True
+            else:
+                attempted = True
+                _cuda_host_register(buffer)
+                registered = True
         except Exception as exc:
-            failure = f"rank {rank}: {exc!r}"
+            if not attempted and size == 2:
+                failure = f"rank {rank}: CUDA status lookup failed: {exc!r}"
+            else:
+                if size == 2 and getattr(exc, "rc", None) == 1:
+                    first_rc = 1
+                failure = f"rank {rank}: {exc!r}"
 
         if size == 1:
             if failure is not None:
@@ -257,30 +277,51 @@ class SharedHostTensorAllocator(HostTensorAllocator):
                 outcomes, failure, group=group.cpu_group
             )
         except BaseException:
-            if failure is None:
+            if registered:
                 _cuda_host_unregister(buffer)
             self.release()
             buffer = None
             raise
         failures = [outcome for outcome in outcomes if outcome is not None]
         if size == 2 and len(failures) == 1:
-            if failure is not None:
+            if failure is not None and attempted:
                 initial_failure = failure
                 # Keep the peer's pin alive while this rank retries the same buffer.
                 time.sleep(1)
                 try:
                     _cuda_host_register(buffer)
                 except Exception as exc:
+                    registered = False
                     failure = f"{initial_failure}; retry rank {rank}: {exc!r}"
                 else:
+                    registered = True
                     failure = None
+                    status_failure = None
+                    try:
+                        pending = _cuda_last_error()
+                        if first_rc == 1 and pending == 1:
+                            consumed = _cuda_last_error(consume=True)
+                            if consumed != 1:
+                                status_failure = (
+                                    "CUDA status mismatch: expected rc=1, "
+                                    f"got rc={consumed}"
+                                )
+                        elif pending != 0:
+                            status_failure = f"distinct CUDA error rc={pending}"
+                    except Exception as exc:
+                        status_failure = f"CUDA status failure: {exc!r}"
+                    if status_failure is not None:
+                        failure = (
+                            f"{initial_failure}; retry rank {rank} succeeded; "
+                            f"{status_failure}"
+                        )
             outcomes = [None] * size
             try:
                 torch.distributed.all_gather_object(
                     outcomes, failure, group=group.cpu_group
                 )
             except BaseException:
-                if failure is None:
+                if registered:
                     _cuda_host_unregister(buffer)
                 self.release()
                 buffer = None
@@ -288,7 +329,7 @@ class SharedHostTensorAllocator(HostTensorAllocator):
             failures = [outcome for outcome in outcomes if outcome is not None]
         if failures:
             # A successful local registration must not survive a peer failure.
-            if failure is None:
+            if registered:
                 _cuda_host_unregister(buffer)
             self.release()
             buffer = None
