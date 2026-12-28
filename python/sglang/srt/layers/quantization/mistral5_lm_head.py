@@ -20,18 +20,20 @@ one FP32 scale per output row, BF16 activations, no activation quantization --
 and this module reuses that quantizer for the LeChonk target, with the two
 differences the LeChonk launch needs.
 
-* **The checkpoint weight stays where it is.** Flash-Next replaces the resident
-  ``lm_head`` Parameter with the FP8 one. The LeChonk target cannot: the bundled
-  MTP draft shares that Parameter (with FR-Spec it takes a hot-vocabulary row
-  selection of it), and either way the draft must keep reading BF16 rows. So the
-  FP8 values and their scales are a derived, model-local, non-persistent buffer
-  next to the untouched Parameter, and the non-opted path is untouched.
+* **The target checkpoint weight stays where it is.** Flash-Next replaces the resident
+  ``lm_head`` Parameter with the FP8 one. The LeChonk target cannot replace its
+  full BF16 Parameter because unmapped draft sharing and the control path use it.
+  With FR-Spec, the worker first selects ordered BF16 hot rows and the MTP draft
+  packs those into its own FP8 Parameter. The target's full-head FP8 values and
+  scales remain a derived, model-local, non-persistent buffer next to that
+  untouched Parameter, and the non-opted path is untouched.
 * **The logits are FP32, written once.** The LeChonk recipe runs
   ``--enable-fp32-lm-head``, under which the shared ``_compute_lm_head`` refuses
-  a rowwise-FP8 head rather than round to BF16 and cast. This head is never FP8
-  *on the Parameter*, so that refusal is not what selects it; the FP32 result is
-  carried by this module's own FP32 output allocation (Triton casts implicitly,
-  so nothing at the store enforces it) and by requiring the flag at prepare.
+  a rowwise-FP8 head rather than round to BF16 and cast. The target's derived
+  head is never FP8 *on its Parameter*, so that refusal is not what selects it;
+  the FP32 result is carried by this module's own FP32 output allocation (Triton
+  casts implicitly, so nothing at the store enforces it) and by requiring the
+  flag at prepare.
 
 The kernel is ``hillclimb_wide_gemm._w8a16_mtile_kernel`` (this fork's wide
 W8A16 tile patch over the donor GEMV, ``aiueo52/sglang-rtxpro6000``
@@ -39,8 +41,8 @@ W8A16 tile patch over the donor GEMV, ``aiueo52/sglang-rtxpro6000``
 widened: FP32 accumulator times FP32 row scale, stored to FP32. Its row buckets
 are the output-head tiles that work measured, restated here for this shape and
 width -- candidates, not Nano measurements; the SM120 sweep is owed. Nothing is
-calibrated and nothing else is quantized: the FP8 rows are the resident BF16
-rows, packed once per finalization.
+calibrated and nothing else is quantized: the FP8 rows come from the resident
+BF16 rows, packed once when the target or selected draft head is finalized.
 
 Selection is one key of the launch's existing ``--json-model-override-args``
 map (see :data:`OVERRIDE_KEY`), read once per model construction, and the
@@ -50,8 +52,9 @@ the paired-MXFP8 configuration, exact SM120) is
 the model file: an explicit request that cannot run raises at weight
 finalization instead of serving the control. Per-call misses are individual and
 quiet -- no buffer, a bias, a LoRA-wrapped head, more rows than
-:data:`MAX_ROWS`, a non-row-major activation -- and the caller keeps the
-standard operator it uses today. Device parity, graph replay and
+:data:`MAX_ROWS`, a non-row-major activation -- and the target caller keeps the
+standard operator it uses today (the mapped MTP caller chunks instead). Device
+parity, graph replay and
 acceptance-rate quality remain to be measured on hardware; the CPU checks cover
 the request parse, the screens and the launch plan.
 """
@@ -102,11 +105,9 @@ OVERRIDE_KEY = "pennyroyal_fp8_lm_head"
 #: from the graph-visible storage manifest, which walks the two registries.
 PREPARED_ATTR = "_mistral5_fp8_head"
 
-#: Row ceiling of the FP8 launch, the widest verification step of the launch
-#: family this was asked for: at verification width four, 1, 6, 7 and 16
-#: requests occupy 4, 24, 28 and 64 rows (graph padding included). Above it the
-#: caller's standard operator runs; a wide prefill that asks for per-token
-#: logprobs is that call, and it is compute-bound on BF16 anyway.
+#: Per-call row ceiling of the Nano FP8 kernel. The target falls back to its
+#: standard operator above it; the mapped MTP processor chunks through this same
+#: kernel so its normal FP32 path has no new batch-width restriction.
 MAX_ROWS = 64
 
 # (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) per row bucket, taken from
@@ -239,9 +240,9 @@ def prepare_lm_head(weight: torch.Tensor) -> Mistral5Fp8Head:
 
     The FP8 buffers must not come from a graph's private pool, and a CUDA weight
     has to be on this thread's current device already, so the capture check is
-    about that device's stream rather than some other device's. Every row of
-    the vocabulary is quantized -- the target scores the full vocab, and the
-    hot-vocabulary reduction belongs to the draft alone.
+    about that device's stream rather than some other device's. The target call
+    quantizes every resident row; the mapped MTP call quantizes its already-
+    selected hot rows through this same routine.
     """
     if weight.device.type == "cuda":
         if weight.device.index is not None and (

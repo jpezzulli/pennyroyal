@@ -25,19 +25,19 @@ paged layout the DSA scoring kernels read:
 ``[64 x index_head_dim fp8 keys][64 x fp32 scales]``.
 
 With ``--kv-cache-dtype fp8_e4m3`` the same layer also keeps the attention cache's
-own exponents: four FP32 power-of-two scales per slot (``[sk0, sk1, sv0, sv1]``,
-one per 128 K/V values -- Mistral's native 528-byte FP8 KV row, whose payload
-halves live in the backing MHA pool and whose scales live here, 16 bytes per token
-per attention layer). ``set_kv_buffer`` is the only writer of both halves, so a K/V
-row and its exponents cannot disagree; see
+own exponents: four uint8 biased IEEE-754 exponent bytes per slot
+(``[sk0, sk1, sv0, sv1]``, one per 128 K/V values -- Mistral's native 528-byte FP8
+KV row, whose payload halves live in the backing MHA pool and whose exponent bytes
+live here, 4 bytes per token per attention layer). ``set_kv_buffer`` is the only
+writer of both halves, so a K/V row and its exponents cannot disagree; see
 ``layers/attention/mistral5_fp8_kv`` for the quantizer and the scale-aware read.
 
 The sidecar is priced per token (``mistral5_dsa_bytes_per_token``) and added to
 ``get_kv_size_bytes()``, so the memory profiler sizes the token budget with the
 index cache in mind -- nothing here reserves memory the pool does not account
 for. Under ``--kv-cache-dtype fp8_e4m3`` the same call prices the pool's other
-per-token buffer, the 4-float FP32 KV scales, because a price that covered only
-the index cache would grant pages the allocation cannot fit.
+per-token buffer, the four uint8 KV exponent bytes, because a price that covered
+only the index cache would grant pages the allocation cannot fit.
 
 Two units matter and are not the same. ``--page-size`` may be 64 or any multiple
 of it, so the *backup* unit is the token: ``get_cpu_copy`` / ``load_cpu_copy`` carry
@@ -76,11 +76,13 @@ MISTRAL5_DSA_INDEX_PAGE = 64
 MISTRAL5_DSA_INDEX_SCALE_BYTES = 4
 # The pool's other per-token buffer, allocated only when the KV dtype is
 # torch.float8_e4m3fn (what ``--kv-cache-dtype fp8_e4m3``, and mxfp8 off HIP,
-# resolve to): one UE8M0 power-of-two FP32 scale per 128-element block, so
-# [sk0, sk1, sv0, sv1] -- 4 floats -- for the 256 K + 256 V row that index
-# keys. Pricing and allocation both read these two numbers.
-MISTRAL5_DSA_KV_SCALE_FLOATS = 4
-MISTRAL5_DSA_KV_SCALE_BYTES = MISTRAL5_DSA_KV_SCALE_FLOATS * 4
+# resolve to): one raw biased IEEE-754 exponent byte per 128-element block, so
+# [sk0, sk1, sv0, sv1] -- four bytes -- for the 256 K + 256 V row that index
+# keys use. The byte width is the single storage-size source for pricing, allocation,
+# page views and host mirrors; the index cache keeps its own FP32 scales.
+MISTRAL5_DSA_KV_SCALE_BYTES = 4
+# Retain the existing public count under its old name; it is the same four entries.
+MISTRAL5_DSA_KV_SCALE_FLOATS = MISTRAL5_DSA_KV_SCALE_BYTES
 
 __all__ = [
     "Mistral5DsaTokenToKVPool",
@@ -121,11 +123,11 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
         """Sidecar bytes per token across ``num_layers`` DSA layers.
 
         The packed index cache (``index_head_dim`` key bytes + the FP32 scale)
-        is always there. The FP32 KV scales are there only when ``kv_dtype`` is
-        the dtype that allocates them -- see :meth:`allocates_kv_scales` -- so a
-        BF16 run is not charged for a buffer it never allocates. Left as the
-        index cache alone when ``kv_dtype`` is not given, which is what the
-        kernels' own packed-row width prices.
+        is always there. The uint8 KV exponent bytes are there only when
+        ``kv_dtype`` is the dtype that allocates them -- see
+        :meth:`allocates_kv_scales` -- so a BF16 run is not charged for a buffer it
+        never allocates. Left as the index cache alone when ``kv_dtype`` is not
+        given, which is what the kernels' own packed-row width prices.
         """
         per_layer = int(index_head_dim) + MISTRAL5_DSA_INDEX_SCALE_BYTES
         if Mistral5DsaTokenToKVPool.allocates_kv_scales(kv_dtype):
@@ -226,7 +228,7 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
                 dtype=torch.uint8,
                 device=device,
             )
-            # Per-token block-128 UE8M0 power-of-two FP32 KV scales
+            # Per-token block-128 raw biased IEEE-754 exponent bytes
             # [sk0, sk1, sv0, sv1] for the --kv-cache-dtype fp8_e4m3 layout.
             # Kept page-aligned so a layer views cleanly as
             # [num_kv_pages, page_size * MISTRAL5_DSA_KV_SCALE_BYTES] uint8 for
@@ -236,9 +238,9 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
                     (
                         len(full_attention_layer_ids),
                         num_kv_pages * page_size,
-                        MISTRAL5_DSA_KV_SCALE_FLOATS,
+                        MISTRAL5_DSA_KV_SCALE_BYTES,
                     ),
-                    dtype=torch.float32,
+                    dtype=torch.uint8,
                     device=device,
                 )
                 if self.allocates_kv_scales(dtype)
@@ -353,7 +355,7 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
             )
 
     def get_kv_scale_rows(self, layer_id: int) -> torch.Tensor:
-        """One layer's E4M3 KV scales as ``[num_slots, 4]`` FP32 rows."""
+        """One layer's E4M3 KV exponent bytes as ``[num_slots, 4]`` uint8 rows."""
         if self.kv_scales is None:
             raise ValueError(
                 "this pool has no E4M3 KV scale buffer (launch with "
@@ -436,12 +438,16 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
     def _write_kv_scale_rows(
         self, layer_id: int, loc: torch.Tensor, scales: torch.Tensor
     ) -> None:
-        """Scatter ``[tokens, 4]`` exponents into one layer's scale rows."""
+        """Scatter ``[tokens, 4]`` exponent bytes into one layer's scale rows."""
         rows = self.get_kv_scale_rows(layer_id)
         if scales.shape[0] != loc.numel():
             raise ValueError(f"{scales.shape[0]} scale rows for {loc.numel()} KV slots")
+        if scales.dtype is not rows.dtype:
+            raise TypeError(f"expected uint8 scale rows, got {scales.dtype}")
         rows.index_copy_(
-            0, loc.to(device=rows.device, dtype=torch.long), scales.to(rows.dtype)
+            0,
+            loc.to(device=rows.device, dtype=torch.long),
+            scales.to(device=rows.device),
         )
 
     # ----------------------------------------------------------------- writes
@@ -491,7 +497,9 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
             # The E4M3 payload moved with it: a K/V row relocated without its
             # exponents dequantizes against whatever scale the destination held,
             # which is wrong by a power of two rather than visibly absent.
-            self.kv_scales[:, tgt_flat] = self.kv_scales[:, src_flat]
+            self.kv_scales[:, tgt_flat.to(self.kv_scales.device)] = self.kv_scales[
+                :, src_flat.to(self.kv_scales.device)
+            ]
 
     # ------------------------------------------------------- retraction offload
 
@@ -520,6 +528,17 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
 
     def load_cpu_copy(self, cache_cpu, indices, mamba_indices=None):
         kv_cpu, mamba_cpu, index_cpu, scales_cpu = cache_cpu
+        if (
+            len(indices) != 0
+            and scales_cpu is not None
+            and self.kv_scales is not None
+            and scales_cpu.dtype is not torch.uint8
+        ):
+            raise TypeError(
+                f"expected uint8 KV exponent snapshot, got {scales_cpu.dtype}"
+            )
+        # The base restore mutates the live K/V payload, so reject an old FP32
+        # scale snapshot before that mutation can make the two halves disagree.
         super().load_cpu_copy((kv_cpu, mamba_cpu), indices, mamba_indices=mamba_indices)
         if len(indices) == 0:
             return

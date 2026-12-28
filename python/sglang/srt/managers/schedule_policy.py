@@ -41,6 +41,8 @@ from sglang.srt.layers.utils.cp_utils import is_prefill_context_parallel_enabled
 from sglang.srt.managers.schedule_batch import (
     Req,
     ScheduleBatch,
+    _compute_mamba_bigram_raw_limit,
+    _uses_mamba_bigram,
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocator.hisparse import (
@@ -152,12 +154,16 @@ def match_prefix_for_req(
     # this request's SWA ring. No-op for other layouts.
     reprefill_tail = tree_cache.swa_reprefill_tail_tokens()
     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
+    mamba_bigram = _uses_mamba_bigram(tree_cache)
+    if mamba_bigram:
+        key_limit = _compute_mamba_bigram_raw_limit(req, len(token_ids), reprefill_tail)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=RadixKey(
                 token_ids=token_ids,
                 extra_key=req.extra_key,
+                is_bigram=mamba_bigram,
                 limit=key_limit,
                 cache_salt=req.cache_salt,
             ),

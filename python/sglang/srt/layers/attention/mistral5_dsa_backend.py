@@ -62,7 +62,8 @@ SM120 attention support and limits
   read from the buffers a replay updates, this step's K/V, index keys and
   block scales stored through every spec-V2-mapped location *before*
   selection. Stock captured steps use the paged selection; eligible bundled
-  W4 verifiers use grouped b12x selection. Upstream ports this through its
+  native W2..W8 verifiers use grouped b12x selection; native TP2 uses stable
+  ties at every width. Upstream ports this through its
   DeepGEMM/TRT-LLM
   verify readers, which ship no SM120 builds, so the adaptation is to this
   tree's own scoring, selection and cache. A tree (top-k>1) or ragged verify
@@ -248,7 +249,7 @@ def _dsa_indexer_choice(runner: ModelRunner) -> str:
 
 
 def _native_b12x_tp2(runner: ModelRunner, text_config) -> bool:
-    """Whether explicit bundled selection is the fixed native TP2 launch."""
+    """Whether explicit bundled selection is the native TP2 launch."""
     try:
         parallel = get_parallel()
         if parallel.attn_tp_size != 2 or getattr(parallel, "world_size", 1) != 2:
@@ -297,17 +298,13 @@ def _native_b12x_tp2(runner: ModelRunner, text_config) -> bool:
         return False
 
     spec = get_spec()
-    if spec.speculative_num_steps != 3 or spec.speculative_adaptive:
+    if _native_verify_width(runner) == 0:
         return False
     # A missing draft override inherits the target's resolved FP8 choice;
     # any explicit draft override must name the same E4M3 format.
     if spec.speculative_draft_kv_cache_dtype not in (None, "fp8_e4m3"):
         return False
-    return (
-        _bundled_native_mtp_draft(runner)
-        and _draft_revision_pin_matches()
-        and _native_w4_target_verify_launch(runner)
-    )
+    return _bundled_native_mtp_draft(runner) and _draft_revision_pin_matches()
 
 
 def _b12x_refusal(
@@ -429,6 +426,43 @@ def _native_w4_target_verify_launch(model_runner: ModelRunner) -> bool:
             and spec.speculative_num_draft_tokens == 4
         )
     except (AssertionError, AttributeError, ValueError):
+        return False
+
+
+def _native_verify_width(model_runner: ModelRunner) -> int:
+    """The configured width of the native fixed-chain verify, or zero.
+
+    EAGLE's adaptive worker publishes each candidate's steps and width through
+    ``get_spec`` while it builds and restores a runtime state. Read that live
+    per-state value rather than the launch-max server argument.
+    """
+    try:
+        spec = get_spec()
+        steps = int(spec.speculative_num_steps)
+        width = int(spec.speculative_num_draft_tokens)
+        if (
+            model_runner.is_draft_worker
+            or model_runner.spec_algorithm != SpeculativeAlgorithm.EAGLE
+            or int(spec.speculative_eagle_topk) != 1
+            or width != steps + 1
+            or not 2 <= width <= 8
+        ):
+            return 0
+        return width
+    except (AssertionError, AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _native_chain_metadata_matches(spec_info, width: int) -> bool:
+    """Whether a verify input explicitly describes this native W chain."""
+    try:
+        return (
+            int(spec_info.spec_steps) == width - 1
+            and int(spec_info.topk) == 1
+            and int(getattr(spec_info, "tree_topk", 1)) == 1
+            and int(getattr(spec_info, "num_tokens_per_req", width)) == width
+        )
+    except (AssertionError, AttributeError, TypeError, ValueError):
         return False
 
 
@@ -940,6 +974,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
 
     def __init__(self, model_runner: ModelRunner, dense_backend: AttentionBackend):
         self._dense_backend = dense_backend
+        self._model_runner = model_runner
         self.device = model_runner.device
         text_config = model_runner.model_config.hf_text_config
         self.is_fp8_kv = _resolve_kv_cache_layout(model_runner)
@@ -1080,17 +1115,18 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         # on the stock selection. Injected directly by the CPU mapping tests, so
         # the dispatch reads this attribute and nothing else decides it.
         self._b12x_bundled = _dsa_indexer_choice(model_runner) == DSA_INDEXER_B12X
-        # Audit once at construction; selection reads only this fixed proof.
+        # Audit once at construction; every width of a native TP2 state reuses it.
         self._b12x_stable_ties = self._b12x_bundled and _native_b12x_tp2(
             model_runner, text_config
         )
         self._b12x = _new_b12x_indexer(
             model_runner, text_config, native_tp2=self._b12x_stable_ties
         )
-        # Dense FlashInfer graph storage is unused only when the actual W4
+        # Dense FlashInfer graph storage is unused only when the actual native
         # verify plan can take the bundled b12x route. Keep this launch proof
         # separate from _verify_b12x_w4, which metadata planning sets later.
-        self._dense_graph_state_is_dead = (
+        self._dense_graph_state_width = 0
+        if (
             self._dense_verify_prep_is_dead
             and self._b12x_bundled
             and self._b12x is not None
@@ -1100,8 +1136,13 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             and self.index_n_heads == 4
             and self.index_head_dim == 128
             and self.index_topk == 2048
-            and _native_w4_target_verify_launch(model_runner)
-        )
+        ):
+            self._dense_graph_state_width = (
+                4
+                if _native_w4_target_verify_launch(model_runner)
+                else _native_verify_width(model_runner)
+            )
+        self._dense_graph_state_is_dead = self._dense_graph_state_width > 0
         # The fused score-selection pass of ``_select_slots``: the head reduction,
         # the key scale, the -inf padding and the causal mask folded into the one
         # write of the score matrix an eager prefill makes. Decided here, once, so
@@ -1196,11 +1237,12 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         if (
             self._dense_graph_state_is_dead
             and max_bs > 0
-            and max_num_tokens == max_bs * 4
+            and max_num_tokens == max_bs * self._dense_graph_state_width
         ):
-            # W4 is four rows per request at every capture bucket. The target
-            # EAGLE runner captures TARGET_VERIFY only; eager dense callers use
-            # the dense backend's non-graph wrappers.
+            # The configured width is fixed for this backend's capture state at
+            # every capture bucket. The target EAGLE runner captures TARGET_VERIFY
+            # only;
+            # eager dense callers use the dense backend's non-graph wrappers.
             return None
         return self._dense_backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
@@ -1349,7 +1391,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
 
         Like a captured decode, a captured stock verify step plans for the whole
         clamped table and ranks through the paged selection. An eligible bundled
-        W4 plan uses grouped b12x selection instead; its per-row bounds
+        native W2..W8 plan uses grouped b12x selection instead; its per-row bounds
         are copied out of the graph, from the batch's ``positions`` buffer into
         this backend's per-bucket buffer, at every plan -- capture, each
         replay's out-of-graph init after the replay refreshed the buffers, and
@@ -1414,25 +1456,42 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                     f"{draft_token_num} is not that product; a ragged or tree "
                     "verify layout reaches this shape."
                 )
-            use_b12x_w4 = (
+            # Fixed W4 keeps its legacy metadata gate; adaptive W4 must still
+            # follow the active per-state width published by EAGLE.
+            try:
+                adaptive = bool(getattr(get_spec(), "speculative_adaptive", False))
+            except (AssertionError, AttributeError, TypeError, ValueError):
+                adaptive = False
+            legacy_w4 = draft_token_num == 4 and not adaptive
+            use_b12x_native = (
                 self._b12x is not None
-                and draft_token_num == 4
+                and 2 <= draft_token_num <= 8
                 and self.is_fp8_kv
                 and self.page_size == MISTRAL5_DSA_INDEX_PAGE
                 and (self._dense_verify_prep_is_dead or self._b12x_stable_ties)
+                and (
+                    legacy_w4
+                    or (
+                        draft_token_num == _native_verify_width(self._model_runner)
+                        and (
+                            draft_token_num == 4
+                            or _native_chain_metadata_matches(spec, draft_token_num)
+                        )
+                    )
+                )
                 and _draft_revision_pin_matches()
                 and self.index_n_heads == 4
                 and self.index_head_dim == 128
                 and self.index_topk == 2048
             )
-            if not use_b12x_w4:
+            if not use_b12x_native:
                 raise NotImplementedError(
                     "Mistral 5 DSA target-verify selection does not run through the "
                     f"{DSA_INDEXER_B12X} index on this launch: only the explicitly "
-                    "bundled FP8-KV, 64-page native uniform W4 SM120 TP1 or approved "
-                    "native TP2 launch is supported. Another draft, a tree, ragged "
-                    "or missing metadata, "
-                    "another width, or malformed rows are refused; remove the "
+                    "bundled FP8-KV, 64-page native uniform W2..W8 SM120 TP1 or "
+                    "native TP2 W2..W8 launch is supported. Another draft, a "
+                    "tree, ragged or missing metadata, another width, or malformed "
+                    "rows are refused; remove the "
                     f"{DSA_INDEXER_OVERRIDE} choice to use the selection this tree "
                     "already runs."
                 )
@@ -1442,7 +1501,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             request_map = self._verify_request_map(num_rows, draft_token_num)
             self.rows = _Mistral5DsaRows(
                 requests=request_map,
-                context_lens=self._verify_context_bounds(forward_batch, num_rows),
+                context_lens=self._verify_context_bounds(
+                    forward_batch, num_rows, draft_token_num
+                ),
                 spans=[draft_token_num] * num_requests,
             )
             if num_rows == 0:
@@ -1510,7 +1571,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._verify_row_width = draft_token_num
         self.rows = _Mistral5DsaRows(
             requests=self._verify_request_map(num_rows, draft_token_num),
-            context_lens=self._verify_context_bounds(forward_batch, num_rows),
+            context_lens=self._verify_context_bounds(
+                forward_batch, num_rows, draft_token_num
+            ),
             spans=[draft_token_num] * num_requests,
         )
         if in_capture:
@@ -1551,7 +1614,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         return cached
 
     def _verify_context_bounds(
-        self, forward_batch: ForwardBatch, num_rows: int
+        self, forward_batch: ForwardBatch, num_rows: int, draft_token_num: int
     ) -> torch.Tensor:
         """``positions[i] + 1`` per row, copied into the plan's own buffer.
 
@@ -1562,10 +1625,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         dummy forever; an out-of-graph value read from it would be the
         warmup's, not the replay's.
         """
-        buffer = self._verify_context_buffers.get(num_rows)
+        key = (num_rows, draft_token_num)
+        buffer = self._verify_context_buffers.get(key)
         if buffer is None:
             buffer = torch.empty(num_rows, dtype=torch.int32, device=self.device)
-            self._verify_context_buffers[num_rows] = buffer
+            self._verify_context_buffers[key] = buffer
         buffer.copy_(forward_batch.positions[:num_rows].to(torch.int64) + 1)
         return buffer
 
@@ -1800,15 +1864,17 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 )
                 if not self._verify_w4_logged:
                     logger.info(
-                        "Mistral 5 DSA target-verify W4: bundled b12x grouped "
-                        "selection succeeded"
+                        "Mistral 5 DSA target-verify W%d: bundled b12x grouped "
+                        "selection succeeded",
+                        self._verify_row_width,
                     )
                     self._verify_w4_logged = True
                 return slots, valid
             if self._b12x_bundled or self._b12x is not None:
                 raise NotImplementedError(
                     "Mistral 5 DSA target-verify selection has no eligible "
-                    "bundled W4 b12x route; check the verify plan."
+                    "bundled W4 b12x route or supported native W2..W8 route; "
+                    "check the verify plan."
                 )
         if self._b12x_take_over(forward_batch):
             return self._select_slots_b12x(
@@ -1969,7 +2035,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         deliberately does not opt captured EXTEND into fused prefill; that graph
         path remains unsupported. Target verification is handled before this
         helper:
-        only an eligible bundled W4 plan uses grouped selection; unsupported
+        only an eligible bundled native plan uses grouped selection; unsupported
         b12x verifies are refused by the planner.
         """
         if self._b12x is None:
@@ -2036,11 +2102,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         rows: _Mistral5DsaRows,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select four consecutive query rows per request in one grouped call.
+        """Select W consecutive query rows per request in one grouped call.
 
         ``rows.requests`` is a compact request id, whereas the page table and
         the final slot gather use the live pool rows in ``req_pool_indices``.
-        The page bound is the maximum of each four-row group's device lengths;
+        The page bound is the maximum of each W-row group's device lengths;
         the indexer still receives every row's own causal length. No full-width
         score matrix or per-query page table is needed.
 
@@ -2054,14 +2120,16 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 index_q_fp8.new_empty((0, self.index_topk), dtype=torch.int32),
                 torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
             )
-        if num_rows % 4:
+        draft_token_num = rows.spans[0] if rows.spans else 0
+        if not 2 <= draft_token_num <= 8 or num_rows % draft_token_num:
             raise ValueError(
-                f"W4 b12x selection needs four rows per request, got {num_rows}"
+                f"grouped b12x selection needs a uniform W2..W8 row width; "
+                f"got {num_rows} rows and spans={rows.spans}"
             )
-        num_requests = num_rows // 4
+        num_requests = num_rows // draft_token_num
         if (
             len(rows.spans) != num_requests
-            or any(span != 4 for span in rows.spans)
+            or any(span != draft_token_num for span in rows.spans)
             or rows.requests.ndim != 1
             or rows.context_lens.ndim != 1
             or forward_batch.req_pool_indices.ndim != 1
@@ -2070,7 +2138,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             or forward_batch.req_pool_indices.shape[0] < num_requests
         ):
             raise ValueError(
-                "W4 b12x selection needs [4]*B rows and matching live row "
+                f"W{draft_token_num} b12x selection needs "
+                f"[{draft_token_num}]*B rows and matching live row "
                 f"metadata; got {num_rows} query rows, spans={rows.spans}, "
                 f"requests={tuple(rows.requests.shape)}, "
                 f"lengths={tuple(rows.context_lens.shape)}, "
@@ -2085,7 +2154,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         lengths = lengths.to(torch.int32).contiguous()
         request_ids = request_ids.to(torch.int32).contiguous()
         table_rows = forward_batch.req_pool_indices[:num_requests]
-        page_lengths = lengths.reshape(num_requests, 4).max(dim=1).values
+        page_lengths = lengths.reshape(num_requests, draft_token_num).max(dim=1).values
         width = min(width, self._paged_score_width())
         page_table = self._b12x_page_table(table_rows, width, page_lengths).contiguous()
         packed = self._kv_pool.get_index_k_packed_buffer(layer.layer_id)
@@ -2472,20 +2541,40 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         slots, valid_lens = self._select_slots(
             layer, forward_batch, index_q_fp8, index_weights, rows, width
         )
+        verify_width = getattr(self, "_verify_row_width", 0)
         if (
             getattr(self, "_verify_b12x_w4", False)
             and forward_batch.forward_mode.is_target_verify()
+            and 2 <= verify_width <= 8
+            and len(rows.spans) > 0
+            and all(span == verify_width for span in rows.spans)
+            and sum(rows.spans) == num_rows
             and self.is_fp8_kv
             and num_heads == 16
             and head_dim == 256
         ):
-            num_splits = {4: 32, 8: 22, 12: 15, 16: 23}.get(num_rows)
+            num_splits = {
+                2: 64,
+                3: 60,
+                4: 32,
+                5: 37,
+                6: 31,
+                7: 26,
+                8: 22,
+                9: 37,
+                10: 37,
+                12: 15,
+                14: 26,
+                15: 24,
+                16: 23,
+            }.get(num_rows)
             if num_splits is not None:
                 # Split-KV changes softmax reduction order; deterministic mode
                 # retains the direct reader with the selected slots and lengths.
                 if get_exec().deterministic.enable_deterministic_inference:
                     return self._attend(q, layer, slots, valid_lens)
-                # C4's tested 23-way W4 split; C5+ keeps the current reader.
+                # Measured split counts by physical query count; no entry means
+                # the direct reader.
                 from sglang.kernels.ops.attention.mistral5_w4_splitkv import (
                     sparse_mqa_attention_fp8_w4,
                 )

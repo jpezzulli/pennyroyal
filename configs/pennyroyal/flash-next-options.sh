@@ -98,9 +98,73 @@ pennyroyal_launch_options() {
       -h|--help)
         if [[ "$caller" == lechonk ]]; then pennyroyal_lechonk_help; else pennyroyal_flash_next_help; fi
         exit 0 ;;
+      --speculative-adaptive)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        if [[ -n "${seen[$1]+set}" ]]; then
+          echo "$1 was given more than once" >&2; return 2
+        fi
+        seen[$1]=1
+        SERVER_OVERRIDES+=("$1")
+        export SPECULATIVE_ADAPTIVE=true
+        shift
+        continue ;;
+      --speculative-adaptive=*)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        [[ -z "${seen[--speculative-adaptive]+set}" ]] || {
+          echo '--speculative-adaptive was given more than once' >&2; return 2
+        }
+        seen[--speculative-adaptive]=1
+        value="${1#*=}"
+        case "${value,,}" in
+          1|true|yes|y|on)
+            SERVER_OVERRIDES+=("--speculative-adaptive")
+            export SPECULATIVE_ADAPTIVE=true
+            ;;
+          0|false|no|n|off)
+            export SPECULATIVE_ADAPTIVE=false
+            ;;
+          *)
+            echo '--speculative-adaptive accepts true or false' >&2
+            return 2
+            ;;
+        esac
+        shift
+        continue ;;
       --suppress-metrics-access-log)
         [[ "$caller" != mounted ]] || { echo "Unknown option: $1" >&2; return 2; }
         SERVER_OVERRIDES+=("$1")
+        shift
+        continue ;;
+      --speculative-use-rejection-sampling)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        [[ -z "${seen[--speculative-use-rejection-sampling]+set}" ]] || {
+          echo "$1 was given more than once" >&2; return 2
+        }
+        seen[--speculative-use-rejection-sampling]=1
+        SERVER_OVERRIDES+=("$1")
+        export SPECULATIVE_USE_REJECTION_SAMPLING=true
+        shift
+        continue ;;
+      --speculative-use-rejection-sampling=*)
+        [[ "$caller" == lechonk ]] || { echo "Unknown option: $1" >&2; return 2; }
+        [[ -z "${seen[--speculative-use-rejection-sampling]+set}" ]] || {
+          echo '--speculative-use-rejection-sampling was given more than once' >&2; return 2
+        }
+        seen[--speculative-use-rejection-sampling]=1
+        value="${1#*=}"
+        case "${value,,}" in
+          1|true|yes|y|on)
+            SERVER_OVERRIDES+=("--speculative-use-rejection-sampling")
+            export SPECULATIVE_USE_REJECTION_SAMPLING=true
+            ;;
+          0|false|no|n|off)
+            export SPECULATIVE_USE_REJECTION_SAMPLING=false
+            ;;
+          *)
+            echo '--speculative-use-rejection-sampling accepts true or false' >&2
+            return 2
+            ;;
+        esac
         shift
         continue ;;
       --*=*) name="${1%%=*}"; value="${1#*=}"; shift ;;
@@ -129,6 +193,8 @@ pennyroyal_launch_options() {
         --mtp-policy|--online-fp8|--ple-*|--reasoning-effort|--qsa-stall-diagnostics)
           echo "$name is a Flash-Next option" >&2; return 2 ;;
         --moe-runner-backend) SERVER_OVERRIDES+=("$name" "$value"); continue ;;
+        --speculative-adaptive-config|--speculative-num-steps|--speculative-eagle-topk|--speculative-num-draft-tokens)
+          SERVER_OVERRIDES+=("$name" "$value"); continue ;;
       esac
     fi
     case "$name" in

@@ -110,8 +110,7 @@ MODES BOUNDED HERE (serial forward on TP1 and the exact native TP2 launch):
   (``kernels/ops/attention/gdp_sm120_verify``, adapted with credit from the same
   vLLM-Moet tooling's parallel-W verify kernel, with the live / scratch split
   cross-checked against upstream PR 59418's Triton verify kernel): ONE launch walks
-  all four tokens of a request's draft chain (three draft tokens plus the token
-  already decoded -- the Nano MTP width) and writes the state after each token
+  all W tokens of a request's draft chain (W=2..8) and writes the state after each token
   straight into the positional ``intermediate_ssm`` rows the shared commit reads,
   so the per-token ``gdp_gates`` / ``gdp_expand_to_gdn`` / FLA launch / snapshot
   copy quartet collapses to one kernel. It never writes the live pool row: the
@@ -1080,7 +1079,7 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         # window nor its snapshot is written. Fixed shapes throughout, and the
         # sentinel comes from the base (``self.pad_slot_id``).
         # The lean staging is only taken on the eligible path: the proven
-        # uniform W4 chain (ragged layouts and trees were refused above), the
+        # uniform W2..W8 chain (ragged layouts and trees were refused above), the
         # local head layout (24 at TP1, 12 at exact native TP2), int32 indices
         # and a BF16 CUDA row block of unit channel stride. TP2 also proves the
         # 8,448-channel conv view and its 9,280-row parent (or an already packed
@@ -1099,7 +1098,7 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         )
         lean = (
             self.verify_lean_staging
-            and num_draft_tokens == 4
+            and num_draft_tokens in range(2, 9)
             and layer.num_v_heads == self.gdp_num_local_heads
             and slots.dtype is torch.int32
             and mixed_qkv.is_cuda
@@ -1214,8 +1213,8 @@ class Mistral5GDPAttnBackend(MambaAttnBackendBase):
         state = layer_cache.temporal[slots.to(torch.long).clamp(min=0)].float()
         # ponytail: one recurrent launch + one snapshot copy per draft token, on a
         # gathered state copy. Upgrade path: the SM120 fused chain kernel above, one
-        # launch for a four-token chain; anything wider (or any other geometry) is
-        # what this loop is for.
+        # launch for a W2..W8 chain; anything outside that width (or any other
+        # geometry) is what this loop is for.
         for step in range(num_draft_tokens):
             q_exp, k_exp, v_exp, g_exp, b_exp = gdp_expand_to_gdn(
                 query[:, step],
@@ -1989,8 +1988,8 @@ class Mistral5GDPMixer(nn.Module):
         # The fused backend takes the strided in_proj row view directly; so
         # does the lean target-verify handoff, once this mixer has cached the
         # selected Nano geometry and the SM120 device fact and this step is a
-        # uniform W4 verify (W3 / NEXTN steps=2 and ragged layouts keep the
-        # packed block) on a BF16 CUDA projection at unit channel stride. TP2
+        # uniform W2..W8 verify (ragged layouts keep the packed block) on a BF16
+        # CUDA projection at unit channel stride. TP2
         # additionally proves the trimmed logical view and its physical row
         # stride. A strided view that finds an ineligible backend is re-packed
         # by the verify conv itself, so no consumer sees an unexpected layout.
@@ -2011,7 +2010,7 @@ class Mistral5GDPMixer(nn.Module):
             and projected.dtype is torch.bfloat16
             and mixed_vkq.stride(1) == 1
             and (not self.native_tp2 or tp2_handoff_layout)
-            and getattr(spec_info, "draft_token_num", 0) == 4
+            and getattr(spec_info, "draft_token_num", 0) in range(2, 9)
             and getattr(spec_info, "ragged_verify_layout", None) is None
         )
         # Ordinary EXTEND can use this read-only view with the native local

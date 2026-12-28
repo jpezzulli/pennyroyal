@@ -75,7 +75,7 @@ use super::openai::{
 };
 use crate::message::finish_reason::{FinishReason, Matched};
 use crate::message::ids::Rid;
-use crate::message::request::{GenerateRequest, MmWorkItem};
+use crate::message::request::{GenerateRequest, MmWorkItem, apply_thinking_budget};
 use crate::message::response::ResponseItem;
 use crate::multi_modality::worker::ContextSlot;
 
@@ -471,6 +471,8 @@ struct Translation {
     raw_tools: Option<Value>,
     /// Lifted past the Dynamo request type, which has no `top_k`.
     top_k: Option<i64>,
+    /// Enforced thinking budget, distinct from the template hint kwargs.
+    thinking_budget: Option<u64>,
 }
 
 /// Python's `_convert_to_chat_completion_request`.
@@ -690,9 +692,11 @@ fn translate(
     let chat: CreateChatCompletionRequest = serde_json::from_value(body)
         .map_err(|error| Failure::invalid(format!("invalid request: {error}")))?;
 
+    let (kwargs, thinking_budget) = thinking_kwargs(state, request, raw)?;
     Ok(Translation {
         chat,
-        kwargs: thinking_kwargs(state, request, raw)?,
+        kwargs,
+        thinking_budget,
         raw_tools: has_tools.then_some(Value::Array(tools)),
         top_k: decoded.top_k,
     })
@@ -757,11 +761,11 @@ fn thinking_kwargs(
     state: &AppState,
     request: &AnthropicCreateMessageRequest,
     raw: &Value,
-) -> Result<Option<Map<String, Value>>, Failure> {
+) -> Result<(Option<Map<String, Value>>, Option<u64>), Failure> {
     let Some(thinking) = &request.thinking else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    let enabled = match thinking.thinking_type.as_str() {
+    let (enabled, thinking_budget) = match thinking.thinking_type.as_str() {
         "enabled" => {
             if let Some(budget) = thinking.budget_tokens {
                 if budget < 1024 {
@@ -769,12 +773,8 @@ fn thinking_kwargs(
                         "thinking.budget_tokens must be >= 1024 (got {budget})"
                     )));
                 }
-                tracing::warn!(
-                    budget,
-                    "Anthropic thinking.budget_tokens is accepted but not enforced"
-                );
             }
-            true
+            (true, thinking.budget_tokens.map(u64::from))
         }
         "adaptive" => {
             if thinking.budget_tokens.is_some() {
@@ -782,7 +782,7 @@ fn thinking_kwargs(
                     "thinking.budget_tokens is not allowed when thinking.type is 'adaptive'",
                 ));
             }
-            true
+            (true, None)
         }
         "disabled" => {
             if thinking.budget_tokens.is_some() {
@@ -797,7 +797,7 @@ fn thinking_kwargs(
                     "thinking.type 'disabled' is not supported by Mistral5 (NemoChonk): reasoning is always on",
                 ));
             }
-            false
+            (false, None)
         }
         other => {
             return Err(Failure::invalid(format!(
@@ -821,10 +821,13 @@ fn thinking_kwargs(
         ));
     }
     let toggle = Value::Bool(enabled);
-    Ok(Some(Map::from_iter([
-        ("thinking".to_string(), toggle.clone()),
-        ("enable_thinking".to_string(), toggle),
-    ])))
+    Ok((
+        Some(Map::from_iter([
+            ("thinking".to_string(), toggle.clone()),
+            ("enable_thinking".to_string(), toggle),
+        ])),
+        thinking_budget,
+    ))
 }
 
 /// Python's `_convert_assistant_thinking_blocks`, minus the re-wrap path: the
@@ -1201,6 +1204,7 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
         kwargs,
         raw_tools,
         top_k,
+        thinking_budget,
     } = translate(state, &decoded.request, decoded)?;
     let prepared = prepare_chat_with_media(state, chat, kwargs, raw_tools);
     let (chat, prompt, mut mm) = match prepared {
@@ -1215,7 +1219,7 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
     let tool_choice = dynamo_tool_choice(&chat.tool_choice);
     let tools_enabled = tools.is_some() && tool_choice != DynamoToolChoice::None;
     let parser = chat_parser(state, tools_enabled).map_err(Failure::invalid)?;
-    let sampling = chat_sampling(
+    let mut sampling = chat_sampling(
         &chat,
         SamplingDefaults::CHAT,
         parser.as_deref(),
@@ -1227,6 +1231,9 @@ async fn run(state: &AppState, decoded: &Decoded, stream: bool) -> Result<Turn, 
         &state.server_args,
     )
     .map_err(Failure::invalid)?;
+    if let Err(error) = apply_thinking_budget(&mut sampling, thinking_budget) {
+        return Err(Failure::invalid(error.to_string()));
+    }
     if tools_enabled
         && tools.iter().flatten().any(|tool| tool.strict == Some(true))
         && sampling.structural_tag.is_none()

@@ -16,6 +16,79 @@ use crate::message::ids::Rid;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_u64, error::Error};
 
+/// Read the one custom parameter carried by the thinking-budget transport.
+pub(crate) fn parse_thinking_budget(value: &serde_json::Value) -> Result<u64, Error> {
+    value
+        .as_u64()
+        .ok_or_else(|| Error::Validation("thinking_budget must be a non-negative integer".into()))
+}
+
+/// Extract only `custom_params.thinking_budget`; other custom parameters are
+/// deliberately not forwarded by the chat-shaped APIs.
+pub(crate) fn thinking_budget_from_custom_params(
+    custom_params: Option<&serde_json::Value>,
+) -> Result<Option<u64>, Error> {
+    let Some(serde_json::Value::Object(params)) = custom_params else {
+        return Ok(None);
+    };
+    params
+        .get("thinking_budget")
+        .map(parse_thinking_budget)
+        .transpose()
+}
+
+/// Resolve and, when supplied at the top level, merge a budget without
+/// disturbing any other native custom parameters. Both spellings are read
+/// before merging so a conflict or malformed nested value cannot be hidden.
+pub(crate) fn apply_thinking_budget(
+    sampling: &mut SamplingParams,
+    budget: Option<u64>,
+) -> Result<Option<u64>, Error> {
+    let nested = thinking_budget_from_custom_params(sampling.custom_params.as_ref())?;
+    let effective = match (budget, nested) {
+        (Some(top_level), Some(nested)) if top_level != nested => {
+            return Err(Error::Validation(format!(
+                "conflicting thinking budgets: max_thinking_tokens({top_level}) != custom_params.thinking_budget({nested})"
+            )));
+        }
+        (Some(top_level), _) => Some(top_level),
+        (None, nested) => nested,
+    };
+    if let Some(top_level) = budget {
+        let mut params = match sampling.custom_params.take() {
+            None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+            Some(serde_json::Value::Object(params)) => params,
+            Some(_) => {
+                return Err(Error::Validation("custom_params must be an object".into()));
+            }
+        };
+        params.insert("thinking_budget".into(), serde_json::Value::from(top_level));
+        sampling.custom_params = Some(serde_json::Value::Object(params));
+    }
+    Ok(effective)
+}
+
+/// Check a budget against the effective output cap at the pre-send boundary.
+/// An already-open reasoning block needs one close; otherwise both generated
+/// delimiters are required. The cap is only read, never lowered here.
+pub(crate) fn validate_thinking_budget(
+    budget: Option<u64>,
+    require_reasoning: bool,
+    output_cap: u64,
+) -> Result<(), Error> {
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    let delimiters = if require_reasoning { 1 } else { 2 };
+    let required = budget as u128 + delimiters as u128 + 1; // one answer token
+    if required > output_cap as u128 {
+        return Err(Error::Validation(format!(
+            "thinking_budget {budget} leaves no room for {delimiters} generated delimiters and an answer token within output cap ({output_cap})"
+        )));
+    }
+    Ok(())
+}
+
 /// Hard cap on how many scheduler requests one `/generate` HTTP call may expand
 /// into. Every column below is allocated per item before anything is dispatched,
 /// so this bounds the work — and the resident memory — a single call can ask for.
@@ -67,6 +140,13 @@ pub struct GenerateBody {
     /// [`SamplingParamsInput`].
     #[serde(default)]
     pub sampling_params: Option<SamplingParamsInput>,
+    /// Native per-request thinking budget and reasoning-state controls. These
+    /// remain scalar, as in `GenerateReqInput`, and are applied to every fanned
+    /// request without sharing any mutable sampling state.
+    #[serde(default)]
+    pub max_thinking_tokens: Option<u64>,
+    #[serde(default)]
+    pub require_reasoning: Option<bool>,
     /// Logprob / hidden-state options: a scalar broadcasts to every prompt, a
     /// list is per-prompt (Python `_normalize_logprob_params`).
     #[serde(default)]
@@ -139,6 +219,8 @@ impl GenerateBody {
             input_ids,
             stream,
             sampling_params,
+            max_thinking_tokens,
+            require_reasoning,
             return_logprob,
             logprob_start_len,
             top_logprobs_num,
@@ -224,7 +306,7 @@ impl GenerateBody {
         }
 
         // A list is per-item; a single object broadcasts to every item.
-        let sps: Vec<SamplingParams> = match sampling_params {
+        let mut sps: Vec<SamplingParams> = match sampling_params {
             None => vec![SamplingParams::default(); n],
             Some(SamplingParamsInput::Many(v)) => {
                 if v.len() != n {
@@ -260,6 +342,15 @@ impl GenerateBody {
                 vec![*sp; n]
             }
         };
+
+        let caller_require_reasoning = require_reasoning.unwrap_or(false);
+        let mut require_reasoning_rows = Vec::with_capacity(n);
+        for sampling in &mut sps {
+            let budget = apply_thinking_budget(sampling, max_thinking_tokens)?;
+            // Native's unbudgeted base is false. Only a row with an explicit
+            // budget honors the caller's reasoning state.
+            require_reasoning_rows.push(budget.is_some() && caller_require_reasoning);
+        }
 
         // rid: absent → mint one uuid per item here, so every request carries its
         // final rid from this point on; a single string fans out as `{rid}_{i}`
@@ -365,6 +456,7 @@ impl GenerateBody {
             texts,
             id_lists,
             sps,
+            require_reasoning_rows,
             return_logprobs,
             logprob_start_lens,
             top_logprobs_nums,
@@ -385,6 +477,7 @@ impl GenerateBody {
                 text,
                 input_ids,
                 sampling_params,
+                require_reasoning,
                 return_logprob,
                 logprob_start_len,
                 top_logprobs_num,
@@ -412,8 +505,9 @@ impl GenerateBody {
                 tekken_output_controls: false,
                 sampling_params,
                 stream,
-                // Python `GenerateReqInput` defaults.
-                require_reasoning: false,
+                // Unbudgeted rows keep the base false; budgeted rows honor
+                // the caller without rewriting chat-shaped reasoning state.
+                require_reasoning,
                 return_logprob: return_logprob.unwrap_or(false),
                 logprob_start_len: logprob_start_len.unwrap_or(-1),
                 top_logprobs_num: top_logprobs_num.unwrap_or(0),

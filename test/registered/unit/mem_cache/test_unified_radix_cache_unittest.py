@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.kv_events import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.schedule_policy import match_prefix_for_req
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -374,6 +375,7 @@ def build_fixture(
     enable_session_radix_cache: bool = False,
     tree_page_size: Optional[int] = None,
     mamba_cache_chunk_size: Optional[int] = None,
+    enable_mamba_bigram: bool = False,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
 
@@ -504,6 +506,7 @@ def build_fixture(
         enable_session_radix_cache=enable_session_radix_cache,
         eviction_policy=cfg.eviction_policy,
         is_eagle=cfg.is_eagle,
+        enable_mamba_bigram=enable_mamba_bigram,
     )
     cache = UnifiedRadixCache(params=cache_init_params)
     cache.cache_init_params = cache_init_params
@@ -6466,6 +6469,64 @@ class TestMambaCheckpointGrid(CustomTestCase):
     def test_grid_is_the_chunk_size_without_widening(self):
         cache, _, _ = build_fixture(self.cfg, mamba_cache_chunk_size=64)
         self.assertEqual(self._grid(cache), 64)
+
+    def test_packed_nextn_checkpoint_includes_successor_token(self):
+        n = 64
+        # A depth-N checkpoint needs the raw successor in its bigram key.
+        tokens = list(range(1, n + 2))
+        changed = tokens.copy()
+        changed[n] += 1
+        cache, allocator, req_to_token_pool = build_fixture(
+            replace(self.cfg, is_eagle=True), enable_mamba_bigram=True
+        )
+
+        def make_req(rid, ids):
+            req = Req(
+                rid=rid,
+                origin_input_text="",
+                origin_input_ids=array("q", ids),
+                sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+            )
+            req_to_token_pool.alloc([req])
+            return req
+
+        seed = make_req("nano-seed", tokens)
+        seed.output_ids = array("q")
+        seed.full_untruncated_fill_ids = array("q", tokens)
+        seed.set_extend_range(0, len(tokens))
+        seed.kv_committed_len = len(tokens)
+        seed.kv = ReqKvInfo(kv_allocated_len=len(tokens), swa_evicted_seqlen=0)
+        seed.last_node = cache.root_node.id
+        seed.cache_protected_len = 0
+        seed.swa_uuid_for_lock = None
+        seed.extra_key = None
+        seed.reasoning_tokens = 1
+        seed.mamba_last_track_seqlen = n
+        kv_indices = allocator.alloc(len(tokens))
+        self.assertIsNotNone(kv_indices)
+        req_to_token_pool.write((seed.req_pool_idx, slice(0, len(tokens))), kv_indices)
+        cache.cache_unfinished_req(seed)
+        if seed.last_node is not None:
+            cache.dec_lock_ref(
+                seed.last_node,
+                DecLockRefParams(swa_uuid_for_lock=seed.swa_uuid_for_lock),
+            )
+
+        def matched_len(rid, ids):
+            req = make_req(rid, ids)
+            match_prefix_for_req(
+                cache, req, token_ids=array("q", ids), include_req=True
+            )
+            return len(req.prefix_indices)
+
+        self.assertEqual(
+            [
+                matched_len("nano-identical", tokens),
+                matched_len("nano-changed", changed),
+                matched_len("nano-original", tokens),
+            ],
+            [n, 0, n],
+        )
 
 
 class TestUnifiedRadixCacheInt8MambaCheckpoint(CustomTestCase):

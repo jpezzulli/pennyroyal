@@ -357,8 +357,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             )
 
         self._page_size = params.page_size
-        self.is_eagle = (
-            params.is_eagle and ComponentType.MAMBA not in self.tree_components
+        self.is_eagle = params.is_eagle and (
+            ComponentType.MAMBA not in self.tree_components
+            or params.enable_mamba_bigram
         )
 
         # ``device`` is derived from the construction-time allocator; the

@@ -279,7 +279,6 @@ class DraftBackendFactory:
                         and runner.ps.tp_rank in (0, 1)
                         and runner.ps.attn_tp_size == 2
                         and runner.ps.attn_tp_rank == runner.ps.tp_rank
-                        and not spec.speculative_adaptive
                         and (
                             runner.ps.pp_size,
                             runner.ps.dp_size,

@@ -792,6 +792,9 @@ def eagle_sample(
 
         from functools import partial
 
+        if use_rejection_sampling and getattr(verify_input, "split_rejection", False):
+            sampling_fn = partial(sampling_fn, split=True)
+
         from sglang.srt.speculative import penny_w4_sampler
 
         # Private opt-in arm: the screened AIR top-p + chain verify kernels, built

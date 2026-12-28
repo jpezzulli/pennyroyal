@@ -10,15 +10,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused wide-residual passes for verified Nano W4 verify and prefill (SM120).
+"""Fused wide-residual passes for verified Nano W2–W8 verify and prefill (SM120).
 
 The shortcut-MoE block touches the FP32 wide residual six times per step: two
 pre-mixer reads, a mixer write followed by the shared expert's read, and the
 terminal write. Each read materializes a ``[rows, 3 * hidden]`` FP32 read and
 each write allocates a new one, so the block pays for the streams again and
 again on the measured steps. This file replaces those passes on exactly the
-screened configurations -- a uniform W4 chain target verify at physical rows
-4..64, or ordinary target EXTEND prefill at physical rows 64..16384 (including
+screened configurations -- a uniform W2–W8 chain target verify at physical rows
+2..64, or ordinary target EXTEND prefill at physical rows 64..16384 (including
 uneven row counts), with contiguous CUDA FP32 ``[M, 3 * 3072]`` streams, BF16
 out_dtype, FP32 contiguous factor vectors on the streams' device and a BF16
 row-major update. Every other step, and any operand this file declines on its
@@ -39,11 +39,11 @@ geometries:
   ``tl.fma(u, ws, x * rt)`` write.
 * Read (``torch.matmul`` of the FP32 ``[3]`` factor vector over the
   ``[rows, 3, hidden]`` stream view, cast to BF16): ``mul_rn(s0, f0)``, then
-  ``fma(s1, f1, acc)``. The stream-2 term at the measured W4 physical rows
-  (``rows = batch * 4``) rounds as ``add_rn(acc, mul_rn(s2, f2))`` for
-  ``rows <= 36`` and as a single ``fma(s2, f2, acc)`` for ``rows >= 40``; the
-  choice passes as a constexpr derived from the tensor's actual row count.
-  The fused read was bit-identical to eager at the measured W4 geometries;
+  ``fma(s1, f1, acc)``. The stream-2 term at the measured verify physical rows
+  (``rows = batch * draft_token_num``) rounds as ``add_rn(acc, mul_rn(s2, f2))``
+  for ``rows <= 36`` and as a single ``fma(s2, f2, acc)`` for ``rows >= 39``;
+  the choice passes as a constexpr derived from the tensor's actual row count.
+  The fused read was bit-identical to eager at the measured W2–W8 geometries;
   prefill measurements are bounded by the sampled grid below.
 * Every launch runs with FTZ off (``enable_reflect_ftz=False``, same convention
   as ``mistral5_lechonk_index.py``), because FTZ would round a real tiny FP32
@@ -87,32 +87,37 @@ __all__ = [
 ]
 
 # The verified geometry. The row layout is the eager _split_streams contract
-# (a row is [s0 | s1 | s2]); W4 rows are multiples of the draft width, and the
-# row and width windows are exactly what the operation-order match above was
-# measured on -- Nano's three 3072-wide streams, physical rows 4..64.
-# ponytail: the windows are the measured W4 verify, not a search space; widen
-# them per geometry once that geometry's op order is measured, and keep the
-# eager torch ops as the unsupported path until then.
+# (a row is [s0 | s1 | s2]); verify rows are batch * draft_token_num for W2..W8
+# and batches 1..16, within physical rows 2..64 -- Nano's three 3072-wide
+# streams. W4 remains the default for direct callers; the model supplies
+# non-W4 widths. These are the measured geometries, not a search space; keep
+# the eager torch ops as the unsupported path outside them.
 _NUM_STREAMS = 3
 _VERIFIED_HIDDEN = 3072
 _DRAFT_WIDTH = 4
+_MIN_DRAFT_WIDTH = 2
+_MAX_DRAFT_WIDTH = 8
+_MAX_VERIFY_BATCH = 16
 _MAX_FUSED_ROWS = 64
-# Stream-2 term boundary of the measured windows (rows 4..36 mul+add,
-# 40..64 FMA); no admitted row count falls between, since rows advance by W4.
-_TAIL_FMA_MIN_ROWS = 40
-# Channel tile: small so one 4-row W4 request still spreads over many blocks
-# (hidden 3072 -> 24 tiles per row), and it divides the verified hidden width
+# Stream-2 term boundary of the measured verify windows (rows <=36 mul+add,
+# rows >=39 FMA); admitted rows skip 37 and 38.
+_TAIL_FMA_MIN_ROWS = 39
+# Channel tile: small so one narrow verify request still spreads over many
+# blocks (hidden 3072 -> 24 tiles per row), and it divides the verified hidden width
 # exactly, so no program needs a column mask. Fixed, per the no-autotune rule.
 _TILE = 128
 
 
-def verified_w4_stream_width(streams: torch.Tensor) -> Optional[int]:
+def verified_w4_stream_width(
+    streams: torch.Tensor, draft_width: int = _DRAFT_WIDTH
+) -> Optional[int]:
     """Hidden width of a wide-residual tensor the fused passes may serve, else None.
 
     Admits only the proven geometry, read from the tensor itself: a contiguous
-    CUDA FP32 ``[M, 3 * 3072]`` whose actual ``M`` is a multiple of the draft
-    width inside the measured window. Pure host-side metadata -- cheap to
-    re-check at every dispatch, safe in graph capture, no device query.
+    CUDA FP32 ``[M, 3 * 3072]`` whose actual ``M`` is a multiple of the supplied
+    draft width, with 1..16 batches inside the measured W2..W8 window. Pure
+    host-side metadata -- cheap to re-check at every dispatch, safe in graph
+    capture, no device query.
     """
     if (
         streams.ndim != 2
@@ -124,8 +129,10 @@ def verified_w4_stream_width(streams: torch.Tensor) -> Optional[int]:
     rows, width = streams.shape
     if (
         width != _NUM_STREAMS * _VERIFIED_HIDDEN
-        or rows % _DRAFT_WIDTH
-        or not _DRAFT_WIDTH <= rows <= _MAX_FUSED_ROWS
+        or draft_width not in range(_MIN_DRAFT_WIDTH, _MAX_DRAFT_WIDTH + 1)
+        or rows % draft_width
+        or not 1 <= rows // draft_width <= _MAX_VERIFY_BATCH
+        or not _MIN_DRAFT_WIDTH <= rows <= _MAX_FUSED_ROWS
     ):
         return None
     return width // _NUM_STREAMS
@@ -135,7 +142,8 @@ def _prefill_stream_width(streams: torch.Tensor) -> Optional[int]:
     """Hidden width of an ordinary-prefill tensor the fused passes may serve.
 
     Admits only a contiguous CUDA FP32 ``[M, 3 * 3072]`` with physical rows
-    64..16384 inclusive. Unlike W4 verify, ``M`` need not be a multiple of four.
+    64..16384 inclusive. Unlike verify, ``M`` need not be a multiple of the
+    draft width.
     """
     if (
         streams.ndim != 2
@@ -313,6 +321,7 @@ def wide_residual_double_read(
     factors_b: torch.Tensor,
     *,
     prefill: bool = False,
+    draft_width: int = _DRAFT_WIDTH,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """The two wide reads of ``streams`` in one pass, as BF16 ``[rows, hidden]``.
 
@@ -324,8 +333,13 @@ def wide_residual_double_read(
     the ordinary-prefill row screen; its default keeps the W4 verify screen.
     Returns ``None``, before any launch, when the streams or either factor
     vector is outside that screen, so the caller runs the two eager reads.
+    ``draft_width`` selects the uniform verify width; prefill ignores it.
     """
-    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
+    hidden = (
+        _prefill_stream_width(streams)
+        if prefill
+        else verified_w4_stream_width(streams, draft_width)
+    )
     device = streams.device
     if (
         hidden is None
@@ -360,6 +374,7 @@ def write_wide_residual_read(
     read_connection,
     *,
     prefill: bool = False,
+    draft_width: int = _DRAFT_WIDTH,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """The residual write and its successor's read, in one pass.
 
@@ -372,9 +387,14 @@ def write_wide_residual_read(
     when any operand is outside the selected verify/prefill screen: geometry,
     the BF16 row-major update layout on the streams' device, the reading
     connection's BF16 out_dtype, or any factor vector. ``prefill`` defaults to
-    the original W4 verify screen.
+    the original W4 verify screen; ``draft_width`` selects W2..W8 verify and is
+    ignored for prefill.
     """
-    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
+    hidden = (
+        _prefill_stream_width(streams)
+        if prefill
+        else verified_w4_stream_width(streams, draft_width)
+    )
     device = streams.device
     write_weight = write_connection.write_weight
     retention = write_connection.retention
@@ -401,15 +421,21 @@ def write_wide_residual(
     connection,
     *,
     prefill: bool = False,
+    draft_width: int = _DRAFT_WIDTH,
 ):
     """The terminal residual write alone, or ``connection.write``'s result.
 
     Uses the selected verify/prefill screen (W4 verify by default), without the
-    retained-stream temporary. Any operand outside that geometry, update layout
-    or factor set takes the connection's own write instead, so the original ops
+    retained-stream temporary. ``draft_width`` selects W2..W8 verify and is
+    ignored for prefill. Any operand outside that geometry, update layout or
+    factor set takes the connection's own write instead, so the original ops
     remain the unsupported path here too.
     """
-    hidden = (_prefill_stream_width if prefill else verified_w4_stream_width)(streams)
+    hidden = (
+        _prefill_stream_width(streams)
+        if prefill
+        else verified_w4_stream_width(streams, draft_width)
+    )
     device = streams.device
     write_weight = connection.write_weight
     retention = connection.retention

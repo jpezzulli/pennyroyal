@@ -238,43 +238,74 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._maybe_share_draft_vocab_early()
 
     def _early_draft_share_eligible(self) -> bool:
-        """The one shape the early FR-Spec vocab share is qualified for.
+        """Opt-in trial: share eligible FR-Spec tables before KV sizing.
 
-        Everything else (flag off, TP > 1, next-plain without a map, EAGLE3,
-        DFLASH, an overlapped startup weight load, ...) keeps the order it has
-        always had: the transfer at the end of alloc_memory_pool, after the
-        scheduler sized the KV pool.
+        Every other shape keeps the late transfer after pool setup.
         """
-        architectures = self.draft_runner.model_config.hf_config.architectures or [""]
-        return (
+        model_config = self.draft_runner.model_config
+        architectures = model_config.hf_config.architectures or [""]
+        arch = architectures[0]
+        if not (
             envs.SGLANG_PENNY_EARLY_DRAFT_SHARE.get()
-            # NEXTN is resolved to EAGLE before workers are built
-            # (arg_groups/speculative_hook.py); a plugin algorithm is a
-            # CustomSpecAlgo and never equals the builtin member.
             and self.speculative_algorithm == SpeculativeAlgorithm.EAGLE
-            # Single rank: the target head is full width, so the transfer needs
-            # no TP exchange (hot_vocab.shared_hot_lm_head's qualified path).
-            and self.ps.tp_size == 1
-            and self.ps.attn_tp_size == 1
-            # Only the hot-vocabulary (FR-Spec) transfer passes through the
-            # full tables; without a map there is nothing to move earlier.
-            and get_spec().speculative_token_map is not None
-            # A pinned positive cap qualifies, and so does automatic sizing
-            # (None, the launcher unset MAX_TOTAL_TOKENS): on uncapped boots
-            # the share must land before profiling so sizing measures the
-            # freed full-table transients instead of charging them against
-            # the pool. An explicit non-positive cap is invalid and keeps the
-            # late order.
-            and (
-                get_schedule().max_total_tokens is None
-                or get_schedule().max_total_tokens > 0
-            )
-            # Only the ordinary startup: under 'overlap' the target's real
-            # weights are committed after pool sizing, so at construction the
-            # head still holds sentinel values (see Scheduler.init_model_worker
-            # -> finalize_startup_weight_load).
-            and get_model().startup_weight_load_mode == "serial"
-            and architectures[0] == "Qwen4ExpForCausalLMMTP"
+        ):
+            return False
+        if arch not in (
+            "Qwen4ExpForCausalLMMTP",
+            "Mistral5ForCausalLMMTP",
+        ):
+            return False
+
+        if arch == "Qwen4ExpForCausalLMMTP":
+            # Flash-Next retains its original TP1/attention-TP1 gate.
+            if not (self.ps.tp_size == 1 and self.ps.attn_tp_size == 1):
+                return False
+        else:
+            # Nano admits only aligned, ordinary TP1 or plain TP2 launches.
+            if not (
+                self.ps.tp_size in (1, 2)
+                and self.ps.attn_tp_size == self.ps.tp_size
+                and 0 <= self.ps.tp_rank < self.ps.tp_size
+                and self.ps.attn_tp_rank == self.ps.tp_rank
+                and (
+                    self.ps.pp_size,
+                    self.ps.dp_size,
+                    self.ps.attn_dp_size,
+                    self.ps.attn_cp_size,
+                    self.ps.attn_dcp_size,
+                    self.ps.moe_ep_size,
+                    self.ps.moe_dp_size,
+                )
+                == (1,) * 7
+            ):
+                return False
+
+        spec = get_spec()
+        if spec.speculative_token_map is None:
+            return False
+        if not (
+            get_schedule().max_total_tokens is None
+            or get_schedule().max_total_tokens > 0
+        ):
+            return False
+        target = get_model()
+        if target.startup_weight_load_mode != "serial":
+            return False
+
+        if arch == "Qwen4ExpForCausalLMMTP":
+            return True
+
+        # The draft must be the target's bundled Nano MTP checkpoint. Equality
+        # of revision pins intentionally accepts two None values.
+        text_config = model_config.hf_text_config
+        return (
+            bool(model_config.model_path)
+            and model_config.model_path == target.model_path
+            and model_config.revision == target.revision
+            and spec.speculative_draft_model_path == model_config.model_path
+            and spec.speculative_draft_model_revision == model_config.revision
+            and text_config.mtp_n_layers > 0
+            and bool(text_config.mtp_shortcut_moe)
         )
 
     def _maybe_share_draft_vocab_early(self) -> None:
@@ -320,14 +351,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if self.hot_token_id is not None
                 else target_vocab_size
             )
-            # FIXME: support reduced (hot) draft vocab by scattering draft probs
-            # into the target vocab via the d2t map before the sampling kernel.
+            # The provider owns expansion of compact draft probabilities.
             if draft_vocab_size != target_vocab_size:
-                raise ValueError(
-                    "--speculative-use-rejection-sampling requires the draft and "
-                    f"target to share one vocab, but the draft vocab "
-                    f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
-                )
+                # Presence memoizes both a callable and a provider-returned None.
+                if not hasattr(self, "_frspec_rejection_expander"):
+                    prepare = getattr(
+                        getattr(self.draft_runner, "model", None),
+                        "prepare_frspec_rejection",
+                        None,
+                    )
+                    self._frspec_rejection_expander = (
+                        prepare(self.hot_token_id, target_vocab_size)
+                        if prepare is not None
+                        else None
+                    )
+                if self._frspec_rejection_expander is None:
+                    raise ValueError(
+                        "--speculative-use-rejection-sampling requires the draft and "
+                        f"target to share one vocab, but the draft vocab "
+                        f"({draft_vocab_size}) != target vocab ({target_vocab_size})."
+                    )
 
     def init_attention_backends(self):
         with (
@@ -806,6 +849,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_forward(forward_batch)
                 )
 
+        expander = getattr(self, "_frspec_rejection_expander", None)
+        split_rejection = False
+        if (
+            expander is not None
+            and draft_probs is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            # The execution path has already unpadded its outputs; expand
+            # only live rows before the full-width verifier consumes q.
+            draft_probs = expander(draft_probs)
+            split_rejection = True
+
         return build_eagle_verify_input(
             batch,
             draft_input,
@@ -819,6 +874,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            split_rejection=split_rejection,
         )
 
     def _nano_w4_recorder(self, mode, batch_size: int):
@@ -839,6 +895,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         ):
             return recorder
         return None
+
+    def _agree_rejection_proposal(self, probs, topk_p, topk_index):
+        if getattr(self, "_frspec_rejection_expander", None) is None:
+            return topk_p, topk_index
+        tp_group = self.draft_runner.tp_group
+        if tp_group.world_size == 1:
+            return topk_p, topk_index
+        tp_group.broadcast(topk_index, src=0)
+        return probs.gather(-1, topk_index), topk_index
 
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
@@ -959,6 +1024,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
+                    )
+                    topk_p, topk_index = self._agree_rejection_proposal(
+                        probs, topk_p, topk_index
                     )
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
@@ -1165,6 +1233,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if use_rejection_sampling:
             topk_p, topk_index = fast_sample(probs, num_samples=1)
+            topk_p, topk_index = self._agree_rejection_proposal(
+                probs, topk_p, topk_index
+            )
         else:
             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
         return EagleDraftInput(
@@ -1307,6 +1378,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
+            )
+            ret_topk_p, ret_topk_index = self._agree_rejection_proposal(
+                ret_draft_probs, ret_topk_p, ret_topk_index
             )
         elif self.topk == 1 and not _is_hip:
             # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts

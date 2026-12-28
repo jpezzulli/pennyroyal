@@ -19,7 +19,9 @@ The draft math is unchanged. Upstream PR #59465 slices after attention, which
 still pays full dense attention; this tree instead keeps the optional
 sequence-parallel branch out of the TP1 build and, for eligible eager draft
 EXTEND batches, writes every K/V but runs dense attention only on
-finishing tails. Other modes retain the full unsliced path.
+finishing tails. DRAFT_EXTEND_V2 keeps dense attention and KV writes for every
+physical row, then computes only consumed rows after attention; other modes
+retain the full unsliced path.
 
 One repeated layer (``mtp_layers.0``) serves every speculative step: the previous
 step's final-normed hidden state and the next token's embedding are RMS-normed
@@ -27,9 +29,10 @@ step's final-normed hidden state and the next token's embedding are RMS-normed
 run through a single-residual NoPE MQA + MXFP4 Latent MoE block (with the
 pre-attention shortcut MoE on Nano, where ``mtp_shortcut_moe=True``), and finally
 RMS-normed via ``mtp_norm`` before the target's LM head. The draft reuses the
-target's ``embed_tokens`` and ``lm_head`` through the shared EAGLE hooks
-(:meth:`set_embed_and_head` / :meth:`set_lm_head_from_target`), so the checkpoint's
-``tok_embeddings`` / ``output`` tensors belong to the target and are skipped here.
+target's ``embed_tokens`` through the shared EAGLE hooks and shares ``lm_head``
+when no hot map is present. With FR-Spec, ``set_embed_and_head`` packs the ordered
+BF16 hot rows into a draft-local FP8 head; the target's full head and embedding
+remain untouched.
 
 The draft's attention is dense MQA (``use_dsa=False``): its KV pool has one
 physical block at layer 0 and no index cache, so the ``attention.indexer.*``
@@ -110,6 +113,9 @@ _QSCALE_BLOCK = 32
 # is built from (``mtp_n_layers == 1``: one physical block serves every
 # prediction step; ``depth`` is separate from the physical layer count).
 _TARGET_ONLY_PREFIXES = ("layers.", "mtp_layers.") + MISTRAL5_VISION_PREFIXES
+# Draft-local prepared head. The target uses PREPARED_ATTR on its own module;
+# keeping a separate attribute leaves unmapped target sharing untouched.
+_MTP_FP8_PREPARED_ATTR = "_mistral5_mtp_fp8_head"
 
 logger = logging.getLogger(__name__)
 _tail_prefill_logged_paths: set[str] = set()
@@ -123,8 +129,13 @@ def _is_native_eagle(algorithm) -> bool:
     return algorithm is SpeculativeAlgorithm.EAGLE
 
 
-def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
-    """Whether this is the bundled Nano draft eligible for tail prefill."""
+def _native_tail_prefill_config(
+    config: PretrainedConfig, *, allow_tp2: bool = False
+) -> bool:
+    """Whether this is the bundled Nano draft eligible for tail prefill.
+
+    ``allow_tp2`` admits the native two-rank topology for FR-Spec paths.
+    """
     try:
         if not _is_native_eagle(get_spec().speculative_algorithm):
             return False
@@ -135,15 +146,27 @@ def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
         )
 
         parallel = get_parallel()
+        tp2 = False
+        if allow_tp2 and parallel.tp_size == 2:
+            from sglang.srt.layers.attention.mistral5_gdp_backend import (
+                _native_tp2_topology,
+            )
+
+            tp2 = _native_tp2_topology(parallel)
         # Heretic Nano has mtp_n_layers=1 (one physical block); depth=3
         # prediction steps reuse it.
         return (
             int(getattr(config, "mtp_n_layers", 0) or 0) == 1
             and bool(getattr(config, "mtp_shortcut_moe", False))
             and int(getattr(config, "num_key_value_heads", 0) or 0) == 1
-            and parallel.attn_tp_size == 1
-            and parallel.tp_size == 1
-            and _single_rank_without_replicas()
+            and (
+                (
+                    parallel.attn_tp_size == 1
+                    and parallel.tp_size == 1
+                    and _single_rank_without_replicas()
+                )
+                or tp2
+            )
             and is_sm120()
         )
     except (
@@ -156,6 +179,61 @@ def _native_tail_prefill_config(config: PretrainedConfig) -> bool:
         KeyError,
     ):
         return False
+
+
+def _native_decode_tail_select_index(
+    forward_batch: ForwardBatch,
+    config: PretrainedConfig,
+    lm_head: nn.Module,
+    logits_processor: LogitsProcessor,
+) -> Optional[torch.Tensor]:
+    """Device indices for the consumed row of each fixed-width request."""
+    if forward_batch.forward_mode != ForwardMode.DRAFT_EXTEND_V2:
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return None
+    spec = get_spec()
+    if (
+        getattr(spec, "enable_multi_layer_eagle", False)
+        or spec.speculative_eagle_topk != 1
+        or spec.speculative_num_draft_tokens != 4
+        or getattr(spec, "speculative_adaptive", False)
+        or not _native_tail_prefill_config(config, allow_tp2=True)
+    ):
+        return None
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or weight.ndim != 2
+        or weight.shape[0] != 65536
+        or logits_processor.do_tensor_parallel_all_gather
+        or logits_processor.do_tensor_parallel_all_gather_dp_attn
+    ):
+        return None
+    spec_info = forward_batch.spec_info
+    accept = getattr(spec_info, "num_accept_tokens", None)
+    if (
+        not isinstance(accept, torch.Tensor)
+        or accept.ndim != 1
+        or accept.dtype not in (torch.int32, torch.int64)
+        or accept.device != forward_batch.input_ids.device
+        or getattr(spec_info, "num_tokens_per_req", None) != 4
+        or accept.shape[0] * 4 != forward_batch.input_ids.shape[0]
+    ):
+        return None
+    # Zero is the eager padding sentinel; graph padding already uses the
+    # physical width. Normalize only that sentinel so both paths gather the
+    # same rows. Valid accept lengths are 1..4 and remain unchanged.
+    accept = torch.where(accept == 0, 4, accept)
+    # All arithmetic stays on device: graph replay updates this same accept
+    # buffer, and eager batches never need a host readback to gather rows.
+    return (
+        torch.arange(accept.shape[0], dtype=torch.long, device=accept.device) * 4
+        + accept.to(torch.long)
+        - 1
+    )
 
 
 def _cpu_ints(value) -> Optional[list[int]]:
@@ -460,6 +538,85 @@ def _effective_logits_width(lm_head, processor_vocab_size: int) -> int:
     return int(processor_vocab_size)
 
 
+class _Mistral5MTPLogitsProcessor(LogitsProcessor):
+    """Route the draft's packed hot head through the Nano FP32 kernel."""
+
+    def _compute_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        weight = getattr(lm_head, "weight", None)
+        prepared = getattr(lm_head, _MTP_FP8_PREPARED_ATTR, None)
+        use_lora = hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora")
+        if prepared is not None and not use_lora:
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import rowwise_scale_of
+
+            if (
+                prepared.weight is not weight
+                or rowwise_scale_of(weight) is not prepared.scale
+            ):
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 head has stale weight or row-scale metadata"
+                )
+        elif (
+            not use_lora and weight is not None and weight.dtype is torch.float8_e4m3fn
+        ):
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import rowwise_scale_of
+
+            if rowwise_scale_of(weight) is None:
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 lm_head weight is missing its rowwise scale"
+                )
+
+        if not (
+            self.use_fp32_lm_head
+            and embedding_bias is None
+            and not use_lora
+            and prepared is not None
+        ):
+            return super()._compute_lm_head(hidden_states, lm_head, embedding_bias)
+
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            MAX_ROWS,
+            lm_head_fp32_logits,
+        )
+
+        # The kernel is a 2-D, row-major BF16 contract. Reshape/contiguous
+        # preserves the normal processor's arbitrary leading dimensions; the
+        # row chunk bound is only the kernel's launch tile limit, not a new
+        # batch restriction. Empty batches still return FP32 logits.
+        shape = hidden_states.shape
+        x = hidden_states.reshape(-1, shape[-1]).contiguous()
+        if x.dtype is not torch.bfloat16:
+            x = x.to(torch.bfloat16)
+        vocab = prepared.weight.shape[0]
+        if x.shape[0] == 0:
+            return x.new_empty((0, vocab), dtype=torch.float32).reshape(
+                (*shape[:-1], vocab)
+            )
+        if x.shape[0] <= MAX_ROWS:
+            logits = lm_head_fp32_logits(x, prepared)
+            if logits is None:
+                raise RuntimeError(
+                    "Mistral 5 MTP FP8 head could not project "
+                    f"{x.shape[0]} rows with shape {tuple(x.shape)}"
+                )
+        else:
+            logits = x.new_empty((x.shape[0], vocab), dtype=torch.float32)
+            for start in range(0, x.shape[0], MAX_ROWS):
+                stop = min(start + MAX_ROWS, x.shape[0])
+                chunk = lm_head_fp32_logits(x[start:stop], prepared)
+                if chunk is None:
+                    raise RuntimeError(
+                        "Mistral 5 MTP FP8 head could not project "
+                        f"{x.shape[0]} rows with shape {tuple(x.shape)}"
+                    )
+                logits[start:stop].copy_(chunk)
+        return logits.reshape((*shape[:-1], vocab))
+
+
 class Mistral5MTPLayer(nn.Module):
     """``[enorm(e) ; hnorm(h)] -> eh_proj -> draft block -> final norm``."""
 
@@ -501,6 +658,7 @@ class Mistral5MTPLayer(nn.Module):
         input_embeds: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if input_embeds.shape[0] == 0:
             # Idle (0-token) batch: the fusion projection has no rows to quantize,
@@ -509,7 +667,7 @@ class Mistral5MTPLayer(nn.Module):
         x, _ = self.eh_proj(
             torch.cat((self.enorm(input_embeds), self.hnorm(hidden_states)), dim=-1)
         )
-        x = self.block(x, forward_batch)
+        x = self.block(x, forward_batch, select_index=select_index)
         return self.final_layernorm(x)
 
 
@@ -552,7 +710,16 @@ class Mistral5ForCausalLMMTP(nn.Module):
             use_attn_tp_group=get_parallel().config.enable_dp_lm_head,
             prefix=add_prefix("lm_head", prefix),
         )
-        self.logits_processor = LogitsProcessor(text_config)
+        from sglang.srt.layers.quantization.mistral5_lm_head import (
+            fp8_lm_head_requested,
+        )
+
+        self._fp8_lm_head_opt_in = fp8_lm_head_requested()
+        self.logits_processor = (
+            _Mistral5MTPLogitsProcessor(text_config)
+            if self._fp8_lm_head_opt_in
+            else LogitsProcessor(text_config)
+        )
         self._native_tail_prefill: Optional[bool] = None
         self.nano_w4_recorder = None
         capture_dir = os.environ.get("SGLANG_NANO_W4_CAPTURE_DIR")
@@ -578,16 +745,117 @@ class Mistral5ForCausalLMMTP(nn.Module):
         return self.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
+        config = self.text_config
+        pack = (
+            getattr(self, "_fp8_lm_head_opt_in", False)
+            and head is not None
+            and tuple(head.shape) == (65536, 3072)
+            and head.dtype is torch.bfloat16
+            and _wide_native_draft(config)
+            and int(getattr(config, "mtp_n_layers", 0) or 0) == 1
+            and bool(getattr(config, "mtp_shortcut_moe", False))
+            and int(getattr(config, "hidden_size", 0)) == 3072
+            and int(getattr(config, "vocab_size", 0)) == 262144
+            and int(getattr(config, "num_key_value_heads", 0) or 0) == 1
+        )
+        packed_weight = None
+        if pack:
+            from sglang.srt.layers.quantization import mistral5_lm_head as fp8
+
+            # The source rows belong to the target/hot selection. Pack once into
+            # fresh draft-owned storage and keep their FP32 scales with it.
+            if getattr(
+                self.logits_processor, "do_tensor_parallel_all_gather", False
+            ) or getattr(
+                self.logits_processor,
+                "do_tensor_parallel_all_gather_dp_attn",
+                False,
+            ):
+                raise RuntimeError(
+                    "Mistral 5 MTP's replicated FP8 hot head requires the "
+                    "FR-Spec sharing path to disable TP logits gathering"
+                )
+            prepared = fp8.prepare_lm_head(head)
+            from sglang.kernels.ops.gemm.sm120_online_fp8 import _SCALE_ATTR
+
+            packed_weight = nn.Parameter(prepared.weight, requires_grad=False)
+            setattr(packed_weight, _SCALE_ATTR, prepared.scale)
+            prepared = fp8.Mistral5Fp8Head(packed_weight, prepared.scale)
+
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
         if head is not None and hasattr(self.lm_head, "weight"):
             del self.lm_head.weight
-            self.lm_head.weight = head
+            self.lm_head.weight = packed_weight if pack else head
+            if hasattr(self.lm_head, _MTP_FP8_PREPARED_ATTR):
+                delattr(self.lm_head, _MTP_FP8_PREPARED_ATTR)
+            if pack:
+                setattr(self.lm_head, _MTP_FP8_PREPARED_ATTR, prepared)
         torch.cuda.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
         torch.cuda.empty_cache()
+
+    def prepare_frspec_rejection(self, hot_token_id, target_vocab_size):
+        """Prepare the Nano W4 hot-vocabulary probability expansion."""
+        try:
+            spec = get_spec()
+            eligible = (
+                _native_tail_prefill_config(self.text_config, allow_tp2=True)
+                and int(self.text_config.hidden_size) == 3072
+                and int(self.text_config.vocab_size) == 262144
+                and int(spec.speculative_num_steps) == 3
+                and int(spec.speculative_eagle_topk) == 1
+                and int(spec.speculative_num_draft_tokens) == 4
+                and not getattr(spec, "speculative_adaptive", False)
+                and self.quant_config.get_name() == "mistral5_mxfp4"
+            )
+        except (
+            AssertionError,
+            AttributeError,
+            ValueError,
+            RuntimeError,
+            TypeError,
+            ImportError,
+            KeyError,
+        ):
+            return None
+        if not eligible:
+            return None
+
+        target_vocab_size = int(target_vocab_size)
+        model_vocab_size = int(self.text_config.vocab_size)
+        if (
+            target_vocab_size != model_vocab_size
+            or int(self.logits_processor.vocab_size) != model_vocab_size
+            or int(self.lm_head.num_embeddings) != model_vocab_size
+        ):
+            raise ValueError(
+                "FR-Spec target vocabulary does not match the Mistral 5 model: "
+                f"target={target_vocab_size}, model={model_vocab_size}"
+            )
+        if (
+            not isinstance(hot_token_id, torch.Tensor)
+            or hot_token_id.dtype != torch.int64
+            or hot_token_id.shape != (65536,)
+        ):
+            raise ValueError(
+                "FR-Spec token map must be a 1D 65536-element torch.int64 tensor"
+            )
+        if torch.unique(hot_token_id).numel() != hot_token_id.numel():
+            raise ValueError("FR-Spec token map must not contain duplicate ids")
+        if bool(((hot_token_id < 0) | (hot_token_id >= target_vocab_size)).any()):
+            raise ValueError(f"FR-Spec token ids must be in [0, {target_vocab_size})")
+
+        def expand(draft_probs):
+            expanded = draft_probs.new_zeros(
+                (*draft_probs.shape[:-1], target_vocab_size)
+            )
+            expanded.index_copy_(-1, hot_token_id, draft_probs)
+            return expanded
+
+        return expand
 
     def get_mtp_flashinfer_draft_backends(self):
         if (
@@ -770,6 +1038,50 @@ class Mistral5ForCausalLMMTP(nn.Module):
                 finishing_queries,
                 marker_supplied,
             )
+            return output
+        select_index = _native_decode_tail_select_index(
+            forward_batch,
+            self.text_config,
+            self.lm_head,
+            self.logits_processor,
+        )
+        if select_index is not None:
+            compact_hidden = self.mtp(
+                input_embeds,
+                forward_batch.spec_info.hidden_states,
+                forward_batch,
+                select_index=select_index,
+            )
+            metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            # The block and final norm already returned compact rows. Let the
+            # processor project them directly instead of indexing them again.
+            metadata.draft_extend_select_index = None
+            output = self.logits_processor(
+                input_ids, compact_hidden, self.lm_head, metadata
+            )
+            if metadata.capture_hidden_mode.need_capture():
+                hidden = compact_hidden.new_zeros(
+                    (forward_batch.input_ids.shape[0], compact_hidden.shape[1])
+                )
+                hidden.index_copy_(0, select_index, compact_hidden)
+                output.hidden_states = hidden
+            logits = output.next_token_logits
+            if logits is not None:
+                full_logits = forward_batch.next_token_logits_buffer
+                expected_shape = (forward_batch.input_ids.shape[0], logits.shape[-1])
+                if (
+                    full_logits is None
+                    or full_logits.device != logits.device
+                    or full_logits.dtype != logits.dtype
+                    or tuple(full_logits.shape) != expected_shape
+                ):
+                    full_logits = logits.new_zeros(expected_shape)
+                else:
+                    # The graph buffer is full-width; define every unselected
+                    # row instead of leaving values from an earlier replay.
+                    full_logits.zero_()
+                full_logits.index_copy_(0, select_index, logits)
+                output.next_token_logits = full_logits
             return output
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch

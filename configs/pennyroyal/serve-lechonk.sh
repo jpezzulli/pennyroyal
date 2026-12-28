@@ -15,6 +15,13 @@ export SGLANG_HICACHE_MAMBA_EXTRA_GB="${SGLANG_HICACHE_MAMBA_EXTRA_GB:-2.34}"
 DSA_INDEXER=b12x
 MOE_PREFILL_BACKEND=mxfp8
 pennyroyal_prepare_lechonk "$@"
+# Only mapped drafts can share the hot vocabulary before KV sizing.
+for option in "${SERVER_OVERRIDES[@]}"; do
+  if [[ "$option" == --speculative-token-map ]]; then
+    export SGLANG_PENNY_EARLY_DRAFT_SHARE=1
+    break
+  fi
+done
 
 # NEXTN uses this checkpoint. Supply --speculative-token-map only for a
 # matching LeChonk map. The runtime chooses graph sizes and admission limits.

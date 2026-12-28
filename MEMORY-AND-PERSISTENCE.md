@@ -16,13 +16,15 @@ off NIXL leaves the embedding table, startup caches and RAM tier in place.
 For [LeChonk Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts),
 the host cache defaults to 48 GB on one GPU or 32 GB total on two and disk
 caching starts off. In 3.5.0, Nano doubled the two-GPU budget. Keep a
-setting of 32 for 32 GB total in 3.5.1.
+setting of 32 for 32 GB total in 3.5.1 and later.
 For both models, use `--hicache-size` for the host budget and
 `--nixl-storage-base` for the native FILE storage root when disk caching
 is on. [Launcher upgrade](RUN.md#upgrading-your-launcher)
 
+On [3.5.2](QUALIFICATION_3.5.2.md#settings), official Nano held 5,047,360 tokens on the GPU and 7,419,392 in RAM with the same 48 GB host allocation. Those tokens are shared across requests. A single request still has a 1,048,576-token limit. The mapped vocabulary is shared before GPU sizing and the four KV scale values now take four bytes in total. New Nano disk writes use a separate `packed_kv_gdp_index_kv_exp8_v2` namespace. Old pages remain available to the matching older installation. [Restore timings](QUALIFICATION_3.5.2.md#cache-recovery)
+
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
-native NEXTN and FR-Spec, in Penny Royal 3.5.1. The conversation cache runs on
+native NEXTN and FR-Spec, in Penny Royal 3.5.2. The conversation cache runs on
 the Rust cache tree; a buffer-only host tier is not supported there and stops
 startup before any pool is mounted.
 

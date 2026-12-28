@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarBackend
+from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
@@ -15,6 +16,9 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 )
 from sglang.srt.function_call.kimik3_format import THINK_CLOSE
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
+from sglang.srt.parser.reasoning_parser import (
+    MistralDetector,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(2.0, "base-a-test-cpu")
@@ -231,6 +235,54 @@ class TestReasonerGrammarBackend(unittest.TestCase):
         )
 
         self.assertIsNone(reasoner.init_strict_reasoning_grammar(reasoning=True))
+
+    def test_unconstrained_v15_request_budget_controls_cpu_mask(self):
+        os.environ.pop("SGLANG_MAX_THINK_TOKENS", None)
+        native_ids = {"[THINK]": 1, "[/THINK]": 2, "[TOOL_CALLS]": 5}
+        tokenizer = _DummyTokenizer(
+            {token: [token_id] for token, token_id in native_ids.items()}
+        )
+        tokenizer.convert_tokens_to_ids = native_ids.get
+        reverse_ids = {token_id: token for token, token_id in native_ids.items()}
+        tokenizer.convert_ids_to_tokens = reverse_ids.get
+        reasoner = ReasonerGrammarBackend(
+            _DummyGrammarBackend(support_token_filter=True),
+            SimpleNamespace(detector=MistralDetector()),
+            tokenizer,
+            enable_strict_thinking=False,
+        )
+        scheduler = MagicMock()
+        scheduler.server_args.skip_tokenizer_init = True
+        manager = GrammarManager(scheduler)
+        manager.grammar_backend = reasoner
+        req = MagicMock()
+        req.sampling_params.json_schema = None
+        req.sampling_params.regex = None
+        req.sampling_params.ebnf = None
+        req.sampling_params.structural_tag = None
+        req.sampling_params.custom_params = {"thinking_budget": 1}
+        req.sampling_params.max_new_tokens = 32
+        req.require_reasoning = False
+        req.grammar = None
+
+        manager.process_req_with_grammar(req)
+
+        grammar = req.grammar
+        self.assertIsInstance(grammar, ReasonerGrammarObject)
+        req.set_finish_with_abort.assert_not_called()
+
+        def allowed(token_ids):
+            mask = grammar.allocate_vocab_mask(64, 1, "cpu")
+            grammar.fill_vocab_mask(mask, 0)
+            return _allowed_token_ids(mask, token_ids)
+
+        grammar.accept_token(1)
+        self.assertIn(10, allowed([10]))
+        grammar.accept_token(10)
+        self.assertEqual(allowed([1, 2, 5, 10, 11]), [2])
+        grammar.accept_token(2)
+        self.assertEqual(allowed([1, 10, 11]), [10, 11])
+        grammar.accept_token(11)
 
     def test_wraps_inner_grammar_with_reasoning_state_machine(self):
         os.environ["SGLANG_MAX_THINK_TOKENS"] = "1"

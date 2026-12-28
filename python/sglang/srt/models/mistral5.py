@@ -604,10 +604,16 @@ class Mistral5ShortcutMoELayer(nn.Module):
             prefill = getattr(forward_batch.forward_mode, "name", None) == "EXTEND"
             if prefill:
                 wide = self._wide_residual_prefill_lane(forward_batch, streams)
+                wide_kwargs = {"prefill": True}
             else:
                 wide = self._wide_residual_lane(forward_batch, streams.shape[0])
-            # Keep the original wrapper calls for verify/decode stand-ins.
-            prefill_kwargs = {"prefill": True} if prefill else {}
+                # W4 keeps the original wrapper calls; other proved widths
+                # carry their width into the helper's tensor screen.
+                wide_kwargs = {}
+                if wide is not None:
+                    draft_width = forward_batch.spec_info.draft_token_num
+                    if draft_width != 4:
+                        wide_kwargs["draft_width"] = draft_width
             # Pre-mixer read: routed experts see the residual as it was before
             # this block's mixer ran, which is what makes the shortcut MoE
             # "shortcut". On an eligible step both reads share one pass over
@@ -618,7 +624,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
                     streams,
                     self.shortcut_read.read_weight,
                     self.mixer_residual_connection.read_weight,
-                    **prefill_kwargs,
+                    **wide_kwargs,
                 )
                 if wide is not None
                 else None
@@ -658,7 +664,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
                         mixer_update,
                         self.mixer_residual_connection,
                         self.moe_residual_connection,
-                        **prefill_kwargs,
+                        **wide_kwargs,
                     )
                     if wide is not None
                     else None
@@ -694,7 +700,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 streams,
                 update,
                 self.moe_residual_connection,
-                **prefill_kwargs,
+                **wide_kwargs,
             )
 
     def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
@@ -709,14 +715,14 @@ class Mistral5ShortcutMoELayer(nn.Module):
         ``SpeculativeAlgorithm.EAGLE`` (NEXTN is EAGLE by now; the broad
         ``is_eagle`` also admits EAGLE3 and FROZEN_KV_MTP, and shape proves
         nothing: STANDALONE, EAGLE3 and a width-4 DFLASH reach the same verify
-        input) -- carrying a live uniform W4 chain TARGET_VERIFY: an explicit
+        input) -- carrying a live uniform W2–W8 chain TARGET_VERIFY: an explicit
         ``topk`` of exactly 1 (a real EAGLE-family chain verify input carries
         it, an ngram verify input has no topk at all and a tree carries more
-        than one), ``draft_token_num`` 4, no ragged verify layout, every
-        request contributing exactly its 4 physical rows, at a row count
-        inside the measured window, and this block's own modules saying BF16
-        out and three streams. Ordinary target EXTEND uses the separate
-        prefill lane; MIXED chunks, draft and decode steps, idle workers, tree,
+        than one), ``draft_token_num`` 2..8, batch size 1..16, no ragged verify
+        layout, and ``rows == batch_size * draft_token_num`` within physical
+        rows 2..64. This block's own modules must say BF16 out and three
+        streams. Ordinary target EXTEND uses the separate prefill lane; MIXED
+        chunks, draft and decode steps, idle workers, tree,
         ragged or ngram verifies, non-native drafts, multi-replica launches
         and CPU keep the PyTorch ops, which stay the unsupported path and the
         control. The dtype proof is never the ambient default: the model loader
@@ -731,7 +737,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
             or not getattr(mode, "is_target_verify", lambda: False)()
         ):
             return None
-        if self.alt_stream is None or not 4 <= rows <= 64 or rows % 4:
+        if self.alt_stream is None or not 2 <= rows <= 64:
             return None
         if not self._wide_native_draft:
             return None
@@ -747,12 +753,15 @@ class Mistral5ShortcutMoELayer(nn.Module):
         ):
             return None
         spec = getattr(forward_batch, "spec_info", None)
+        draft_width = getattr(spec, "draft_token_num", None)
+        batch_size = getattr(forward_batch, "batch_size", 0)
         if (
             spec is None
             or getattr(spec, "ragged_verify_layout", None) is not None
             or getattr(spec, "topk", None) != 1
-            or getattr(spec, "draft_token_num", None) != 4
-            or rows != getattr(forward_batch, "batch_size", 0) * 4
+            or draft_width not in range(2, 9)
+            or batch_size not in range(1, 17)
+            or rows != batch_size * draft_width
         ):
             return None
         read = self.shortcut_read
@@ -770,8 +779,8 @@ class Mistral5ShortcutMoELayer(nn.Module):
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
         if is_batch_invariant_mode_enabled():
-            # _read_mix changes rounding at 40 physical rows (B9 -> B10);
-            # keep the ordinary invariant ops so rows do not depend on batch size.
+            # _read_mix changes rounding at 39 physical rows; keep the ordinary
+            # invariant ops so rows do not depend on batch size.
             return None
         # Local import, like the other lane resolutions in this file: registry
         # discovery imports every models.* module, and this one pulls in Triton.
@@ -794,7 +803,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
         are declined without raising. Graph-managed prefill also declines:
         capture/replay can bake this dispatch without re-running Python, so
         those paths retain the existing operations. The shared module check
-        and lazy helper import are the same as for W4 verify, and unsupported
+        and lazy helper import are the same as for verify, and unsupported
         operands retain the original eager fallback. Prefill routing stays
         serial.
         """
@@ -890,7 +899,10 @@ class Mistral5MTPDecoderLayer(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Same per-call proof as the shortcut block's routed branch, plus the
         # MTP-caller half of the draft-extension proof: this block's own
@@ -908,6 +920,12 @@ class Mistral5MTPDecoderLayer(nn.Module):
                 hidden_states = hidden_states + self.self_attn(
                     self.input_layernorm(hidden_states), forward_batch
                 )
+            if select_index is not None:
+                # Attention and its KV writes above still cover every physical
+                # row. Only the consumed tail needs the post-attention work.
+                if routed_input is not None:
+                    routed_input = routed_input[select_index]
+                hidden_states = hidden_states[select_index]
             shared_input = self.pre_moe_layernorm(hidden_states)
             if routed_input is None:
                 routed_input = shared_input
@@ -1877,9 +1895,9 @@ class _Mistral5TargetLogitsProcessor(LogitsProcessor):
     logprobs all stay the shared class's; a head with no derived buffer, a
     LoRA-wrapped head (the shared precedence, kept), a call with an embedding
     bias and any row count above this kernel's ceiling fall straight through to
-    the operator this path replaced. The draft's processor is the shared class,
-    so FR-Spec's
-    hot-vocabulary rows keep their BF16 interpretation.
+    the operator this path replaced. Unmapped draft sharing keeps the shared
+    processor and BF16 rows; the mapped Nano draft uses its own processor for
+    its packed hot head.
     """
 
     def _compute_lm_head(
@@ -2282,7 +2300,7 @@ class Mistral5ForCausalLM(nn.Module):
             logger.info(
                 "Mistral 5: FP8 target output head prepared for %d vocabulary rows "
                 "of %d hidden; %d MiB of FP8 values and row scales resident next to "
-                "the BF16 weight the draft and the control path keep reading",
+                "the full BF16 weight the control and unmapped draft keep reading",
                 weight.shape[0],
                 weight.shape[1],
                 derived_bytes // (1 << 20),

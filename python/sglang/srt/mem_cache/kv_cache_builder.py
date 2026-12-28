@@ -261,15 +261,8 @@ def _validate_mistral5_hicache_selection(
         raise NotImplementedError(
             "Mistral5 HiCache requires normalized EAGLE speculation"
         )
-    if (
-        getattr(spec, "speculative_adaptive", None) is not False
-        or getattr(spec, "speculative_num_steps", None) != 3
-        or getattr(spec, "speculative_eagle_topk", None) != 1
-        or getattr(spec, "speculative_num_draft_tokens", None) != 4
-    ):
-        raise NotImplementedError(
-            "Mistral5 HiCache requires non-adaptive W4 speculation"
-        )
+    if getattr(spec, "speculative_eagle_topk", None) != 1:
+        raise NotImplementedError("Mistral5 HiCache requires topk1 speculation")
     draft_path = getattr(spec, "speculative_draft_model_path", None)
     if not draft_path or draft_path != getattr(model, "model_path", None):
         raise NotImplementedError(
@@ -289,7 +282,7 @@ def _validate_mistral5_hicache_selection(
         )
 
     if hicache_draft_plan is None or hicache_draft_plan.mode != HiCacheDraftMode.PACKED:
-        raise NotImplementedError("Mistral5 HiCache requires a packed W4 draft plan")
+        raise NotImplementedError("Mistral5 HiCache requires a packed draft plan")
     if (
         len(hicache_draft_plan.device_pools) != 1
         or len(draft_pools) != 1
@@ -427,6 +420,13 @@ def build_kv_cache(
     if model_config.is_multimodal and uses_transformers_backend:
         effective_chunked_prefill_size = None
 
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    enable_mamba_bigram = (
+        architectures[0] in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration")
+        and getattr(model_config.hf_text_config, "mtp_shortcut_moe", None) is True
+        and spec_algorithm is SpeculativeAlgorithm.EAGLE
+    )
     params = CacheInitParams(
         disable=disable_radix_cache,
         req_to_token_pool=req_to_token_pool,
@@ -440,6 +440,7 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        enable_mamba_bigram=enable_mamba_bigram,
         tp_cache_group=(
             attn_tp_cpu_group
             if get_parallel().config.enable_dp_attention

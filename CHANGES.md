@@ -2,6 +2,12 @@
 
 [Release notes and JSON records for 3.0.0 through 3.2.2](releases/README.md)
 
+## 3.5.2 — More Nano cache space, faster drafts and thinking budgets
+
+LeChonk averaged 245.88 tok/s on the 98K coding workload with one request. Nano ships with the 64K coding map and rejection sampling enabled, and fits 5,047,360 GPU KV tokens on the measured 96 GB card. Two-GPU startup retries a failed worker registration once. Both models honor per-request thinking budgets. Rebuild the native HTTP server or refresh the image and host files together.
+
+[Release notes](RELEASE_NOTES_3.5.2.md) · [Measurements](QUALIFICATION_3.5.2.md) · [Package](release-3.5.2.json)
+
 ## 3.5.1 — Nano vision memory, two-GPU cache sizing and decode
 
 Nano encodes images one at a time to keep large batches from exhausting

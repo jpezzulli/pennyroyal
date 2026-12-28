@@ -939,7 +939,11 @@ def index_topk_fp8(
         carry_pairs, split_counts, group_meta = scratch.get_grouped_indexer_scratch(
             topk=topk
         )
-        one_row_groups = q_rows == 4
+        one_row_groups = q_rows == 4 or (
+            not stable_ties
+            and metadata.real_page_table.shape[0] == 1
+            and 2 <= q_rows <= 8
+        )
         # Supplied launchers are compiled for the plan's carry_slots. C1 needs
         # independent one-row groups, so let the runner resolve that variant.
         grouped_launchers = (
