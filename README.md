@@ -26,7 +26,7 @@ For [Docker](CONFIGURE.md#container-setup), add `--container` to either setup co
 
 **[LeChonk](#lechonk).** We run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
 
-**LeChonk averaged 245.88 tokens/s with 98K tokens of context.** We ran two coding tasks, one at a time, on Mistral’s official Nano checkpoint on a single 96 GB RTX PRO 6000. With eight requests running together, Nano generated **961.85 tokens/s** in aggregate. [Coding runs, cache hits and output limits](QUALIFICATION_3.5.2.md#coding-at-98k)
+**LeChonk 3.5.2 averaged 245.88 tokens/s with one 98K coding request at a time and 1,261 tokens/s across 16 concurrent requests** on one 96 GB RTX PRO 6000. At C16, the median was **79 tokens/s per stream**. [Coding results](RESULTS.md#coding-at-98k)
 
 **These optimizations ship on by default.** Select LeChonk and point Penny at your checkpoint. The native and Docker launchers use the bundled 64K coding map, fixed W4 and rejection sampling. The draft uses FP8 weights for its output projection and shares the vocabulary before Penny sizes the cache.
 
@@ -101,7 +101,14 @@ At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said
 
 ### 3.5.2 on one RTX PRO 6000
 
-**Coding at 98K.** Nano averaged **245.88 tok/s** for one request, **798.66** across six and **961.85** across eight. The two single-request runs averaged 250.82 and 241.48 tok/s. The concurrent runs reused 97,920 prompt tokens per request and reached the 2,048-token output cap. [Per-run timings](QUALIFICATION_3.5.2.md#coding-at-98k)
+**Coding at 98K.** LeChonk averaged [245.88 tok/s for one request, 798.66 across six and 961.85 across eight](QUALIFICATION_3.5.2.md#coding-at-98k). With 16 requests running together, throughput reached **1,261 tok/s** on average and peaked at **1,372 tok/s**. [Full results](RESULTS.md#coding-at-98k)
+
+| Concurrency | Aggregate tok/s | Peak tok/s | Median tok/s per stream | Intervals |
+|---|---:|---:|---:|---:|
+| C10 | 998 | 1,104 | 98–101 | 37 |
+| C12 | 1,086 | 1,203 | 92 | 37 |
+| C14 | 1,185 | 1,307 | 85–86 | 36 |
+| C16 | **1,261** | **1,372** | **79** | 37 |
 
 **Long-form writing.** We replayed the same writing requests and seeds on December 27, 2026. Both profiles used fixed W4, xhigh reasoning, 48 GB of HiCache and NIXL FILE. For 3.5.2 we ran official Nano with the 64K coding map and rejection sampling enabled. All 29 requests finished naturally.
 
