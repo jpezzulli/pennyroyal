@@ -1,12 +1,12 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-The default Penny Royal recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
+The default Penny Royal 3.5.2 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
 Use `next` on one or two RTX PRO 6000 Blackwell cards. For
 [LeChonk Nano](configs/pennyroyal/LECHONK.md), use its native
 launcher or its [host startup file](docker/pennyroyal/README.md#lechonk-nano) with the same image.
 
-[Build the native runtime](BUILD.md) first. For Docker, use the
+For a 3.5.1 upgrade, [rebuild the Rust HTTP module](BUILD.md#from-351). For a new install, [build the native runtime](BUILD.md) first. For Docker, use the
 [container guide](docker/pennyroyal/README.md). The [configuration reference](CONFIGURATION.md)
 covers launch settings and what changes after a restart.
 
@@ -72,7 +72,7 @@ export NIXL_STORAGE_BASE="$HOME/.local/share/pennyroyal/nixl"
 bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
 ```
 
-The same launch on 3.5.1 puts the settings in one command.
+The same launch on 3.5.2 puts the settings in one command.
 
 ```bash
 export REPO_ROOT=/path/to/pennyroyal
@@ -296,9 +296,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 ## Startup checks
 
 - Check the banner and short source revision against the checkout or
-  [image source](PROVENANCE.md#source-identity). Expect **Penny Royal DEV**
-  for the [native preview](BUILD.md#development-checkouts) and
-  **Penny Royal 3.5.1** for the published release.
+  [image source](PROVENANCE.md#source-identity). Expect **Penny Royal 3.5.2**.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
@@ -319,7 +317,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 Flash-Next defaults to 32 GB per rank. [Nano](configs/pennyroyal/LECHONK.md#two-gpus)
 uses one budget across all ranks, 48 GB on one GPU or 32 GB on two.
 If you requested 32 GB for Nano on two GPUs, keep `--hicache-size 32`.
-3.5.1 fixes the double allocation in 3.5.0.
+3.5.1 fixed the double allocation in 3.5.0.
 A smaller pool holds less conversation history. GPU KV sizing,
 the PLE embedding table and the disk budget are separate. To give recurrent
 state a larger share of this budget, see [adjust the host Mamba pool](CONFIGURATION.md#adjust-the-host-mamba-pool).

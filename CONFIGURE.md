@@ -16,19 +16,18 @@ checkpoints as you like. The wizard is optional and in beta.
 
 ## Before you start
 
-On `dev`, [build the native preview](BUILD.md#development-checkouts) and run
-the wizard from this checkout. Native startup reports `Penny Royal DEV` with
-the source revision. Docker uses the [published 3.5.1 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
-by default.
-
 Have Python 3 and a Penny Royal checkout. For native use, finish the
 [installation](BUILD.md) and download your checkpoint. For container use,
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
+## Upgrading from 3.5.1
+
+Keep a copy of your configuration and [rebuild native HTTP](BUILD.md#from-351) or [regenerate your Docker folder](#update-the-setup-files) with the 3.5.2 setup files. An old image pin still selects that image. For Nano, the [default draft settings](configs/pennyroyal/LECHONK.md#qualified-profile) include the coding map and rejection sampling. Check saved overrides before starting.
+
 ## Upgrading from 3.5.0
 
-Use the wizard from the [3.5.1 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.1.zip)
+Use the wizard from the [3.5.2 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.2.zip)
 or the checkout used for your [native upgrade](BUILD.md#update-an-existing-install).
 It includes both model profiles and accepts image pins by tag or digest.
 
@@ -43,12 +42,12 @@ It includes both model profiles and accepts image pins by tag or digest.
 
 ## Upgrading from 3.3.1
 
-| How you start Penny | What to do on 3.5.1 |
+| How you start Penny | What to do on 3.5.2 |
 |---|---|
 | Native `./run-penny --config` | Keep the saved `next` file. After the [native rebuild](BUILD.md#from-331-or-330), run the same command with `--check`. |
 | Native script you maintain | Follow the [before and after example](RUN.md#before-and-after). The new recipe accepts options directly. |
 | Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
-| Docker folder you maintain | Download the [3.5.1 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
+| Docker folder you maintain | Download the [3.5.2 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
 
 On native installs, `run-penny` reads the saved file. To pass switches
 such as `--model-path` and `--hicache-size` directly, use the
@@ -93,11 +92,10 @@ The checkout's `.venv` is the default.
 ```
 
 To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
-Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.1`.
+Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.2`.
 
 To keep a specific build, enter the full image reference under **Advanced**
-(`PENNYROYAL_IMAGE`). Copy the name and the entire `@sha256:` digest from
-the [3.5.1 container guide](docker/pennyroyal/README.md#start-and-verify).
+(`PENNYROYAL_IMAGE`). Use the full image name with its `@sha256:` digest. See the [container guide](docker/pennyroyal/README.md#start-and-verify).
 Both profiles accept the same digest. Setup checks the format locally. Docker
 checks availability when you pull the image.
 
@@ -159,17 +157,19 @@ Leave `MAX_TOTAL_TOKENS` blank for automatic GPU cache sizing.
 
 | Setting | One GPU | Two GPUs |
 |---|---|---|
-| Verification policy | Fixed W4 | Fixed W4 |
+| Default verification policy | Fixed W4 | Fixed W4 |
 | Active requests / device Mamba slots | 8 / 40 | 8 / 40 |
 | Host cache | 48 GB | 32 GB total |
 
-The checkpoint includes its own NEXTN prediction head. To use the
-[65,536-entry coding map](configs/pennyroyal/LECHONK.md#lechonk-64k-map),
-open **Advanced** and enter its path at `SPECULATIVE_TOKEN_MAP`.
-For Docker, a file at `/srv/models/lechonk-coding-64k.pt` under the
-example mount above becomes `/models/lechonk-coding-64k.pt`.
-Leave the field blank on first setup to use the full vocabulary.
-When editing a saved file, Enter keeps the map and `none` clears it.
+The Nano profile includes the 65,536-entry [coding map](configs/pennyroyal/LECHONK.md#lechonk-64k-map) and enables rejection sampling at fixed W4. The draft uses the checkpoint’s own NEXTN head.
+
+| To use | In guided setup | In the settings file |
+| --- | --- | --- |
+| Bundled coding map | Leave a new field blank or type `clear` to remove a saved path | `SPECULATIVE_TOKEN_MAP=` |
+| Another 64K map | Enter the path visible to the launcher | `SPECULATIVE_TOKEN_MAP=/models/my-map.pt` |
+| Full draft vocabulary | Type `full` | `SPECULATIVE_TOKEN_MAP=none` |
+
+For guided Docker setup, put custom maps and adaptive policy files under the host models directory. Enter their paths under `/models/` so setup can check the files before starting Docker. Pressing Enter keeps the displayed selection. To keep a map and disable rejection sampling, set `SPECULATIVE_USE_REJECTION_SAMPLING=false`.
 
 To reuse cached prefixes after a restart, turn on NIXL and choose a
 writable directory. Keep conversation history in your client.
@@ -223,7 +223,7 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Run this from the 3.5.1 checkout or extracted 3.5.1 archive.
+even if your shell exports an older pin. Run this from the 3.5.2 checkout or extracted 3.5.2 archive.
 
 ```bash
 ./configure-penny --container --config /path/to/copied.env

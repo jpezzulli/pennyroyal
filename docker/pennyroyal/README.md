@@ -1,18 +1,13 @@
 # Run Penny Royal from the prebuilt container
 
-[Get the launch files](#get-the-launch-files) · [Start and verify](#start-and-verify) · [Container checks](../../QUALIFICATION_3.5.1.md#container-verification)
-
-[Penny Royal 3.5.1](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) passed the [local and hosted checks](../../QUALIFICATION_3.5.1.md#container-verification) on both profiles. [Pin the tested digest](#start-and-verify).
-The [published 3.5.0 image and launch files](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.0/docker/pennyroyal/README.md) stay together.
+[Get the launch files](#get-the-launch-files) · [Start and verify](#start-and-verify) · [3.5.2 package record](../../release-3.5.2.json) · [3.5.1 image and instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/docker/pennyroyal/README.md)
 
 **One image runs both models.** The image supplies Penny Royal and its
 dependencies. You supply the checkpoint and choose a startup file on the
 host. To switch models, stop the server and select the other startup file.
 The image stays the same.
 
-**Upgrading to 3.5.1?** Our image moves from `ghcr.io/jpezzulli/sglang-rtxpro6000`
-to `ghcr.io/jpezzulli/pennyroyal`. Check saved tags and digests in the wizard,
-`run.sh` and Compose. A saved pin continues to select the old build.
+**Upgrading from 3.5.1?** Keep the package name `ghcr.io/jpezzulli/pennyroyal` and update the image tag or digest in the wizard, `run.sh` or Compose. Nano stores KV scale pages in a new disk namespace. Existing 3.5.0 images remain at `ghcr.io/jpezzulli/sglang-rtxpro6000`.
 
 **Replace the host launch files too.** Download the
 [matching files](#get-the-launch-files) in a new folder or [regenerate
@@ -72,10 +67,10 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.1 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.1.md) · [Release record](../../release-3.5.1.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.2 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.2.md) · [Release record](../../release-3.5.2.json)
 
 ```bash
-RELEASE_REF='pennyroyal-v3.5.1'
+RELEASE_REF='pennyroyal-v3.5.2'
 BASE="https://raw.githubusercontent.com/jpezzulli/pennyroyal/$RELEASE_REF/docker/pennyroyal/launch"
 mkdir -p pennyroyal/config
 cd pennyroyal
@@ -114,11 +109,11 @@ mkdir -p "$HOME/.cache/pennyroyal"
   --no-nixl
 ```
 
-The example starts Nano without a draft map. For the recommended
-[64K coding map](../../scripts/pennyroyal/frspec/README.md#coding-map), build
-with `--variant coding` on the host and put `lechonk-coding-64k.pt` in
-`$HOME/models`. Append `-- --speculative-token-map /models/lechonk-coding-64k.pt`
-to the command above. Use the path inside the container.
+The image includes the [64K coding map](../../scripts/pennyroyal/frspec/README.md#coding-map). The Nano defaults enable rejection sampling at fixed W4 and share the selected vocabulary before automatic KV sizing. The example leaves disk caching off. To match the disk tests, replace `--no-nixl` with `--nixl-root "$HOME/penny-file"` after creating that writable directory and add `-- --nixl on --nixl-max-cache-gb 96`.
+
+If you keep another 64K map at `$HOME/models/my-map.pt`, pass `--speculative-token-map /models/my-map.pt` after the separator. Fixed W4 keeps rejection sampling on with either map.
+
+For a one-run change, put the recipe options after `--`. For example, `-- --speculative-use-rejection-sampling=false` turns off rejection sampling while keeping the map. The stock `run.sh` leaves host `SPECULATIVE_*` variables outside the container. Save persistent choices with [guided setup](../../CONFIGURE.md#lechonk) or set them in the mounted startup script.
 
 For Heretic, put the checkpoint under `$HOME/models` and use its directory
 name **inside the container**. Keep all model options after one `--`.
@@ -156,7 +151,7 @@ for attention, expert prefill, cache budgets and request limits.
 Grant two devices with `--gpu` before the separator. Request two ranks with
 `--tp-size` or `--tp` after it. Nano uses a single 32 GB host cache budget
 across both GPUs. In 3.5.0 a request for 32 GB gave you 64 GB. Keep 32
-or leave the size unset in 3.5.1. If you set 16 as a workaround, restore 32.
+or leave the size unset in 3.5.1 and later. If you set 16 as a workaround, restore 32.
 
 For a persistent override, set `PENNY_HICACHE_SIZE_GB` in
 `config/start-lechonk.sh`. For one launch, `--hicache-size` after the
@@ -240,7 +235,7 @@ and do not enable the Rust cache.
 
 ### Video on both models
 
-The 3.5.1 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
+The 3.5.2 Rust image includes the [Chat Completions video path](../../CONFIGURATION.md#video-input)
 built against Fedora's FFmpeg libraries. CPU preprocessing is the default.
 The [3.5.0 image tests](../../QUALIFICATION_3.5.0.md#container-verification)
 covered VP9 in WebM and H.264 Baseline in MP4. Check the codec if an MP4
@@ -252,20 +247,14 @@ Start from your launch folder. Run one model at a time. This command
 uses Flash-Next. For Nano, use the [Nano command above](#lechonk-nano).
 
 ```bash
-IMAGE='ghcr.io/jpezzulli/pennyroyal:v3.5.1'
+IMAGE='ghcr.io/jpezzulli/pennyroyal:v3.5.2'
 ./run.sh --image "$IMAGE"
 ```
 
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
-To use the exact [3.5.1 build](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822),
-copy the entire reference below into `PENNYROYAL_IMAGE` or pass it to
-`./run.sh --image`. Both profiles use this digest.
+For a digest pin, pass the full image name followed by `@sha256:` and the digest to `./run.sh --image` or save it in `PENNYROYAL_IMAGE`. Both profiles use the same image.
 
-```text
-ghcr.io/jpezzulli/pennyroyal@sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58
-```
-
-[Build and verification record](../../release-3.5.1.json)
+[Build and verification record](../../release-3.5.2.json)
 
 **Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
 user IDs and cache settings. Update any saved image tag or digest. Keep the
@@ -365,7 +354,7 @@ such as an external PLE snapshot, must be mounted in `run.sh` as well.
 With Python 3 and the [updated checkout](../../CONFIGURE.md#before-you-start),
 run `./configure-penny --container`. Choose Flash-Next or LeChonk and enter
 your model and cache paths. Setup writes a new timestamped launch folder
-and prints the command to start it. The same 3.5.1 image runs either profile.
+and prints the command to start it. The same 3.5.2 image runs either profile.
 
 <a id="manual-setup"></a>
 <a id="guided-setup"></a>

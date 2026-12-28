@@ -1,6 +1,6 @@
 # Penny Royal configuration reference
 
-Penny Royal 3.5.1 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
+Penny Royal 3.5.2 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
 For Nano, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options)
@@ -56,11 +56,11 @@ With no size supplied, the selected model and final
 | Flash-Next | 32 GB | 32 GB per rank, 64 GB total | On by default |
 | [LeChonk Nano](configs/pennyroyal/LECHONK.md#launch-options) | 48 GB | 32 GB total | Off by default |
 
-Nano TP2 in 3.5.0 doubled the requested budget. In 3.5.1,
+Nano TP2 in 3.5.0 doubled the requested budget. In 3.5.1 and later,
 `--hicache-size 32` means 32 GB for the whole machine. The allocator
 rounds down to whole pages. Leave room for runtime overhead.
 
-Nano uses fixed W4 at both rank counts. The following settings apply to **Flash-Next**.
+Nano defaults to [fixed W4](configs/pennyroyal/LECHONK.md#choosing-a-width) at both rank counts. The following settings apply to **Flash-Next**.
 
 | Setting | One GPU (TP1) | Two GPUs (TP2) |
 |---|---|---|
@@ -87,7 +87,9 @@ a `next` file is unnecessary. The prediction head is in the target checkpoint.
 
 ## Speculation width policy
 
-`PENNY_MTP_POLICY` controls how many tokens the target verifies in one pass.
+For **Nano**, the [default profile](configs/pennyroyal/LECHONK.md#qualified-profile) uses the bundled 64K coding map, fixed W4 and rejection sampling. The launcher shares the vocabulary before sizing the KV pool. To change the map, pass `--speculative-token-map PATH`. For another width use the [Nano recipe options](configs/pennyroyal/LECHONK.md#choosing-a-width). Docker takes recipe switches after `--`.
+
+For **Flash-Next**, `PENNY_MTP_POLICY` controls how many tokens the target verifies in one pass.
 Leave it unset for the GPU-count defaults above.
 
 | Policy | One active request | Two or more | Bundled policy file |
@@ -365,6 +367,16 @@ attention and NIXL off. The 3.5.0 qualification used FP8 KV.
 
 ## Reasoning and request behaviour
 
+To reserve space for the answer, give a single reasoning block a soft target and set a larger total output limit. The closing markers can take one or two more tokens than the thinking target. The total output limit remains firm. [3.5.2 request checks](QUALIFICATION_3.5.2.md#tools-vision-and-reasoning-budgets)
+
+| API | Example request fields |
+|---|---|
+| Chat Completions | `"custom_params": {"thinking_budget": 1024}` |
+| Responses | `"max_thinking_tokens": 1024` |
+| Anthropic Messages | `"thinking": {"type": "enabled", "budget_tokens": 1024}` |
+
+Messages requires at least 1,024 tokens in enabled mode. Omit the budget for adaptive thinking.
+
 For Flash-Next, `PENNY_REASONING_EFFORT` defaults to `medium`. Choose `none`, `minimal`, `low`,
 `medium`, `high`, `xhigh` or `max`. An explicit Chat `reasoning_effort` or
 Responses `reasoning.effort` takes precedence. The launch uses the bundled
@@ -504,7 +516,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.1` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.2` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |

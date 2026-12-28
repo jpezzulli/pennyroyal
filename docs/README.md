@@ -1,6 +1,6 @@
 # SGLang Documentation
 
-**Looking for Penny Royal?** [Choose Qwen3.8 Flash-Next or Mistral 5 Nano (LeChonk)](../README.md#development-preview) or go straight to [guided setup](../CONFIGURE.md).
+**Looking for Penny Royal?** [Choose Qwen3.8 Flash-Next or Mistral 5 Nano (LeChonk)](../README.md#choose-a-model) or go straight to [guided setup](../CONFIGURE.md).
 
 This directory contains the documentation and cookbook from [upstream SGLang](https://github.com/sgl-project/sglang). The cookbook covers additional models and hardware outside Penny Royal’s supported profiles.
 
