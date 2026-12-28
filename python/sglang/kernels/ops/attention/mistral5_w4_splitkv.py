@@ -8,7 +8,7 @@ large Triton tile per query row.  The CUDA source is
 ``kernels/jit/csrc/attention/mistral5_w4_splitkv.cuh``.
 
 Only the Nano W4 geometry is claimed: BF16 ``q [R, 16, 256]``, E4M3FN K/V
-``[N, 1, 256]``, FP32 scales ``[N, 4]``, and ``slots [R, 2048]`` with page size
+``[N, 1, 256]``, uint8 exponent bytes ``[N, 4]``, and ``slots [R, 2048]`` with page size
 64.  Slot and length tensors may be int32 or int64 and may have arbitrary
 strides.  K/V feature axes and scale feature axes must be contiguous; their
 row pitches may be strided.  Unsupported layouts are rejected before launch,
@@ -50,9 +50,11 @@ _kernel_run = None  # None = not resolved, callable = loaded
 @cache_once
 def _jit_module() -> Module:
     # Do not use fast-math: the merge and online softmax are FP32 and should
-    # retain their normal exp2/division behavior.
+    # retain their normal exp2/division behavior.  The scale ABI is now uint8
+    # exponent bytes rather than float pointers; keep a distinct JIT identity so
+    # an earlier float-pointer build cannot satisfy this caller.
     return load_jit(
-        "mistral5_w4_splitkv",
+        "mistral5_w4_splitkv_u8",
         cuda_files=["attention/mistral5_w4_splitkv.cuh"],
         cuda_wrappers=[
             (
@@ -146,7 +148,7 @@ def _supported(
         v_cache.shape[0] != num_slots
         or kv_scales.ndim != 2
         or kv_scales.shape != (num_slots, 4)
-        or kv_scales.dtype is not torch.float32
+        or kv_scales.dtype is not torch.uint8
         or kv_scales.stride(1) != 1
     ):
         return False
@@ -197,7 +199,7 @@ def sparse_mqa_attention_fp8_w4(
     if not _supported(q, k_cache, v_cache, kv_scales, slots, kv_lens):
         raise ValueError(
             "unsupported mistral5_w4_splitkv layout; expected SM120 Nano W4 "
-            "BF16 q [R,16,256], E4M3FN K/V [N,1,256], FP32 scales [N,4], "
+            "BF16 q [R,16,256], E4M3FN K/V [N,1,256], uint8 exponent bytes [N,4], "
             "int32/int64 slots [R,2048] and lengths [R] on one device"
         )
 

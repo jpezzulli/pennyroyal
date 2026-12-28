@@ -59,7 +59,7 @@ class Mistral5PagePoolHost(QSACompressedPoolHost):
 
     ``scales=False`` mirrors ``index_k_buffer_pool`` (FP8 index bytes plus the
     FP32 row-scale bytes).  ``scales=True`` mirrors ``kv_scales_page_pool``
-    (the four FP32 KV block exponents), as raw uint8 bytes in both cases.
+    (the four uint8 KV exponent bytes), as raw uint8 bytes in both cases.
     The anchor KV host supplies the page count and owns the shared indices;
     Core registers this pool with ``indices_from_pool=PoolName.KV``.
     """

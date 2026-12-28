@@ -3,7 +3,8 @@
 //
 // The math follows srt/layers/attention/mistral5_fp8_prefill.py: scale Q in
 // FP32 and round it to BF16, dequantize each E4M3FN K/V block with that slot's
-// own FP32 scales and round to BF16, then accumulate FP32.  The direct-slot
+// own packed exponent bytes (reconstructed as FP32 multipliers) and round to
+// BF16, then accumulate FP32.  The direct-slot
 // bounds/NaN-safe staging idea comes from qsa_native_fp4.cuh (modified from
 // ZenCompute/ZenQSA@bf89d02, Apache-2.0).  The unnormalized-partial LSE merge
 // follows kernels/ops/attention/verify_splitkv.py (Apache-2.0 SGLang).
@@ -48,7 +49,7 @@ struct Params {
   int64_t k_row_stride;
   const uint8_t* v;
   int64_t v_row_stride;
-  const float* scales;  // [slot, sk0, sk1, sv0, sv1]
+  const uint8_t* scales;  // [slot, sk0, sk1, sv0, sv1] exponent bytes
   int64_t scale_row_stride;
   const void* slots;  // int32 or int64 [row, 2048]
   int64_t slot_row_stride;
@@ -64,6 +65,13 @@ struct Params {
 
 __device__ __forceinline__ float bf16_to_float(uint16_t x) {
   return __uint_as_float(static_cast<uint32_t>(x) << 16);
+}
+
+__device__ __forceinline__ float scale_from_exponent_byte(uint8_t byte) {
+  // Bitcast the biased exponent: byte 0 stays exact zero and every code,
+  // including 255, is preserved without exp2/log, clamping or normalization.
+  const int32_t bits = static_cast<int32_t>(byte) << 23;
+  return __int_as_float(bits);
 }
 
 __device__ __forceinline__ uint16_t float_to_bf16(float x) {
@@ -170,7 +178,7 @@ __global__ void __launch_bounds__(kThreads) attend(Params p) {
   __shared__ __align__(16) uint16_t k_s[kKeys][kRowPitch];
   __shared__ __align__(16) uint16_t v_s[kKeys][kRowPitch];
   __shared__ int64_t slot_s[kKeys];
-  __shared__ float scale_s[kKeys][4];
+  __shared__ uint8_t scale_s[kKeys][4];
   __shared__ uint8_t valid_s[kKeys];
 
   // Q is scaled exactly once, in FP32, before the same BF16 rounding as the
@@ -195,7 +203,7 @@ __global__ void __launch_bounds__(kThreads) attend(Params p) {
   for (int tile_begin = begin; tile_begin < end; tile_begin += kKeys) {
     // Resolve metadata first.  A position beyond this row's visible range is
     // never read from the slot table.  For an invalid physical ID, neither K/V
-    // nor any of its four scales is loaded; reserved-page NaN padding therefore
+    // nor any of its four scale bytes is loaded; reserved-page residue therefore
     // cannot enter a computed address or a dequantization.
     if (threadIdx.x < kKeys) {
       const int k = threadIdx.x;
@@ -210,9 +218,9 @@ __global__ void __launch_bounds__(kThreads) attend(Params p) {
       }
       slot_s[k] = ok ? slot : 0;
       valid_s[k] = ok ? 1 : 0;
-      float scales[4] = {};
+      uint8_t scales[4] = {};
       if (ok) {
-        const float* s = p.scales + slot * p.scale_row_stride;
+        const uint8_t* s = p.scales + slot * p.scale_row_stride;
         scales[0] = s[0];
         scales[1] = s[1];
         scales[2] = s[2];
@@ -239,7 +247,7 @@ __global__ void __launch_bounds__(kThreads) attend(Params p) {
       const uint8_t* src = cache + slot_s[k] * stride + d;
       float x[8];
       fp8x8_to_float(load_fp8x8(src), x);
-      const float scale = scale_s[k][(is_v ? 2 : 0) + (d >= 128 ? 1 : 0)];
+      const float scale = scale_from_exponent_byte(scale_s[k][(is_v ? 2 : 0) + (d >= 128 ? 1 : 0)]);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         values[j] = float_to_bf16(__fmul_rn(x[j], scale));
@@ -375,6 +383,7 @@ struct Mistral5W4SplitKVKernel {
     RuntimeCheck(splits > 0 && splits <= 64, "invalid W4 split count");
     RuntimeCheck(page_size > 0, "W4 page size must be positive");
     RuntimeCheck(v.size(0) == num_slots && scales.size(0) == num_slots, "W4 K/V/scale pool sizes differ");
+    RuntimeCheck(is_type<uint8_t>(scales.dtype()), "W4 scale rows must be uint8 exponent bytes");
     RuntimeCheck(partial.numel() == rows * kHeads * splits * kPartialWidth, "W4 partial workspace has the wrong size");
     RuntimeCheck(out.numel() == rows * kHeads * kDim, "W4 output has the wrong size");
     if (rows == 0) {
@@ -392,7 +401,7 @@ struct Mistral5W4SplitKVKernel {
     p.k_row_stride = k.stride(0);
     p.v = static_cast<const uint8_t*>(v.data_ptr());
     p.v_row_stride = v.stride(0);
-    p.scales = static_cast<const float*>(scales.data_ptr());
+    p.scales = static_cast<const uint8_t*>(scales.data_ptr());
     p.scale_row_stride = scales.stride(0);
     p.slots = slots.data_ptr();
     p.slot_row_stride = slots.stride(0);
