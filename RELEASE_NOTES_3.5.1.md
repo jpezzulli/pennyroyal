@@ -51,7 +51,7 @@ Both models recovered history from RAM, reopened the disk cache after restart an
 
 ### Native
 
-Follow [Update an existing install](BUILD.md#update-an-existing-install) to fetch and select the 3.5.1 tag, then run the checks for 3.5.0 installations. Keep your weights, draft map, working environment and cache paths. Verify the editable install points to the updated source. Check the four compiled modules and restart with the **Penny Royal 3.5.1** banner. A changed GPU kernel can compile on first use.
+Follow [Update an existing install](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/BUILD.md#update-an-existing-install) to fetch and select the 3.5.1 tag, then run the checks for 3.5.0 installations. Keep your weights, draft map, working environment and cache paths. Verify the editable install points to the updated source. Check the four compiled modules and restart with the **Penny Royal 3.5.1** banner. A changed GPU kernel can compile on first use.
 
 For Nano on two GPUs, set the total host budget once. For example, `--tp-size 2 --hicache-size 32` gives the pair 32 GB. Review any saved `PENNY_HICACHE_SIZE_GB` override. The automatic GPU KV limit is a separate setting.
 
@@ -66,11 +66,11 @@ For Nano on two GPUs, set the total host budget once. For example, `--tp-size 2 
 | 3.5.1 | `ghcr.io/jpezzulli/pennyroyal:v3.5.1` | [Verified image](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) · [Checks on both profiles](QUALIFICATION_3.5.1.md#container-verification) |
 | 3.5.0 | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.5.0` | [Published](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) |
 
-Keep your current folder and image together for rollback. At upgrade, [download the matching files](docker/pennyroyal/README.md#get-the-launch-files) in a new folder or [regenerate them](CONFIGURE.md#update-the-setup-files). Update any image tag or digest in the wizard, `run.sh` or Compose. Put host options before `--` and recipe options after it.
+Keep your current folder and image together for rollback. At upgrade, [download the matching files](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/docker/pennyroyal/README.md#get-the-launch-files) in a new folder or [regenerate them](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/CONFIGURE.md#update-the-setup-files). Update any image tag or digest in the wizard, `run.sh` or Compose. Put host options before `--` and recipe options after it.
 
 ### Guided setup
 
-The [wizard](CONFIGURE.md) now ships with both model choices and accepts image tags and SHA-256 pins. These updates first shipped as a separate setup download for 3.5.0. Choose `lechonk` for either the official model or Heretic, then point it at your checkpoint. [Feature] [Guided setup](https://github.com/jpezzulli/pennyroyal/pull/451) · [P2][Bug] [Image pins](https://github.com/jpezzulli/pennyroyal/pull/463)
+The [wizard](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/CONFIGURE.md) now ships with both model choices and accepts image tags and SHA-256 pins. These updates first shipped as a separate setup download for 3.5.0. Choose `lechonk` for either the official model or Heretic, then point it at your checkpoint. [Feature] [Guided setup](https://github.com/jpezzulli/pennyroyal/pull/451) · [P2][Bug] [Image pins](https://github.com/jpezzulli/pennyroyal/pull/463)
 
 ## Thanks
 

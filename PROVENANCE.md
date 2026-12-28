@@ -6,6 +6,10 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
+| 3.5.2 native source | [`dc92239bb8a2`](https://github.com/jpezzulli/pennyroyal/commit/dc92239bb8a27cb3f3a404712db4dae753a29826) · [Qualification](QUALIFICATION_3.5.2.md) · [Package record](release-3.5.2.json) |
+| 3.5.2 dependencies | The native installation retained all 231 external package versions from 3.5.1. The source revision determines the SGLang build identifier. |
+| 3.5.2 Nano map | Built from the [Joshua8-AI/elena seed](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt) ([Apache-2.0](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/LICENSE)). Penny expanded 32,768 IDs to 65,536 and applied [1,877 coding substitutions](scripts/pennyroyal/frspec/README.md#coding-map). |
+| 3.5.2 community | [paulorsjr’s TP2 registration report](https://github.com/jpezzulli/pennyroyal/issues/492) and the [retry in #495](https://github.com/jpezzulli/pennyroyal/pull/495) |
 | 3.5.1 native source | [`4ed38adee06a`](https://github.com/jpezzulli/pennyroyal/commit/4ed38adee06ab10e2c3a386004f3093b3110c2b8) · [Qualification](QUALIFICATION_3.5.1.md) · [Package record](release-3.5.1.json) |
 | 3.5.1 container | [GitHub Actions build 52075207744](https://github.com/jpezzulli/pennyroyal/actions/runs/52075207744) · [GHCR package](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) · OCI index `sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58` |
 | 3.5.1 dependencies | The 231 external native distributions match the [3.5.0 baseline](docker/pennyroyal/native-baseline.json). The editable SGLang build identifies the candidate revision. |

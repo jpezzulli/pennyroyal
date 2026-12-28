@@ -1,9 +1,6 @@
 # LeChonk 64K FR-Spec maps
 
-We recommend the **coding map** for Nano in 3.5. The builder keeps the
-original map as its default. Nano loads neither map automatically. Pass a
-map path at startup to restrict the draft to 65,536 tokens. The target
-still verifies proposals against all 262,144 tokens.
+The Penny Royal 3.5.2 Nano launchers select the **coding map** by default. Both the native checkout and the image include the 65,536 ordered token IDs. The target still checks all 262,144 tokens. The commands below reproduce the map or build the original variant for comparison.
 
 ## Prepare the seed and checkpoint
 
@@ -43,10 +40,7 @@ python scripts/pennyroyal/frspec/build_lechonk_token_map.py \
 
 Check `ids_sha256` in `lechonk-coding-64k.manifest.json` against
 `9d2b42a59017c5c2d9a4fe364e50cbc21fa85aa703f1ebc873c2bb88305a18bb`.
-Add `--speculative-token-map /path/to/lechonk-coding-64k.pt` to the
-[Nano launcher](../../../configs/pennyroyal/LECHONK.md#lechonk-64k-map) or
-your `sglang serve` command with NEXTN. In a [container](../../../docker/pennyroyal/README.md#lechonk-nano),
-pass the mounted path.
+The Nano launcher uses this map automatically. You can override it with `--speculative-token-map PATH`. Docker uses a path inside the container. The offline builder retains the original variant when `--variant` is omitted.
 
 The [pinned exchanges](lechonk-coding-64k-v1.json) replace 1,877 of the
 original rank-filled IDs while retaining the entire seed and all 1,110
@@ -72,7 +66,7 @@ python scripts/pennyroyal/frspec/build_lechonk_token_map.py \
 ```
 
 To switch back, restart with `--speculative-token-map /path/to/lechonk-64k.pt`.
-To disable the map, remove that switch.
+Remove that switch to return to the bundled coding map.
 
 The map retains all 32,768 seed IDs. It adds 462 missing Tekken tokens
 that represent one to three ASCII digits, including leading zeroes,

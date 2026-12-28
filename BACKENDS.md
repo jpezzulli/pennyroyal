@@ -1,6 +1,6 @@
 # Penny Royal backends on RTX PRO 6000
 
-Penny Royal 3.5.1 serves both models through the Rust HTTP frontend.
+Penny Royal 3.5.2 serves both models through the Rust HTTP frontend.
 Flash-Next uses the Rust cache tree. [LeChonk Nano](configs/pennyroyal/LECHONK.md)
 uses Python UnifiedTreeCore on one GPU and Rust TreeCore on two.
 The recipes select different GPU kernels and use separate cache namespaces.
@@ -8,6 +8,8 @@ The recipes select different GPU kernels and use separate cache namespaces.
 <a id="lechonk-nano-beta"></a>
 
 ## LeChonk Nano
+
+With a 64K draft map, Penny shares the selected rows before automatic cache sizing. The mapped draft uses FP8 output weights with FP32 logits. The [measured W4 profile](configs/pennyroyal/LECHONK.md#qualified-profile) enables rejection sampling by default and checks proposals against the full target vocabulary. On TP2, workers agree on each sampled mapped token before continuing the draft.
 
 The one- and two-GPU launchers select MXFP4 experts, MXFP8 expert prefill, FP8
 target and draft KV, and the bundled B12x sparse indexer. The checkpoint
