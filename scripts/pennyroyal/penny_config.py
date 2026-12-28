@@ -235,10 +235,44 @@ LECHONK_CLI_KEYS = (
     ("DSA_INDEXER", "--dsa-indexer"),
     ("MOE_PREFILL_BACKEND", "--moe-prefill-backend"),
     ("SPECULATIVE_TOKEN_MAP", "--speculative-token-map"),
+    ("SPECULATIVE_USE_REJECTION_SAMPLING", "--speculative-use-rejection-sampling"),
+    ("SPECULATIVE_ADAPTIVE", "--speculative-adaptive"),
+    ("SPECULATIVE_ADAPTIVE_CONFIG", "--speculative-adaptive-config"),
+    ("SPECULATIVE_NUM_STEPS", "--speculative-num-steps"),
+    ("SPECULATIVE_EAGLE_TOPK", "--speculative-eagle-topk"),
+    ("SPECULATIVE_NUM_DRAFT_TOKENS", "--speculative-num-draft-tokens"),
     ("WATCHDOG_TIMEOUT", "--watchdog-timeout"),
     (MM_CACHE_DIR_KEY, "--mm-preprocess-cache-dir"),
     (MM_CACHE_SIZE_KEY, "--mm-preprocess-cache-size-mb"),
 )
+LECHONK_BARE_CLI_KEYS = frozenset(
+    {"SPECULATIVE_USE_REJECTION_SAMPLING", "SPECULATIVE_ADAPTIVE"}
+)
+LECHONK_PATH_KEYS = frozenset({"SPECULATIVE_TOKEN_MAP", "SPECULATIVE_ADAPTIVE_CONFIG"})
+LECHONK_ENV_KEYS = frozenset(
+    {
+        "SPECULATIVE_TOKEN_MAP",
+        "SPECULATIVE_USE_REJECTION_SAMPLING",
+        "SPECULATIVE_ADAPTIVE",
+        "SPECULATIVE_ADAPTIVE_CONFIG",
+        "SPECULATIVE_NUM_STEPS",
+        "SPECULATIVE_EAGLE_TOPK",
+        "SPECULATIVE_NUM_DRAFT_TOKENS",
+    }
+)
+LECHONK_NEXTN_STEPS = tuple(str(number) for number in range(1, 8))
+LECHONK_NEXTN_WIDTHS = tuple(str(number) for number in range(2, 9))
+LECHONK_DEFAULT_NEXTN = ("3", "1", "4")
+LECHONK_BUNDLED_MAP_RELPATH = "frspec/lechonk-coding-64k.pt"
+LECHONK_BUNDLED_MAP_CONTAINER = (
+    f"/opt/pennyroyal/{RECIPE_DIR_RELPATH}/{LECHONK_BUNDLED_MAP_RELPATH}"
+)
+LECHONK_BUILTIN_ADAPTIVE_MAX = 7
+LECHONK_BUNDLED_ADAPTIVE_MAX = {
+    policy_file: int(steps)
+    for policy_file, steps, _draft_tokens in MTP_POLICY_SPEC.values()
+}
+
 LECHONK_ADOPT_KEYS = (
     "CONTEXT_LENGTH",
     "PREFILL_CHUNK_SIZE",
@@ -247,6 +281,12 @@ LECHONK_ADOPT_KEYS = (
     "DSA_INDEXER",
     "MOE_PREFILL_BACKEND",
     "SPECULATIVE_TOKEN_MAP",
+    "SPECULATIVE_USE_REJECTION_SAMPLING",
+    "SPECULATIVE_ADAPTIVE",
+    "SPECULATIVE_ADAPTIVE_CONFIG",
+    "SPECULATIVE_NUM_STEPS",
+    "SPECULATIVE_EAGLE_TOPK",
+    "SPECULATIVE_NUM_DRAFT_TOKENS",
     "SERVED_MODEL_NAME",
     "SGLANG_MAMBA_CONV_DTYPE",
     "SGLANG_HICACHE_MAMBA_EXTRA_GB",
@@ -689,10 +729,54 @@ for _spec in (
     ),
     KeySpec(
         "SPECULATIVE_TOKEN_MAP",
-        "optional matching LeChonk speculative token map",
+        "LeChonk map (blank = bundled 64K default; full = full vocabulary)",
         "path",
         advanced=True,
-        prompt="Matching speculative token map (blank = no map)",
+        prompt="Speculative token map (blank = bundled default; full = full vocabulary)",
+    ),
+    KeySpec(
+        "SPECULATIVE_USE_REJECTION_SAMPLING",
+        "sample draft proposals (blank = default on for mapped fixed W4)",
+        "choice",
+        ("true", "false"),
+        advanced=True,
+        prompt="Use rejection sampling (true/false; blank = recipe default)",
+    ),
+    KeySpec(
+        "SPECULATIVE_ADAPTIVE",
+        "vary NEXTN width on TP1 or TP2 (blank = off)",
+        "choice",
+        ("true", "false"),
+        advanced=True,
+        prompt="Use adaptive NEXTN (true or false; blank = off)",
+    ),
+    KeySpec(
+        "SPECULATIVE_ADAPTIVE_CONFIG",
+        "optional JSON policy for adaptive NEXTN (blank = built-in policy)",
+        "path",
+        advanced=True,
+        prompt="Adaptive NEXTN JSON policy (blank = built-in policy; none clears)",
+    ),
+    KeySpec(
+        "SPECULATIVE_NUM_STEPS",
+        "fixed NEXTN draft steps, 1–7 (blank = recipe default)",
+        "positive-int",
+        advanced=True,
+        prompt="Fixed NEXTN draft steps (1–7; blank = W4 unless adaptive)",
+    ),
+    KeySpec(
+        "SPECULATIVE_EAGLE_TOPK",
+        "NEXTN draft top-k (only 1 for the bundled draft)",
+        "positive-int",
+        advanced=True,
+        prompt="NEXTN draft top-k (only 1; blank = W4 unless adaptive)",
+    ),
+    KeySpec(
+        "SPECULATIVE_NUM_DRAFT_TOKENS",
+        "fixed NEXTN draft tokens, steps + 1 (blank = recipe default)",
+        "positive-int",
+        advanced=True,
+        prompt="Fixed NEXTN draft tokens (steps + 1; blank = W4 unless adaptive)",
     ),
     KeySpec(
         "SERVED_MODEL_NAME",
@@ -1001,6 +1085,35 @@ def validate_value(spec: KeySpec, value: str, source: str) -> str:
         return ""
     if spec.name in MM_CACHE_KEYS and (len(value.splitlines()) > 1 or chr(0) in value):
         raise ConfigError(f"{source}: {spec.name} must not contain line breaks or NUL")
+    if spec.name == "SPECULATIVE_TOKEN_MAP" and value.strip().lower() == "full":
+        return "none"
+    if spec.name == "SPECULATIVE_ADAPTIVE_CONFIG" and value.strip().lower() in {
+        "none",
+        "off",
+        "clear",
+    }:
+        return ""
+    if spec.name == "SPECULATIVE_NUM_STEPS" and value not in LECHONK_NEXTN_STEPS:
+        raise ConfigError(
+            f"{source}: {spec.name} must be a whole number from 1 to 7, got {value!r}"
+        )
+    if spec.name == "SPECULATIVE_EAGLE_TOPK" and value != "1":
+        raise ConfigError(
+            f"{source}: {spec.name} must be 1 for the bundled Nano draft, got {value!r}"
+        )
+    if (
+        spec.name == "SPECULATIVE_NUM_DRAFT_TOKENS"
+        and value not in LECHONK_NEXTN_WIDTHS
+    ):
+        raise ConfigError(
+            f"{source}: {spec.name} must be steps + 1 (2 through 8), got {value!r}"
+        )
+    if spec.name in LECHONK_BARE_CLI_KEYS:
+        if value.lower() not in TRUE_VALUES + FALSE_VALUES:
+            raise ConfigError(
+                f"{source}: {spec.name} must be true or false, got {value!r}"
+            )
+        return normalize_bool(value.lower())
     kind = spec.kind
     if kind == "bool":
         if value.lower() not in TRUE_VALUES + FALSE_VALUES:
@@ -1625,6 +1738,12 @@ def _adopt(
     resolved = resolve(config, environ, name)
     plan.origins[name] = resolved.origin
     value = resolved.value
+    if name == "SPECULATIVE_ADAPTIVE_CONFIG" and value.strip().lower() in {
+        "none",
+        "off",
+        "clear",
+    }:
+        value = ""
     if expand is not None:
         value = _expand(value, expand)
     # Explicitly saved values export even when empty; unset keys export nothing
@@ -1754,9 +1873,16 @@ def _plan_native(
     if config.profile == LECHONK_PROFILE:
         if "NIXL_CONFIG" not in config.unknown:
             _adopt(plan, config, environ, "NIXL_CONFIG")
-        for name in ("NIXL_CONFIG", "SPECULATIVE_TOKEN_MAP"):
-            if plan.env.get(name):
-                plan.env[name] = _expand(plan.env[name], root)
+        for name in (
+            "NIXL_CONFIG",
+            "SPECULATIVE_TOKEN_MAP",
+            "SPECULATIVE_ADAPTIVE_CONFIG",
+        ):
+            value = plan.env.get(name, "")
+            if name == "SPECULATIVE_TOKEN_MAP" and value.lower() in ("none", "full"):
+                plan.env[name] = "none"
+            elif value:
+                plan.env[name] = _expand(value, root)
 
     recipe_args = (
         _lechonk_recipe_args(plan) if config.profile == LECHONK_PROFILE else []
@@ -1829,17 +1955,21 @@ def _plan_native(
     )
     if config.profile == LECHONK_PROFILE and disk_tier == "off":
         plan.env.pop("NIXL_STORAGE_BASE", None)
-    if config.profile == LECHONK_PROFILE and plan.env.get("SPECULATIVE_TOKEN_MAP"):
-        token_map = Path(plan.env["SPECULATIVE_TOKEN_MAP"])
-        if not token_map.is_file() or not os.access(token_map, os.R_OK):
-            plan.issues.append(
-                Issue(
-                    "error",
-                    f"SPECULATIVE_TOKEN_MAP must be a readable regular file: {token_map}",
-                    key="SPECULATIVE_TOKEN_MAP",
-                    overridable=False,
+    if config.profile == LECHONK_PROFILE:
+        token_map = plan.env.get("SPECULATIVE_TOKEN_MAP", "")
+        if not token_map:
+            token_map = _lechonk_bundled_map(plan)
+        if token_map != "none":
+            path = Path(token_map)
+            if not path.is_file() or not os.access(path, os.R_OK):
+                plan.issues.append(
+                    Issue(
+                        "error",
+                        f"SPECULATIVE_TOKEN_MAP must be a readable regular file: {path}",
+                        key="SPECULATIVE_TOKEN_MAP",
+                        overridable=False,
+                    )
                 )
-            )
     if (
         config.profile == LECHONK_PROFILE
         and disk_tier == "on"
@@ -2027,14 +2157,179 @@ def lechonk_layout_issue(
     return None
 
 
+def _lechonk_bundled_map(plan: Plan) -> str:
+    if plan.config.mode == "container":
+        return LECHONK_BUNDLED_MAP_CONTAINER
+    root = plan.repo_root or discover_repo_root()
+    return str(Path(root) / RECIPE_DIR_RELPATH / LECHONK_BUNDLED_MAP_RELPATH)
+
+
+def _adaptive_policy_max(plan: Plan, config: str) -> int:
+    """Read the widest candidate using the native or mounted file identity."""
+    if not config:
+        return LECHONK_BUILTIN_ADAPTIVE_MAX
+    if plan.config.mode == "native":
+        path = Path(config)
+        if not path.is_file() or not os.access(path, os.R_OK):
+            raise ConfigError(
+                f"SPECULATIVE_ADAPTIVE_CONFIG must be a readable regular file: {path}"
+            )
+    else:
+        container_dir = f"/opt/pennyroyal/{RECIPE_DIR_RELPATH}"
+        bundled_name = config.removeprefix(container_dir + "/")
+        if (
+            config.startswith(container_dir + "/")
+            and "/" not in bundled_name
+            and bundled_name in LECHONK_BUNDLED_ADAPTIVE_MAX
+        ):
+            return LECHONK_BUNDLED_ADAPTIVE_MAX[bundled_name]
+        models_root = plan.env.get("HOST_MODELS_ROOT", "")
+        issue = container_mount_issue(
+            models_root,
+            config,
+            "SPECULATIVE_ADAPTIVE_CONFIG",
+            regular_file=True,
+        )
+        if issue is not None:
+            raise ConfigError(issue.message)
+        relative = os.path.normpath(config)[len(CONTAINER_MODELS_TARGET) :].lstrip("/")
+        path = Path(models_root).resolve() / relative
+    try:
+        with path.open(encoding="utf-8") as stream:
+            policy = json.load(stream)
+        if not isinstance(policy, dict):
+            raise ValueError("top-level JSON value must be an object")
+        steps: set[int] = set()
+        for key, entry in policy.items():
+            if not key.isdigit():
+                continue
+            if not isinstance(entry, dict):
+                raise ValueError(f"BS {key}: entry must be an object")
+            values = entry.get("candidate_steps")
+            if (
+                not isinstance(values, list)
+                or not values
+                or not all(
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value >= 0
+                    for value in values
+                )
+            ):
+                raise ValueError(
+                    f"BS {key}: candidate_steps must be a nonempty list of "
+                    "non-negative integers"
+                )
+            steps.update(values)
+        if not steps:
+            raise ValueError(
+                "policy has no integer batch-size entries with candidate_steps"
+            )
+        widest = max(steps)
+        if not 1 <= widest <= 7:
+            raise ValueError(
+                f"widest candidate_steps {widest} is outside the Nano range 1–7"
+            )
+        return widest
+    except (OSError, ValueError, TypeError) as exc:
+        raise ConfigError(f"Invalid LeChonk adaptive config {config}: {exc}") from exc
+
+
+def _lechonk_effective(plan: Plan) -> tuple[dict[str, str], list[Issue]]:
+    """Return effective Nano values without turning defaults into saved argv."""
+    values = dict(plan.env)
+    issues: list[Issue] = []
+    map_value = values.get("SPECULATIVE_TOKEN_MAP", "")
+    if map_value.lower() in ("none", "full"):
+        values["SPECULATIVE_TOKEN_MAP"] = "none"
+    elif not map_value:
+        values["SPECULATIVE_TOKEN_MAP"] = _lechonk_bundled_map(plan)
+
+    adaptive = values.get("SPECULATIVE_ADAPTIVE", "").lower() in TRUE_VALUES
+    config = values.get("SPECULATIVE_ADAPTIVE_CONFIG", "")
+    if config.lower() in {"none", "off", "clear"}:
+        config = ""
+        values["SPECULATIVE_ADAPTIVE_CONFIG"] = ""
+    if config and not adaptive:
+        issues.append(
+            Issue(
+                "error",
+                "SPECULATIVE_ADAPTIVE_CONFIG requires SPECULATIVE_ADAPTIVE=true",
+                key="SPECULATIVE_ADAPTIVE_CONFIG",
+                overridable=False,
+            )
+        )
+
+    fixed_names = (
+        "SPECULATIVE_NUM_STEPS",
+        "SPECULATIVE_EAGLE_TOPK",
+        "SPECULATIVE_NUM_DRAFT_TOKENS",
+    )
+    fixed = {name: values.get(name, "") for name in fixed_names}
+    if adaptive:
+        widest: int | None = None
+        try:
+            widest = _adaptive_policy_max(plan, config)
+        except ConfigError as exc:
+            issues.append(
+                Issue(
+                    "error",
+                    str(exc),
+                    key="SPECULATIVE_ADAPTIVE_CONFIG",
+                    overridable=False,
+                )
+            )
+        if widest is not None:
+            steps = fixed["SPECULATIVE_NUM_STEPS"]
+            if not steps:
+                values["SPECULATIVE_NUM_STEPS"] = str(widest)
+            elif steps != str(widest):
+                issues.append(
+                    Issue(
+                        "error",
+                        f"Adaptive NEXTN requires --speculative-num-steps {widest}, "
+                        f"the widest candidate in {config or 'the built-in policy'}; "
+                        f"got {steps}",
+                        key="SPECULATIVE_NUM_STEPS",
+                        overridable=False,
+                    )
+                )
+    elif not any(fixed.values()):
+        for name, value in zip(fixed_names, LECHONK_DEFAULT_NEXTN):
+            values[name] = value
+
+    fixed_w4 = not adaptive and (
+        tuple(values.get(name, "") for name in fixed_names) == LECHONK_DEFAULT_NEXTN
+    )
+    rejection = values.get("SPECULATIVE_USE_REJECTION_SAMPLING", "")
+    mapped = (
+        bool(values.get("SPECULATIVE_TOKEN_MAP", ""))
+        and values["SPECULATIVE_TOKEN_MAP"] != "none"
+    )
+    if not rejection and mapped and fixed_w4:
+        values["SPECULATIVE_USE_REJECTION_SAMPLING"] = "true"
+    return values, issues
+
+
 def _lechonk_recipe_args(plan: Plan) -> list[str]:
-    """Explicit serve switches for settings the shipped recipe cannot read."""
+    """Explicit serve switches; the Nano helper owns recipe defaults."""
     args: list[str] = []
     for name, flag in LECHONK_CLI_KEYS:
+        origin = plan.origins.get(name, "")
+        if origin == "recipe default" or (
+            name in LECHONK_ENV_KEYS and origin == "utility default"
+        ):
+            continue
         value = plan.env.get(name, "")
         if not value:
             continue
-        if name == "SPECULATIVE_TOKEN_MAP" and plan.config.mode == "native":
+        if name in LECHONK_BARE_CLI_KEYS:
+            if value.lower() in TRUE_VALUES:
+                args.append(flag)
+            continue
+        if name == "SPECULATIVE_TOKEN_MAP" and value.lower() in ("none", "full"):
+            value = "none"
+        elif name in LECHONK_PATH_KEYS and plan.config.mode == "native":
             value = _expand(value, plan.repo_root or Path.cwd())
         args.extend((flag, value))
     return args
@@ -2062,6 +2357,54 @@ def _lechonk_value_issues(plan: Plan) -> None:
             )
         except ConfigError as exc:
             plan.issues.append(Issue("error", str(exc), key=name, overridable=False))
+
+    effective, effective_issues = _lechonk_effective(plan)
+    plan.issues.extend(effective_issues)
+    adaptive = effective.get("SPECULATIVE_ADAPTIVE", "").lower() in TRUE_VALUES
+    fixed_names = (
+        "SPECULATIVE_NUM_STEPS",
+        "SPECULATIVE_EAGLE_TOPK",
+        "SPECULATIVE_NUM_DRAFT_TOKENS",
+    )
+    fixed = {name: effective.get(name, "") for name in fixed_names}
+    fixed_present = any(fixed.values())
+    steps, topk, width = (fixed[name] for name in fixed_names)
+    valid_fixed = not fixed_present or (
+        steps in LECHONK_NEXTN_STEPS
+        and topk == "1"
+        and width in LECHONK_NEXTN_WIDTHS
+        and width == str(int(steps) + 1)
+    )
+    if not adaptive and fixed_present and not valid_fixed:
+        plan.issues.append(
+            Issue(
+                "error",
+                "Fixed NEXTN requires all three settings together (1–7 steps, "
+                "top-k 1, width = steps + 1). Omit all three for W4.",
+                key="SPECULATIVE_NUM_STEPS",
+                overridable=False,
+            )
+        )
+    fixed_w4 = not adaptive and (
+        not fixed_present or (steps == "3" and topk == "1" and width == "4")
+    )
+    token_map = effective.get("SPECULATIVE_TOKEN_MAP", "")
+    mapped = bool(token_map) and token_map != "none"
+    if (
+        effective.get("SPECULATIVE_USE_REJECTION_SAMPLING", "").lower() in TRUE_VALUES
+        and mapped
+        and (adaptive or (valid_fixed and not fixed_w4))
+    ):
+        plan.issues.append(
+            Issue(
+                "error",
+                "A token map with rejection sampling requires fixed NEXTN W4 "
+                "(3 steps, top-k 1, 4 draft tokens) with adaptive NEXTN off.",
+                key="SPECULATIVE_USE_REJECTION_SAMPLING",
+                overridable=False,
+            )
+        )
+
     chunk = plan.env.get("PREFILL_CHUNK_SIZE", "")
     cap = plan.env.get("MAX_TOTAL_TOKENS", "")
     context = plan.env.get("CONTEXT_LENGTH", "")
@@ -2096,20 +2439,52 @@ def _lechonk_value_issues(plan: Plan) -> None:
 
 
 def _lechonk_summary_lines(plan: Plan) -> list[str]:
-    """Show the effective LeChonk recipe choices, including its defaults."""
+    """Show effective Nano choices without freezing defaults into argv."""
     tp = _tp_ranks(plan)[1] or 1
     context = plan.env.get("CONTEXT_LENGTH", "")
     kv_cap = plan.env.get("MAX_TOTAL_TOKENS", "")
     requests = plan.env.get("MAX_RUNNING_REQUESTS", "") or "8"
     mamba = plan.env.get("MAX_MAMBA_CACHE_SIZE", "") or "40"
-    token_map = plan.env.get("SPECULATIVE_TOKEN_MAP", "")
+    effective, _ = _lechonk_effective(plan)
+    token_map = effective.get("SPECULATIVE_TOKEN_MAP", "")
+    if token_map == "none":
+        map_description = "full vocabulary (explicit opt-out)"
+    elif token_map == _lechonk_bundled_map(plan):
+        map_description = f"bundled 64K map ({token_map})"
+    else:
+        map_description = token_map or "recipe default"
+    rejection = effective.get("SPECULATIVE_USE_REJECTION_SAMPLING", "")
+    adaptive = effective.get("SPECULATIVE_ADAPTIVE", "").lower() in TRUE_VALUES
+    if rejection.lower() in TRUE_VALUES:
+        rejection_description = (
+            "on (recipe default)"
+            if not plan.env.get("SPECULATIVE_USE_REJECTION_SAMPLING", "")
+            else "on (explicit)"
+        )
+    elif rejection.lower() in FALSE_VALUES:
+        rejection_description = "off (explicit)"
+    else:
+        rejection_description = "off (not selected)"
+    steps = effective.get("SPECULATIVE_NUM_STEPS", "")
+    topk = effective.get("SPECULATIVE_EAGLE_TOPK", "")
+    width = effective.get("SPECULATIVE_NUM_DRAFT_TOKENS", "")
+    if adaptive:
+        width_description = f"adaptive (launch steps {steps or 'required'})"
+    elif steps and topk and width:
+        width_description = (
+            f"fixed W{width} ({steps} steps, top-k {topk}, {width} draft tokens)"
+        )
+    else:
+        width_description = "recipe default"
     lines = [
         f"tensor parallel: {tp} (recipe default is TP1; TP2 needs two GPU grants)",
         f"context: {context or 'checkpoint default (automatic)'}",
         f"KV ceiling: {kv_cap or 'automatic sizing'}",
         f"requests: {requests}{' (recipe default)' if not plan.env.get('MAX_RUNNING_REQUESTS', '') else ''}",
         f"Mamba slots: {mamba}{' (recipe default)' if not plan.env.get('MAX_MAMBA_CACHE_SIZE', '') else ''}",
-        f"speculative token map: {token_map or 'none (no map supplied)'}",
+        f"speculative token map: {map_description}",
+        f"rejection sampling: {rejection_description}",
+        f"NEXTN width: {width_description}",
     ]
     for name, label in (
         ("DSA_INDEXER", "sparse indexer"),
@@ -2591,6 +2966,13 @@ def _adopt_generated_launch_settings(
             "MAX_MAMBA_CACHE_SIZE",
             "CONTEXT_LENGTH",
             "MAX_TOTAL_TOKENS",
+            "SPECULATIVE_TOKEN_MAP",
+            "SPECULATIVE_USE_REJECTION_SAMPLING",
+            "SPECULATIVE_ADAPTIVE",
+            "SPECULATIVE_ADAPTIVE_CONFIG",
+            "SPECULATIVE_NUM_STEPS",
+            "SPECULATIVE_EAGLE_TOPK",
+            "SPECULATIVE_NUM_DRAFT_TOKENS",
         ]
     else:
         startup_names = [
@@ -2609,19 +2991,29 @@ def _adopt_generated_launch_settings(
     if plan.config.profile == LECHONK_PROFILE:
         # Explicit-only serve switches are frozen in generated run.sh copies.
         flag_names = {flag: name for name, flag in LECHONK_CLI_KEYS}
+        bare_flags = {
+            flag for name, flag in LECHONK_CLI_KEYS if name in LECHONK_BARE_CLI_KEYS
+        }
         for line in run_text.splitlines():
             match = re.match(
-                r"^[ \t]*saved_recipe_args\+=\((--[a-z0-9-]+) (.*)\)[ \t]*$",
+                r"^[ \t]*saved_recipe_args\+=\((--[a-z0-9-]+)(?: (.*))?\)[ \t]*$",
                 line,
             )
             if not match or match.group(1) not in flag_names:
+                continue
+            flag = match.group(1)
+            if flag in bare_flags:
+                if match.group(2) is None:
+                    recipe_values[flag_names[flag]] = "true"
+                continue
+            if match.group(2) is None:
                 continue
             try:
                 words = shlex.split(match.group(2))
             except ValueError:
                 continue
             if len(words) == 1:
-                recipe_values[flag_names[match.group(1)]] = words[0]
+                recipe_values[flag_names[flag]] = words[0]
 
     frozen: dict[str, str] = {}
     for host_name, env_name in (
@@ -3247,6 +3639,13 @@ def _container_passthrough_keys(profile: str) -> tuple[str, ...]:
         "SGLANG_MAMBA_CONV_DTYPE",
         "SGLANG_HICACHE_MAMBA_EXTRA_GB",
         "NIXL_CONFIG",
+        "SPECULATIVE_TOKEN_MAP",
+        "SPECULATIVE_USE_REJECTION_SAMPLING",
+        "SPECULATIVE_ADAPTIVE",
+        "SPECULATIVE_ADAPTIVE_CONFIG",
+        "SPECULATIVE_NUM_STEPS",
+        "SPECULATIVE_EAGLE_TOPK",
+        "SPECULATIVE_NUM_DRAFT_TOKENS",
     )
 
 
@@ -3562,7 +3961,11 @@ def _plan_container(
                     plan.issues.append(mixup)
         if config.profile == LECHONK_PROFILE:
             token_map = plan.env.get("SPECULATIVE_TOKEN_MAP", "")
-            if token_map:
+            if (
+                token_map
+                and token_map.lower() not in ("none", "full")
+                and token_map != LECHONK_BUNDLED_MAP_CONTAINER
+            ):
                 issue = container_mount_issue(
                     models_root,
                     token_map,
@@ -3726,7 +4129,16 @@ def _forward_runtime_env(text: str, plan: Plan) -> str:
             # choice: it travels as `-e NAME=` (which the image entrypoint reads as
             # unset) so run.sh cannot let the caller's shell answer for it. Every
             # other passthrough key keeps forwarding only a nonempty value.
-            (key in EXPERIMENTAL_EXEC_KEYS and key in plan.env)
+            (
+                (
+                    key in EXPERIMENTAL_EXEC_KEYS
+                    or (
+                        plan.config.profile == LECHONK_PROFILE
+                        and key in LECHONK_ENV_KEYS
+                    )
+                )
+                and key in plan.env
+            )
             or bool(plan.env.get(key))
         )
         and not (
@@ -3786,13 +4198,27 @@ def _forward_recipe_args(text: str, plan: Plan) -> str:
         "    }",
         "    saved_recipe_args=()",
     ]
-    for index in range(0, len(args), 2):
-        flag, value = args[index : index + 2]
+    bare_flags = {
+        flag for name, flag in LECHONK_CLI_KEYS if name in LECHONK_BARE_CLI_KEYS
+    }
+    index = 0
+    while index < len(args):
+        flag = args[index]
+        if flag in bare_flags:
+            lines += [
+                f"    if ! pennyroyal_recipe_arg_supplied {flag}; then",
+                f"      saved_recipe_args+=({flag})",
+                "    fi",
+            ]
+            index += 1
+            continue
+        value = args[index + 1]
         lines += [
             f"    if ! pennyroyal_recipe_arg_supplied {flag}; then",
             f"      saved_recipe_args+=({flag} {shlex.quote(value)})",
             "    fi",
         ]
+        index += 2
     lines += [
         '    recipe_args=("${saved_recipe_args[@]}" "${recipe_args[@]}")',
         "  fi",
@@ -4070,24 +4496,46 @@ def format_plan(plan: Plan, show_env: bool = False) -> str:
         lines.append(f"  note:  {issue.message}")
     if show_env:
         lines.append("  environment for the launch:")
-        for key in sorted(plan.env):
-            lines.append(f"    {key}={quote_value(plan.env[key])}")
+        launch_values = _launch_values(plan)
+        for key in sorted(launch_values):
+            lines.append(f"    {key}={quote_value(launch_values[key])}")
     return "\n".join(lines)
+
+
+def _launch_values(plan: Plan, ambient: dict[str, str] | None = None) -> dict[str, str]:
+    """Select plan values for display and exec without freezing recipe defaults.
+
+    Explicit blanks and inherited or saved overrides remain in this mapping;
+    only values materialized by the recipe are left for its resolver. When an
+    ambient mapping is supplied, a recipe-default key is removed from it too.
+    """
+    values = dict(ambient or {})
+    for key, value in plan.env.items():
+        recipe_default = plan.origins.get(key) == "recipe default" or (
+            key in LECHONK_ENV_KEYS and plan.origins.get(key) == "utility default"
+        )
+        if recipe_default:
+            values.pop(key, None)
+        else:
+            values[key] = value
+    return values
 
 
 def launch_display(plan: Plan) -> str:
     """What actually runs, including the values that make it reproducible.
 
-    The recipe itself (or the generated run.sh) is named together with every
-    environment value the validated plan supplies, so nothing runs on a secret
-    ambient value that was not shown here first.
+    The recipe itself (or the generated run.sh) is named together with the
+    explicit environment values the validated plan supplies. Recipe-derived
+    defaults stay in the human summary but are resolved by the launch helper,
+    so they cannot override a later CLI choice or hide an ambient value.
     """
     body = " ".join(quote_command_arg(arg) for arg in plan.argv)
     # Show every value the plan supplies, including the effective runtime
     # selection (REPO_ROOT, SGLANG_EXE, PYTHON), so no displayed launch hides
     # an inherited variable behind a default.
     prefix = " ".join(
-        f"{key}={quote_command_arg(value)}" for key, value in sorted(plan.env.items())
+        f"{key}={quote_command_arg(value)}"
+        for key, value in sorted(_launch_values(plan).items())
     )
     return f"{prefix} {body}" if prefix else body
 
@@ -4231,7 +4679,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             for key, value in environ.items()
             if key not in profile_stale_names(plan.config.profile)
         }
-        launch_env.update(plan.env)
+        launch_env = _launch_values(plan, launch_env)
         os.execvpe(plan.argv[0], plan.argv, launch_env)
         return 1  # unreachable
     if args.json:
