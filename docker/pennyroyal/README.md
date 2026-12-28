@@ -254,7 +254,11 @@ IMAGE='ghcr.io/jpezzulli/pennyroyal:v3.5.2'
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
 For a digest pin, pass the full image name followed by `@sha256:` and the digest to `./run.sh --image` or save it in `PENNYROYAL_IMAGE`. Both profiles use the same image.
 
-[Build and verification record](../../release-3.5.2.json)
+Verified 3.5.2 pin for either model
+
+`ghcr.io/jpezzulli/pennyroyal@sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25`
+
+[Hosted image checks](../../QUALIFICATION_3.5.2.md#hosted-image) · [Package record](../../release-3.5.2.json)
 
 **Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
 user IDs and cache settings. Update any saved image tag or digest. Keep the

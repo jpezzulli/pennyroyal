@@ -2,16 +2,20 @@
   "schema": "release-notes/3.5.2",
   "version": "3.5.2",
   "status": {
-    "is_draft": true,
-    "published": false,
-    "publication_approved": true
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.2",
+    "published_date": "2026-12-28"
   },
   "source": {
     "candidate": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
     "tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
     "dev_base": "d75c039e6d4f582c133b434bdbbcc4f8bffb4832",
-    "published": false,
-    "baseline": "pennyroyal-v3.5.1"
+    "published": true,
+    "baseline": "pennyroyal-v3.5.1",
+    "release_tag": "pennyroyal-v3.5.2",
+    "package_differences": "The release adds documentation, structured results and a comment in the Flash-Next startup script to the verified image source."
   },
   "qualification_report": "QUALIFICATION_3.5.2.md",
   "qualification_data": "qualification-3.5.2.json",
@@ -169,9 +173,8 @@
   },
   "container": {
     "repository": "ghcr.io/jpezzulli/pennyroyal",
-    "intended_tag": "v3.5.2",
-    "published": false,
-    "status": "hosted_build_in_progress",
+    "published": true,
+    "status": "published",
     "profiles": [
       "next",
       "lechonk"
@@ -277,7 +280,100 @@
         }
       }
     },
-    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614"
+    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614",
+    "tag": "ghcr.io/jpezzulli/pennyroyal:v3.5.2",
+    "hosted": {
+      "platform": "linux/amd64",
+      "tested_local_date": "2026-12-28",
+      "source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "source_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+      "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614",
+      "digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+      "linux_amd64_manifest": "sha256:c9f71d3836586b590fcf618e9d37dbdd7952be8d8c972f5016da45990e13648e",
+      "image_id": "sha256:ee56c2977217975a8032cea03c783d53676e5939635d1e843b66c1ca2fdf34fb",
+      "size_bytes": 16982432752,
+      "version_banner": "Penny Royal 3.5.2 | source aaeb185ea3",
+      "anonymous_pull": true,
+      "python": "3.12.13",
+      "sglang": "0.5.19+gaaeb185ea3f8",
+      "installed_distributions": 219,
+      "matching_shared_external": 217,
+      "excluded_native_dev": 14,
+      "flashinfer_sm120_sha256": "cdcf50668db70ca4e108e766bc812ea3809f33fb44c7e2f8298dcef4b2518902",
+      "nixl_posix": true,
+      "mounted_launchers": true,
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "startup_clock": "Start of service process to first successful LAN GET /v1/models",
+      "time_unit": "seconds",
+      "initial_compiler_cache": "empty",
+      "healthcheck": "Podman omitted the image health metadata on import. We passed the Dockerfile command and intervals at launch and ran the check under the service memory limit.",
+      "profiles": {
+        "nano": {
+          "startup_s": 464.195362,
+          "short_answer_ttft_s": 1.32469,
+          "short_answer_wall_s": 1.44456,
+          "lan_answer_correct": true,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 4.595622
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 6.270278
+          },
+          "in_container_health_http": 200,
+          "capped_coding_replay": {
+            "prompt_tokens": 98026,
+            "completion_tokens": 512,
+            "ttft_s": 25.43632,
+            "wall_s": 27.79782,
+            "stream_complete": true,
+            "finish": "length"
+          },
+          "map": "coding-64k",
+          "width": 4,
+          "rejection": true,
+          "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+          "kv_gpu": 5047360,
+          "kv_host": 7419392
+        },
+        "flash_next": {
+          "startup_s": 509.748262,
+          "short_answer_ttft_s": 30.0246,
+          "short_answer_wall_s": 30.327,
+          "lan_answer_correct": true,
+          "tools": {
+            "passed": true,
+            "calls": 2,
+            "model_turns": 3,
+            "wall_s": 48.382657
+          },
+          "vision": {
+            "passed": true,
+            "http": 200,
+            "wall_s": 12.95556
+          },
+          "in_container_health_http": 200,
+          "map": "flash-next-64k",
+          "width": 4,
+          "rejection": false,
+          "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+          "kv_gpu": 1513408,
+          "kv_host": 2591680
+        }
+      }
+    },
+    "promoted_digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+    "verified_reference": "ghcr.io/jpezzulli/pennyroyal@sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+    "verified_on": "NVIDIA RTX PRO 6000 Blackwell 96 GB SM120 TP1",
+    "promoted": true,
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/52283627390",
+    "rebuilt_during_promotion": false
   },
   "pull_requests": {
     "483": {
@@ -436,5 +532,13 @@
         "field_check": "Two-GPU startup followed by generation"
       }
     ]
+  },
+  "publication_pr": "https://github.com/jpezzulli/pennyroyal/pull/500",
+  "release_checks": {
+    "setup_and_launcher_passes": 373,
+    "setup_and_launcher_subtests": 397,
+    "docker_compose_cli_skips": 3,
+    "hosted_anonymous_pull": true,
+    "version_digest_matches": true
   }
 }

@@ -63,6 +63,24 @@ The image contained 219 Python distributions. All 217 shared external packages m
 
 **Rootless Podman health checks.** The first Nano probe failed at process creation because its shell had an 8 MiB locked-memory limit. Both models passed the image health check and returned HTTP 200 from inside the container when the probe inherited the service's unlimited locked-memory setting. If a probe fails with `RLIMIT_MEMLOCK`, check the limit of the process running the probe as well as the server.
 
+### Hosted image
+
+On December 28 we pulled [the GitHub build](https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614) anonymously by digest and started each model with its own empty compiler cache. Both ran on the same 96 GB RTX PRO 6000. The external package versions, launch settings, map checksums and GPU and host KV pool sizes matched the local image.
+
+| Hosted image, seconds | Flash-Next | Official Nano |
+|---|---:|---:|
+| Service start to first successful LAN model list | 509.748 | 464.195 |
+| First short answer, time to first token | 30.02460 | 1.32469 |
+| First short answer, total | 30.32700 | 1.44456 |
+| Two dependent tool calls, three model turns | 48.38266 | 4.59562 |
+| Image reading and spatial reasoning | 12.95556 | 6.27028 |
+
+Both models gave the correct answer, completed the tool sequence and passed the image check. Nano streamed 512 tokens on the 98,026-token coding replay. The first token arrived in 25.43632 seconds and the stream finished in 27.79782 seconds.
+
+Podman dropped the health check on import, so we passed the Dockerfile's command and timing at launch. Both checks passed under the service's locked-memory limit. We [promoted that digest](https://github.com/jpezzulli/pennyroyal/actions/runs/52283627390) to `v3.5.2` and verified it again anonymously.
+
+`ghcr.io/jpezzulli/pennyroyal@sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25`
+
 ## Generation
 
 All 29 writing requests stopped naturally within the 32,768-token ceiling. For each row we divided the sum of native generation rate times interval duration by total eligible duration. Peak uses the same complete intervals. Active counts requests generating throughout each interval. Concurrent rates are aggregate. We excluded warmups, prefill crossings, partial intervals, fill and drain. Output and wall time cover the whole batch. LAN time to first token (TTFT) includes reasoning. [Measurement method](RESULTS.md#how-we-measure-current-penny-performance)

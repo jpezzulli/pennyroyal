@@ -12,6 +12,7 @@
 - Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
 - Pass recipe options directly to `configs/pennyroyal/serve-flash-next-frspec.sh` ([example](configs/pennyroyal/flash-next.sh.example)) or `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
 - Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
+- Both profiles use `ghcr.io/jpezzulli/pennyroyal:v3.5.2`. [Digest and checks](QUALIFICATION_3.5.2.md#hosted-image).
 
 ## Run Penny Royal
 
