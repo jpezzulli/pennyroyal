@@ -143,6 +143,15 @@ def default_argv(checkpoint: str) -> list[str]:
         '{"reasoning_effort":"xhigh"}',
         "--watchdog-timeout",
         "1800",
+        "--speculative-token-map",
+        str(CONFIGS / "frspec" / "lechonk-coding-64k.pt"),
+        "--speculative-use-rejection-sampling",
+        "--speculative-num-steps",
+        "3",
+        "--speculative-eagle-topk",
+        "1",
+        "--speculative-num-draft-tokens",
+        "4",
     ]
 
 
@@ -304,6 +313,7 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             )
             self.assertNotIn("--max-total-tokens", argv)
             self.assertNotIn("--context-length", argv)
+            self.assertEqual(served["SGLANG_PENNY_EARLY_DRAFT_SHARE"], "1")
             self.assertEqual(served["PENNYROYAL_NATIVE_ROOT"], str(ROOT))
             self.assertEqual(served["SGLANG_HICACHE_MAMBA_EXTRA_GB"], "2.34")
             self.assertEqual(self._flag(argv, "--tokenizer-path"), checkpoint)
@@ -324,8 +334,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
     def test_flash_next_exports_are_cleared_before_native_runtime_selection(self):
         # A startup file or service unit carried over from the Flash-Next launch
         # exports its whole qualified stack, and the fallback spellings of the
-        # server choice too: none of them may reach the process that serves, while
-        # the generic launcher names still have to pass through untouched.
+        # server choice too: Flash-Next-only switches may not reach the process
+        # that serves, except for mapped Nano early sharing, while the generic
+        # launcher names still have to pass through untouched.
         with tempfile.TemporaryDirectory() as raw:
             temp = Path(raw)
             presets = {name: "1" for name in QFN_EXPORTS}
@@ -342,9 +353,39 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertTrue(argv, "the launch never reached the CLI")
             for name in QFN_EXPORTS:
-                self.assertEqual(served[name], "__absent__", name)
+                if name == "SGLANG_PENNY_EARLY_DRAFT_SHARE":
+                    self.assertEqual(served[name], "1")
+                else:
+                    self.assertEqual(served[name], "__absent__", name)
             self.assertEqual(served["CUDA_VISIBLE_DEVICES"], "3")
             self.assertEqual(served["MAX_JOBS"], "9")
+
+    def test_full_vocabulary_and_rejection_opt_outs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            temp = Path(raw)
+            run, served, argv, _ = self._launch(
+                temp,
+                {"SGLANG_PENNY_EARLY_DRAFT_SHARE": "1"},
+                args=("--speculative-token-map", "none"),
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(argv, "the launch never reached the CLI")
+            option_names = {arg.split("=", 1)[0] for arg in argv}
+            self.assertNotIn("--speculative-token-map", option_names)
+            self.assertNotIn("--speculative-use-rejection-sampling", option_names)
+            self.assertEqual(served["SGLANG_PENNY_EARLY_DRAFT_SHARE"], "__absent__")
+
+            run, served, argv, _ = self._launch(
+                temp, args=("--speculative-use-rejection-sampling=false",)
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(
+                self._flag(argv, "--speculative-token-map"),
+                str(CONFIGS / "frspec" / "lechonk-coding-64k.pt"),
+            )
+            option_names = {arg.split("=", 1)[0] for arg in argv}
+            self.assertNotIn("--speculative-use-rejection-sampling", option_names)
+            self.assertEqual(served["SGLANG_PENNY_EARLY_DRAFT_SHARE"], "1")
 
     def test_the_durable_caches_all_live_under_the_one_cache_root(self):
         with tempfile.TemporaryDirectory() as raw:
