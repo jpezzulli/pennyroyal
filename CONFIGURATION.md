@@ -1,6 +1,6 @@
 # Penny Royal configuration reference
 
-Penny Royal 3.5.2 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
+Penny Royal 3.5.3 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
 For Nano, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options)
@@ -367,6 +367,8 @@ attention and NIXL off. The 3.5.0 qualification used FP8 KV.
 
 ## Reasoning and request behaviour
 
+**Nano and structured output.** With strict thinking off, a `json_object` or `json_schema` request can omit the thinking budget. Nano can then reason first or start the JSON immediately. A budget of zero or one left too little room for our counting task even though the JSON was valid. [Budget examples and results](QUALIFICATION_3.5.3.md#structured-output)
+
 To reserve space for the answer, give a single reasoning block a soft target and set a larger total output limit. The closing markers can take one or two more tokens than the thinking target. The total output limit remains firm. [3.5.2 request checks](QUALIFICATION_3.5.2.md#tools-vision-and-reasoning-budgets)
 
 | API | Example request fields |
@@ -516,7 +518,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.2` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.3` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |
