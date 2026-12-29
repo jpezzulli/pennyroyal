@@ -6,6 +6,10 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
+| 3.5.3 source | [`b5ba7f859bd7`](https://github.com/jpezzulli/pennyroyal/commit/b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc) · [Native checks](QUALIFICATION_3.5.3.md) · [Package record](release-3.5.3.json) |
+| 3.5.3 container | [GitHub Actions 52573695762](https://github.com/jpezzulli/pennyroyal/actions/runs/52573695762) · [Image checks](QUALIFICATION_3.5.3.md#hosted-image) · `sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201` |
+| 3.5.3 dependencies | All 231 external Python package versions, four serving modules, 14 supporting binaries and both Cargo lockfiles match the qualified 3.5.2 environment. |
+| 3.5.3 changes | [Shared cache registration recovery](https://github.com/jpezzulli/pennyroyal/pull/504) and [optional reasoning before JSON](https://github.com/jpezzulli/pennyroyal/pull/506). Thanks to [paulorsjr](https://github.com/jpezzulli/pennyroyal/issues/492) and [rolo](https://github.com/jpezzulli/pennyroyal/issues/505). |
 | 3.5.2 native source | [`dc92239bb8a2`](https://github.com/jpezzulli/pennyroyal/commit/dc92239bb8a27cb3f3a404712db4dae753a29826) · [Qualification](QUALIFICATION_3.5.2.md) · [Package record](release-3.5.2.json) |
 | 3.5.2 dependencies | The native installation retained all 231 external package versions from 3.5.1. The source revision determines the SGLang build identifier. |
 | 3.5.2 Nano map | Built from the [Joshua8-AI/elena seed](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt) ([Apache-2.0](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/LICENSE)). Penny expanded 32,768 IDs to 65,536 and applied [1,877 coding substitutions](scripts/pennyroyal/frspec/README.md#coding-map). |

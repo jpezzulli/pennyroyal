@@ -12,7 +12,7 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 ## What you need
 
 - The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
-  or a [native Penny Royal 3.5.2 build](../../BUILD.md#fresh-install) with its
+  or a [native Penny Royal 3.5.3 build](../../BUILD.md#fresh-install) with its
   compiled Rust server. The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
@@ -146,7 +146,7 @@ TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
 
 ## Qualified profile
 
-**The 3.5.2 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
+**The 3.5.3 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh --model-path "$MODEL_PATH" --cache-base "$CACHE_BASE"
@@ -175,6 +175,10 @@ To return to fixed W4 for one launch, override the saved adaptive policy with `-
 The bundled **coding map** gives common code tokens such as `_kernel` and `torch` a place in the 65,536-token draft vocabulary. The target checks proposals against all 262,144 tokens.
 
 You can [rebuild the map](../../scripts/pennyroyal/frspec/README.md#coding-map) from its pinned inputs. To use another matching map, supply `--speculative-token-map PATH`. For Docker, the override uses a path inside the container. Changing maps changes the NIXL FILE identity. Flash-Next uses its own map.
+
+## Structured output
+
+For JSON with optional reasoning, keep strict thinking off and omit the thinking budget. With either `json_object` or `json_schema`, the model can answer directly or reason first. The final object still has to satisfy the requested format. [See the 3.5.3 counting example](../../QUALIFICATION_3.5.3.md#structured-output).
 
 ## Data and cache restarts
 

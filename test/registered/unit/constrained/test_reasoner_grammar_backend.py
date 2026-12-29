@@ -284,6 +284,49 @@ class TestReasonerGrammarBackend(unittest.TestCase):
         self.assertEqual(allowed([1, 10, 11]), [10, 11])
         grammar.accept_token(11)
 
+    def test_optional_json_allows_native_opener_without_budget(self):
+        os.environ.pop("SGLANG_MAX_THINK_TOKENS", None)
+        native_ids = {"[THINK]": 1, "[/THINK]": 2, "[TOOL_CALLS]": 5}
+        tokenizer = _DummyTokenizer(
+            {token: [token_id] for token, token_id in native_ids.items()}
+        )
+        tokenizer.convert_tokens_to_ids = native_ids.get
+        reverse_ids = {token_id: token for token, token_id in native_ids.items()}
+        tokenizer.convert_ids_to_tokens = reverse_ids.get
+        inner_grammar = MagicMock()
+        inner_grammar.is_terminated.return_value = False
+        inner_grammar.allocate_vocab_mask.side_effect = (
+            _DummyGrammarBackend.allocate_vocab_mask
+        )
+        inner_grammar.fill_vocab_mask.side_effect = lambda mask, idx: (
+            set_token_filter_torch(
+                mask, [10], idx, is_allowed=True, reset_vocab_mask=False
+            )
+        )
+        backend = _DummyGrammarBackend(support_token_filter=True)
+        backend._dispatch_result = inner_grammar
+        reasoner = ReasonerGrammarBackend(
+            backend,
+            SimpleNamespace(detector=MistralDetector()),
+            tokenizer,
+            enable_strict_thinking=False,
+        )
+        grammar = reasoner._init_value_dispatch(("json", "{}"), reasoning=False)
+        self.assertIsInstance(grammar, ReasonerGrammarObject)
+
+        def allowed(token_ids):
+            mask = grammar.allocate_vocab_mask(64, 1, "cpu")
+            grammar.fill_vocab_mask(mask, 0)
+            return _allowed_token_ids(mask, token_ids)
+
+        self.assertEqual(allowed([1, 10, 11]), [1, 10])
+        grammar.accept_token(1)
+        grammar.accept_token(3)
+        grammar.accept_token(2)
+        self.assertEqual(allowed([1, 2, 5, 10, 11]), [10])
+        grammar.accept_token(10)
+        inner_grammar.accept_token.assert_called_with(10)
+
     def test_wraps_inner_grammar_with_reasoning_state_machine(self):
         os.environ["SGLANG_MAX_THINK_TOKENS"] = "1"
         backend = _DummyGrammarBackend(support_token_filter=True)

@@ -2,7 +2,7 @@
 
 ## Evidence scope
 
-Penny Royal 3.5.2 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
+Penny Royal 3.5.3 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
 Nano MXFP4 with native NEXTN on RTX PRO 6000 Blackwell. Use the distributed checkpoint
 shards in their original layout. Both models share the same native installation
 or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-coverage)
@@ -17,11 +17,13 @@ or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-c
 [3.5.2 results](RESULTS.md#penny-royal-352) separate the live runs, focused tests
 and dated reuse. The eight slots share the GPU token pool. The million-token result used a single request.
 
-The 3.5.2 Nano profile defaults to the coding map and fixed W4 with rejection sampling. Run [adaptive NEXTN](configs/pennyroyal/LECHONK.md#choosing-a-width) separately from mapped rejection. After upgrading, expect the first disk restore to miss older Nano pages because the scale layout changed.
+The 3.5.3 Nano profile defaults to the coding map and fixed W4 with rejection sampling. Run [adaptive NEXTN](configs/pennyroyal/LECHONK.md#choosing-a-width) separately from mapped rejection. Nano changed its disk layout in 3.5.2. The layout stays the same in 3.5.3, but changing revisions can still select a fresh namespace.
+
+[3.5.3 qualification](QUALIFICATION_3.5.3.md) covers both startup paths and Nano structured output. The JSON format constrains the shape of an answer. With very little room to reason, Nano can still give an incorrect value.
 
 ### Nano on two GPUs
 
-If only one GPU fails to register the shared cache, its worker retries the same mapping once after one second. A persistent failure still stops startup. [Issue #492](https://github.com/jpezzulli/pennyroyal/issues/492) tracks the two-GPU startup and generation check.
+If only one GPU fails to register the shared cache, its worker retries the same mapping once after one second. After a successful retry, 3.5.3 clears the original CUDA registration error. A persistent failure still stops startup. [Issue #492](https://github.com/jpezzulli/pennyroyal/issues/492) tracks the two-GPU startup and generation check.
 
 We checked the launch commands, rank agreement and shared cache on CPU.
 The hardware checks for community runs cover kernel compilation, two-GPU
