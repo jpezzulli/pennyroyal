@@ -2,7 +2,7 @@
 
 On `dev`, [build the native preview](BUILD.md#development-checkouts) and run
 the wizard from this checkout. Native startup reports `Penny Royal DEV` with
-the source revision. Docker uses the [published 3.5.2 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
+the source revision. Docker uses the [published 3.5.3 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
 by default.
 
 Run `./configure-penny` for a native installation or
@@ -26,13 +26,17 @@ Have Python 3 and a Penny Royal checkout. For native use, finish the
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
+## Upgrading from 3.5.2
+
+Keep your model and saved settings. For an [editable native install](BUILD.md#from-352), switch to the new tag in place and restart. For Docker, [regenerate your launch folder](#update-the-setup-files) with the new setup tool and update any saved image pin to `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. An explicit pin takes precedence over the default.
+
 ## Upgrading from 3.5.1
 
-Keep a copy of your configuration and [rebuild native HTTP](BUILD.md#from-351) or [regenerate your Docker folder](#update-the-setup-files) with the 3.5.2 setup files. An old image pin still selects that image. For Nano, the [default draft settings](configs/pennyroyal/LECHONK.md#qualified-profile) include the coding map and rejection sampling. Check saved overrides before starting.
+Keep a copy of your configuration and [rebuild native HTTP](BUILD.md#from-351) or [regenerate your Docker folder](#update-the-setup-files) with the 3.5.3 setup files. An old image pin still selects that image. For Nano, the [default draft settings](configs/pennyroyal/LECHONK.md#qualified-profile) include the coding map and rejection sampling. Check saved overrides before starting.
 
 ## Upgrading from 3.5.0
 
-Use the wizard from the [3.5.2 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.2.zip)
+Use the wizard from the [3.5.3 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.3.zip)
 or the checkout used for your [native upgrade](BUILD.md#update-an-existing-install).
 It includes both model profiles and accepts image pins by tag or digest.
 
@@ -47,12 +51,12 @@ It includes both model profiles and accepts image pins by tag or digest.
 
 ## Upgrading from 3.3.1
 
-| How you start Penny | What to do on 3.5.2 |
+| How you start Penny | What to do on 3.5.3 |
 |---|---|
 | Native `./run-penny --config` | Keep the saved `next` file. After the [native rebuild](BUILD.md#from-331-or-330), run the same command with `--check`. |
 | Native script you maintain | Follow the [before and after example](RUN.md#before-and-after). The new recipe accepts options directly. |
 | Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
-| Docker folder you maintain | Download the [3.5.2 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
+| Docker folder you maintain | Download the [3.5.3 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
 
 On native installs, `run-penny` reads the saved file. To pass switches
 such as `--model-path` and `--hicache-size` directly, use the
@@ -97,7 +101,7 @@ The checkout's `.venv` is the default.
 ```
 
 To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
-Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.2`.
+Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.3`.
 
 To keep a specific build, enter the full image reference under **Advanced**
 (`PENNYROYAL_IMAGE`). Use the full image name with its `@sha256:` digest. See the [container guide](docker/pennyroyal/README.md#start-and-verify).
@@ -228,7 +232,7 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Run this from the 3.5.2 checkout or extracted 3.5.2 archive.
+even if your shell exports an older pin. Run this from the 3.5.3 checkout or extracted 3.5.3 archive.
 
 ```bash
 ./configure-penny --container --config /path/to/copied.env

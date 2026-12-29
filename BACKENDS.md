@@ -1,6 +1,6 @@
 # Penny Royal backends on RTX PRO 6000
 
-Penny Royal 3.5.2 serves both models through the Rust HTTP frontend.
+Penny Royal 3.5.3 serves both models through the Rust HTTP frontend.
 Flash-Next uses the Rust cache tree. [LeChonk Nano](configs/pennyroyal/LECHONK.md)
 uses Python UnifiedTreeCore on one GPU and Rust TreeCore on two.
 The recipes select different GPU kernels and use separate cache namespaces.
