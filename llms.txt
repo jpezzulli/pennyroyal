@@ -1,14 +1,12 @@
-# Penny Royal DEV
+# Penny Royal 3.5.3
 
-> Penny Royal is an SGLang-derived inference engine for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. This branch is a native development preview. The [3.5.2 results](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-352) cover the release. Development builds run from source.
+> Penny Royal is an SGLang-derived inference engine for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. One native install or Docker image runs either model. Select the profile and checkpoint at startup. Both profiles use the API model name `pennyroyal` by default.
 
-[Build the native preview](BUILD.md#development-checkouts) and [run guided setup](CONFIGURE.md#native-setup). The native banner shows `Penny Royal DEV` with its revision. Docker uses the published 3.5.2 image.
+[3.5.3 upgrade](RELEASE_NOTES_3.5.3.md#upgrade) · [Test results](QUALIFICATION_3.5.3.md) · [Structured results](qualification-3.5.3.json) · [Package status](release-3.5.3.json)
 
-## Published 3.5.2 release
+[3.5.3 focused checks](QUALIFICATION_3.5.3.md) cover native and container startup on one GPU and both models’ tool calls. Nano can start with JSON or reason first without a budget. Budgets of zero or one limited reasoning and reduced accuracy on the counting task. [Two-GPU cache registration](QUALIFICATION_3.5.3.md#shared-cache-registration) clears the original CUDA error on a successful retry. The physical two-card check remains open.
 
-[3.5.2 upgrade](RELEASE_NOTES_3.5.2.md#upgrade) · [Test results](QUALIFICATION_3.5.2.md) · [Structured results](qualification-3.5.2.json) · [Package status](release-3.5.2.json)
-
-## Choose the launcher
+## Choose the 3.5.3 launcher
 
 - [Qwen3.8 Flash-Next](BUILD.md#reference-and-measured-checkpoints) uses the original ModelOpt NVFP4 shards. Run `./configure-penny --profile next` (default) or use the [native](RUN.md#launch-flash-next-with-fr-spec) or [Docker](docker/pennyroyal/README.md#flash-next) launcher.
 - [Mistral 5 Nano](configs/pennyroyal/LECHONK.md#what-you-need) uses native MXFP4 weights for NemoChonk Nano 95B A7B or Heretic. Run `./configure-penny --profile lechonk` or use the [native](configs/pennyroyal/LECHONK.md#launch-options) or [Docker](docker/pennyroyal/README.md#lechonk-nano) launcher. By default, NEXTN proposes three tokens and verifies four positions.
@@ -16,14 +14,14 @@
 - Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
 - Pass recipe options directly to `configs/pennyroyal/serve-flash-next-frspec.sh` ([example](configs/pennyroyal/flash-next.sh.example)) or `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
 - Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
-- Both profiles use `ghcr.io/jpezzulli/pennyroyal:v3.5.2`. [Digest and checks](QUALIFICATION_3.5.2.md#hosted-image).
+- Both profiles use `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. [Digest and checks](QUALIFICATION_3.5.3.md#hosted-image).
 
 ## Run Penny Royal
 
-- [Release notes](RELEASE_NOTES_3.5.2.md) · [Release record](release-3.5.2.json) · [Limits](LIMITATIONS.md)
-- [Native installation](BUILD.md#fresh-install) and [upgrade](BUILD.md#update-an-existing-install). On 3.3.x update mistral-common to 1.13.0 and rebuild both the Rust HTTP server and Rust cache tree. For video install FFmpeg development headers first.
+- [Release notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json) · [Limits](LIMITATIONS.md)
+- [Native installation](BUILD.md#fresh-install) and [upgrade](BUILD.md#update-an-existing-install). From 3.5.2, [keep the editable environment and restart](BUILD.md#from-352). On 3.3.x update mistral-common to 1.13.0 and rebuild both the Rust HTTP server and Rust cache tree. For video install FFmpeg development headers first.
 - [Flash-Next](RUN.md). Use the original distributed checkpoint shards and native NEXTN with FR-Spec. TP1 uses fixed W4, strict thinking, packed scales, FP8 KV, seven requests and 36 Mamba slots. TP2 uses default scales, tiered width, four requests and 24 slots. Leave the total token cap unset for automatic sizing.
-- [Container](docker/pennyroyal/README.md). The 3.5.2 release uses `ghcr.io/jpezzulli/pennyroyal:v3.5.2`. Check the [image reference](docker/pennyroyal/README.md#start-and-verify) with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano) or use `./configure-penny --container --profile lechonk` to generate the folder.
+- [Container](docker/pennyroyal/README.md). The 3.5.3 release uses `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. Check the [image reference](docker/pennyroyal/README.md#start-and-verify) with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano) or use `./configure-penny --container --profile lechonk` to generate the folder.
 - [LeChonk](configs/pennyroyal/LECHONK.md). The same profile runs official Nano and Heretic. Default launch uses fixed W4, bundled coding 64K, mapped rejection, early sharing, FP8 draft head, B12x and MXFP8 prefill. An explicit map overrides the bundle. Use adaptive mode separately. The target still scores all 262,144 tokens.
 - [Client settings](CONFIGURATION.md#codex-and-claude-code). Both models support images in Chat Completions, Codex Responses and Claude Code Messages, including image token counts. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
 - [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB total at TP2 with disk caching off. Nano 3.5.0 doubled the requested TP2 host budget. Keep 32 for 32 GB total in 3.5.1 and later. If 16 was a workaround for the bug, restore 32. Explicit Nano sizes use decimal GB across the machine. NIXL FILE disk limits use GiB and allow temporary overruns.

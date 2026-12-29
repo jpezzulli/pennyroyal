@@ -7,30 +7,22 @@
 
 <a id="sglang-for-qwen38-on-one-nvidia-rtx-pro-6000-blackwell-sm120"></a>
 
-<a id="penny-royal--qwen38-flash-next-on-rtx-pro-6000"></a>
-
-# Penny Royal DEV — Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on RTX PRO 6000
+# Penny Royal — Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on RTX PRO 6000
 
 Penny Royal is an SGLang-derived inference engine for long conversations, coding agents and tool use on one or two NVIDIA RTX PRO 6000 Blackwell GPUs. **Qwen3.8 Flash-Next** supports up to **524,288 tokens** per request and **Mistral 5 Nano** up to **1,048,576**. Both use their own NEXTN prediction heads, support vision and tools, and can reuse cached history across restarts with [disk caching](#conversation-cache-and-host-memory) enabled.
 
-[Build and launch](#build-and-launch) · [3.5.2 results for both models](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-352) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
-
-## Development preview
-
-[Install from `dev`](BUILD.md#development-checkouts), then [run guided setup](CONFIGURE.md#native-setup). The native banner shows `Penny Royal DEV` and the short revision. Include the full output of `git rev-parse HEAD` in bug reports. [Recent changes on `dev`](https://github.com/jpezzulli/pennyroyal/commits/dev)
-
-The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md) runs the published 3.5.2 release. Each results table identifies the version it measures.
+[Build and launch](#build-and-launch) · [Performance](#performance) · [Qualification](#qualification) · [Backends](BACKENDS.md) · [Documentation](#documentation) · [Contributors and thanks](#contributors-and-thanks)
 
 ## Choose a model
 
-The same [native development install](BUILD.md#development-checkouts) or [Penny Royal image](docker/pennyroyal/README.md) runs either model. Pick one at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
+The same [native install](BUILD.md#fresh-install) or [Penny Royal image](docker/pennyroyal/README.md) runs either model. Pick one at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
 
 | Checkpoint | [Guided setup](CONFIGURE.md) | Manual launch |
 |---|---|---|
 | [Qwen3.8 Flash-Next](BUILD.md#reference-and-measured-checkpoints) · ModelOpt NVFP4 | `./configure-penny --profile next` | [Native](RUN.md#launch-flash-next-with-fr-spec) · [Docker](docker/pennyroyal/README.md#flash-next) |
 | [Mistral 5 Nano (LeChonk)](configs/pennyroyal/LECHONK.md#what-you-need) · MXFP4, including Heretic | `./configure-penny --profile lechonk` | [Native](configs/pennyroyal/LECHONK.md#launch-options) · [Docker](docker/pennyroyal/README.md#lechonk-nano) |
 
-For [Docker](CONFIGURE.md#container-setup), add `--container` to either setup command. The 3.5.2 wizard handles both profiles. [Upgrading a saved setup](CONFIGURE.md#upgrading-from-351)
+For [Docker](CONFIGURE.md#container-setup), add `--container` to either setup command. The 3.5.3 wizard handles both profiles. [Upgrading a saved setup](CONFIGURE.md#upgrading-from-352)
 
 **[LeChonk](#lechonk).** We run Mistral’s [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), [Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic) and other Mistral 5 Nano checkpoints with the same MXFP4 layout.
 
@@ -44,13 +36,20 @@ In 3.5.0 we sent **1,000,000 uncached tokens in a single request**. Nano found a
 
 > **In 3.5.0, LeChonk finished our reasoning suite 4 minutes 37 seconds sooner.** On one RTX PRO 6000, Nano took 9m 19s to complete eight problems in nine sequential turns. Flash-Next took 13m 56s. That’s **33.2% less elapsed time**, with a higher blind score for Nano (98.34 vs 95.14). Flash-Next led single-request generation at 208.46 tok/s versus Nano’s 184.31. [See the comparison](#performance)
 
+**Upgrading from 3.5.2?** Keep your weights, map and settings. [Switch your existing editable checkout to 3.5.3 and restart](BUILD.md#from-352), or [update your Docker image and host files together](CONFIGURE.md#upgrading-from-352).
+
 **Upgrading from 3.5.1?** [Rebuild the native HTTP server](BUILD.md#from-351) or [replace the Docker launch files and image together](docker/pennyroyal/README.md#get-the-launch-files). Nano writes its smaller KV scale records to a fresh cache namespace. Keep the old cache separate for rollback. [What changed](RELEASE_NOTES_3.5.2.md)
 
 **Upgrading from 3.5.0?** On two GPUs, Nano doubled the host cache budget. **You asked for 32 GB and got 64 GB.** In 3.5.1, 32 means 32 GB total. Keep your 32 GB setting or leave it blank. If you set 16 to work around the bug, change it back to 32. Flash-Next still uses 32 GB per rank by default.
 
 **Upgrading from 3.3.1?** Keep your Flash-Next weights and settings. If you copied or edited the old launcher, move your choices into the [new startup command](RUN.md#upgrading-your-launcher). Options such as `--model-path`, `--tp-size` and `--hicache-size` now fit in one place. Saved `run-penny` files still work. Docker users should [replace the host launch files](docker/pennyroyal/README.md#get-the-launch-files) along with the image.
 
-[Native upgrade](BUILD.md#update-an-existing-install) · [Container upgrade](docker/pennyroyal/README.md#start-and-verify) · [3.5.2 release notes](RELEASE_NOTES_3.5.2.md)
+[Native upgrade](BUILD.md#update-an-existing-install) · [Container upgrade](docker/pennyroyal/README.md#start-and-verify) · [3.5.3 release notes](RELEASE_NOTES_3.5.3.md)
+
+## What's new in 3.5.3
+
+- **LeChonk on two GPUs.** A worker that successfully retries pinning the shared cache now clears the original CUDA error, so the next operation can proceed. [Startup details](QUALIFICATION_3.5.3.md#shared-cache-registration)
+- **Reasoning before JSON.** Leave the thinking budget unset and Nano can reason first or answer directly. The final answer still follows your JSON format. [What changed on the counting task](QUALIFICATION_3.5.3.md#structured-output)
 
 ## What's new in 3.5.2
 
@@ -194,6 +193,8 @@ For real application workloads, our [December 3 runs on 3.2.0](RESULTS.md#decode
 <a id="independent-tp2-fp8-validation"></a>
 
 ## Qualification
+
+**3.5.3 passed focused checks on native and [Docker](QUALIFICATION_3.5.3.md#hosted-image).** Both profiles started, streamed a correct answer and used a tool result on the next turn. Nano returned valid JSON in all 12 native cases and four container checks. It solved the counting task in all six runs with the budget omitted or set to 4,096. [Results and tight-budget cases](QUALIFICATION_3.5.3.md)
 
 **3.5.2 passed focused native and local container checks.** On one RTX PRO 6000, both models recovered edited and original conversations from RAM and disk and honored per-request thinking budgets. Both ran from the [same local image](QUALIFICATION_3.5.2.md#container-verification), matched their native KV capacity and completed the dependent tool and image checks. CPU and Gloo checks covered two-rank behavior. [Timing tables and limits](QUALIFICATION_3.5.2.md) · [Package status](release-3.5.2.json)
 
@@ -356,18 +357,19 @@ I have one RTX PRO 6000 here. **[thatcori and Paulo (@paulorsjr)](COMMUNITY-RESU
 
 | I want to… | Read |
 |---|---|
-| Install or upgrade | [Native preview](BUILD.md#development-checkouts) · [Released build and Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch) |
+| Install or upgrade | [Native build](BUILD.md) · [Container](docker/pennyroyal/README.md) |
 | Choose launch, cache, GPU, and context settings | [Flash-Next](RUN.md) · [LeChonk](configs/pennyroyal/LECHONK.md) · [Configuration reference](CONFIGURATION.md) |
 | Understand conversation caching | [HiCache and NIXL](#hicache-and-nixl) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md#hicache-and-nixl) |
 | Try guided setup | [Guided configurator](CONFIGURE.md) |
 | Watch a running server in Grafana | [Optional Grafana Live push](configs/pennyroyal/GRAFANA-LIVE.md) |
 | Understand the FP8 and SSD options | [Online FP8](FP8.md) · [NVMe PLE](NVME-PLE.md) |
+| Inspect 3.5.3 qualification | [Focused checks](QUALIFICATION_3.5.3.md) · [JSON](qualification-3.5.3.json) |
 | Inspect 3.5.2 qualification | [Point-release tests](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) |
 | Inspect 3.5.1 qualification | [Point-release tests](QUALIFICATION_3.5.1.md) · [JSON](qualification-3.5.1.json) |
 | Inspect 3.5.0 qualification | [Full qualification report](QUALIFICATION_3.5.0.md) · [Machine-readable results (JSON)](qualification-3.5.0.json) |
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
-| Check changes and source lineage | [3.5.2 notes](RELEASE_NOTES_3.5.2.md) · [Release record](release-3.5.2.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
+| Check changes and source lineage | [3.5.3 notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
 | Check known issues | [Limitations](LIMITATIONS.md) · [Open issues](https://github.com/jpezzulli/pennyroyal/issues) |
 | Use an AI assistant for setup | [llms.txt](llms.txt) |
 

@@ -11,6 +11,12 @@ keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
 
+## Penny Royal 3.5.3
+
+On December 29 both models passed the [hosted image checks](QUALIFICATION_3.5.3.md#hosted-image). On the native build, both started on one RTX PRO 6000, streamed the correct answer and used a tool result in the next turn. Nano returned valid JSON on all 12 requests. It counted correctly on all six runs with the thinking budget omitted or set to 4,096. With zero or one reasoning token, all four counts were wrong. Two direct-answer controls passed.
+
+[Startup times and focused checks](QUALIFICATION_3.5.3.md) · [JSON](qualification-3.5.3.json) · [Release notes](RELEASE_NOTES_3.5.3.md) · [3.5.2 speed and cache measurements](#penny-royal-352)
+
 ## Penny Royal 3.5.2
 
 [Native qualification](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) · [Release notes](RELEASE_NOTES_3.5.2.md)
