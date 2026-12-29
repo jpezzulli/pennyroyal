@@ -788,6 +788,14 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         if ret is None or isinstance(ret, InvalidGrammarObject):
             return ret
         obj = self._make_grammar_object(ret, reasoning)
+        if (
+            key[0] == "json"
+            and self.think_start_id is not None
+            and self._token_filter_fn is not None
+        ):
+            # Native v15 JSON may omit reasoning; reuse the explicit-budget path.
+            obj.enable_token_filter = True
+            obj.maybe_init_reasoning(reasoning)
         if key[0] == "structural_tag":
             try:
                 payload = json.loads(key[1])
