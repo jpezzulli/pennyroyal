@@ -259,9 +259,7 @@
       "details": "QUALIFICATION_3.5.2.md"
     }
   ],
-  "pending": [
-    "final review"
-  ],
+  "pending": [],
   "hosted_container_verification": {
     "platform": "linux/amd64",
     "digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",

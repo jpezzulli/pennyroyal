@@ -2,16 +2,21 @@
   "schema": "release-notes/3.5.3",
   "version": "3.5.3",
   "status": {
-    "is_draft": true,
-    "published": false,
-    "publication_approved": false
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.3",
+    "published_date": "2026-12-29"
   },
   "source": {
     "candidate": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
     "tree": "08b7496ff25250396743b4ab2775ae1a67b38a63",
     "dev_base": "484be36a3e8c8754b469a82c73382c24b5af6c44",
-    "published": false,
-    "baseline": "pennyroyal-v3.5.2"
+    "published": true,
+    "baseline": "pennyroyal-v3.5.2",
+    "release_tag": "pennyroyal-v3.5.3",
+    "main_at_merge_preview": "0e5a324bd87421a45d8a3f785861ce0ab53786b2",
+    "package_differences": "Documentation and structured release records only. The tagged runtime matches the verified image source."
   },
   "qualification_report": "QUALIFICATION_3.5.3.md",
   "qualification_data": "qualification-3.5.3.json",
@@ -64,9 +69,8 @@
   },
   "container": {
     "repository": "ghcr.io/jpezzulli/pennyroyal",
-    "intended_tag": "v3.5.3",
-    "status": "hosted_verified",
-    "published": false,
+    "status": "published",
+    "published": true,
     "profiles": [
       "next",
       "lechonk"
@@ -195,7 +199,12 @@
       "main_build_steps_reported_cached": 0,
       "flashinfer_sm120_restored": true,
       "sm120_bytes": 61812776
-    }
+    },
+    "tag": "ghcr.io/jpezzulli/pennyroyal:v3.5.3",
+    "promoted": true,
+    "promoted_digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/52626367430",
+    "rebuilt_during_promotion": false
   },
   "pull_requests": {
     "504": {
@@ -225,6 +234,7 @@
   "release_checks": {
     "configurator_and_launcher_tests": 27,
     "help_checks": 3,
-    "hosted_verified_by_digest": true
+    "hosted_verified_by_digest": true,
+    "version_digest_matches": true
   }
 }
