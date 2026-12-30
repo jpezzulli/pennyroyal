@@ -4,9 +4,9 @@ Rust tree core for the Unified Radix Cache, covering Full attention, sliding win
 
 ## Usage
 
-The [Flash-Next recipe](../../configs/pennyroyal/qfn-execution.sh) selects
-the Rust tree on one or two GPUs. [LeChonk Nano](../../configs/pennyroyal/LECHONK.md#two-gpus)
-uses the Rust tree on two GPUs and Python UnifiedTreeCore on one.
+The [Flash-Next](../../configs/pennyroyal/qfn-execution.sh) and
+[LeChonk Nano](../../configs/pennyroyal/LECHONK.md#two-gpus) recipes select
+the Rust tree on one or two GPUs.
 The release image includes the compiled extension.
 For a native checkout, follow the [build instructions](../../BUILD.md#native-extensions-for-the-release).
 The installer places `mem_cache.so` in the Python package. Startup imports it

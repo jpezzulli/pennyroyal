@@ -336,18 +336,15 @@ pennyroyal_prepare_lechonk() {
     SGLANG_PENNY_SHARE_MOE_4096 SGLANG_PENNY_W4_SAMPLER_DIR SGLANG_PLE_EARLY_READ \
     SGLANG_QSA_META_PAGE_PARALLEL SGLANG_SM12X_PACKED_SCALE_CACHE SGLANG_TRITON_PDL \
     PENNY_MEM_FRACTION_STATIC PENNY_MOE_RUNNER_BACKEND SGLANG_EXPERIMENTAL_CPP_RADIX_TREE \
-    SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
+    SGLANG_RUST_SERVER SGLANG_RUST_BUILD_MODE
   source "$SCRIPT_DIR/flash-next-options.sh"
   pennyroyal_launch_options lechonk "$@"
   pennyroyal_lechonk_resolve_spec || return $?
-  # Pass the whole host budget to the server. TP2 uses Rust TreeCore for
-  # coordinated restores. TP1 keeps the default Python tree.
+  export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust
+  # Resolve the machine-wide host budget after rank and size overrides.
   case "$TP_SIZE" in
     1) : "${PENNY_HICACHE_SIZE_GB:=48}" ;;
-    2)
-      : "${PENNY_HICACHE_SIZE_GB:=32}"
-      export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=rust
-      ;;
+    2) : "${PENNY_HICACHE_SIZE_GB:=32}" ;;
     *) echo 'LeChonk requires TP_SIZE=1 or 2' >&2; return 1 ;;
   esac
   # The native weight loader glob-matches the checkpoint directory.
