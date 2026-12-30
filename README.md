@@ -31,7 +31,9 @@ On **one 96 GB GPU**, Flash-Next supports **524,288 tokens per request** and Nem
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
-**New in [3.5.4](releases/3.5.4/README.md)** · When an agent returns with a tool result, Penny now gives the checkpoint at the end of the prompt a better chance of surviving cache pressure. In [one 192K-token follow-up with Rust TreeCore on both versions](releases/3.5.4/qualification.md#when-the-host-cache-was-full), LeChonk reused 192,384 tokens instead of 34,048. The first token arrived in **0.43 seconds**, down from **10.46 seconds**. [Native upgrades need a Rust cache rebuild](BUILD.md#from-353).
+**New in [3.5.4](releases/3.5.4/README.md)** · When an agent returns with a tool result, Penny now gives the checkpoint at the end of the prompt a better chance of surviving cache pressure. In [one 192K-token follow-up with Rust TreeCore on both versions](releases/3.5.4/qualification.md#when-the-host-cache-was-full), LeChonk reused 192,384 tokens instead of 34,048. The first token arrived in **0.43 seconds**, down from **10.46 seconds**.
+
+**One serving stack.** We’ve deprecated the Python HTTP server and the Python cache tree because we can’t effectively maintain and test two serving stacks in parallel. Flash-Next and LeChonk now require Rust HTTP and Rust TreeCore. [Native upgrades need a Rust cache rebuild](BUILD.md#from-353).
 
 ## Performance
 
