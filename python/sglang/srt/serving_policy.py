@@ -31,6 +31,17 @@ def validate_rust_serving_routes(server_args) -> None:
                 "--smg-grpc-mode/--grpc-mode",
             ),
             (getattr(server_args, "use_ray", False), "--use-ray"),
+            (getattr(server_args, "ssl_certfile", False), "--ssl-certfile"),
+            (getattr(server_args, "ssl_keyfile", False), "--ssl-keyfile"),
+            (getattr(server_args, "ssl_ca_certs", False), "--ssl-ca-certs"),
+            (
+                getattr(server_args, "ssl_keyfile_password", False),
+                "--ssl-keyfile-password",
+            ),
+            (
+                getattr(server_args, "enable_ssl_refresh", False),
+                "--enable-ssl-refresh",
+            ),
         )
         if selected
     ]
