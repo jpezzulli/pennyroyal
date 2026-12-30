@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.runtime_context import get_disagg, get_memory
+from sglang.srt.serving_policy import rust_serving
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -84,6 +85,24 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     """Built-in Radix Cache selection chain."""
     server_args = ctx.server_args
     params = ctx.params
+
+    if envs.SGLANG_RUST_SERVER.get():
+        with rust_serving(server_args, cache_decision=True):
+            memory = get_memory()
+            if memory.enable_lmcache or memory.enable_flexkv:
+                raise ValueError(
+                    "LMCRadixCache/FlexKV selectors are incompatible with Rust "
+                    "serving; the unified Rust TreeCore is required."
+                )
+            if (
+                ctx.disable_radix_cache
+                and ctx.effective_chunked_prefill_size is not None
+            ):
+                raise ValueError(
+                    "ChunkCache selection is incompatible with Rust serving; "
+                    "the unified Rust TreeCore is required."
+                )
+            return _create_unified_radix_cache(ctx, server_args, params)
 
     if (
         ctx.disable_radix_cache
@@ -205,6 +224,12 @@ def _create_unified_radix_cache(
 def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     """Route to the matching factory to construct Radix Cache."""
     name = ctx.server_args.radix_cache_backend
+    if envs.SGLANG_RUST_SERVER.get() and name:
+        with rust_serving(ctx.server_args, cache_decision=True):
+            raise ValueError(
+                f"--radix-cache-backend={name!r} is incompatible with Rust serving; "
+                "the unified Rust TreeCore is required."
+            )
     if name:
         factory = get_radix_cache_factory(name)
         if factory is None:
