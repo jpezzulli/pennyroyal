@@ -334,9 +334,8 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
     def test_flash_next_exports_are_cleared_before_native_runtime_selection(self):
         # A startup file or service unit carried over from the Flash-Next launch
         # exports its whole qualified stack, and the fallback spellings of the
-        # server choice too: Flash-Next-only switches may not reach the process
-        # that serves, except for mapped Nano early sharing, while the generic
-        # launcher names still have to pass through untouched.
+        # server choice too. Nano selects Rust TreeCore and mapped draft
+        # sharing itself. Only the generic launcher settings pass through.
         with tempfile.TemporaryDirectory() as raw:
             temp = Path(raw)
             presets = {name: "1" for name in QFN_EXPORTS}
@@ -355,6 +354,8 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
             for name in QFN_EXPORTS:
                 if name == "SGLANG_PENNY_EARLY_DRAFT_SHARE":
                     self.assertEqual(served[name], "1")
+                elif name == "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND":
+                    self.assertEqual(served[name], "rust")
                 else:
                     self.assertEqual(served[name], "__absent__", name)
             self.assertEqual(served["CUDA_VISIBLE_DEVICES"], "3")
@@ -860,18 +861,17 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as raw:
                     self._refused(Path(raw), f"TP_SIZE={tp_size}", {"TP_SIZE": tp_size})
 
-        for presets, args, ranks, budget, tree in (
-            ({"TP_SIZE": "1"}, (), "1", "48", "__absent__"),
-            ({"TP_SIZE": "2"}, (), "2", "32", "rust"),
-            ({"TP_SIZE": "1"}, ("--tp-size=2",), "2", "32", "rust"),
-            ({"TP_SIZE": "2"}, ("--tp", "1"), "1", "48", "__absent__"),
-            ({"PENNY_HICACHE_SIZE_GB": "24"}, ("--tp", "2"), "2", "24", "rust"),
+        for presets, args, ranks, budget in (
+            ({"TP_SIZE": "1"}, (), "1", "48"),
+            ({"TP_SIZE": "2"}, (), "2", "32"),
+            ({"TP_SIZE": "1"}, ("--tp-size=2",), "2", "32"),
+            ({"TP_SIZE": "2"}, ("--tp", "1"), "1", "48"),
+            ({"PENNY_HICACHE_SIZE_GB": "24"}, ("--tp", "2"), "2", "24"),
             (
                 {"TP_SIZE": "2", "PENNY_HICACHE_SIZE_GB": "24"},
                 ("--hicache-size", "40"),
                 "2",
                 "40",
-                "rust",
             ),
         ):
             with self.subTest(presets=presets, args=args):
@@ -881,7 +881,9 @@ class LechonkRecipeLaunchTest(unittest.TestCase):
                 self.assertEqual(self._flag(argv, "--tp-size"), ranks)
                 self.assertEqual(served["TP_SIZE"], ranks)
                 self.assertEqual(self._flag(argv, "--hicache-size"), budget)
-                self.assertEqual(served["SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"], tree)
+                self.assertEqual(
+                    served["SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"], "rust"
+                )
                 self.assertEqual(
                     served["CUDA_VISIBLE_DEVICES"], "0,1" if ranks == "2" else "0"
                 )
