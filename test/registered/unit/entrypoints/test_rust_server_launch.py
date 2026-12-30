@@ -254,6 +254,12 @@ class TestRustServerLaunch(_WarmupPatchMixin, unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, option):
                         run_server(_fake_server_args(**{field: True}))
                     self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
+
+            # A complete certificate pair must not reach a plaintext listener.
+            tls = _fake_server_args(ssl_certfile="cert.pem", ssl_keyfile="key.pem")
+            with self.assertRaisesRegex(ValueError, "--ssl-certfile"):
+                run_server(tls)
+            self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
             dispatch.assert_not_called()
 
     def test_f_direct_launch_overrides_conflicts_then_restores_caller(self):
