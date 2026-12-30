@@ -68,10 +68,9 @@ preprocessing. Python cache settings do not control the Rust image cache.
   budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB total
   at TP2. Nano 3.5.0 doubled the requested TP2 budget. Both recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](docs/architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
-- **Both recipes require the Rust HTTP server.** Flash-Next also requires
-  the Rust cache tree, which rejects a buffer-only host cache. Nano uses
-  UnifiedTreeCore on one GPU and Rust TreeCore on two. The offline engine interface cannot start the Rust
-  frontend.
+- **Both recipes require the Rust HTTP server and Rust cache tree.**
+  The Rust tree rejects a buffer-only host cache. The offline engine
+  interface cannot start the Rust frontend.
 - **Packed expert scales require one GPU.** Two-GPU FR-Spec uses the model’s
   default scales. The packed backend cannot use CPU weight offload, CUDA IPC
   weight caching or live weight updates.

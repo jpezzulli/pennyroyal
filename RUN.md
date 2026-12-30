@@ -307,9 +307,10 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
-- Confirm the Rust server and the expected cache tree loaded. Flash-Next
-  uses Rust TreeCore. Nano uses Python UnifiedTreeCore on one GPU and
-  Rust TreeCore on two. If NIXL is on, check the
+- Confirm the Rust HTTP server started and the cache log shows
+  `Tree Core: RustUnifiedTreeCore` for either model on one or two GPUs.
+  The 3.5.3 release used `UnifiedTreeCore` for Nano on one GPU.
+  If NIXL is on, check the
   namespace and writable storage root. For NVMe PLE, also check that the
   reader opened the prepared snapshot.
 - Verify the model ID and [generate a response](#smoke-through-the-normal-api).

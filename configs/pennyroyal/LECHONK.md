@@ -12,8 +12,8 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 ## What you need
 
 - The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
-  or a [native Penny Royal 3.5.3 build](../../BUILD.md#fresh-install) with its
-  compiled Rust server. The standard
+  or a [native Penny Royal build](../../BUILD.md#fresh-install) with the
+  Rust HTTP server and Rust cache tree (`mem_cache.so`). The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
 - The default uses one SM120 GPU and CPU preprocessing. If you select `cuda:N`,
@@ -141,7 +141,10 @@ Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1 and later, keep
 `--hicache-size 32` or leave it unset for 32 GB total. If you halved the
 setting to 16 to work around the bug, change it back to 32.
 
-TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
+This checkout and images built from it use Rust TreeCore on one or two GPUs.
+On TP2 it coordinates restores across the two GPUs. The 3.5.3 image still
+uses the Python tree on TP1 because the mounted launcher loads the helper
+from the image.
 [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
 
 ## Qualified profile
