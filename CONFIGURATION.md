@@ -75,7 +75,7 @@ Both use the embedded Rust HTTP server and Rust cache tree. FR-Spec
 proposes tokens from a 65,536-ID subset. The model verifies them against
 the full vocabulary. The target and draft use FP8 E4M3 KV by default.
 Each request can use up to 524,288 tokens within the shared GPU cache.
-[Backend selection](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md)
+[Backend selection](docs/architecture/BACKENDS.md) · [Memory and persistence](docs/architecture/MEMORY-AND-PERSISTENCE.md)
 
 ### Legacy profiles
 
@@ -145,13 +145,13 @@ The table and examples below apply to **Flash-Next**.
 | `MAX_MAMBA_CACHE_SIZE` | 36 at TP1, 24 at TP2 | Device slots for recurrent state. |
 | `SGLANG_HICACHE_NIXL_MAX_CACHE_GB` | 0 (no cap) | Soft byte budget for the NIXL FILE cache, in GiB. This is a cleanup target (cleanup aims for 90% of the budget), not a hard quota, and it covers the active namespace only. **0 means uncapped, not disabled** — disabling is `NIXL=off`. Only meaningful while the disk tier is mounted. |
 | `NIXL` | `on` | Disk tier. `off` keeps the GPU radix cache and the RAM HiCache tier and deletes nothing; the NIXL root, config and storage arguments simply are not used. In the container, the choice must agree with `run.sh` (`--no-nixl` skips the `/nixl` mount). [Startup caching](#startup-caching) under `CACHE_BASE` is separate and stays on with `NIXL=off`. |
-| `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
+| `PENNY_PLE_BACKEND` | `ram` | Flash-Next PLE table placement: RAM residency or an `nvme` snapshot streamed from SSD ([NVME-PLE.md](docs/configuration/NVME-PLE.md)). Independent of `NIXL`; combining NVMe PLE with `NIXL=off` needs `run.sh --nvme-ple` for the io_uring permission. |
 | `PENNY_PLE_NVME_MODEL` | unset | Path to the prepared NVMe PLE snapshot. |
 
 ### Adjust the host Mamba pool
 
 By default, HiCache divides RAM in proportion to the GPU pool sizes in bytes.
-If [NIXL writes fall short under load](MEMORY-AND-PERSISTENCE.md#host-mamba-slots),
+If [NIXL writes fall short under load](docs/architecture/MEMORY-AND-PERSISTENCE.md#host-mamba-slots),
 you can give host Mamba more room at the cost of fewer cached KV tokens.
 The override leaves total HiCache RAM and GPU Mamba slots unchanged.
 
@@ -357,7 +357,7 @@ transforms. The 3.5.0 tests used CPU video decoding.
 
 | Setting | Default | Notes |
 |---|---|---|
-| `SGLANG_SM120_ONLINE_MXFP8` | unset (automatic) | Eligible Flash-Next SM120 launches select the accepted rowwise-FP8 path themselves. `false` pins the original checkpoint precision; `true` forces the conversion. A saved private compatibility override, not everyday tuning — see [FP8.md](FP8.md). |
+| `SGLANG_SM120_ONLINE_MXFP8` | unset (automatic) | Eligible Flash-Next SM120 launches select the accepted rowwise-FP8 path themselves. `false` pins the original checkpoint precision; `true` forces the conversion. A saved private compatibility override, not everyday tuning — see [FP8.md](docs/configuration/FP8.md). |
 | `FLASHINFER_GDN_FP16_ACCUM_MMA` | `1` | FP16 accumulation in patched SM12x GDN prefill. Set to `0` to opt out. Each mode has its own NIXL namespace. |
 
 **Experimental NVFP4 KV** is separate from the model’s NVFP4 weights.
@@ -553,4 +553,4 @@ mode all contribute to that identity.
 
 When the namespace changes, the first request recomputes its prefix.
 Older namespaces stay on disk. Check which one each server uses before
-[reclaiming disk space](MEMORY-AND-PERSISTENCE.md#disk-cleanup).
+[reclaiming disk space](docs/architecture/MEMORY-AND-PERSISTENCE.md#disk-cleanup).

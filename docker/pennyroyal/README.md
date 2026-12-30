@@ -349,7 +349,7 @@ You can then remove the bind mount whose target is `/nixl`.
 
 GPU radix caching and RAM HiCache stay active. Existing disk-cache data is
 not deleted. NVMe PLE is separate: if using it with NIXL off, also pass
-`--nvme-ple` so its io_uring access is retained. See [NVMe PLE](../../NVME-PLE.md).
+`--nvme-ple` so its io_uring access is retained. See [NVMe PLE](../../docs/configuration/NVME-PLE.md).
 
 The supplied launcher uses `seccomp=unconfined` for the io_uring paths used by
 NIXL or NVMe PLE. It does not run privileged. Paths for other optional features,

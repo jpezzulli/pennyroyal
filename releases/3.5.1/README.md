@@ -33,7 +33,7 @@ Both ranks now use the prefix the cache actually matched. Previously they could 
 | [P2][Bug] [Mamba cache eviction](https://github.com/jpezzulli/pennyroyal/pull/458) | Both models account for the recurrent state a continuing request already owns. In a full-pool test a continuation went from asking for three evictions to zero. A new request still asked for three. |
 | [P2][Performance] [NIXL FILE cleanup](https://github.com/jpezzulli/pennyroyal/pull/438) · [quota checks](https://github.com/jpezzulli/pennyroyal/pull/465) | Penny skips age sorting when it has nothing to evict and estimates disk growth between full scans. Flash-Next keeps both PLE files in the same eviction group as their page. |
 
-**Disk budgets remain soft.** With a positive quota the cleaner scans at the first check, then at the first check after five minutes or sooner under pressure. On a shared disk, unrelated writes can bring a scan forward and deletions can hide growth until the next scan. Leave free space for temporary overruns. [How disk cleanup works](../../MEMORY-AND-PERSISTENCE.md#disk-cleanup)
+**Disk budgets remain soft.** With a positive quota the cleaner scans at the first check, then at the first check after five minutes or sooner under pressure. On a shared disk, unrelated writes can bring a scan forward and deletions can hide growth until the next scan. Leave free space for temporary overruns. [How disk cleanup works](../../docs/architecture/MEMORY-AND-PERSISTENCE.md#disk-cleanup)
 
 [Enhancement] [Nano draft recorder](https://github.com/jpezzulli/pennyroyal/pull/462) is an optional research tool. When enabled, it saves draft features and verification outcomes locally and uses additional GPU work and disk space. Recording defaults to off. Nano still verifies all four positions.
 
@@ -74,4 +74,4 @@ The [wizard](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.1/CONF
 
 ## Thanks
 
-Thanks to **[alphabetc1](https://github.com/alphabetc1)** for the [SGLang allocation fix](https://github.com/sgl-project/sglang/pull/38151) we carried in [#458](https://github.com/jpezzulli/pennyroyal/pull/458), to **[yundddd](https://github.com/jpezzulli/pennyroyal/issues/473)** for reporting the vision crash and to the people who brought us two-GPU cache failures. [Contributors, borrowed work and credits](../../README.md#contributors-and-thanks) · [Source lineage](../../PROVENANCE.md)
+Thanks to **[alphabetc1](https://github.com/alphabetc1)** for the [SGLang allocation fix](https://github.com/sgl-project/sglang/pull/38151) we carried in [#458](https://github.com/jpezzulli/pennyroyal/pull/458), to **[yundddd](https://github.com/jpezzulli/pennyroyal/issues/473)** for reporting the vision crash and to the people who brought us two-GPU cache failures. [Contributors, borrowed work and credits](../../README.md#contributors-and-thanks) · [Source lineage](../../docs/development/PROVENANCE.md)

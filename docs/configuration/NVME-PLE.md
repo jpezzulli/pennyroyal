@@ -29,7 +29,7 @@ between those snapshots.
 
 The public reference checkpoint is
 [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4).
-Use the [supported ModelOpt NVFP4 checkpoints](BUILD.md#reference-and-measured-checkpoints)
+Use the [supported ModelOpt NVFP4 checkpoints](../../BUILD.md#reference-and-measured-checkpoints)
 in their original shard layout. The preparer and launcher check the model and
 table format before use.
 
@@ -42,7 +42,7 @@ For a native install, run this from the release checkout.
 PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
 ```
 
-The [installer](tools/ple_nvme/install.sh) builds into `.ple-nvme`, separate
+The [installer](../../tools/ple_nvme/install.sh) builds into `.ple-nvme`, separate
 from the main Python environment. It uses four Cargo build jobs by default.
 Override either value before running it if needed:
 
@@ -55,7 +55,7 @@ PYTHON="$PWD/.venv/bin/python" bash tools/ple_nvme/install.sh
 Build tooling may download dependencies. Serving from an already prepared
 snapshot works offline.
 
-When upgrading the native reader, install the version in your checkout into an unused `PENNY_PLE_PLUGIN_DIR` and select it at launch. The 3.1.1 patch retired the whole-module source-hash check. [3.1.1 release notes](releases/3.1.1/README.md)
+When upgrading the native reader, install the version in your checkout into an unused `PENNY_PLE_PLUGIN_DIR` and select it at launch. The 3.1.1 patch retired the whole-module source-hash check. [3.1.1 release notes](../../releases/3.1.1/README.md)
 
 A previously prepared 48 GiB overlay can be reused when the normal preflight
 accepts the source config/index/header identity, prepared ordinary-weight
@@ -65,7 +65,7 @@ reader, so this reinstall step is for native installations.
 
 ## Prepare the NVMe overlay once
 
-The [preparation helper](scripts/pennyroyal/prepare_ple_nvme.py) extracts the
+The [preparation helper](../../scripts/pennyroyal/prepare_ple_nvme.py) extracts the
 PLE bytes exactly and links ordinary checkpoint files to the original snapshot.
 It works locally without downloading, quantizing, or modifying the source
 checkpoint. The output directory must be new.
@@ -106,7 +106,7 @@ NVMe mode. An explicit NVMe selection stops at startup on an error.
 
 ### Inside the container
 
-Use the [3.5.0 launch files](docker/pennyroyal/README.md) with the matching
+Use the [3.5.0 launch files](../../docker/pennyroyal/README.md) with the matching
 image. It includes the required reader (`0.2.0+pennyroyal2`) in
 `/opt/pennyroyal/.ple-nvme`. This example keeps conversation caching in
 GPU and host memory while streaming the PLE table from NVMe.
@@ -131,7 +131,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 The serving launcher mounts `/srv/models` read-only at `/models`. The user
 running the container needs read access to both directories. From the
-[3.5.0 launch folder](docker/pennyroyal/README.md#get-the-launch-files),
+[3.5.0 launch folder](../../docker/pennyroyal/README.md#get-the-launch-files),
 use host paths before `--` and container paths after it.
 
 ```bash
@@ -244,8 +244,8 @@ window and cannot serve as a matched RAM-versus-NVMe comparison.
 The optional reader is an attributed adaptation of Garner McCloud's
 [SSD Stream v0.2.0](https://github.com/garnermccloud/sglang-ssd-stream/tree/176a522ef9d6dbb5056ae1f467fe49af0f1258a5)
 at commit `176a522ef9d6dbb5056ae1f467fe49af0f1258a5`, licensed under Apache-2.0.
-Its [license](tools/ple_nvme/ssd_stream/LICENSE) and
-[NOTICE](tools/ple_nvme/ssd_stream/NOTICE) are retained with the vendored
+Its [license](../../tools/ple_nvme/ssd_stream/LICENSE) and
+[NOTICE](../../tools/ple_nvme/ssd_stream/NOTICE) are retained with the vendored
 source. The integration also acknowledges AntigravityAI's
 [Pennyroyal field report](https://github.com/jpezzulli/pennyroyal/issues/2).
 

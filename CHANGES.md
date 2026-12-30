@@ -393,7 +393,7 @@ The entries below are retained history. They keep their original labels and
 source references. See the [latest release](https://github.com/jpezzulli/sglang-rtxpro6000/releases/latest) for current changes.
 
 
-The exact v2.5.3 executable source is recorded in [PROVENANCE.md](PROVENANCE.md).
+The exact v2.5.3 executable source is recorded in [PROVENANCE.md](docs/development/PROVENANCE.md).
 Its lineage extends the v2.4.1 ordered range
 `e7e78940168f..cf811a8c5988`; all prior runtime commits remain in source
 history, including the graph-lifetime trial and its full revert. The integration
@@ -442,7 +442,7 @@ heads are recorded with the release that used them.
   (upstream FlashInfer #6227). See
   [FlashInfer SM120 source integration](BUILD.md#flashinfer-sm120-source-integration)
   for the pin, the build path and the profile default, and
-  [PROVENANCE.md](PROVENANCE.md#flashinfer-sm120-accepted-source) for the
+  [PROVENANCE.md](docs/development/PROVENANCE.md#flashinfer-sm120-accepted-source) for the
   attribution. Upgrading from a 0.6.17 environment needs the matching
   `flashinfer-jit-cache` family, which BUILD.md now installs in the primary
   update block before the packaging step, so an ordinary upgrade works on its
@@ -624,7 +624,7 @@ This supports a useful RAM-saving option, not a universal no-speed-cost claim.
 
 Online FP8 and NVMe PLE also passed together, including identical-restart
 restoration of four saved 64K/490K requests with confirmed storage reuse and
-hybrid-state load-back. [NVME-PLE.md](NVME-PLE.md) separates those results from
+hybrid-state load-back. [NVME-PLE.md](docs/configuration/NVME-PLE.md) separates those results from
 the earlier RAM/NVMe timing comparison.
 
 The option-off 27B/DFlash2 profile retained its 1,118,784-token pools,
@@ -633,7 +633,7 @@ long-prefill checks. Online FP8 and the optional reader remain outside its
 runtime path. Flash-Next with online FP8 and model-GPU `cuda:0` preprocessing
 also retained the 824,384-token pool and passed ten selected image/video
 scenarios, including concurrent images and successive 208K-context history.
-See [FP8.md](FP8.md), [NVME-PLE.md](NVME-PLE.md), and
+See [FP8.md](docs/configuration/FP8.md), [NVME-PLE.md](docs/configuration/NVME-PLE.md), and
 [RESULTS.md](RESULTS.md#pennyroyal-v250--optional-online-fp8) for scope and
 measurement boundaries.
 
@@ -776,7 +776,7 @@ verification, and acceptance policy are unchanged.
 Credit: [gabrielolympie/sglang-flashnext-sm120](https://github.com/gabrielolympie/sglang-flashnext-sm120)
 for the Flash-Next reduced draft-vocabulary optimization. The Pennyroyal map
 was generated from runtime source, excluding evaluation cases and retaining
-all special tokens. [PROVENANCE.md](PROVENANCE.md#v23-fr-spec-provenance)
+all special tokens. [PROVENANCE.md](docs/development/PROVENANCE.md#v23-fr-spec-provenance)
 records the source revision and map hashes.
 
 Tests covered Flash-Next reasoning, tools, vision, agent workflows, long

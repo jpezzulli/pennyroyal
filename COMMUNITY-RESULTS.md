@@ -309,7 +309,7 @@ phantom calls. This is a reported functional spot check, not a full tool suite.
 only set the environment option, leaving the RAM path active and encountering
 an OOM. Their working setup also required the reader plugin/import path,
 prepared model overlay and removal of the RAM-PLE flag. Use the documented
-[NVMe PLE setup](NVME-PLE.md) rather than treating the environment variable
+[NVMe PLE setup](docs/configuration/NVME-PLE.md) rather than treating the environment variable
 alone as a complete integration.
 
 ## H3PO — two-GPU Flash-Next

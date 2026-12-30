@@ -6,71 +6,71 @@
 |---|---|
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
-| 3.5.3 source | [`b5ba7f859bd7`](https://github.com/jpezzulli/pennyroyal/commit/b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc) · [Native checks](releases/3.5.3/qualification.md) · [Package record](releases/3.5.3/release.json) |
-| 3.5.3 container | [GitHub Actions 52573695762](https://github.com/jpezzulli/pennyroyal/actions/runs/52573695762) · [Image checks](releases/3.5.3/qualification.md#hosted-image) · `sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201` |
+| 3.5.3 source | [`b5ba7f859bd7`](https://github.com/jpezzulli/pennyroyal/commit/b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc) · [Native checks](../../releases/3.5.3/qualification.md) · [Package record](../../releases/3.5.3/release.json) |
+| 3.5.3 container | [GitHub Actions 52573695762](https://github.com/jpezzulli/pennyroyal/actions/runs/52573695762) · [Image checks](../../releases/3.5.3/qualification.md#hosted-image) · `sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201` |
 | 3.5.3 dependencies | All 231 external Python package versions, four serving modules, 14 supporting binaries and both Cargo lockfiles match the qualified 3.5.2 environment. |
 | 3.5.3 changes | [Shared cache registration recovery](https://github.com/jpezzulli/pennyroyal/pull/504) and [optional reasoning before JSON](https://github.com/jpezzulli/pennyroyal/pull/506). Thanks to [paulorsjr](https://github.com/jpezzulli/pennyroyal/issues/492) and [rolo](https://github.com/jpezzulli/pennyroyal/issues/505). |
-| 3.5.2 native source | [`dc92239bb8a2`](https://github.com/jpezzulli/pennyroyal/commit/dc92239bb8a27cb3f3a404712db4dae753a29826) · [Qualification](releases/3.5.2/qualification.md) · [Package record](releases/3.5.2/release.json) |
+| 3.5.2 native source | [`dc92239bb8a2`](https://github.com/jpezzulli/pennyroyal/commit/dc92239bb8a27cb3f3a404712db4dae753a29826) · [Qualification](../../releases/3.5.2/qualification.md) · [Package record](../../releases/3.5.2/release.json) |
 | 3.5.2 dependencies | The native installation retained all 231 external package versions from 3.5.1. The source revision determines the SGLang build identifier. |
-| 3.5.2 Nano map | Built from the [Joshua8-AI/elena seed](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt) ([Apache-2.0](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/LICENSE)). Penny expanded 32,768 IDs to 65,536 and applied [1,877 coding substitutions](scripts/pennyroyal/frspec/README.md#coding-map). |
+| 3.5.2 Nano map | Built from the [Joshua8-AI/elena seed](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/config/frspec-hot-32k.pt) ([Apache-2.0](https://github.com/Joshua8-AI/elena/blob/3378e7ab5de51191c729301e6d34b721c54c7536/LICENSE)). Penny expanded 32,768 IDs to 65,536 and applied [1,877 coding substitutions](../../scripts/pennyroyal/frspec/README.md#coding-map). |
 | 3.5.2 community | [paulorsjr’s TP2 registration report](https://github.com/jpezzulli/pennyroyal/issues/492) and the [retry in #495](https://github.com/jpezzulli/pennyroyal/pull/495) |
-| 3.5.1 native source | [`4ed38adee06a`](https://github.com/jpezzulli/pennyroyal/commit/4ed38adee06ab10e2c3a386004f3093b3110c2b8) · [Qualification](releases/3.5.1/qualification.md) · [Package record](releases/3.5.1/release.json) |
+| 3.5.1 native source | [`4ed38adee06a`](https://github.com/jpezzulli/pennyroyal/commit/4ed38adee06ab10e2c3a386004f3093b3110c2b8) · [Qualification](../../releases/3.5.1/qualification.md) · [Package record](../../releases/3.5.1/release.json) |
 | 3.5.1 container | [GitHub Actions build 52075207744](https://github.com/jpezzulli/pennyroyal/actions/runs/52075207744) · [GHCR package](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) · OCI index `sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58` |
-| 3.5.1 dependencies | The 231 external native distributions match the [3.5.0 baseline](docker/pennyroyal/native-baseline.json). The editable SGLang build identifies the candidate revision. |
-| 3.5.1 contributors | [alphabetc1’s upstream Mamba allocation fix](https://github.com/sgl-project/sglang/pull/38151) in [#458](https://github.com/jpezzulli/pennyroyal/pull/458) · [Changes and credits](releases/3.5.1/README.md) |
-| 3.5.0 native and image source | [`89b49877a94f`](https://github.com/jpezzulli/pennyroyal/commit/89b49877a94fa88b3561770e99c9be961df8723a) · [native qualification and reuse](QUALIFICATION_3.5.0.md#revisions-and-checks) · [structured results](qualification-3.5.0.json) |
-| 3.5.0 dependencies | [Pinned manifest](docker/pennyroyal/native-baseline.json) from `1d84dc23786c`. The refreshed 232-package native inventory on `89b49877a94f` differs only in SGLang’s checkout-derived version. [Versions and hashes](release-3.5.0.json) |
-| 3.5.0 container | [v3.5.0](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · OCI index `sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5` · [Build, verification and promotion](release-3.5.0.json) |
-| 3.5.0 sources | [Inline GIF and WebP by lihong](https://github.com/jpezzulli/pennyroyal/pull/327) · [LeChonk credits](configs/pennyroyal/LECHONK.md#credits) · [bundled B12x sources](python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md) |
-| 3.3.1 release | [Penny Royal 3.3.1](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.1) · [Client compatibility and upgrade](releases/3.3.1/README.md) · [Release record](releases/3.3.1/release.json) |
-| 3.3.1 native source | [`332aa244c55`](https://github.com/jpezzulli/pennyroyal/commit/332aa244c55cc3bd11829b664323d7673b53c2bd) includes the [original Responses fix](https://github.com/jpezzulli/pennyroyal/pull/306) and subsequent client and media fixes. [December 19 results](RESULTS.md#penny-royal-331) cover one GPU. |
+| 3.5.1 dependencies | The 231 external native distributions match the [3.5.0 baseline](../../docker/pennyroyal/native-baseline.json). The editable SGLang build identifies the candidate revision. |
+| 3.5.1 contributors | [alphabetc1’s upstream Mamba allocation fix](https://github.com/sgl-project/sglang/pull/38151) in [#458](https://github.com/jpezzulli/pennyroyal/pull/458) · [Changes and credits](../../releases/3.5.1/README.md) |
+| 3.5.0 native and image source | [`89b49877a94f`](https://github.com/jpezzulli/pennyroyal/commit/89b49877a94fa88b3561770e99c9be961df8723a) · [native qualification and reuse](../../QUALIFICATION_3.5.0.md#revisions-and-checks) · [structured results](../../qualification-3.5.0.json) |
+| 3.5.0 dependencies | [Pinned manifest](../../docker/pennyroyal/native-baseline.json) from `1d84dc23786c`. The refreshed 232-package native inventory on `89b49877a94f` differs only in SGLang’s checkout-derived version. [Versions and hashes](../../release-3.5.0.json) |
+| 3.5.0 container | [v3.5.0](https://github.com/users/jpezzulli/packages/container/sglang-rtxpro6000/1846147578) · OCI index `sha256:32fb885bc65eef2aaee106d0c4b5aba1912e871ccf912cfb418485b0a3e683f5` · [Build, verification and promotion](../../release-3.5.0.json) |
+| 3.5.0 sources | [Inline GIF and WebP by lihong](https://github.com/jpezzulli/pennyroyal/pull/327) · [LeChonk credits](../../configs/pennyroyal/LECHONK.md#credits) · [bundled B12x sources](../../python/sglang/srt/layers/attention/mistral5_b12x/SOURCES.md) |
+| 3.3.1 release | [Penny Royal 3.3.1](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.1) · [Client compatibility and upgrade](../../releases/3.3.1/README.md) · [Release record](../../releases/3.3.1/release.json) |
+| 3.3.1 native source | [`332aa244c55`](https://github.com/jpezzulli/pennyroyal/commit/332aa244c55cc3bd11829b664323d7673b53c2bd) includes the [original Responses fix](https://github.com/jpezzulli/pennyroyal/pull/306) and subsequent client and media fixes. [December 19 results](../../RESULTS.md#penny-royal-331) cover one GPU. |
 | 3.3.1 packaging | [Build 50564443828](https://github.com/jpezzulli/pennyroyal/actions/runs/50564443828) uses [`798f979fb77`](https://github.com/jpezzulli/pennyroyal/commit/798f979fb7749f56136e756f86ad0718ed079e69). It includes the [batch validation and proxy fixes](https://github.com/jpezzulli/pennyroyal/pull/322) made after the native client checks. The [native inventory](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.1/docker/pennyroyal/native-baseline.json) matches all 232 package versions from 3.3.0. Verified OCI index `sha256:316871ad94783da6d08129f1cb530c9f210a44beb14088d9661b07696fc0aec2`. |
-| 3.3.0 release | [Penny Royal 3.3.0](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.0) · [Notes and contributors](releases/3.3.0/README.md) · [Release record](releases/3.3.0/release.json) |
-| 3.3 native source | [Focused qualification](RESULTS.md#qualification-by-revision) at `50338b41558`. The final launcher and image use `d0a6793f592`, with strict thinking on the single `next` profile. |
-| 3.3 dependencies | [December 18 baseline](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.0/docker/pennyroyal/native-baseline.json) · Python 3.12.13, CUDA 13.4, FlashInfer 0.7.5.post1. Of 232 native packages, 14 development tools stay out of the image. The image adds `types-PyYAML` for 219 installed packages. [Exact package and build identities](releases/3.3.0/release.json) |
-| 3.3 qualification | December 18, one RTX PRO 6000 with Flash-Next ModelOpt NVFP4 and FP8 KV. Full suite at `7e32f9f4b5f`, Rust metrics at `431d95e4669`, Chat token IDs at `d382c2f0ba6`, final focused native checks at `50338b41558`. [Results by revision](RESULTS.md#penny-royal-33) |
-| 3.3 container | [GitHub Actions 50497154108](https://github.com/jpezzulli/pennyroyal/actions/runs/50497154108) built [`d0a6793f592`](https://github.com/jpezzulli/pennyroyal/commit/d0a6793f592e44b72cd9636e4e031c1cec9c1a1e). OCI index `sha256:0370ea985db615847e4c16eefe58a310435bb4fc26d0fa977d14c46f37b221e4`. [Package and image checks](releases/3.3.0/release.json) |
-| 3.2.2 release | [Penny Royal 3.2.2](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2) · [Release notes](releases/3.2.2/README.md) · [Integrated native and image build source](https://github.com/jpezzulli/sglang-rtxpro6000/commit/d8828e6a9a9ad78e21589b83fc2febf32da856cd) · [Release record](releases/3.2.2/release.json) |
-| 3.2.2 qualification | On December 11 we tested startup, cold prefill and retrieval, NIXL restore, dependent tools and vision at `0e1ce6eadcf24143a9274debb22ed9fe0f43759d` on one RTX PRO 6000. Two-GPU checks covered launcher configuration on CPU. [Native results](RESULTS.md#penny-royal-322) |
-| 3.2.2 hosted image | [GitHub Actions build 48886212958](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48886212958) from `d8828e6a9a9`. The one-GPU smoke test used OCI index `sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e`. [Verified digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48907264404) · [Package checks and image identity](releases/3.2.2/release.json) |
-| 3.2.1 qualification | Native suite at `5a1ce0d3004` with the model’s default FP8 scales. Matched packed-capacity switchback at `e62c1305904`. The TP1 packed-default build source is `b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`. [Release record](releases/3.2.1/release.json) · [Results](RESULTS.md#penny-royal-321) |
-| 3.2.1 hosted image | [Build 48244830401](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48244830401) from `b98b459f0a9`. The one-GPU serving check used OCI index `sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88`. [`v3.2.1` digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48312983236) · [Package and GPU checks](releases/3.2.1/release.json) |
-| 3.2 qualification and published image | Native tests used `8e3106c31d127c2422882853988fdfbb046cce8f`. The verified image came from `f51946489275906880cb8dde2ba3587073f18f24` and is published as `v3.2.0` at index digest `sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Results](RESULTS.md#penny-royal-32-december-3-2026) · [Package checks and image promotion](releases/3.2.0/release.json) |
-| 3.1.7 qualified source | Native TP1 qualification used `112870adb0c3`. Pennyroyal backported JustinTong0323’s upstream SGLang #45129 for [PR #172](https://github.com/jpezzulli/sglang-rtxpro6000/pull/172) and updated the multi-GPU Flash-Next allocator default in [PR #173](https://github.com/jpezzulli/sglang-rtxpro6000/pull/173). [Release record](releases/3.1.7/release.json) |
-| 3.1.7 published image | [Build 44582840906](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/44582840906) from `c0f6a5372032`, verified at index digest `sha256:135cd55bc1d399631c62365135338d8904cbf9734c1602b9787b90b19b847a8d`. The [release record](releases/3.1.7/release.json) includes the Flash-Next TP1 smoke results. |
-| 3.1.6 qualified runtime | `6c5cf32b51b6fead7b0760eba7486e6fb6c5e2cc` (tree `fa6098786fff512add3f3ff7ccdb3e777679e446`), the source of the November 6 native measurements. Original contributor PR #155 includes Penny’s accepted corrections; QSA PR #162 and hybrid-prefetch PR #163 preserve upstream authorship. Their exact commits and lineage remain in [release-3.1.6.json](releases/3.1.6/release.json). |
+| 3.3.0 release | [Penny Royal 3.3.0](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.3.0) · [Notes and contributors](../../releases/3.3.0/README.md) · [Release record](../../releases/3.3.0/release.json) |
+| 3.3 native source | [Focused qualification](../../RESULTS.md#qualification-by-revision) at `50338b41558`. The final launcher and image use `d0a6793f592`, with strict thinking on the single `next` profile. |
+| 3.3 dependencies | [December 18 baseline](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.3.0/docker/pennyroyal/native-baseline.json) · Python 3.12.13, CUDA 13.4, FlashInfer 0.7.5.post1. Of 232 native packages, 14 development tools stay out of the image. The image adds `types-PyYAML` for 219 installed packages. [Exact package and build identities](../../releases/3.3.0/release.json) |
+| 3.3 qualification | December 18, one RTX PRO 6000 with Flash-Next ModelOpt NVFP4 and FP8 KV. Full suite at `7e32f9f4b5f`, Rust metrics at `431d95e4669`, Chat token IDs at `d382c2f0ba6`, final focused native checks at `50338b41558`. [Results by revision](../../RESULTS.md#penny-royal-33) |
+| 3.3 container | [GitHub Actions 50497154108](https://github.com/jpezzulli/pennyroyal/actions/runs/50497154108) built [`d0a6793f592`](https://github.com/jpezzulli/pennyroyal/commit/d0a6793f592e44b72cd9636e4e031c1cec9c1a1e). OCI index `sha256:0370ea985db615847e4c16eefe58a310435bb4fc26d0fa977d14c46f37b221e4`. [Package and image checks](../../releases/3.3.0/release.json) |
+| 3.2.2 release | [Penny Royal 3.2.2](https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.2.2) · [Release notes](../../releases/3.2.2/README.md) · [Integrated native and image build source](https://github.com/jpezzulli/sglang-rtxpro6000/commit/d8828e6a9a9ad78e21589b83fc2febf32da856cd) · [Release record](../../releases/3.2.2/release.json) |
+| 3.2.2 qualification | On December 11 we tested startup, cold prefill and retrieval, NIXL restore, dependent tools and vision at `0e1ce6eadcf24143a9274debb22ed9fe0f43759d` on one RTX PRO 6000. Two-GPU checks covered launcher configuration on CPU. [Native results](../../RESULTS.md#penny-royal-322) |
+| 3.2.2 hosted image | [GitHub Actions build 48886212958](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48886212958) from `d8828e6a9a9`. The one-GPU smoke test used OCI index `sha256:2854461ec0bcac5d319524d5222d2b552bc9cbfab7a2cacbf767fa780312ba0e`. [Verified digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48907264404) · [Package checks and image identity](../../releases/3.2.2/release.json) |
+| 3.2.1 qualification | Native suite at `5a1ce0d3004` with the model’s default FP8 scales. Matched packed-capacity switchback at `e62c1305904`. The TP1 packed-default build source is `b98b459f0a9ce3170a9b42714ffb8bf33e8d1673`. [Release record](../../releases/3.2.1/release.json) · [Results](../../RESULTS.md#penny-royal-321) |
+| 3.2.1 hosted image | [Build 48244830401](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48244830401) from `b98b459f0a9`. The one-GPU serving check used OCI index `sha256:baa4a8f92ecad27790ec8ac34ea000e3570af06ebfd8c2e18e858e5475c67a88`. [`v3.2.1` digest promotion](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/48312983236) · [Package and GPU checks](../../releases/3.2.1/release.json) |
+| 3.2 qualification and published image | Native tests used `8e3106c31d127c2422882853988fdfbb046cce8f`. The verified image came from `f51946489275906880cb8dde2ba3587073f18f24` and is published as `v3.2.0` at index digest `sha256:ed9014de1bed79554b58a1309557b68343340f0079a5f61354b31e7962457281`. [Results](../../RESULTS.md#penny-royal-32-december-3-2026) · [Package checks and image promotion](../../releases/3.2.0/release.json) |
+| 3.1.7 qualified source | Native TP1 qualification used `112870adb0c3`. Pennyroyal backported JustinTong0323’s upstream SGLang #45129 for [PR #172](https://github.com/jpezzulli/sglang-rtxpro6000/pull/172) and updated the multi-GPU Flash-Next allocator default in [PR #173](https://github.com/jpezzulli/sglang-rtxpro6000/pull/173). [Release record](../../releases/3.1.7/release.json) |
+| 3.1.7 published image | [Build 44582840906](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/44582840906) from `c0f6a5372032`, verified at index digest `sha256:135cd55bc1d399631c62365135338d8904cbf9734c1602b9787b90b19b847a8d`. The [release record](../../releases/3.1.7/release.json) includes the Flash-Next TP1 smoke results. |
+| 3.1.6 qualified runtime | `6c5cf32b51b6fead7b0760eba7486e6fb6c5e2cc` (tree `fa6098786fff512add3f3ff7ccdb3e777679e446`), the source of the November 6 native measurements. Original contributor PR #155 includes Penny’s accepted corrections; QSA PR #162 and hybrid-prefetch PR #163 preserve upstream authorship. Their exact commits and lineage remain in [release-3.1.6.json](../../releases/3.1.6/release.json). |
 | 3.1.6 image source | `470eada6c67f4096cb35b237b67e1d07f9dae1b6`, including setup PR #164 and release-assets PR #165. Built by [run 42257180075](https://github.com/jpezzulli/sglang-rtxpro6000/actions/runs/42257180075), verified at index digest `sha256:facb0cb1b92510f78a3e841fe9551531be4dd8c9c1cbb79144b84400ed965e35`. The release tag adds publication documentation. |
-| 3.1.5 image source | `6825003f79580f54f433a8bdc0ca53b812f6dbee` (full tree `eac1f5f8c58d4d409ec3137a422f785731e9beac`), the PR #157 merge (head `416356def968a3b7163f0493a2ce0f188541eb3b`) that carries only version assets, image defaults and documentation above the PR #156 runtime merge (head `e31c7a1d530dd9bbeea081ee1d49d69c5e153114`, merged `8a5c3885106b96c110967947bc65055f30930d13`) on documentation base `120cbbe66205cf70de0b339b1bdcc3e014bb0e79` above the published 3.1.4 lineage `2008ba3193684d47e7ce7806713d5a76bf1b9510`; both PRs are merged with green checks. Built by `actions/runs/41736115304` as `ghcr.io/jpezzulli/sglang-rtxpro6000:build-6825003f79580f54f433a8bdc0ca53b812f6dbee`; that checked image was promoted without rebuilding to `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.5` at the same index digest by promotion run `actions/runs/41757346294`. The release tag is the separate identity cut at publication above this build source, and no tag SHA is assumed. The digest, host checks, image recipe checks and GPU container smoke are in [release-3.1.5.json](releases/3.1.5/release.json) |
-| 3.1.4 source | Qualified runtime source at the time of acceptance was head `3a4de81398c087bbb8cf25cbe4b8bb67f6f2160b` (tree `0055cb59d9ab690426dd917d7a45949884b0eedd`) on base `07bf815644d39328f9c05619e7bc05125e701525`, which carries merged #138 (head `7a5e449c`, merged `868a0b42`) and #140 (head `3b883309`, merged `07bf8156`); that head is pushed at `work/release-3.1.4-responses-20261028`. Scope: Anthropic `tool_reference` fix (#137/#138), Codex-style Responses tools/replay/identity, Qwen structured-union and literal-string argument fixes, and deferred omitted completion budgets, merged as #141-#145 over documentation head `4d668a2d6b5a58295eecf6fe0e177adb945280ce`. The namespace correction `ab3f41671c80dcf95febd210890b56c039bce2e0` and the container dependency and build-cache work then merged as #146-#148, with the release records in #149 and the native-derived dependency baseline in #150, so the current integrated main is `d777f943062c30d3a52cf247694d6276916b3d23` (full tree `d79402562a44c93081826600fce6e3a5949c0d8e`); that main, not the historical accepted head, is the released image source. Digests, the rejected candidate build, the host and GPU verification and the CI history are in [release-3.1.4.json](releases/3.1.4/release.json) |
+| 3.1.5 image source | `6825003f79580f54f433a8bdc0ca53b812f6dbee` (full tree `eac1f5f8c58d4d409ec3137a422f785731e9beac`), the PR #157 merge (head `416356def968a3b7163f0493a2ce0f188541eb3b`) that carries only version assets, image defaults and documentation above the PR #156 runtime merge (head `e31c7a1d530dd9bbeea081ee1d49d69c5e153114`, merged `8a5c3885106b96c110967947bc65055f30930d13`) on documentation base `120cbbe66205cf70de0b339b1bdcc3e014bb0e79` above the published 3.1.4 lineage `2008ba3193684d47e7ce7806713d5a76bf1b9510`; both PRs are merged with green checks. Built by `actions/runs/41736115304` as `ghcr.io/jpezzulli/sglang-rtxpro6000:build-6825003f79580f54f433a8bdc0ca53b812f6dbee`; that checked image was promoted without rebuilding to `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.5` at the same index digest by promotion run `actions/runs/41757346294`. The release tag is the separate identity cut at publication above this build source, and no tag SHA is assumed. The digest, host checks, image recipe checks and GPU container smoke are in [release-3.1.5.json](../../releases/3.1.5/release.json) |
+| 3.1.4 source | Qualified runtime source at the time of acceptance was head `3a4de81398c087bbb8cf25cbe4b8bb67f6f2160b` (tree `0055cb59d9ab690426dd917d7a45949884b0eedd`) on base `07bf815644d39328f9c05619e7bc05125e701525`, which carries merged #138 (head `7a5e449c`, merged `868a0b42`) and #140 (head `3b883309`, merged `07bf8156`); that head is pushed at `work/release-3.1.4-responses-20261028`. Scope: Anthropic `tool_reference` fix (#137/#138), Codex-style Responses tools/replay/identity, Qwen structured-union and literal-string argument fixes, and deferred omitted completion budgets, merged as #141-#145 over documentation head `4d668a2d6b5a58295eecf6fe0e177adb945280ce`. The namespace correction `ab3f41671c80dcf95febd210890b56c039bce2e0` and the container dependency and build-cache work then merged as #146-#148, with the release records in #149 and the native-derived dependency baseline in #150, so the current integrated main is `d777f943062c30d3a52cf247694d6276916b3d23` (full tree `d79402562a44c93081826600fce6e3a5949c0d8e`); that main, not the historical accepted head, is the released image source. Digests, the rejected candidate build, the host and GPU verification and the CI history are in [release-3.1.4.json](../../releases/3.1.4/release.json) |
 | Qualified candidate source (dated 3.1.3 history) | `ef3258749bbe022e38a5b18922a0085320a59928`, with runtime-code parent `1a6d2082766d3f11646bd972c1bc12effb304cb2`. This is the identity the October 27 checks were run on; it still carries the 3.1.2 version and image assets, so it is not by itself the published or built source. |
-| 3.1.4 published source | Published. The released image source is `d777f943062c30d3a52cf247694d6276916b3d23` (full tree `d79402562a44c93081826600fce6e3a5949c0d8e`), built by `actions/runs/40885090275` and promoted to the versioned tag without rebuilding (`actions/runs/40925766019`, every build step skipped). The release tag adds documentation on top of that image source; all identities and verification records are in [release-3.1.4.json](releases/3.1.4/release.json). |
+| 3.1.4 published source | Published. The released image source is `d777f943062c30d3a52cf247694d6276916b3d23` (full tree `d79402562a44c93081826600fce6e3a5949c0d8e`), built by `actions/runs/40885090275` and promoted to the versioned tag without rebuilding (`actions/runs/40925766019`, every build step skipped). The release tag adds documentation on top of that image source; all identities and verification records are in [release-3.1.4.json](../../releases/3.1.4/release.json). |
 | 3.1.4 release tag and image | `pennyroyal-v3.1.4` at https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.1.4, published with these records, and `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.4`, index digest `sha256:16be2a7e41c59ce2b70dcb84bebd001a618874f7797e884671d8754e5e3619bc` (linux/amd64 manifest `sha256:af07301e5260efee948c18f740b2f520c2abc805ba19c617e75fb2bc8b76c7c9`), promoted from `ghcr.io/jpezzulli/sglang-rtxpro6000:build-d777f943062c30d3a52cf247694d6276916b3d23` with no rebuild. |
-| 3.1.3 published / built source | Published. The merged integrated runtime source is `f38baf2f84337a7f86ee5d2b38ff95c868f05ae8`; the image was built (`actions/runs/40525831339`, started 2026-10-27T14:55:27Z) from `ec1f64e850f31f33decee6d925ab2d57a52341c3`, whose source tree is identical to `f38baf2f8` under a different ancestry, and that checked image was promoted without rebuilding (`actions/runs/40549616706`). The final tag adds documentation only on top of the image source; all identities are in [release-3.1.3.json](releases/3.1.3/release.json). |
+| 3.1.3 published / built source | Published. The merged integrated runtime source is `f38baf2f84337a7f86ee5d2b38ff95c868f05ae8`; the image was built (`actions/runs/40525831339`, started 2026-10-27T14:55:27Z) from `ec1f64e850f31f33decee6d925ab2d57a52341c3`, whose source tree is identical to `f38baf2f8` under a different ancestry, and that checked image was promoted without rebuilding (`actions/runs/40549616706`). The final tag adds documentation only on top of the image source; all identities are in [release-3.1.3.json](../../releases/3.1.3/release.json). |
 | 3.1.3 release tag | `pennyroyal-v3.1.3` published at https://github.com/jpezzulli/sglang-rtxpro6000/releases/tag/pennyroyal-v3.1.3 |
 | 3.1.3 container image | `ghcr.io/jpezzulli/sglang-rtxpro6000:v3.1.3`, digest `sha256:cdba5f8d72098813454aa552bad35873d65b2ba8cd72f93f3ae3ed7057c0636a` (linux/amd64 manifest `sha256:86e52cf54e112a0c8cccf1b1fabc3b9d72d6123af4a4b372a053f2fa9c200162`), built from `ec1f64e850f31f33decee6d925ab2d57a52341c3` and promoted from `ghcr.io/jpezzulli/sglang-rtxpro6000:build-ec1f64e850f31f33decee6d925ab2d57a52341c3` |
-| Earlier published release | `pennyroyal-v3.1.2` at `742cbc5d6ea466d60280392e2dc232fa3079adfa`, image digest recorded in [release-3.1.2.json](releases/3.1.2/release.json) |
+| Earlier published release | `pennyroyal-v3.1.2` at `742cbc5d6ea466d60280392e2dc232fa3079adfa`, image digest recorded in [release-3.1.2.json](../../releases/3.1.2/release.json) |
 | 2.5.3 runtime source | `69583da7c71b87ac36371333a19f2749bab72773` |
 | Historical upstream integration base | `e7e78940168f3ba65c762a6f82fd8bc5b6ee04e3` |
 | 3.2 and earlier runtime additions (dated history) | 3.2 (released December 4): Flash-Next native NEXTN is the only maintained profile (27B and DFlash2 deprecated, still selectable, serving not re-qualified); FlashInfer SM12x NVFP4 target on the single-GPU FR-Spec recipe (plain NEXTN and the TP2 fallback use CUTLASS, and the native NEXTN drafter's BF16 routed experts use the FlashInfer CUTLASS backend), native NEXTN `min_p` (aiueo52, #47), FastSafetensors target loading and header-based NEXTN draft shard selection, per-request device/host/FILE cache-tier reporting, and HiCache/NIXL recovery and admission fixes; container metrics (Ray Chang / @CJRChang, original PR #181; wide/grouped QSA lineage from Lesilva), optional `SERVED_MODEL_NAME` served-model alias (#169, an issue), an explicit WSL2 TP1 `expandable_segments:False` allocator override (#177); the direct tensor-update HTTP endpoint `/update_weights_from_tensor` was removed (compatibility). The 3.1.7 set remains included: Anthropic `thinking.display="updates"` acceptance (issue #171, adapting upstream PR 45129 by JustinTong0323, Penny's narrow backport) and the Flash-Next multi-GPU expandable-segments default (issue #161, reported by @paulorsjr). The 3.1.6 set remains included: QSA cached-prefix prefill (Jim Smith’s benchmarking/port, upstream Shunkangz), shared image preprocessing (lihong’s PR #155 with Penny corrections), and hybrid-prefetch handling (upstream Zhangheng). The 3.1.5 Mamba checkpoint-copy fix remains included. The 3.2.1 and 3.2.2 changes are in their release notes and release records. |
 | Dependency history through 3.2.2 | `sglang==0.5.19.dev492+g836206a0a` with the updated v2.5.3 Python/JIT source; the FlashInfer CUDA-13 set below arrived with v3.0.0 and moved to 0.7.5.post1 with v3.2. Since `pennyroyal-v3.1.0` the only `python/pyproject*.toml` change is `python/pyproject.toml` moving with the release family: PR #191 carried the FlashInfer 0.7.5.post1 and CuTe DSL 4.8.0 pins, and PR #209 declares the `fastsafetensors==0.5.0` loader for the supported platform on the candidate image source; the cpu/npu/xpu/other variants are unchanged. PR #147 extended `scripts/pennyroyal/flashinfer/` with build-artifact reuse, and PR #150 replaced `docker/pennyroyal/constraints.txt` with the qualified native baseline `docker/pennyroyal/native-baseline.json` plus the `scripts/pennyroyal/dependency_parity.py` gate, whose 3.2.2 baseline named 233 entries (232 recorded native distributions plus the one image-only addition, 216 of them installed from an index), with 14 native development tools excluded on purpose, the source-built NIXL pair and the editable checkout checked by identity, and both dependency gates run before and after the FlashInfer compile and again in the final image. The 3.2.2 refresh re-derived those same 233 entries from the qualified native environment on 2026-12-11 (`pip list --format=json` capture SHA-256 `0f570bd6dc484b08e6834c2d45aad5de1f7cc16db9f336364d0d93c14e0fe3c1`) with no shared runtime pin moved: the only listing change is the stale editable SGLang metadata string, now `0.5.24.dev848+g50e2de963`, which stays provenance only. The 3.2.2 host ran pydantic 2.14.1, pydantic-core 2.50.1, aiohttp 3.14.5 and yarl 1.25.1, with the other native versions unchanged and the Humming and Anthropic SDK upgrade deferred; qualified native versions control the container and deliberate upgrades are validated natively before the baseline changes |
 | Container build source | The image OCI revision label identifies the actual build source and is recorded in the release JSON. The final release tag may additionally contain publication documentation; it is not assumed to equal the image build source. |
 
-The 3.1.7 records are in [release-3.1.7.json](releases/3.1.7/release.json) and
-[RELEASE_NOTES_3.1.7.md](releases/3.1.7/README.md), published 2026-11-19. The published 3.1.6 records are in
-[release-3.1.6.json](releases/3.1.6/release.json) and
-[RELEASE_NOTES_3.1.6.md](releases/3.1.6/README.md), published 2026-11-06.
-The 3.1.5 release records are in [release-3.1.5.json](releases/3.1.5/release.json) and
-[RELEASE_NOTES_3.1.5.md](releases/3.1.5/README.md), published 2026-11-03; the
+The 3.1.7 records are in [release-3.1.7.json](../../releases/3.1.7/release.json) and
+[RELEASE_NOTES_3.1.7.md](../../releases/3.1.7/README.md), published 2026-11-19. The published 3.1.6 records are in
+[release-3.1.6.json](../../releases/3.1.6/release.json) and
+[RELEASE_NOTES_3.1.6.md](../../releases/3.1.6/README.md), published 2026-11-06.
+The 3.1.5 release records are in [release-3.1.5.json](../../releases/3.1.5/release.json) and
+[RELEASE_NOTES_3.1.5.md](../../releases/3.1.5/README.md), published 2026-11-03; the
 3.1.4 records, published 2026-10-29, are in
-[release-3.1.4.json](releases/3.1.4/release.json) and [RELEASE_NOTES_3.1.4.md](releases/3.1.4/README.md); the
-3.1.3 records are in [release-3.1.3.json](releases/3.1.3/release.json) and
-[RELEASE_NOTES_3.1.3.md](releases/3.1.3/README.md). Each release section below is
+[release-3.1.4.json](../../releases/3.1.4/release.json) and [RELEASE_NOTES_3.1.4.md](../../releases/3.1.4/README.md); the
+3.1.3 records are in [release-3.1.3.json](../../releases/3.1.3/release.json) and
+[RELEASE_NOTES_3.1.3.md](../../releases/3.1.3/README.md). Each release section below is
 dated history and keeps the identity it was released with.
 
 The release includes launch recipes, documentation, and measurement summaries.
 v2.5.3 keeps the v2.5.0 dependency stack, optional Flash-Next online FP8 and
 NVMe PLE, CPU image preprocessing, RAM PLE default, and pinned
-[Froggeric v22.5 template](configs/pennyroyal/templates/README.md). The earlier
+[Froggeric v22.5 template](../../configs/pennyroyal/templates/README.md). The earlier
 27B release remains available as `qwen38-dflash2-pro6000-20260824`, with its
 results and lineage preserved in the current documentation. This source history
 was published under the earlier names `jpezzulli/qwen38-dflash2-pro6000` and
@@ -89,7 +89,7 @@ Version 2.1.2 adds only the one-rank sampler guard adapted from #37962 and the
 Qwen3 Coder streaming separator correction adapted from #37408. The #37448
 graph-lifetime trial remains in history with its complete revert; it contributes
 no change to the released graph implementation. Dependencies and launch
-settings are unchanged. [CHANGES.md](CHANGES.md) records the focused
+settings are unchanged. [CHANGES.md](../../CHANGES.md) records the focused
 two-profile regression scope; existing performance results are not refreshed.
 
 ## Wide verification and grouped QSA
@@ -175,7 +175,7 @@ and DFlash prefill copies from [#40091](https://github.com/sgl-project/sglang/pu
 Cache persistence combines the fresh-chunk backup and in-flight host-ownership
 corrections. NIXL component counting and opt-in host aliases adapt
 [PR #24](https://github.com/jpezzulli/sglang-rtxpro6000/pull/24).
-[CHANGES.md](CHANGES.md#v253--agentic-correctness-and-cache-maintenance)
+[CHANGES.md](../../CHANGES.md#v253--agentic-correctness-and-cache-maintenance)
 records user-facing behavior and contributor credit.
 
 Both TP1 profiles completed full reasoning and streaming-tool runs, with
@@ -194,7 +194,7 @@ Core runtime commits `5d68689198`, `ac8d02ad2a`, `2a94c3dd34`,
 `5997c2acd7` and `a670ea2bdd` add the PLE, QSA, cache-reclamation and TP2
 changes above the public v2.5.1 branch without a rebase. The release also
 includes the subsequent NIXL byte-budget and configurator/launcher changes.
-[CHANGES.md](CHANGES.md#v252--memory-cache-and-setup-maintenance) links the
+[CHANGES.md](../../CHANGES.md#v252--memory-cache-and-setup-maintenance) links the
 adapted upstream PRs and contributor credit.
 
 Both TP1 model profiles received live regression. TP2 verification is pending
@@ -224,7 +224,7 @@ release metadata sit above that executable-source commit.
 
 Both supported profiles received focused CPU/GPU and live regression. Existing
 performance tables retain their original release/date. See
-[CHANGES.md](CHANGES.md#v251--cache-and-parser-maintenance) for the checked paths
+[CHANGES.md](../../CHANGES.md#v251--cache-and-parser-maintenance) for the checked paths
 and the host-cache reproduction result.
 
 ## v2.5.0 source provenance
@@ -240,19 +240,19 @@ without an upstream rebase or dependency refresh.
 
 - Online FP8, structured-output startup warmup and loader-reference cleanup
   are adapted from [mratsim/sglang-qwen38fn-sm120-turbo](https://github.com/mratsim/sglang-qwen38fn-sm120-turbo/tree/94a68214b77514bc26ef78cee4c01f128162d09b),
-  patches `0003`, `0007` and `0008`. [FP8.md](FP8.md) identifies the converted
+  patches `0003`, `0007` and `0008`. [FP8.md](../configuration/FP8.md) identifies the converted
   modules, unchanged state formats, measured gains and qualification limits.
 - Optional NVMe PLE incorporates [Garner McCloud's SSD Stream v0.2.0](https://github.com/garnermccloud/sglang-ssd-stream/tree/176a522ef9d6dbb5056ae1f467fe49af0f1258a5),
   with its Apache-2.0 license and NOTICE retained. Pennyroyal's adapter is
   `0.2.0+pennyroyal2`: explicit opt-in, source/artifact checks, complete hook
   application enforcement, an exact-byte overlay preparer and portable
-  launcher integration. [NVME-PLE.md](NVME-PLE.md) documents installation,
+  launcher integration. [NVME-PLE.md](../configuration/NVME-PLE.md) documents installation,
   memory savings and the measured performance tradeoff.
 
 The published runtime
 files are the qualified source; the dependency-base package listed above is
 not a prebuilt wheel containing this release. Install the selected release
-source using [BUILD.md](BUILD.md).
+source using [BUILD.md](../../BUILD.md).
 
 ## v2.4.1 source provenance
 
@@ -272,7 +272,7 @@ without rebasing or refreshing dependencies:
 
 No net PLE serving-speed gain was established. Earlier dated performance
 measurements remain associated with their original source and workload.
-Build/install the selected source using [BUILD.md](BUILD.md); the dependency
+Build/install the selected source using [BUILD.md](../../BUILD.md); the dependency
 base package alone does not contain these changes.
 
 Flash-Next core subsequently merged upstream through
@@ -286,18 +286,18 @@ The release adds eight reviewed source commits above `739aff3dc5`, ending at
 `4aaf531cafd8`. QSA prefill preparation and short-extend bounds, no-bias routing
 and GPU dependency ordering, dispatched-request cleanup, explicit Chat effort
 precedence, and tool-markup handling are described with upstream credits in
-[CHANGES.md](CHANGES.md#v240--maintenance-and-faster-flash-next-prefill).
+[CHANGES.md](../../CHANGES.md#v240--maintenance-and-faster-flash-next-prefill).
 
 The published runtime/test files match the source used for both-profile
 checks. The package version in the table identifies the dependency environment,
 not a prebuilt wheel containing the new changes. Build/install the release
-source using [BUILD.md](BUILD.md). No new model weights, token map, compiler,
+source using [BUILD.md](../../BUILD.md). No new model weights, token map, compiler,
 CUDA, PyTorch, FlashInfer or NIXL version is required by this update.
 
 The prefill comparison uses source `739aff3dc5` before and `4aaf531cafd8` after,
 the same Flash-Next ModelOpt NVFP4 checkpoint, and the same TP1 context/pool
 configuration. It measures the combined update rather than attributing a
-percentage to any one commit. [RESULTS.md](RESULTS.md#pennyroyal-v240--prefill-and-maintenance)
+percentage to any one commit. [RESULTS.md](../../RESULTS.md#pennyroyal-v240--prefill-and-maintenance)
 distinguishes server prefill from client time to first token.
 
 ## v2.3.1 maintenance provenance
@@ -311,12 +311,12 @@ beta rounding. Flash-Next's selected FlashInfer/WY path is unchanged.
 The published six-file source/test change is byte-identical to the reviewed
 and tested change. Tests loaded these updated Python/Triton sources on the
 existing v2.3 environment; no new prebuilt wheel is distributed. Build/install
-the release source using [BUILD.md](BUILD.md). The base package version above
+the release source using [BUILD.md](../../BUILD.md). The base package version above
 describes that test environment, not a wheel containing the new correction.
 
 The reported failure was not reproduced live, but focused SM120 GPU tests
 reproduced the underlying mismatch. Focused tests and both-profile runtime/
-NIXL regressions passed; [CHANGES.md](CHANGES.md#v231--gdn-rounding-maintenance)
+NIXL regressions passed; [CHANGES.md](../../CHANGES.md#v231--gdn-rounding-maintenance)
 records the scope. No new performance claim or model qualification is added.
 
 ## v2.3 FR-Spec provenance
@@ -335,9 +335,9 @@ Pennyroyal-generated token map.
 - 65,536 unique valid IDs, including all 21 special IDs and a 32,768-ID base.
 - Frequency corpus: 7,537,952 bytes / 1,780,923 tokens of runtime source.
   Evaluation cases were excluded.
-- [Map manifest](configs/pennyroyal/frspec/flash-next-64k.manifest.json):
+- [Map manifest](../../configs/pennyroyal/frspec/flash-next-64k.manifest.json):
   repository-relative source paths, source revision, and byte hashes.
-- [Map builder](scripts/pennyroyal/frspec/build_token_map.py):
+- [Map builder](../../scripts/pennyroyal/frspec/build_token_map.py):
   deterministic token selection from a supplied tokenizer and corpus.
 
 Corpus coverage measures token coverage of the source corpus, not held-out
@@ -345,9 +345,9 @@ model accuracy. The map changes only draft proposals; target vocabulary and
 acceptance policy are unchanged.
 
 The v2.3 launcher checked the map and tokenizer hashes. In 3.2.2 the
-[FR-Spec launcher](scripts/pennyroyal/frspec_launch.py) hashes the bundled
+[FR-Spec launcher](../../scripts/pennyroyal/frspec_launch.py) hashes the bundled
 map for the NIXL namespace when disk caching is enabled. SGLang validates
-the token IDs. The [mounted Docker script](docker/pennyroyal/launch/config/start-flash-next-frspec.sh)
+the token IDs. The [mounted Docker script](../../docker/pennyroyal/launch/config/start-flash-next-frspec.sh)
 still checks both pinned hashes. Use the generated namespace for that
 configuration.
 
@@ -385,7 +385,7 @@ mRoPE, and request-span observability.
 Flash-Next entered through the then-current net work of PR #36497 and was
 reconciled against the active upstream base. Bounded Qwen4, QSA, RecoverSSM,
 HiCache, PLE, and mRoPE corrections were layered on that same source. Exact
-relationships and PR status are in [CHANGES.md](CHANGES.md).
+relationships and PR status are in [CHANGES.md](../../CHANGES.md).
 
 PR #36497's QSA throughput statement originated while its resolver was
 SM100-only. Penny's SM120 wrapper dispatch resolves to XQA, so the SM100
