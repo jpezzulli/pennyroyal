@@ -1,14 +1,16 @@
 """Launch the inference server."""
 
-import asyncio
 import os
 import sys
 import warnings
 
 from sglang.srt.arg_groups.overrides import resolving_view
-from sglang.srt.environ import envs
+
+# Native launch inspections use this module's envs alias.
+from sglang.srt.environ import envs  # noqa: F401
 from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import prepare_server_args
+from sglang.srt.serving_policy import rust_serving
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.common import suppress_noisy_warnings
 
@@ -17,68 +19,28 @@ suppress_noisy_warnings()
 
 def run_server(server_args):
     """Run the server based on the gRPC flags and server_args.encoder_only."""
-    # Only native Penny Royal launches supply a checkout for the bundled assets.
-    # Select the prebuilt HTTP runtime before validation. Offline Engine and
-    # mounted startup scripts have their own initialization paths.
-    native_root = os.environ.get("PENNYROYAL_NATIVE_ROOT")
-    if native_root:
-        from scripts.pennyroyal import frspec_launch
+    # The context covers native preflight, resolution, dispatch and errors;
+    # worker processes inherit these values while the launch is active.
+    with rust_serving(server_args):
+        # Only native Penny Royal launches supply a checkout for the bundled assets.
+        native_root = os.environ.get("PENNYROYAL_NATIVE_ROOT")
+        if native_root:
+            from scripts.pennyroyal import frspec_launch
 
-        envs.SGLANG_RUST_SERVER.set(True)
-        envs.SGLANG_RUST_BUILD_MODE.set("never")
-        frspec_launch.check_native_inputs(server_args)
+            frspec_launch.check_native_inputs(server_args)
 
-    # The flags dispatched on below are decided by resolution (`--grpc-mode`
-    # folds into `smg_grpc_mode`), and `prepare_server_args` returns raw input.
-    server_args.resolve_once()
-    cfg = resolving_view(server_args)
-    if native_root:
-        frspec_launch.prepare_native(cfg, native_root)
+        # The flags dispatched on below are decided by resolution (`--grpc-mode`
+        # folds into `smg_grpc_mode`), and `prepare_server_args` returns raw input.
+        server_args.resolve_once()
+        cfg = resolving_view(server_args)
+        with rust_serving(cfg):
+            if native_root:
+                frspec_launch.prepare_native(cfg, native_root)
+            # Dispatch before importing the Python FastAPI app. The Rust server
+            # serves api-server, tokenizer, detokenizer and every scheduler rank.
+            from sglang.srt.entrypoints.rust_launch import launch_rust_server
 
-    if cfg.encoder_only:
-        # For encoder disaggregation
-        if cfg.smg_grpc_mode or cfg.grpc_mode:
-            from sglang.srt.disaggregation.encoder.grpc_server import (
-                serve_grpc_encoder,
-            )
-
-            asyncio.run(serve_grpc_encoder(server_args))
-        else:
-            from sglang.srt.disaggregation.encoder.http_server import launch_server
-
-            launch_server(server_args)
-    elif cfg.smg_grpc_mode:
-        # Legacy SMG gRPC server (--smg-grpc-mode, or the deprecated --grpc-mode
-        # which __post_init__ folds into smg_grpc_mode). The native Rust gRPC
-        # server is a separate path, enabled by --grpc-port, that starts
-        # alongside the default HTTP server below.
-        from sglang.srt.entrypoints.grpc_server import serve_grpc
-
-        asyncio.run(serve_grpc(server_args))
-    elif cfg.use_ray:
-        # Ray mode: HTTP mode with Ray backend.
-        try:
-            from sglang.srt.ray.http_server import launch_server
-        except ImportError:
-            raise ImportError(
-                "Ray is required for --use-ray mode. "
-                "Install it with: pip install 'sglang[ray]'"
-            )
-
-        launch_server(server_args)
-    elif envs.SGLANG_RUST_SERVER.get():
-        # Embedded Rust frontend for the normal HTTP recipe. Dispatch before
-        # importing srt.entrypoints.http_server so this path never constructs
-        # the Python FastAPI app; the Rust server serves api-server,
-        # tokenizer, and detokenizer itself.
-        from sglang.srt.entrypoints.rust_launch import launch_rust_server
-
-        launch_rust_server(server_args)
-    else:
-        # Default mode: HTTP mode.
-        from sglang.srt.entrypoints.http_server import launch_server
-
-        launch_server(server_args)
+            launch_rust_server(server_args)
 
 
 if __name__ == "__main__":

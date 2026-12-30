@@ -47,6 +47,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.serving_policy import rust_serving
 from sglang.srt.utils import is_mps, kill_process_tree
 from sglang.utils import get_exception_traceback
 
@@ -364,17 +365,18 @@ def launch_rust_server(
     ``entrypoints.http_server.launch_server`` (kept there for callers that
     already import it), without importing that module at all.
     """
-    (
-        _tokenizer_manager,
-        _template_manager,
-        _port_args,
-        scheduler_init_result,
-        _subprocess_watchdog,
-        _weight_cache_daemon_procs,
-    ) = Engine._launch_subprocesses(
-        server_args=server_args,
-        init_tokenizer_manager_func=init_tokenizer_manager_func,
-        run_scheduler_process_func=run_scheduler_process_func,
-        run_detokenizer_process_func=run_detokenizer_process_func,
-    )
-    warmup_and_announce_ready(server_args, scheduler_init_result, launch_callback)
+    with rust_serving(server_args):
+        (
+            _tokenizer_manager,
+            _template_manager,
+            _port_args,
+            scheduler_init_result,
+            _subprocess_watchdog,
+            _weight_cache_daemon_procs,
+        ) = Engine._launch_subprocesses(
+            server_args=server_args,
+            init_tokenizer_manager_func=init_tokenizer_manager_func,
+            run_scheduler_process_func=run_scheduler_process_func,
+            run_detokenizer_process_func=run_detokenizer_process_func,
+        )
+        warmup_and_announce_ready(server_args, scheduler_init_result, launch_callback)

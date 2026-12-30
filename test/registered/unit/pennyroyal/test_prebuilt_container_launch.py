@@ -2072,9 +2072,21 @@ def run_native_to_http(args):
     class AtHttpDispatch(Exception):
         pass
 
+    required = {
+        "SGLANG_RUST_SERVER": "1",
+        "SGLANG_RUST_BUILD_MODE": "never",
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "rust",
+        "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "0",
+    }
+    caller = {key: os.getenv(key) for key in required}
+
+    def intercept_rust_launch(server_args):
+        # Workers inherit the environment at dispatch, before the caller regains control.
+        assert {key: os.getenv(key) for key in required} == required
+        raise AtHttpDispatch
+
     rust, python = Mock(), Mock()
-    # A real server blocks here. No setup after dispatch may satisfy a check.
-    rust.launch_rust_server.side_effect = AtHttpDispatch
+    rust.launch_rust_server.side_effect = intercept_rust_launch
     with (
         pytest.MonkeyPatch.context() as modules,
         patch.object(args, "get_model_config") as model,
@@ -2094,7 +2106,7 @@ def run_native_to_http(args):
             launch_server.run_server(args)
         rust.launch_rust_server.assert_called_once_with(args)
         python.launch_server.assert_not_called()
-        assert launch_server.envs.SGLANG_RUST_BUILD_MODE.get() == "never"
+        assert {key: os.getenv(key) for key in required} == caller
         assert resolving_view(args).speculative_draft_model_path == args.model_path
 
 
