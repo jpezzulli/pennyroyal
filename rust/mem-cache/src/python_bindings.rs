@@ -1909,6 +1909,11 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<K> {
         })
     }
 
+    /// Mark the exact live Mamba endpoint as a final prefill boundary.
+    fn mark_mamba_prefill_boundary(&self, py: Python<'_>, node_id: NodeId) {
+        py.allow_threads(|| self.core().mark_mamba_prefill_boundary(node_id));
+    }
+
     /// Mark a node as having an in-flight write-through backup.
     fn mark_write_through_pending(&self, py: Python<'_>, node_id: NodeId) {
         py.allow_threads(|| self.core().mark_write_through_pending(node_id));
@@ -2953,6 +2958,11 @@ macro_rules! tree_core_binding {
                 node_id: NodeId,
             ) -> PyResult<DropSubtreeResultBinding> {
                 self.inner.drop_subtree_no_host(py, node_id)
+            }
+
+            /// Mark the exact live Mamba endpoint as a final prefill boundary.
+            fn mark_mamba_prefill_boundary(&self, py: Python<'_>, node_id: NodeId) {
+                self.inner.mark_mamba_prefill_boundary(py, node_id)
             }
 
             /// Mark a node as having an in-flight write-through backup.

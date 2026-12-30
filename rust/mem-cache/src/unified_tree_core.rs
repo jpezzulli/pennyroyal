@@ -3877,6 +3877,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .try_device_value(self.arena.resolve(node_id), component_type)
     }
 
+    /// Mark the exact live Mamba checkpoint as a final prefill boundary.
+    pub(crate) fn mark_mamba_prefill_boundary(&mut self, node_id: NodeId) {
+        let Some(node_idx) = self.arena.try_resolve(node_id) else {
+            return;
+        };
+        if self.components_by_type[MAMBA.idx()].is_none() {
+            return;
+        }
+        let should_mark = {
+            let node = self.arena.node(node_idx);
+            !node.is_root() && (node.has_device_value(MAMBA) || node.has_host_value(MAMBA))
+        };
+        if should_mark {
+            self.arena.node_mut(node_idx).mamba_prefill_boundary = true;
+        }
+    }
+
     /// Whether the component's data is device-evicted but host-backed.
     pub fn component_has_host_value_only(
         &self,

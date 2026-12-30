@@ -168,6 +168,8 @@ pub struct Node<K: ChildKeyType> {
     /// slots first, host after); device states also sit at plain component
     /// indices.
     pub values: [ValueState; NUM_VALUE_SLOTS],
+    /// Nonpersistent hint for the final unchunked prefill Mamba checkpoint.
+    pub mamba_prefill_boundary: bool,
     /// SWA lock-window uuid; stamped where a device lock walk fills the window.
     pub swa_uuid: Option<i64>,
     /// SWA lock-window uuid for host locks; stamped where a host lock walk fills the window.
@@ -390,6 +392,7 @@ impl<K: ChildKeyType> Node<K> {
             children: ChildMap::with_hasher(RandomState::new()),
             key: K::default(),
             values: Default::default(),
+            mamba_prefill_boundary: false,
             swa_uuid: None,
             swa_host_uuid: None,
             full_host_uuid: None,
@@ -413,6 +416,7 @@ impl<K: ChildKeyType> Node<K> {
             children: ChildMap::with_hasher(RandomState::new()),
             key,
             values: Default::default(),
+            mamba_prefill_boundary: false,
             swa_uuid: None,
             swa_host_uuid: None,
             full_host_uuid: None,
