@@ -1,19 +1,64 @@
-# Community results for Qwen3.8 on RTX PRO 6000
+<a id="community-results-for-qwen38-on-rtx-pro-6000"></a>
 
-These are results from people running Penny Royal on their own hardware.
-Each report identifies the release, checkpoint and workload. For the
-single-GPU 3.5.0 qualification and its measurement method, see
-[our native results](RESULTS.md#penny-royal-350). Older reports include
-27B and DFlash2, [retired in 3.3](CONFIGURATION.md#legacy-profiles).
+# Real-world deployments and independent validation
+
+[Penny Royal](README.md) · [Release benchmarks](RESULTS.md) · [Qualification](releases/3.5.3/qualification.md) · [Share a field report](#share-a-field-report)
+
+These reports describe what teams run on their own hardware, which settings they chose and what changed in day-to-day use. Each report identifies its source. The [release archive](releases/README.md) holds the project’s own qualification results.
+
+## Production deployments
+
+### TeraContext.AI · Construction estimating
+
+[TeraContext.AI](https://teracontext.ai/) helps construction teams turn drawings, specifications and bid documents into scopes of work and proposals. Founder Jim Smith reported on LinkedIn that Penny Royal ran the company’s local production inference server. The throughput gain on his existing RTX 6000 let him avoid buying a second card.
+
+Smith also [published a same-card comparison](https://joshua8.ai/qwen38-flash-next-penny-royal-rtx-pro-6000/) using Qwen3.8 Flash-Next on a single 96 GB RTX PRO 6000 Blackwell Max-Q limited to 300 W. He kept the checkpoint and 256K context constant. The October comparison used his configured 3.0.2 deployment.
+
+| Metric | SGLang 0.5.20 | Penny Royal 3.0.2 |
+|---|---:|---:|
+| Decode · one request | 90 tok/s | **194 tok/s** |
+| Decode · four requests combined | 303 tok/s | **447 tok/s** |
+| Prefill · approximately 25K input | 12.1–12.3K tok/s | 11.9–12.6K tok/s |
+| GPU cache capacity | 600K tokens | **824K tokens** |
+
+Single-request decode more than doubled. Throughput across four requests rose about 48%, and prefill stayed in roughly the same range. His subsequent [3.1.3 validation](https://github.com/jpezzulli/pennyroyal/discussions/151) reported matching replies with a 0.67-second host-cache restore versus about 19.9 seconds cold. The November update to his article describes the move to the stock 3.1.4 image in production.
+
+### Accounting and tax advisory · Greece
+
+[Vasilis Fotopoulos](https://github.com/jpezzulli/pennyroyal/discussions/216) described a Greek accounting and tax-advisory office running Flash-Next NVFP4 on Penny Royal 3.2.0 with one 96 GB RTX PRO 6000. The team studied **3,494 Greek-language answers** after users saw characters from other writing systems appear in responses.
+
+The team’s script filter passed its checks on 328 ordinary responses and 64 controlled long-context responses. During acceptance, five streams ran alongside the live workload. The team reported no production errors or restarts during that window.
+
+The deployment also uncovered a scheduling problem. When a client sent a large token-bias map, individual GPU writes held up other streams. The team measured a gap of **816 ms** between tokens in another stream, compared with **27 ms** without the large map.
+
+[Penny Royal 3.3.0 batched those writes](https://github.com/jpezzulli/pennyroyal/discussions/216#discussioncomment-20549221) in the existing `logit_bias` API. In separate project tests with 103,330 entries, the longest gaps fell from 1.91 and 1.57 seconds to 248 and 207 ms. The [office’s Unicode filter](https://github.com/bfotop2010/pennyroyal-script-filter) remains a separate project.
+
+### Coding agents · Long-running sessions
+
+In [a week of agentic work on Max-Q](#kazimirek--a-week-of-agentic-work-on-max-q), kazimirek reported **4.8 billion prompt tokens**, **55 million generated tokens** and a **96% prefix-cache hit rate**. One orchestrator and up to three subagents typically used 150K–236K tokens of context. The prompt total includes repeated history.
+
+The [Quasar author](https://www.reddit.com/r/BlackwellPerformance/comments/1ywivlr/introducing_quasar_v0460_my_opensource_sm120sm121/) also described running a production server on Penny Royal for months with local changes. That experience inspired independent SM120 kernel work and eventually Quasar, an engine built directly on upstream SGLang.
+
+## Community-reported hardware
+
+A [Hacker News user](https://news.ycombinator.com/item?id=50768168) reported running Penny Royal successfully on a **2×5000** system. The same user later preferred Flare for startup, prefill, single-stream speed and concurrency. The report gives no exact GPU variant, model, engine versions or timings. Penny Royal’s [supported hardware](BUILD.md#prerequisites) remains the RTX PRO 6000 Blackwell.
+
+## Independent hardware and workload tests
+
+For **NemoChonk Nano**, the [3.5 release discussion](https://www.reddit.com/r/BlackwellPerformance/comments/1ytmsmz/penny_royal_35_is_up_meet_lechonk_mistral_5_nano/) includes a community test by Crazy-Sympathy-0000 on a 300 W RTX PRO 6000 Max-Q under Windows 11 and WSL. With a shared 98K coding prefix, the reported rates were **136.62 tok/s** for one request and **465.75 tok/s combined** for eight. The [project’s native Linux runs](RESULTS.md#coding-at-98k) used a different configuration.
+
+For **Flash-Next**, [paulorsjr’s two-GPU restart test](https://github.com/jpezzulli/pennyroyal/discussions/215#discussioncomment-20347411) on 3.2.2 restored **24,064 tokens plus recurrent state** from NIXL after a server restart. The detailed reports below cover additional hardware, settings and workloads.
+
+Older results include the [27B and DFlash2 profiles retired in 3.3](CONFIGURATION.md#legacy-profiles).
 
 - [thatcori and paulorsjr on two RTX PRO 6000s with Flash-Next](#flash-next-on-two-gpus)
-- [kazimirek: more than a week of agentic work on a 300 W Max-Q](#kazimirek--a-week-of-agentic-work-on-max-q)
-- [WonderRico: both profiles on GSM8K and Automation Bench](#wonderrico--both-profiles-on-gsm8k-and-automation-bench)
-- [StockSpecialist1707: a larger single-GPU pool and online FP8](#stockspecialist1707--single-gpu-capacity-and-online-fp8)
-- [hpiguyTR: RAM versus NVMe PLE over OCuLink](#hpiguytr--ram-versus-nvme-ple-over-oculink)
-- [H3PO: two-GPU Flash-Next FP8 and NVFP4](#h3po--two-gpu-flash-next)
-- [AntigravityAI: Flash-Next with 62 GB host RAM](#antigravityai--flash-next-with-62-gb-host-ram)
-- [untcoder2: TP2 with GPU-resident PLE](#untcoder2--tp2-with-gpu-resident-ple)
+- [kazimirek ran agents for over a week on a 300 W Max-Q](#kazimirek--a-week-of-agentic-work-on-max-q)
+- [WonderRico compared 27B and Flash-Next on GSM8K and Automation Bench](#wonderrico--both-profiles-on-gsm8k-and-automation-bench)
+- [StockSpecialist1707 tested a larger single-GPU pool and online FP8](#stockspecialist1707--single-gpu-capacity-and-online-fp8)
+- [hpiguyTR compared RAM and NVMe PLE over OCuLink](#hpiguytr--ram-versus-nvme-ple-over-oculink)
+- [H3PO measured two-GPU Flash-Next FP8 and NVFP4](#h3po--two-gpu-flash-next)
+- [AntigravityAI ran Flash-Next with 62 GB of host RAM](#antigravityai--flash-next-with-62-gb-host-ram)
+- [untcoder2 measured TP2 with GPU-resident PLE](#untcoder2--tp2-with-gpu-resident-ple)
 
 Historical checkpoint reports include the
 [Swift 27B FP8 validation](evidence/checkpoints/SWIFT-27B.md) and the

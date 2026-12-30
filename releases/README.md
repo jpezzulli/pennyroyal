@@ -1,6 +1,17 @@
+<a id="penny-royal-release-archive"></a>
+
 # Penny Royal releases
 
-Start with [3.5.3](3.5.3/README.md) for the current release. For upgrade steps across versions, see the [change history](../CHANGES.md). Compare [benchmark results](../RESULTS.md) or browse [all published tags and downloads](https://github.com/jpezzulli/pennyroyal/releases).
+[Penny Royal](../README.md) · [Installation](../BUILD.md) · [Upgrade guide](../CONFIGURE.md#upgrading-from-352) · [All downloads](https://github.com/jpezzulli/pennyroyal/releases)
+
+> [!TIP]
+> **🔔 Subscribe to Penny Royal releases**
+>
+> Sign in to GitHub. At the top right of the [Penny Royal repository](https://github.com/jpezzulli/pennyroyal), choose **Watch → Custom → Releases → Apply**.
+>
+> For release alerts only, leave the other event types unchecked. Starring the repository alone won’t subscribe you.
+
+Start with [3.5.3](3.5.3/README.md) for the current release. Use the [change history](../CHANGES.md) to plan an upgrade or compare [benchmark results](../RESULTS.md) across releases.
 
 Follow guide and report links from the file that contains them. Paths to build inputs such as `docker/pennyroyal/native-baseline.json` refer to the root of the source revision recorded for that build.
 
