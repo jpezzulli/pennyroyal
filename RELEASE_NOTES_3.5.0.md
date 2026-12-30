@@ -162,7 +162,7 @@ Thanks to [lihong (@leehom0123)](https://github.com/leehom0123) for
 Paulo for the [two-GPU cache investigation](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7888411506)
 and the community members who [asked for video](https://github.com/jpezzulli/pennyroyal/issues/358).
 
-[Contributors and thanks](README.md#contributors-and-thanks) · [Model and kernel credits](configs/pennyroyal/LECHONK.md#credits) · [Release record](release-3.5.0.json) · [3.3.1 notes](RELEASE_NOTES_3.3.1.md)
+[Contributors and thanks](README.md#contributors-and-thanks) · [Model and kernel credits](configs/pennyroyal/LECHONK.md#credits) · [Release record](release-3.5.0.json) · [3.3.1 notes](releases/3.3.1/README.md)
 
 <details>
 <summary>Pull requests by area</summary>

@@ -7,7 +7,7 @@ Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 [update an existing install](#update-an-existing-install).
 
 Install Penny Royal 3.5.3 from the `pennyroyal-v3.5.3` ref used below.
-[Release notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json)
+[Release notes](releases/3.5.3/README.md) · [Release record](releases/3.5.3/release.json)
 
 If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
 The [guided setup](CONFIGURE.md#before-you-start) handles both models.
@@ -421,10 +421,10 @@ dependencies. The prepared overlay requires approximately 48 GiB plus
 filesystem overhead and retains links to the original immutable checkpoint.
 When replacing a reader, set `PENNY_PLE_PLUGIN_DIR` to an unused directory before running the installer and use that path at launch. The prepared overlay can be reused when its integrity checks pass. The container includes its matching reader.
 
-See [NVME-PLE.md](NVME-PLE.md) for overrides, launch variables, integrity
+See [NVME-PLE.md](docs/configuration/NVME-PLE.md) for overrides, launch variables, integrity
 checks, upstream license/NOTICE credit and the measured memory/performance
 tradeoff. Online FP8 needs no separate package; it is automatic on eligible SM120 launches, as described
-in [FP8.md](FP8.md).
+in [FP8.md](docs/configuration/FP8.md).
 
 ## Build verification
 
@@ -509,7 +509,7 @@ the packaged environment.
 
 The [3.5.0 dependency baseline](docker/pennyroyal/native-baseline.json) covers
 232 distributions. The image excludes 14 development tools and adds the
-pinned `types-PyYAML` package. See the [release record](release-3.5.3.json).
+pinned `types-PyYAML` package. See the [release record](releases/3.5.3/release.json).
 
 <a id="operator-tuning"></a>
 
@@ -521,7 +521,7 @@ The qualified single-GPU FR-Spec launch selects `SGLANG_TRITON_PDL` and
 `SGLANG_ADAPTIVE_TARGET_AUTOTUNE` as part of the packed fixed-W4 recipe; both
 default off on every other launch. A native launch can export either to override
 that, and a container sets it in the mounted startup file or passes it in the
-container environment. [Backend guide](BACKENDS.md)
+container environment. [Backend guide](docs/architecture/BACKENDS.md)
 
 The December 3 measurement run set both explicitly on one GPU.
 [Measurement settings](RESULTS.md#penny-royal-32-december-3-2026)
@@ -737,7 +737,7 @@ startup.
 ### Source and earlier wheels
 
 The exact executable source of each release is recorded in
-[PROVENANCE.md](PROVENANCE.md). Releases that carry the FlashInfer SM120
+[PROVENANCE.md](docs/development/PROVENANCE.md). Releases that carry the FlashInfer SM120
 integration above use the pinned 0.7.0.post1 or 0.7.5.post1 dependency set; no new prebuilt
 wheel is distributed. The optional NVMe reader is a separate
 isolated install and is not included in the main SGLang wheel.
@@ -745,4 +745,4 @@ isolated install and is not included in the main SGLang wheel.
 The earlier v2.1.2/v2.3 wheel from source `836206a0ad` has SHA-256
 `96cb28701ac6f2ad1523e5607218f4fa68d9f9bb26041d6f36f36e2a39362542`.
 It does not contain the later maintenance changes. See
-[PROVENANCE.md](PROVENANCE.md) for source history.
+[PROVENANCE.md](docs/development/PROVENANCE.md) for source history.

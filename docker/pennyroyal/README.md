@@ -1,6 +1,6 @@
 # Run Penny Royal from the prebuilt container
 
-[Get the launch files](#get-the-launch-files) · [Start and verify](#start-and-verify) · [3.5.3 package record](../../release-3.5.3.json) · [3.5.2 image and instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.2/docker/pennyroyal/README.md)
+[Get the launch files](#get-the-launch-files) · [Start and verify](#start-and-verify) · [3.5.3 package record](../../releases/3.5.3/release.json) · [3.5.2 image and instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.5.2/docker/pennyroyal/README.md)
 
 **One image runs both models.** The image supplies Penny Royal and its
 dependencies. You supply the checkpoint and choose a startup file on the
@@ -69,7 +69,7 @@ is copied out of the image and no image rebuild is needed.
 
 ## Get the launch files
 
-Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.3 launcher and configuration templates. [Release notes](../../RELEASE_NOTES_3.5.3.md) · [Release record](../../release-3.5.3.json)
+Use the launch files from the same release as the image. These commands download the Penny Royal 3.5.3 launcher and configuration templates. [Release notes](../../releases/3.5.3/README.md) · [Release record](../../releases/3.5.3/release.json)
 
 ```bash
 RELEASE_REF='pennyroyal-v3.5.3'
@@ -260,7 +260,7 @@ To pin the 3.5.3 image for either model, use the following reference.
 
 `ghcr.io/jpezzulli/pennyroyal@sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201`
 
-[Hosted image checks](../../QUALIFICATION_3.5.3.md#hosted-image) · [Package record](../../release-3.5.3.json)
+[Hosted image checks](../../releases/3.5.3/qualification.md#hosted-image) · [Package record](../../releases/3.5.3/release.json)
 
 **Upgrading from 3.3.x.** Transfer your host paths, model path inside the container, GPU selection,
 user IDs and cache settings. Update any saved image tag or digest. Keep the
@@ -349,7 +349,7 @@ You can then remove the bind mount whose target is `/nixl`.
 
 GPU radix caching and RAM HiCache stay active. Existing disk-cache data is
 not deleted. NVMe PLE is separate: if using it with NIXL off, also pass
-`--nvme-ple` so its io_uring access is retained. See [NVMe PLE](../../NVME-PLE.md).
+`--nvme-ple` so its io_uring access is retained. See [NVMe PLE](../../docs/configuration/NVME-PLE.md).
 
 The supplied launcher uses `seccomp=unconfined` for the io_uring paths used by
 NIXL or NVMe PLE. It does not run privileged. Paths for other optional features,
