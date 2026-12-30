@@ -1,0 +1,1098 @@
+{
+  "schema": "pennyroyal-qualification/3.5.2",
+  "release": "3.5.2",
+  "status": "focused_native_and_container_pass",
+  "candidate_at_review": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+  "candidate_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+  "native_qualification_passed": true,
+  "timezone": "America/New_York",
+  "measurement_dates_local": [
+    "2026-12-27",
+    "2026-12-28"
+  ],
+  "hardware": "RTX PRO 6000 Blackwell 96 GB",
+  "server": "Native Rust HTTP",
+  "gpu_count": 1,
+  "units": {
+    "time": "seconds",
+    "generation": "output tokens/s",
+    "prefill": "input tokens/s",
+    "cache": "token slots shared across requests",
+    "host_budget": "decimal GB",
+    "disk_quota": "GiB"
+  },
+  "links": {
+    "report": "qualification.md",
+    "notes": "README.md",
+    "reference": "../3.5.1/qualification.json",
+    "package": "release.json"
+  },
+  "configuration": {
+    "tp": 1,
+    "nextn": "fixed W4",
+    "fr_spec_entries": 65536,
+    "kv": "FP8 E4M3",
+    "hicache_total_gb": 48,
+    "nixl": "1.4.0 POSIX FILE",
+    "quota_gib": 96,
+    "reasoning_effort": "xhigh",
+    "temperature": 1,
+    "writing_max_tokens": 32768,
+    "flash_next": {
+      "checkpoint": "OrcaRouter Qwen3.8 Flash-Next ModelOpt NVFP4",
+      "attention": "QSA",
+      "ple": "RAM",
+      "map": "flash-next-64k.pt",
+      "top_p": 0.95,
+      "memory_fraction": 0.97,
+      "chunk": 4096,
+      "slots": 7,
+      "mamba_slots": 36,
+      "host_mamba_shift_gb": 6.77
+    },
+    "nano": {
+      "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "weights": "MXFP4",
+      "attention": "B12x",
+      "prefill": "MXFP8",
+      "map": "coding",
+      "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+      "speculative_use_rejection_sampling": true,
+      "early_sharing": true,
+      "draft_head": "FP8",
+      "top_p": 1,
+      "min_p": 0.005,
+      "top_k": "unrestricted",
+      "memory_fraction": 0.95,
+      "chunk": 5888,
+      "slots": 8,
+      "mamba_slots": 40,
+      "host_mamba_shift_gb": 2.34
+    }
+  },
+  "generation": {
+    "method": "Native generation logs. Duration-weighted mean and highest sampled rate in complete intervals with all requested streams generating. Exclude warmup, idle and prefill crossings, fill, drain and partial intervals. Concurrent rates are aggregate. Same 29 writing requests as the first 3.5.1 runs. 3.5.2 Nano includes mapped rejection.",
+    "rows": [
+      {
+        "model": "Flash-Next",
+        "concurrency": 1,
+        "mean": 221.480023,
+        "peak": 351.51,
+        "intervals": 260,
+        "eligible_seconds": 97.051589,
+        "median_ttft_seconds": 2.920204,
+        "generated_tokens": 21541,
+        "batch_elapsed_seconds": 100.124196,
+        "natural_stops": 1,
+        "batch_cached_tokens": 0,
+        "reference_mean": 225.839625,
+        "reference_peak": 333.94,
+        "mean_change_pct": -1.930397
+      },
+      {
+        "model": "Flash-Next",
+        "concurrency": 6,
+        "mean": 667.950817,
+        "peak": 816.39,
+        "intervals": 160,
+        "eligible_seconds": 116.045844,
+        "median_ttft_seconds": 15.096743,
+        "generated_tokens": 110151,
+        "batch_elapsed_seconds": 188.731925,
+        "natural_stops": 6,
+        "batch_cached_tokens": 0,
+        "reference_mean": 661.436341,
+        "reference_peak": 806.88,
+        "mean_change_pct": 0.984898
+      },
+      {
+        "model": "Flash-Next",
+        "concurrency": 7,
+        "mean": 748.991436,
+        "peak": 1006.35,
+        "intervals": 139,
+        "eligible_seconds": 107.88261,
+        "median_ttft_seconds": 3.174336,
+        "generated_tokens": 112327,
+        "batch_elapsed_seconds": 169.447224,
+        "natural_stops": 7,
+        "batch_cached_tokens": 448,
+        "reference_mean": 735.329969,
+        "reference_peak": 935.28,
+        "mean_change_pct": 1.857869
+      },
+      {
+        "model": "Nano",
+        "concurrency": 1,
+        "mean": 207.477373,
+        "peak": 306.5,
+        "intervals": 231,
+        "eligible_seconds": 91.075516,
+        "median_ttft_seconds": 0.249936,
+        "generated_tokens": 19033,
+        "batch_elapsed_seconds": 91.835062,
+        "natural_stops": 1,
+        "batch_cached_tokens": 0,
+        "reference_mean": 196.869384,
+        "reference_peak": 287.23,
+        "mean_change_pct": 5.388338
+      },
+      {
+        "model": "Nano",
+        "concurrency": 6,
+        "mean": 683.852728,
+        "peak": 833.74,
+        "intervals": 137,
+        "eligible_seconds": 96.598188,
+        "median_ttft_seconds": 0.70848,
+        "generated_tokens": 93871,
+        "batch_elapsed_seconds": 148.521186,
+        "natural_stops": 6,
+        "batch_cached_tokens": 384,
+        "reference_mean": 646.963117,
+        "reference_peak": 775.09,
+        "mean_change_pct": 5.701965
+      },
+      {
+        "model": "Nano",
+        "concurrency": 8,
+        "mean": 805.993216,
+        "peak": 1037.16,
+        "intervals": 154,
+        "eligible_seconds": 122.802577,
+        "median_ttft_seconds": 0.517943,
+        "generated_tokens": 135909,
+        "batch_elapsed_seconds": 179.791314,
+        "natural_stops": 8,
+        "batch_cached_tokens": 512,
+        "reference_mean": 759.001134,
+        "reference_peak": 947.41,
+        "mean_change_pct": 6.191306
+      }
+    ]
+  },
+  "prefill": {
+    "method": "Warmed kernels, zero prefix hits. Input tokens divided by one scheduler prefill observation. LAN TTFT includes the first reasoning token.",
+    "rows": [
+      {
+        "model": "Flash-Next",
+        "case": "prefill-64k",
+        "in_tokens": 63906,
+        "cached": 0.0,
+        "prefill_s": 4.104574,
+        "rate": 15569.461288,
+        "ttft": 4.269664,
+        "wall": 4.578538,
+        "generated": 79,
+        "seconds_change": 0.036797,
+        "rate_change_pct": -0.896477,
+        "reference": {
+          "prefill_s": 4.067777,
+          "rate": 15710.300509,
+          "ttft": 4.238085,
+          "wall": 4.434613,
+          "generated": 57
+        }
+      },
+      {
+        "model": "Flash-Next",
+        "case": "prefill-490k-needle",
+        "in_tokens": 489921,
+        "cached": 0.0,
+        "prefill_s": 38.236667,
+        "rate": 12812.85825,
+        "ttft": 39.867689,
+        "wall": 40.403003,
+        "generated": 142,
+        "seconds_change": 2.816168,
+        "rate_change_pct": -7.365097,
+        "reference": {
+          "prefill_s": 35.4205,
+          "rate": 13831.566609,
+          "ttft": 37.486929,
+          "wall": 38.133611,
+          "generated": 187
+        }
+      },
+      {
+        "model": "Flash-Next",
+        "case": "prefill-490k-needle-b",
+        "in_tokens": 489921,
+        "cached": 0.0,
+        "prefill_s": 35.626619,
+        "rate": 13751.543369,
+        "ttft": 37.534744,
+        "wall": 38.578321,
+        "generated": 276,
+        "seconds_change": -1.344055,
+        "rate_change_pct": 3.772614,
+        "reference": {
+          "prefill_s": 36.970674,
+          "rate": 13251.611282,
+          "ttft": 38.763732,
+          "wall": 39.65187,
+          "generated": 256
+        }
+      },
+      {
+        "model": "Nano",
+        "case": "prefill-64k",
+        "in_tokens": 63870,
+        "cached": 0.0,
+        "prefill_s": 3.985619,
+        "rate": 16025.112495,
+        "ttft": 4.131023,
+        "wall": 4.400641,
+        "generated": 62,
+        "seconds_change": 0.035441,
+        "rate_change_pct": -0.889233,
+        "reference": {
+          "prefill_s": 3.950178,
+          "rate": 16168.891662,
+          "ttft": 4.092318,
+          "wall": 4.350414,
+          "generated": 65
+        }
+      },
+      {
+        "model": "Nano",
+        "case": "prefill-490k-needle",
+        "in_tokens": 489874,
+        "cached": 0.0,
+        "prefill_s": 33.758809,
+        "rate": 14510.997921,
+        "ttft": 34.393591,
+        "wall": 37.169947,
+        "generated": 529,
+        "seconds_change": 0.041379,
+        "rate_change_pct": -0.122572,
+        "reference": {
+          "prefill_s": 33.71743,
+          "rate": 14528.806232,
+          "ttft": 34.355183,
+          "wall": 35.355778,
+          "generated": 176
+        }
+      },
+      {
+        "model": "Nano",
+        "case": "prefill-490k-needle-b",
+        "in_tokens": 489874,
+        "cached": 0.0,
+        "prefill_s": 34.254184,
+        "rate": 14301.143267,
+        "ttft": 34.865468,
+        "wall": 37.123252,
+        "generated": 441,
+        "seconds_change": 0.505816,
+        "rate_change_pct": -1.476654,
+        "reference": {
+          "prefill_s": 33.748369,
+          "rate": 14515.486747,
+          "ttft": 34.341571,
+          "wall": 34.84521,
+          "generated": 95
+        }
+      }
+    ]
+  },
+  "startup": [
+    {
+      "model": "Flash-Next",
+      "run": "start",
+      "rust_listening": 166.101107,
+      "model_list_200": 167.087222
+    },
+    {
+      "model": "Flash-Next",
+      "run": "restart",
+      "rust_listening": 127.083966,
+      "model_list_200": 129.80531
+    },
+    {
+      "model": "Nano",
+      "run": "start",
+      "rust_listening": 112.187074,
+      "model_list_200": 114.948164
+    },
+    {
+      "model": "Nano",
+      "run": "restart",
+      "rust_listening": 114.622385,
+      "model_list_200": 114.919248
+    }
+  ],
+  "tools_and_vision": [
+    {
+      "model": "Flash-Next",
+      "dependent_tool_calls": 2,
+      "tools_s": 1.335161,
+      "image_s": 5.27784,
+      "passed": true
+    },
+    {
+      "model": "Nano",
+      "dependent_tool_calls": 2,
+      "tools_s": 1.377227,
+      "image_s": 3.793892,
+      "passed": true
+    }
+  ],
+  "cache": {
+    "capacity": {
+      "Flash-Next": {
+        "gpu": 1513408,
+        "host": 2591680,
+        "per_request": 524288,
+        "free_after_capture_gib": 2.15,
+        "min_sampled_free_mib": 551
+      },
+      "Nano": {
+        "gpu": 5047360,
+        "host": 7419392,
+        "per_request": 1048576,
+        "free_after_capture_gib": 3.48,
+        "min_sampled_free_mib": 709,
+        "previous_gpu": 4453184,
+        "previous_host": 7232704,
+        "gpu_change_pct": 13.34,
+        "host_change_pct": 2.58,
+        "layout": "packed_kv_gdp_index_kv_exp8_v2"
+      }
+    },
+    "restores": [
+      {
+        "model": "Flash-Next",
+        "operation": "Prime",
+        "input": 63911,
+        "reused": 0,
+        "output": 195,
+        "ttft_s": 5.195603,
+        "wall_s": 5.821076,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "Device",
+        "input": 63911,
+        "reused": 63872,
+        "output": 216,
+        "ttft_s": 3.773295,
+        "wall_s": 4.474251,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "RAM",
+        "input": 63911,
+        "reused": 63872,
+        "output": 193,
+        "ttft_s": 0.192229,
+        "wall_s": 0.791758,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "RAM edit",
+        "input": 63911,
+        "reused": 28672,
+        "output": 140,
+        "ttft_s": 2.727276,
+        "wall_s": 3.169812,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "Original",
+        "input": 63917,
+        "reused": 63872,
+        "output": 128,
+        "ttft_s": 0.263241,
+        "wall_s": 0.671088,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "FILE reopen",
+        "input": 63911,
+        "reused": 63872,
+        "output": 225,
+        "ttft_s": 4.820441,
+        "wall_s": 5.487227,
+        "storage_delta": 63872,
+        "prefetched": 63872,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "FILE 32K",
+        "input": 31906,
+        "reused": 31872,
+        "output": 174,
+        "ttft_s": 0.507815,
+        "wall_s": 1.121698,
+        "storage_delta": 31872,
+        "prefetched": 31872,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "FILE edit",
+        "input": 63911,
+        "reused": 28672,
+        "output": 190,
+        "ttft_s": 2.834276,
+        "wall_s": 3.401401,
+        "storage_delta": 28672,
+        "prefetched": 28672,
+        "correct": true
+      },
+      {
+        "model": "Flash-Next",
+        "operation": "FILE original",
+        "input": 63918,
+        "reused": 63872,
+        "output": 178,
+        "ttft_s": 0.670458,
+        "wall_s": 1.286499,
+        "storage_delta": 31936,
+        "prefetched": 31936,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "Prime",
+        "input": 63863,
+        "reused": 0,
+        "output": 128,
+        "ttft_s": 4.177004,
+        "wall_s": 4.687461,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "Device",
+        "input": 63863,
+        "reused": 63808,
+        "output": 126,
+        "ttft_s": 0.30812,
+        "wall_s": 0.782812,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "RAM",
+        "input": 63863,
+        "reused": 63808,
+        "output": 132,
+        "ttft_s": 0.293893,
+        "wall_s": 0.790796,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "RAM edit",
+        "input": 63864,
+        "reused": 29440,
+        "output": 124,
+        "ttft_s": 2.754844,
+        "wall_s": 3.326505,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "Original",
+        "input": 63869,
+        "reused": 63808,
+        "output": 104,
+        "ttft_s": 0.359109,
+        "wall_s": 0.765494,
+        "storage_delta": 0,
+        "prefetched": 0,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "FILE reopen",
+        "input": 63863,
+        "reused": 63808,
+        "output": 135,
+        "ttft_s": 1.426187,
+        "wall_s": 2.010744,
+        "storage_delta": 63808,
+        "prefetched": 63808,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "FILE 32K",
+        "input": 31884,
+        "reused": 31872,
+        "output": 158,
+        "ttft_s": 0.784645,
+        "wall_s": 1.527689,
+        "storage_delta": 31872,
+        "prefetched": 31872,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "FILE edit",
+        "input": 63865,
+        "reused": 29440,
+        "output": 109,
+        "ttft_s": 2.77821,
+        "wall_s": 3.29007,
+        "storage_delta": 29440,
+        "prefetched": 29440,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "operation": "FILE original",
+        "input": 63870,
+        "reused": 63808,
+        "output": 738,
+        "ttft_s": 0.911221,
+        "wall_s": 4.729808,
+        "storage_delta": 31936,
+        "prefetched": 31936,
+        "correct": true
+      }
+    ],
+    "concurrent": [
+      {
+        "model": "Flash-Next",
+        "writer": {
+          "input": 31905,
+          "reused": 0,
+          "output": 206,
+          "ttft_s": 2.338401,
+          "wall_s": 3.102591
+        },
+        "reader": {
+          "input": 31906,
+          "reused": 31872,
+          "output": 204,
+          "ttft_s": 2.337797,
+          "wall_s": 3.135277
+        },
+        "storage_delta": 0,
+        "prefetched": 31872,
+        "correct": true
+      },
+      {
+        "model": "Nano",
+        "writer": {
+          "input": 31883,
+          "reused": 0,
+          "output": 97,
+          "ttft_s": 2.314671,
+          "wall_s": 2.764351
+        },
+        "reader": {
+          "input": 31884,
+          "reused": 31872,
+          "output": 117,
+          "ttft_s": 2.313743,
+          "wall_s": 2.905893
+        },
+        "storage_delta": 0,
+        "prefetched": 31872,
+        "correct": true
+      }
+    ]
+  },
+  "coding_98k": {
+    "model": "Nano",
+    "workload": "Two coding prompts per concurrency. C1 ceiling 8192, C6 and C8 ceiling 2048 per request. Throughput screen, distinct from long-form writing.",
+    "rows": {
+      "1": {
+        "mean": 245.87979617876587,
+        "peak": 357.41,
+        "n": 153,
+        "eligible_s": 63.165352,
+        "requests_per_batch": 1,
+        "cases": [
+          {
+            "case": 1,
+            "mean": 250.8248252130247,
+            "peak": 357.41,
+            "eligible": 29.749957,
+            "n": 72,
+            "accept": 2.5933003587198464,
+            "prompt": [
+              98026
+            ],
+            "cached": 0,
+            "finish": [
+              "stop"
+            ],
+            "minimum_free_mib": 717,
+            "workers": 1,
+            "batch_wall_seconds": 36.74681337503716,
+            "generated_tokens": 7595,
+            "median_ttft": 6.477601837017573
+          },
+          {
+            "case": 2,
+            "mean": 241.47720266960786,
+            "peak": 323.58,
+            "eligible": 33.415395,
+            "n": 81,
+            "accept": 2.4932057232901186,
+            "prompt": [
+              98003
+            ],
+            "cached": 94208,
+            "finish": [
+              "length"
+            ],
+            "minimum_free_mib": 715,
+            "workers": 1,
+            "batch_wall_seconds": 34.2263455579523,
+            "generated_tokens": 8192,
+            "median_ttft": 0.40448764408938587
+          }
+        ]
+      },
+      "6": {
+        "mean": 798.6636115793558,
+        "peak": 907.95,
+        "n": 38,
+        "eligible_s": 28.312594,
+        "requests_per_batch": 6,
+        "cases": [
+          {
+            "case": 1,
+            "mean": 820.3763661390522,
+            "peak": 907.95,
+            "eligible": 14.002396000000001,
+            "n": 19,
+            "accept": 2.519339770850646,
+            "prompt": [
+              98026,
+              98026,
+              98026,
+              98026,
+              98026,
+              98026
+            ],
+            "cached": 587520,
+            "finish": [
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length"
+            ],
+            "minimum_free_mib": 709,
+            "workers": 6,
+            "batch_wall_seconds": 16.385667441994883,
+            "generated_tokens": 12288,
+            "median_ttft": 1.043019666976761
+          },
+          {
+            "case": 2,
+            "mean": 777.4178826526369,
+            "peak": 885.87,
+            "eligible": 14.310198,
+            "n": 19,
+            "accept": 2.443201963383036,
+            "prompt": [
+              98003,
+              98003,
+              98003,
+              98003,
+              98003,
+              98003
+            ],
+            "cached": 587520,
+            "finish": [
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length"
+            ],
+            "minimum_free_mib": 709,
+            "workers": 6,
+            "batch_wall_seconds": 17.41852996707894,
+            "generated_tokens": 12288,
+            "median_ttft": 1.1715244459919631
+          }
+        ]
+      },
+      "8": {
+        "mean": 961.8510676097723,
+        "peak": 1081.55,
+        "n": 36,
+        "eligible_s": 30.018131,
+        "requests_per_batch": 8,
+        "cases": [
+          {
+            "case": 1,
+            "mean": 956.7441390582442,
+            "peak": 1011.56,
+            "eligible": 14.967383,
+            "n": 18,
+            "accept": 2.4855572393650913,
+            "prompt": [
+              98026,
+              98026,
+              98026,
+              98026,
+              98026,
+              98026,
+              98026,
+              98026
+            ],
+            "cached": 783360,
+            "finish": [
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length"
+            ],
+            "minimum_free_mib": 709,
+            "workers": 8,
+            "batch_wall_seconds": 18.565928829018958,
+            "generated_tokens": 16384,
+            "median_ttft": 1.205485379032325
+          },
+          {
+            "case": 2,
+            "mean": 966.9297092549818,
+            "peak": 1081.55,
+            "eligible": 15.050748,
+            "n": 18,
+            "accept": 2.526203675724289,
+            "prompt": [
+              98003,
+              98003,
+              98003,
+              98003,
+              98003,
+              98003,
+              98003,
+              98003
+            ],
+            "cached": 783360,
+            "finish": [
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length",
+              "length"
+            ],
+            "minimum_free_mib": 709,
+            "workers": 8,
+            "batch_wall_seconds": 18.367972876993008,
+            "generated_tokens": 16384,
+            "median_ttft": 0.9110031665768474
+          }
+        ]
+      }
+    }
+  },
+  "regressions": {
+    "budgets": {
+      "routes": [
+        "Chat Completions",
+        "Responses",
+        "Messages"
+      ],
+      "transport": [
+        "streaming",
+        "unary"
+      ],
+      "correct_answers": 12,
+      "total_requests": 12,
+      "chat_and_responses_thinking_target": 32,
+      "reasoning_including_delimiters": {
+        "Flash-Next": 33,
+        "Nano": 34
+      },
+      "firm_total_respected": true
+    },
+    "nano_checkpoint_forks": {
+      "boundaries": [
+        256,
+        512,
+        5888
+      ],
+      "correct_answers": 18,
+      "checks": 18
+    },
+    "nano_file_layout_isolated": true,
+    "nano_same_namespace_widths_cpu": [
+      "W4",
+      "adaptive",
+      "W2",
+      "W8"
+    ],
+    "tp2": "CPU and Gloo with simulated device operations. Two-GPU startup and generation remain a field check on #492."
+  },
+  "reuse": [
+    "2026-12-27 3.5.1 4ed38adee06a writing and cold-prefix fixtures, unaffected long image sequence.",
+    "2026-12-24 and 2026-12-25 3.5.0 client and reasoning checks on unchanged paths.",
+    "2026-12-27 CPU and Gloo checks for #484, #485, #487, #495 and #497. Mapped rejection uses fixed W4. Adaptive coverage is separate."
+  ],
+  "timing_caveats": [
+    "The comparison includes all release changes and Nano rejection enabled in 3.5.2. The first 3.5.1 Flash-Next runs included kernel loading, as did the first concurrent 3.5.2 requests. Warmer 3.5.1 C1/C6 means were 227.82 and 683.29 tok/s.",
+    "The two Flash-Next 490K prefixes moved in opposite directions. Startup reused existing caches."
+  ],
+  "pending": [],
+  "timed_source": {
+    "commit": "dc92239bb8a27cb3f3a404712db4dae753a29826",
+    "tree": "951e869d80c4cc3760a40eb274de6bc29d89fa2b",
+    "date_local": "2026-12-27",
+    "nano_explicit_map_and_rejection": true
+  },
+  "launch_verification": {
+    "revision": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+    "tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+    "date_local": "2026-12-27",
+    "native_passed": true,
+    "explicit_map_rejection_width": false,
+    "external_versions_unchanged": 231,
+    "sglang_version": "0.5.24.dev1667+gaaeb185ea",
+    "native_packages_sha256": "100f2e579a084d3d6bc7fc4c9e92ae8e91d0623c1c678a79a7cd3e9be71dd284",
+    "early_sharing_before_sizing": true,
+    "tp": 1,
+    "host_budget_gb": 48,
+    "file_quota_gib": 96,
+    "profiles": {
+      "nano": {
+        "map": "coding-64k",
+        "rejection": true,
+        "width": 4,
+        "kv_gpu": 5047360,
+        "kv_host": 7419392,
+        "lan_answer_correct": true,
+        "capped_coding_replay": {
+          "prompt_tokens": 98026,
+          "completion_tokens": 512,
+          "finish": "length",
+          "ttft_s": 7.88484,
+          "wall_s": 9.98996,
+          "stream_complete": true
+        }
+      },
+      "flash_next": {
+        "map": "flash-next-64k",
+        "rejection": false,
+        "width": 4,
+        "kv_gpu": 1513408,
+        "kv_host": 2591680,
+        "lan_answer_correct": true
+      }
+    }
+  },
+  "local_container_verification": {
+    "status": "passed",
+    "tested_local_dates": [
+      "2026-12-27",
+      "2026-12-28"
+    ],
+    "platform": "linux/amd64",
+    "engine": "Podman",
+    "source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+    "source_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+    "local_image_id": "sha256:a6ec406e24f029fbe28bbbdfd4f06ccf072fe6fae291e367d874f56c153e8afd",
+    "bytes": 16982541380,
+    "build_time_seconds": 1837,
+    "artifact_sha256": "53b294d1f7d5318be125d8b33139aa0b5b4f8b1b1ac46f59d85ffe8ac24d0dec",
+    "python": "3.12.13",
+    "sglang": "0.5.19+gaaeb185ea3f8",
+    "installed_distributions": 219,
+    "matching_shared_external": 217,
+    "excluded_native_dev": 14,
+    "image_only": {
+      "types-pyyaml": "6.0.12.20260906"
+    },
+    "nixl_posix": "passed",
+    "mounted_launchers": true,
+    "tp": 1,
+    "host_budget_gb": 48,
+    "file_quota_gib": 96,
+    "startup_clock": "systemd start event to first successful LAN GET /v1/models",
+    "time_unit": "s",
+    "initial_compiler_cache": "empty",
+    "healthcheck": "Both passed from the service context. First rootless Nano probe failed at RLIMIT_MEMLOCK with the calling shell limited to 8 MiB. The service context had unlimited locked memory.",
+    "profiles": {
+      "nano": {
+        "map": "coding-64k",
+        "width": 4,
+        "rejection": true,
+        "kv_gpu": 5047360,
+        "kv_host": 7419392,
+        "lan_answer_correct": true,
+        "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "startup_s": 356.961854,
+        "short_answer_ttft_s": 23.14326,
+        "short_answer_wall_s": 23.2511,
+        "tools": {
+          "passed": true,
+          "calls": 2,
+          "model_turns": 3,
+          "wall_s": 3.933399
+        },
+        "vision": {
+          "passed": true,
+          "http": 200,
+          "wall_s": 5.031717
+        },
+        "in_container_health_http": 200,
+        "warm_restart_s": 150.404927,
+        "warm_answer_ttft_s": 0.3312,
+        "warm_answer_wall_s": 0.42819,
+        "capped_coding_replay": {
+          "prompt_tokens": 98026,
+          "completion_tokens": 512,
+          "ttft_s": 22.7404,
+          "wall_s": 24.84653,
+          "stream_complete": true,
+          "finish": "length"
+        }
+      },
+      "flash_next": {
+        "map": "flash-next-64k",
+        "width": 4,
+        "rejection": false,
+        "kv_gpu": 1513408,
+        "kv_host": 2591680,
+        "lan_answer_correct": true,
+        "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+        "startup_s": 428.757287,
+        "short_answer_ttft_s": 4.52279,
+        "short_answer_wall_s": 4.62224,
+        "tools": {
+          "passed": true,
+          "calls": 2,
+          "model_turns": 3,
+          "wall_s": 32.346287
+        },
+        "vision": {
+          "passed": true,
+          "http": 200,
+          "wall_s": 9.969398
+        },
+        "in_container_health_http": 200
+      }
+    }
+  },
+  "hosted_container_verification": {
+    "platform": "linux/amd64",
+    "tested_local_date": "2026-12-28",
+    "source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+    "source_tree": "17287b355641d36f229bdcfa65deb6dd28d61bbb",
+    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52274857614",
+    "digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+    "linux_amd64_manifest": "sha256:c9f71d3836586b590fcf618e9d37dbdd7952be8d8c972f5016da45990e13648e",
+    "image_id": "sha256:ee56c2977217975a8032cea03c783d53676e5939635d1e843b66c1ca2fdf34fb",
+    "size_bytes": 16982432752,
+    "version_banner": "Penny Royal 3.5.2 | source aaeb185ea3",
+    "anonymous_pull": true,
+    "python": "3.12.13",
+    "sglang": "0.5.19+gaaeb185ea3f8",
+    "installed_distributions": 219,
+    "matching_shared_external": 217,
+    "excluded_native_dev": 14,
+    "flashinfer_sm120_sha256": "cdcf50668db70ca4e108e766bc812ea3809f33fb44c7e2f8298dcef4b2518902",
+    "nixl_posix": true,
+    "mounted_launchers": true,
+    "tp": 1,
+    "host_budget_gb": 48,
+    "file_quota_gib": 96,
+    "startup_clock": "Start of service process to first successful LAN GET /v1/models",
+    "time_unit": "seconds",
+    "initial_compiler_cache": "empty",
+    "healthcheck": "Podman omitted the image health metadata on import. We passed the Dockerfile command and intervals at launch and ran the check under the service memory limit.",
+    "profiles": {
+      "nano": {
+        "startup_s": 464.195362,
+        "short_answer_ttft_s": 1.32469,
+        "short_answer_wall_s": 1.44456,
+        "lan_answer_correct": true,
+        "tools": {
+          "passed": true,
+          "calls": 2,
+          "model_turns": 3,
+          "wall_s": 4.595622
+        },
+        "vision": {
+          "passed": true,
+          "http": 200,
+          "wall_s": 6.270278
+        },
+        "in_container_health_http": 200,
+        "capped_coding_replay": {
+          "prompt_tokens": 98026,
+          "completion_tokens": 512,
+          "ttft_s": 25.43632,
+          "wall_s": 27.79782,
+          "stream_complete": true,
+          "finish": "length"
+        },
+        "map": "coding-64k",
+        "width": 4,
+        "rejection": true,
+        "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "kv_gpu": 5047360,
+        "kv_host": 7419392
+      },
+      "flash_next": {
+        "startup_s": 509.748262,
+        "short_answer_ttft_s": 30.0246,
+        "short_answer_wall_s": 30.327,
+        "lan_answer_correct": true,
+        "tools": {
+          "passed": true,
+          "calls": 2,
+          "model_turns": 3,
+          "wall_s": 48.382657
+        },
+        "vision": {
+          "passed": true,
+          "http": 200,
+          "wall_s": 12.95556
+        },
+        "in_container_health_http": 200,
+        "map": "flash-next-64k",
+        "width": 4,
+        "rejection": false,
+        "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+        "kv_gpu": 1513408,
+        "kv_host": 2591680
+      }
+    }
+  }
+}

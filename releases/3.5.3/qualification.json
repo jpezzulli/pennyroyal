@@ -1,0 +1,370 @@
+{
+  "schema": "pennyroyal-qualification/3.5.3",
+  "release": "3.5.3",
+  "status": "focused_native_and_hosted_container_pass",
+  "candidate_at_review": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+  "candidate_tree": "08b7496ff25250396743b4ab2775ae1a67b38a63",
+  "native_qualification_passed": true,
+  "timezone": "America/New_York",
+  "measurement_dates_local": [
+    "2026-12-29"
+  ],
+  "hardware": "RTX PRO 6000 Blackwell 96 GB",
+  "gpu_count": 1,
+  "server": "Native Rust HTTP",
+  "units": {
+    "time": "seconds",
+    "host_budget": "GB",
+    "file_quota": "GiB"
+  },
+  "links": {
+    "readout": "qualification.md",
+    "package": "release.json",
+    "notes": "README.md",
+    "previous_performance": "../../RESULTS.md#penny-royal-352"
+  },
+  "profiles": {
+    "nano": {
+      "model": "Official Nano MXFP4",
+      "tp": 1,
+      "width": "fixed W4",
+      "rejection": true,
+      "strict_thinking": false,
+      "kv_cache_dtype": "fp8_e4m3",
+      "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+      "active_request_limit": 8,
+      "mamba_slots": 40,
+      "prefill_chunk": 5888,
+      "memory_fraction": 0.95,
+      "gpu_kv_tokens": 5047360,
+      "host_kv_tokens": 7419392,
+      "host_budget_gb": 48,
+      "nixl_file_quota_gib": 96,
+      "prepopulated_kernel_cache": true,
+      "rust_listen_s": 168.957856,
+      "first_lan_discovery_s": 171.744205,
+      "first_stream": {
+        "answer": 85,
+        "complete": true,
+        "elapsed_s": 0.86762,
+        "first_content_or_reasoning_s": 0.510906,
+        "during_warmup": false
+      },
+      "tool": {
+        "passed": true,
+        "request_s": 0.49483,
+        "follow_up_s": 0.43373
+      }
+    },
+    "next": {
+      "model": "OrcaRouter Flash-Next ModelOpt NVFP4",
+      "tp": 1,
+      "width": "fixed W4",
+      "rejection": false,
+      "strict_thinking": true,
+      "kv_cache_dtype": "fp8_e4m3",
+      "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+      "active_request_limit": 7,
+      "mamba_slots": 36,
+      "prefill_chunk": 4096,
+      "memory_fraction": 0.97,
+      "gpu_kv_tokens": 1513408,
+      "host_kv_tokens": 2591680,
+      "host_budget_gb": 48,
+      "nixl_file_quota_gib": 96,
+      "prepopulated_kernel_cache": true,
+      "rust_listen_s": 169.745265,
+      "first_lan_discovery_s": 172.106576,
+      "first_stream": {
+        "answer": 85,
+        "complete": true,
+        "elapsed_s": 31.37485,
+        "first_content_or_reasoning_s": 31.236205,
+        "during_warmup": true
+      },
+      "tool": {
+        "passed": true,
+        "request_s": 3.34518,
+        "follow_up_s": 0.344
+      }
+    }
+  },
+  "structured_output": {
+    "profile": "nano",
+    "reasoning_effort": "high",
+    "completion_limit": 8192,
+    "valid": 12,
+    "attempts": 12,
+    "cases": [
+      {
+        "format": "json_object",
+        "case": "0",
+        "budget": 0,
+        "answer": 532,
+        "expected": 401,
+        "correct": false,
+        "valid": true,
+        "reasoning_tokens": 2,
+        "elapsed_s": 0.20391
+      },
+      {
+        "format": "json_object",
+        "case": "1",
+        "budget": 1,
+        "answer": 434,
+        "expected": 401,
+        "correct": false,
+        "valid": true,
+        "reasoning_tokens": 3,
+        "elapsed_s": 0.203
+      },
+      {
+        "format": "json_object",
+        "case": "4096",
+        "budget": 4096,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 280,
+        "elapsed_s": 1.33348
+      },
+      {
+        "format": "json_object",
+        "case": "direct",
+        "budget": null,
+        "answer": 17,
+        "expected": 17,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 0,
+        "elapsed_s": 0.18459
+      },
+      {
+        "format": "json_object",
+        "case": "omitted",
+        "budget": null,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 275,
+        "elapsed_s": 1.47662
+      },
+      {
+        "format": "json_object",
+        "case": "omitted",
+        "budget": null,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 213,
+        "elapsed_s": 1.02063
+      },
+      {
+        "format": "json_schema",
+        "case": "0",
+        "budget": 0,
+        "answer": 338,
+        "expected": 401,
+        "correct": false,
+        "valid": true,
+        "reasoning_tokens": 2,
+        "elapsed_s": 0.22153
+      },
+      {
+        "format": "json_schema",
+        "case": "1",
+        "budget": 1,
+        "answer": 285,
+        "expected": 401,
+        "correct": false,
+        "valid": true,
+        "reasoning_tokens": 3,
+        "elapsed_s": 0.21285
+      },
+      {
+        "format": "json_schema",
+        "case": "4096",
+        "budget": 4096,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 290,
+        "elapsed_s": 1.35382
+      },
+      {
+        "format": "json_schema",
+        "case": "direct",
+        "budget": null,
+        "answer": 17,
+        "expected": 17,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 0,
+        "elapsed_s": 0.19338
+      },
+      {
+        "format": "json_schema",
+        "case": "omitted",
+        "budget": null,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 270,
+        "elapsed_s": 1.51309
+      },
+      {
+        "format": "json_schema",
+        "case": "omitted",
+        "budget": null,
+        "answer": 401,
+        "expected": 401,
+        "correct": true,
+        "valid": true,
+        "reasoning_tokens": 240,
+        "elapsed_s": 1.05922
+      }
+    ]
+  },
+  "regressions": {
+    "506": {
+      "cpu_passes": 79,
+      "w4_masks_matched": 32
+    },
+    "504": {
+      "date": "2026-12-28",
+      "source": "9c8c73584f33889ad2891639e9160ef33a77fefa",
+      "tests": 33,
+      "subtests": 5,
+      "gloo_pairs": 25,
+      "controls": 4,
+      "two_process_device": "one A4000, controlled initial failure",
+      "physical_two_gpu_startup_and_answer": "open on #492"
+    }
+  },
+  "reuse": [
+    {
+      "release": "3.5.2",
+      "dates": [
+        "2026-12-27",
+        "2026-12-28"
+      ],
+      "timed_source": "dc92239bb8a27cb3f3a404712db4dae753a29826",
+      "launch_source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "scope": "Prior performance, long context, client, cache and media results under their original conditions",
+      "details": "../3.5.2/qualification.md"
+    }
+  ],
+  "pending": [],
+  "hosted_container_verification": {
+    "platform": "linux/amd64",
+    "digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+    "linux_amd64_manifest": "sha256:9309974936a222e86998ecb902732b4bb658d330319223fb879e4bd317b9b7d7",
+    "image_id": "sha256:5aa314509752ef9f356527b68255a57174ce1914eda6ea38f4fb06111935c4e4",
+    "size_bytes": 16982809579,
+    "anonymous_pull": true,
+    "python": "3.12.13",
+    "sglang": "0.5.19+gb5ba7f859bd7",
+    "version_banner": "Penny Royal 3.5.3 | source b5ba7f859b",
+    "installed_distributions": 219,
+    "matching_shared_external": 217,
+    "omitted_native_dev": 14,
+    "nixl_posix": true,
+    "flashinfer_sm120_sha256": "cdcf50668db70ca4e108e766bc812ea3809f33fb44c7e2f8298dcef4b2518902",
+    "status": "passed",
+    "tested_local_date": "2026-12-29",
+    "device": "RTX PRO 6000 Blackwell 96 GB",
+    "engine": "Podman",
+    "tp": 1,
+    "host_budget_gb": 48,
+    "file_quota_gib": 96,
+    "mounted_launchers": true,
+    "initial_compiler_cache": "empty",
+    "startup_clock": "Service process start to first successful LAN GET /v1/models",
+    "healthcheck": "Podman omitted the health metadata on import. The launch used the command and timing from the published Dockerfile. Both checks passed in the service context.",
+    "profiles": {
+      "nano": {
+        "rust_listen_s": 260.443464,
+        "first_lan_discovery_s": 261.649792,
+        "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "width": "fixed W4",
+        "gpu_kv_tokens": 5047360,
+        "host_kv_tokens": 7419392,
+        "first_stream_elapsed_s": 20.23897,
+        "first_stream_ttft_s": 20.042818,
+        "streamed_answer": 85,
+        "stream_complete": true,
+        "tool_request_s": 8.107543,
+        "tool_follow_up_s": 2.650122,
+        "tool_code_correct": true,
+        "health_http": 200,
+        "restarts": 0,
+        "structured_output": [
+          {
+            "format": "json_schema",
+            "budget": null,
+            "expected": 401,
+            "answer": 401,
+            "correct": true,
+            "reasoning_tokens": 276,
+            "valid": true,
+            "elapsed_s": 2.039641
+          },
+          {
+            "format": "json_object",
+            "budget": null,
+            "expected": 401,
+            "answer": 401,
+            "correct": true,
+            "reasoning_tokens": 336,
+            "valid": true,
+            "elapsed_s": 1.846736
+          },
+          {
+            "format": "json_schema",
+            "budget": 4096,
+            "expected": 401,
+            "answer": 401,
+            "correct": true,
+            "reasoning_tokens": 338,
+            "valid": true,
+            "elapsed_s": 1.569959
+          },
+          {
+            "format": "json_object",
+            "budget": 0,
+            "expected": 401,
+            "answer": 274,
+            "correct": false,
+            "reasoning_tokens": 2,
+            "valid": true,
+            "elapsed_s": 0.213589
+          }
+        ],
+        "rejection_sampling": true
+      },
+      "next": {
+        "rust_listen_s": 416.373766,
+        "first_lan_discovery_s": 421.047564,
+        "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+        "width": "fixed W4",
+        "gpu_kv_tokens": 1513408,
+        "host_kv_tokens": 2591680,
+        "first_stream_elapsed_s": 47.883794,
+        "first_stream_ttft_s": 47.571598,
+        "streamed_answer": 85,
+        "stream_complete": true,
+        "tool_request_s": 5.029814,
+        "tool_follow_up_s": 1.930268,
+        "tool_code_correct": true,
+        "health_http": 200,
+        "restarts": 0,
+        "rejection_sampling": false
+      }
+    }
+  }
+}

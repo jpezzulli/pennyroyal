@@ -19,7 +19,7 @@ and dated reuse. The eight slots share the GPU token pool. The million-token res
 
 The 3.5.3 Nano profile defaults to the coding map and fixed W4 with rejection sampling. Run [adaptive NEXTN](configs/pennyroyal/LECHONK.md#choosing-a-width) separately from mapped rejection. Nano changed its disk layout in 3.5.2. The layout stays the same in 3.5.3, but changing revisions can still select a fresh namespace.
 
-[3.5.3 qualification](QUALIFICATION_3.5.3.md) covers both startup paths and Nano structured output. The JSON format constrains the shape of an answer. With very little room to reason, Nano can still give an incorrect value.
+[3.5.3 qualification](releases/3.5.3/qualification.md) covers both startup paths and Nano structured output. The JSON format constrains the shape of an answer. With very little room to reason, Nano can still give an incorrect value.
 
 ### Nano on two GPUs
 
@@ -158,7 +158,7 @@ reasoning. It leaves quoted text in prompts unchanged.
 
 Custom-tool grammar descriptions guide the model’s input to a tool. Penny
 does not enforce those descriptions through constrained decoding. The
-[Responses API checks](releases/RELEASE_NOTES_3.1.4.md) did not qualify native tool
+[Responses API checks](releases/3.1.4/README.md) did not qualify native tool
 search, complete subagent workflows, asynchronous Guardian or remote
 compaction.
 

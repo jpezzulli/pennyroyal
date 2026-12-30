@@ -14,6 +14,19 @@ branch. After independent QA and verified integration, carry the applicable
 edits to `dev`. This keeps the live guides current without shipping development
 code or cutting another release.
 
+## Prepare the release documentation
+
+- [ ] Create `releases/<version>/` using the full version, for example
+  `releases/3.5.3/`. Put the release notes in `README.md`, the package
+  record in `release.json`, the qualification report in `qualification.md`
+  and its data in `qualification.json`. Link the four files to each other.
+- [ ] Add the version to the [release index](releases/README.md), newest
+  first. Update the [change history](CHANGES.md), [results](RESULTS.md),
+  [README](README.md) and [assistant guide](llms.txt) for the new release.
+  Check the links from the containing document, including JSON references.
+- [ ] Pin links in the published announcement to the release tag or verified
+  commit. Verify older public links before retiring any original path.
+
 ## Stamp the release candidate
 
 - [ ] Cut `release/<version>` from the agreed `dev` commit. On that branch

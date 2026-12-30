@@ -21,7 +21,7 @@ For both models, use `--hicache-size` for the host budget and
 `--nixl-storage-base` for the native FILE storage root when disk caching
 is on. [Launcher upgrade](RUN.md#upgrading-your-launcher)
 
-On [3.5.2](QUALIFICATION_3.5.2.md#settings), official Nano held 5,047,360 tokens on the GPU and 7,419,392 in RAM with the same 48 GB host allocation. Those tokens are shared across requests. A single request still has a 1,048,576-token limit. The mapped vocabulary is shared before GPU sizing and the four KV scale values now take four bytes in total. New Nano disk writes use a separate `packed_kv_gdp_index_kv_exp8_v2` namespace. Old pages remain available to the matching older installation. [Restore timings](QUALIFICATION_3.5.2.md#cache-recovery)
+On [3.5.2](releases/3.5.2/qualification.md#settings), official Nano held 5,047,360 tokens on the GPU and 7,419,392 in RAM with the same 48 GB host allocation. Those tokens are shared across requests. A single request still has a 1,048,576-token limit. The mapped vocabulary is shared before GPU sizing and the four KV scale values now take four bytes in total. New Nano disk writes use a separate `packed_kv_gdp_index_kv_exp8_v2` namespace. Old pages remain available to the matching older installation. [Restore timings](releases/3.5.2/qualification.md#cache-recovery)
 
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
 native NEXTN and FR-Spec, in Penny Royal 3.5.3. The conversation cache runs on
@@ -79,9 +79,9 @@ switching back. Packing made room for **201,408 more tokens (+17.75%)**.
 | One 96 GB RTX PRO 6000, packed scales | Request / Mamba slots | HiCache | Shared GPU KV tokens |
 |---|---:|---:|---:|
 | [December 18 native run](RESULTS.md#penny-royal-33), fixed W4, xhigh | 7 / 36 | 48 GB, host Mamba share 11.34 GB | 1,513,408 |
-| [December 19 container](release-3.3.json), fixed W4, NIXL off | 7 / 36 | 32 GB | 1,513,408 |
+| [December 19 container](releases/3.3.0/release.json), fixed W4, NIXL off | 7 / 36 | 32 GB | 1,513,408 |
 | [December 11 native run](RESULTS.md#penny-royal-322), adaptive width | 6 / 36 | 37 GB | 1,335,936 |
-| [Local and hosted images](releases/release-3.2.2.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
+| [Local and hosted images](releases/3.2.2/release.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
 
 These are measured allocations. The launches used different settings. On the
 host side, the December 18 tier stored **2,591,680 tokens** and **193 host
@@ -219,7 +219,7 @@ pages for the budget. Leave enough free space for temporary overruns.
 
 ## Restart evidence
 
-[3.5.1 cache checks](QUALIFICATION_3.5.1.md#cache-recovery) distinguish a RAM
+[3.5.1 cache checks](releases/3.5.1/qualification.md#cache-recovery) distinguish a RAM
 restore on a running server from a FILE restore after a process restart.
 
 [3.5.0 restore tests](RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.
