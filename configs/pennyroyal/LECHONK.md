@@ -141,15 +141,14 @@ Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1 and later, keep
 `--hicache-size 32` or leave it unset for 32 GB total. If you halved the
 setting to 16 to work around the bug, change it back to 32.
 
-This checkout and images built from it use Rust TreeCore on one or two GPUs.
-On TP2 it coordinates restores across the two GPUs. The 3.5.3 image still
-uses the Python tree on TP1 because the mounted launcher loads the helper
-from the image.
+Penny Royal 3.5.4 uses Rust TreeCore on one or two GPUs.
+On TP2 it coordinates restores across the two GPUs. The mounted launcher loads its helper from the image. Upgrade the image as
+well as the launcher to move TP1 from the 3.5.3 Python tree to Rust.
 [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
 
 ## Qualified profile
 
-**The 3.5.3 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
+**The 3.5.4 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh --model-path "$MODEL_PATH" --cache-base "$CACHE_BASE"

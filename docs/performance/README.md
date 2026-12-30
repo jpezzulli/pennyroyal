@@ -2,7 +2,7 @@
 
 [Penny Royal](../../README.md) · [Guides](../README.md)
 
-Read the [3.5.3 verification report](../../releases/3.5.3/qualification.md) for the current release. The latest writing comparison and the separate Nano coding runs used 3.5.2. We ran the models separately on one 96 GB RTX PRO 6000 Blackwell.
+Read the [3.5.4 verification report](../../releases/3.5.4/qualification.md) for cache recovery, prefill and capped decode. The full writing comparison and the 98K coding runs used 3.5.2. We ran each model separately on one 96 GB RTX PRO 6000 Blackwell.
 
 | Question | Evidence |
 | --- | --- |
@@ -38,6 +38,8 @@ For examples with real applications, see [25 turns in Pi and a ten-slide present
 <a id="independent-tp2-fp8-validation"></a>
 
 ## Qualification
+
+**3.5.4 tested conversation branches with the host cache full.** LeChonk resumed one follow-up from 192,384 tokens of history instead of 34,048. [See the matched inputs and timings](../../releases/3.5.4/qualification.md#when-the-host-cache-was-full). The [short writing runs](../../releases/3.5.4/qualification.md#prefill-and-decode) use a 3,072-token cap and Unbound for Nano.
 
 **3.5.3 passed focused checks on native and [Docker](../../releases/3.5.3/qualification.md#hosted-image).** Both profiles started, streamed a correct answer and used a tool result on the next turn. Nano returned valid JSON in all 12 native cases and four container checks. It solved the counting task in all six runs with the budget omitted or set to 4,096. [Results and tight-budget cases](../../releases/3.5.3/qualification.md)
 

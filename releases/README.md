@@ -11,7 +11,7 @@
 >
 > For release alerts only, leave the other event types unchecked. Starring the repository alone won’t subscribe you.
 
-Start with [3.5.3](3.5.3/README.md) for the current release. Use the [change history](../CHANGES.md) to plan an upgrade or compare [benchmark results](../RESULTS.md) across releases.
+Start with [3.5.4](3.5.4/README.md) for the current release. Use the [change history](../CHANGES.md) to plan an upgrade or compare [benchmark results](../RESULTS.md) across releases.
 
 Follow guide and report links from the file that contains them. Paths to build inputs such as `docker/pennyroyal/native-baseline.json` refer to the root of the source revision recorded for that build.
 
@@ -21,6 +21,7 @@ The 3.5 series supports both models. Each report identifies the tested revision,
 
 | Version | Highlights | Qualification | Records |
 | --- | --- | --- | --- |
+| [3.5.4](3.5.4/README.md) | Mamba checkpoint reuse and Rust serving on both profiles | [Report](3.5.4/qualification.md) · [Data](3.5.4/qualification.json) | [JSON](3.5.4/release.json) |
 | [3.5.3](3.5.3/README.md) | Nano JSON answers and two-GPU startup recovery | [Report](3.5.3/qualification.md) · [Data](3.5.3/qualification.json) | [JSON](3.5.3/release.json) |
 | [3.5.2](3.5.2/README.md) | More shared KV cache for Nano, faster drafting and thinking budgets | [Report](3.5.2/qualification.md) · [Data](3.5.2/qualification.json) | [JSON](3.5.2/release.json) |
 | [3.5.1](3.5.1/README.md) | Vision memory, host cache sizing and the new image name | [Report](3.5.1/qualification.md) · [Data](3.5.1/qualification.json) | [JSON](3.5.1/release.json) |

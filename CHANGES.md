@@ -2,6 +2,12 @@
 
 [Release notes, qualification and JSON records by version](releases/README.md)
 
+## 3.5.4 — Picking up a long conversation after a tool call
+
+When the host cache fills, [#513](https://github.com/jpezzulli/pennyroyal/pull/513) keeps final prompt checkpoints in the ordinary eviction order. LeChonk on one GPU now uses [Rust TreeCore](https://github.com/jpezzulli/pennyroyal/pull/511). Both profiles [require Rust HTTP and Rust TreeCore](https://github.com/jpezzulli/pennyroyal/pull/512). Native upgrades from 3.5.3 need a [cache module rebuild](BUILD.md#from-353).
+
+[Release notes](releases/3.5.4/README.md) · [Focused checks](releases/3.5.4/qualification.md) · [Package](releases/3.5.4/release.json)
+
 ## 3.5.3 — Nano startup and structured answers
 
 Penny clears a stale CUDA error after the shared host cache retry succeeds. Nano can reason before returning JSON without requiring an explicit thinking budget. Both changes are in Python. Existing 3.5.2 editable installations can keep their compiled modules.
