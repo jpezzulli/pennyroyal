@@ -1139,9 +1139,8 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
         return node
 
     @staticmethod
-    def _mamba_redundant_script(core, cache, t):
-        """b is redundant: its only child c already carries a complete boundary,
-        so b goes before the older unrelated leaf a. a=10, b=11, c=12."""
+    def _mamba_redundant_script(core, cache, t, *, final_prefill=False):
+        """b is an intermediate or a completed prompt before c. a=10, b=11, c=12."""
         core.set_hicache_enabled()
         core.write_through_threshold = 1
         core.is_write_back = False
@@ -1151,6 +1150,8 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
         b = TestRustTreeCoreCpuParity._mamba_host_only_node(
             core, cache, t, list(range(1, 1 + PAGE)), 11, "b"
         )
+        if final_prefill:
+            core.mark_mamba_prefill_boundary(b)
         c = TestRustTreeCoreCpuParity._mamba_host_only_node(
             core, cache, t, list(range(1, 1 + 2 * PAGE)), 12, "c"
         )
@@ -1167,6 +1168,21 @@ class TestRustTreeCoreCpuParity(CustomTestCase):
         # node is tombstoned privately, so no Full host tier goes with it.
         self.assertEqual(entries["reclaim_mamba"][0], {MAMBA.name: 1})
         self.assertEqual(entries["reclaim_mamba"][2], {MAMBA.name: [11]})
+
+    def test_rust_final_prefill_can_resume_a_different_continuation(self):
+        core, cache = _build("rust")
+        t = _Transcript()
+        self._mamba_redundant_script(core, cache, t, final_prefill=True)
+        self.assertEqual(dict(t.entries)["reclaim_mamba"][2][MAMBA.name], [10])
+
+        # The new turn repeats b but diverges before the generated tail c.
+        branch = list(range(1, 1 + PAGE)) + [999] * PAGE
+        hit = core.match_prefix(MatchPrefixParams(key=_key(branch)))
+        self.assertEqual(hit.host_hit_length, PAGE)
+        self.assertEqual(hit.mamba_host_hit_length, 1)
+        # A prompt gets normal LRU treatment and can still yield its slot.
+        self.assertEqual(cache.evict_host(2, MAMBA), 2)
+        core.sanity_check([], [])
 
     @staticmethod
     def _mamba_refresh_script(core, cache, t):

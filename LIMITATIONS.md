@@ -2,7 +2,7 @@
 
 ## Evidence scope
 
-Penny Royal 3.5.3 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
+Penny Royal 3.5.4 supports Qwen3.8 Flash-Next ModelOpt NVFP4 and Mistral 5
 Nano MXFP4 with native NEXTN on RTX PRO 6000 Blackwell. Use the distributed checkpoint
 shards in their original layout. Both models share the same native installation
 or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-coverage)
@@ -17,7 +17,9 @@ or prebuilt image. [Evidence by model and rank count](RESULTS.md#configuration-c
 [3.5.2 results](RESULTS.md#penny-royal-352) separate the live runs, focused tests
 and dated reuse. The eight slots share the GPU token pool. The million-token result used a single request.
 
-The 3.5.3 Nano profile defaults to the coding map and fixed W4 with rejection sampling. Run [adaptive NEXTN](configs/pennyroyal/LECHONK.md#choosing-a-width) separately from mapped rejection. Nano changed its disk layout in 3.5.2. The layout stays the same in 3.5.3, but changing revisions can still select a fresh namespace.
+The 3.5.4 Nano profile defaults to the coding map and fixed W4 with rejection sampling. Run [adaptive NEXTN](configs/pennyroyal/LECHONK.md#choosing-a-width) separately from mapped rejection. Nano changed its disk layout in 3.5.2. The layout stays the same in 3.5.4, but changing revisions can still select a fresh namespace.
+
+[3.5.4 qualification](releases/3.5.4/qualification.md) covers both Rust serving paths and cache recovery under pressure. For HTTPS, [terminate TLS at a reverse proxy](CONFIGURATION.md#serving-requirements). Server TLS options fail before launch.
 
 [3.5.3 qualification](releases/3.5.3/qualification.md) covers both startup paths and Nano structured output. The JSON format constrains the shape of an answer. With very little room to reason, Nano can still give an incorrect value.
 
@@ -68,10 +70,9 @@ preprocessing. Python cache settings do not control the Rust image cache.
   budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB total
   at TP2. Nano 3.5.0 doubled the requested TP2 budget. Both recipes reserve host Mamba state within the HiCache budget.
   [Sizing examples](docs/architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
-- **Both recipes require the Rust HTTP server.** Flash-Next also requires
-  the Rust cache tree, which rejects a buffer-only host cache. Nano uses
-  UnifiedTreeCore on one GPU and Rust TreeCore on two. The offline engine interface cannot start the Rust
-  frontend.
+- **Both recipes require the Rust HTTP server and Rust cache tree.**
+  The Rust tree rejects a buffer-only host cache. The offline engine
+  interface cannot start the Rust frontend.
 - **Packed expert scales require one GPU.** Two-GPU FR-Spec uses the model’s
   default scales. The packed backend cannot use CPU weight offload, CUDA IPC
   weight caching or live weight updates.

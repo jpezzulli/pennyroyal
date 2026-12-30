@@ -744,6 +744,27 @@ def _nonzero_counts(column: Optional[List[int]]) -> List[int]:
     return column if column and any(column) else []
 
 
+_SERVER_EXTENSION = "sglang.srt.rust_extensions._server"
+
+
+def _load_server_extension():
+    """Load only the shipped Rust HTTP module, never the source-tree loader."""
+    try:
+        return importlib.import_module(_SERVER_EXTENSION)
+    except ImportError as exc:
+        raise ImportError(
+            f"Rust HTTP server extension {_SERVER_EXTENSION} is missing or broken: {exc}"
+        ) from exc
+
+
+def _typed_server_extension(ext=None):
+    if ext is not None:
+        return ext
+    from sglang.srt.rust_extensions import load_rust_extension
+
+    return load_rust_extension(_SERVER_EXTENSION)
+
+
 class RustServer:
     """Owns the embedded multi-threaded Rust server (``sglang_server.Server``).
 
@@ -768,9 +789,13 @@ class RustServer:
         The caller gates this (``SGLANG_RUST_SERVER`` + rank 0); this always
         creates.
         """
-        from sglang.srt.rust_extensions import load_rust_extension
-
-        Server = load_rust_extension("sglang.srt.rust_extensions._server").Server
+        server_module = _load_server_extension()
+        try:
+            Server = server_module.Server
+        except AttributeError as exc:
+            raise ImportError(
+                f"Rust HTTP server extension {_SERVER_EXTENSION} has no Server"
+            ) from exc
 
         # Force turn off HF tokenizers rayon's unpinned global thread pool.
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -784,10 +809,9 @@ class RustServer:
         # advertising values no request ever receives.
         if get_serving().preferred_sampling_params:
             raise ValueError(
-                "SGLANG_RUST_SERVER does not yet apply --preferred-sampling-params "
-                "(the Python TokenizerManager merges it into every request; the rust "
-                "ingress has no equivalent). Launch without SGLANG_RUST_SERVER, or "
-                "drop --preferred-sampling-params and send those values per request."
+                "--preferred-sampling-params is not supported by the Rust ingress "
+                "(the Python TokenizerManager merges it into every request). "
+                "Send those values per request."
             )
         http_addr = f"{get_serving().host}:{server_args.port}"
 
@@ -836,7 +860,7 @@ class RustServer:
             else None
         )
         server = Server(
-            cls._build_server_args(scheduler),
+            cls._build_server_args(scheduler, ext=server_module),
             # None -> run unpinned; the list carries the pinning decision.
             cores=server_cores,
             http_addr=http_addr,
@@ -885,7 +909,7 @@ class RustServer:
                     "SGLANG_RUST_SERVER=1: no native Rust MM pipeline for "
                     f"model_type={scheduler.model_config.hf_config.model_type!r} "
                     f"(supported: {', '.join(supported)}; "
-                    "images only). Unset SGLANG_RUST_SERVER to serve this model."
+                    "images only). No Python fallback is available for this model."
                 )
             from sglang.srt.utils.common import resolve_mm_preprocess_device
 
@@ -926,10 +950,12 @@ class RustServer:
                         "secondary device or select 'cpu'."
                     )
             if image_cuda_device is None:
-                server.start_mm_workers(cls._build_mm_spec(mm_spec), mm_host.mm_workers)
+                server.start_mm_workers(
+                    cls._build_mm_spec(mm_spec, ext=server_module), mm_host.mm_workers
+                )
             else:
                 server.start_mm_workers(
-                    cls._build_mm_spec(mm_spec),
+                    cls._build_mm_spec(mm_spec, ext=server_module),
                     mm_host.mm_workers,
                     image_cuda_device=image_cuda_device,
                 )
@@ -1248,15 +1274,13 @@ class RustServer:
             )
 
     @staticmethod
-    def _build_mm_spec(spec: NativeMmSpec | NativeMistral5MmSpec) -> MmSpec:
+    def _build_mm_spec(spec: NativeMmSpec | NativeMistral5MmSpec, ext=None) -> MmSpec:
         """Pass the resolved family settings to ``Server.start_mm_workers``.
 
         The extension's ``MmSpec`` constructors take family-specific keyword
         arguments. Only the Qwen constructor uses ``MmFamily`` and ``MmResample``.
         """
-        from sglang.srt.rust_extensions import load_rust_extension
-
-        ext = load_rust_extension("sglang.srt.rust_extensions._server")
+        ext = _typed_server_extension(ext)
         if isinstance(spec, NativeMistral5MmSpec):
             return ext.MmSpec.mistral5(
                 feature_shm=spec.feature_shm,
@@ -1318,7 +1342,7 @@ class RustServer:
         return mm_spec
 
     @staticmethod
-    def _build_server_args(scheduler: Scheduler) -> ServerArgs:
+    def _build_server_args(scheduler: Scheduler, ext=None) -> ServerArgs:
         """The typed launch handoff for the scheduler's embedded Rust server:
         the ``server_args`` fields it reads, the already-resolved
         ``model_config``, and launch-time facts — as the Rust extension's own
@@ -1327,9 +1351,7 @@ class RustServer:
         fails here at boot rather than running on a silently-defaulted knob.
         The optional suppression keyword is omitted when false for older
         extension binaries."""
-        from sglang.srt.rust_extensions import load_rust_extension
-
-        ext = load_rust_extension("sglang.srt.rust_extensions._server")
+        ext = _typed_server_extension(ext)
 
         sa = resolving_view(scheduler.server_args)
         mc = scheduler.model_config

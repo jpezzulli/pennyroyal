@@ -1,12 +1,12 @@
 # Run Penny Royal on RTX PRO 6000 Blackwell
 
-The default Penny Royal 3.5.3 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
+The default Penny Royal 3.5.4 recipe runs Qwen3.8 Flash-Next ModelOpt NVFP4 with its native
 NEXTN prediction head and FR-Spec. Use the original checkpoint shards.
 Use `next` on one or two RTX PRO 6000 Blackwell cards. For
 [LeChonk Nano](configs/pennyroyal/LECHONK.md), use its native
 launcher or its [host startup file](docker/pennyroyal/README.md#lechonk-nano) with the same image.
 
-From 3.5.2, [update the editable checkout and restart](BUILD.md#from-352). For a 3.5.1 upgrade, [rebuild the Rust HTTP module](BUILD.md#from-351). For a new install, [build the native runtime](BUILD.md) first. For Docker, use the
+From 3.5.3 or 3.5.2, [rebuild the Rust cache module](BUILD.md#from-353). From 3.5.1 or 3.5.0, [rebuild both Rust modules](BUILD.md#from-351). For a new install, [build the native runtime](BUILD.md) first. For Docker, use the
 [container guide](docker/pennyroyal/README.md). The [configuration reference](CONFIGURATION.md)
 covers launch settings and what changes after a restart.
 
@@ -77,7 +77,7 @@ export NIXL_STORAGE_BASE="$HOME/.local/share/pennyroyal/nixl"
 bash "$REPO_ROOT/configs/pennyroyal/serve-flash-next-frspec.sh"
 ```
 
-The same launch on 3.5.3 puts the settings in one command.
+The same launch on 3.5.4 puts the settings in one command.
 
 ```bash
 export REPO_ROOT=/path/to/pennyroyal
@@ -301,13 +301,14 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 ## Startup checks
 
 - Check the banner and short source revision against the checkout or
-  [image source](docs/development/PROVENANCE.md#source-identity). Expect **Penny Royal 3.5.3**.
+  [image source](docs/development/PROVENANCE.md#source-identity). Expect **Penny Royal 3.5.4**.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
-- Confirm the Rust server and the expected cache tree loaded. Flash-Next
-  uses Rust TreeCore. Nano uses Python UnifiedTreeCore on one GPU and
-  Rust TreeCore on two. If NIXL is on, check the
+- Confirm the Rust HTTP server started and the cache log shows
+  `Tree Core: RustUnifiedTreeCore` for either model on one or two GPUs.
+  The 3.5.3 release used `UnifiedTreeCore` for Nano on one GPU.
+  If NIXL is on, check the
   namespace and writable storage root. For NVMe PLE, also check that the
   reader opened the prepared snapshot.
 - Verify the model ID and [generate a response](#smoke-through-the-normal-api).

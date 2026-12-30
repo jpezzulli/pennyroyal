@@ -1,0 +1,218 @@
+{
+  "schema": "release-notes/3.5.4",
+  "version": "3.5.4",
+  "status": {
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.4",
+    "published_date": "2026-12-30"
+  },
+  "source": {
+    "candidate": "9c4887bfa072a1dab440193ac9eb1824edf4dcb7",
+    "tree": "924da9efeba720b6285643c7823e6cc820e253af",
+    "dev_base": "745c09f938a4a555ae8777a1ad32758fa1896703",
+    "published": true,
+    "baseline": "pennyroyal-v3.5.3",
+    "release_tag": "pennyroyal-v3.5.4",
+    "main_at_merge_preview": "bf1d88869ac8cd932f16b5cbdcc91f12f8a9841f",
+    "package_differences": "Release guides and structured records only. The tagged runtime matches the verified image source."
+  },
+  "qualification_report": "qualification.md",
+  "qualification_data": "qualification.json",
+  "release_notes": "README.md",
+  "native_qualification": {
+    "passed": true,
+    "scope": "Focused TP1 Rust serving, checkpoint retention, cache and smoke",
+    "local_date": "2026-12-30",
+    "native_distributions": 232,
+    "external_versions_matching_3_5_3": 231,
+    "inventory": {
+      "native_packages_sha256": "1035711d0f3e54f2fbc34d759904f013ab40d0d1d4da2b74776dd861c768ba1d",
+      "checked_in_baseline_sha256": "25b66f397a52dad0ca69e5d921a73850c50d02edbfa2b2d21c293143e7825099",
+      "python": "3.12.13",
+      "captured_utc": "2026-12-30T20:37:14.408298+00:00",
+      "sglang_installed_version": "0.5.24.dev1711+g9c4887bfa",
+      "local_binary_sha256": {
+        ".nixl_cu13.mesonpy.libs/liburing.so.2.14": "96321bdef73a815ca7ad5183b8e22865c9fef38f96e8398d064b7328ab8c11bd",
+        ".nixl_cu13.mesonpy.libs/libnixl_common.so": "495b475b56be10dc5d29149fcac8d9b5b20b2bb9c682aa85129a0ffcef225c8e",
+        ".nixl_cu13.mesonpy.libs/libserdes.so": "5f7bbf9bf759f33fbbddadc0b5e44c05eec817541df5e0e201b45407659e9964",
+        ".nixl_cu13.mesonpy.libs/libstream.so": "f0259ad3866c3c7280c691243dc5a3b731e4da51b7ee35bdcbcb33b4af8bc6a4",
+        ".nixl_cu13.mesonpy.libs/libfile_utils.so": "304bad3cefbf0b1a843146ea9ebe002fedd459e8f840303d2cdcd7c26e35c61c",
+        ".nixl_cu13.mesonpy.libs/libnixl_build.so": "ea46134fc6eb699161ceaa5e21c4174f3fa4676dddf91a0e20428a9a5920cc4f",
+        ".nixl_cu13.mesonpy.libs/libcore.so.1.3.0": "b5fc975d429b3115cc6f30afbcd48eb15dbc693ed4cc241b759f11c97c285edf",
+        ".nixl_cu13.mesonpy.libs/libpull.so.1.3.0": "006c9c45ba17c18aa7c8a61816e2ad51936a8bd5d60b337f88d1030cd02b3888",
+        ".nixl_cu13.mesonpy.libs/libnixl.so": "0d0c13a87454cb89617f6f2738f08f7a15628ded48fbfbad1bb31a662ebb1876",
+        ".nixl_cu13.mesonpy.libs/libnixl_test_utils.so": "22fe9c599d7599a31c59f4f273e54fbcb46a8ee603edaf02fef3b53485aa91eb",
+        ".nixl_cu13.mesonpy.libs/libnixl_capi.so": "1484ae10d4f466f4ecd10e5fc652a75a288c64d9a91066c5163c8698d69d4dc2",
+        "nixl_cu13/_bindings.cpython-312-x86_64-linux-gnu.so": "214a695017aad3db095d2f915141fdf2aebd9f5ff1464cbc13388c1358e44ca2",
+        "nixl_cu13/_utils.cpython-312-x86_64-linux-gnu.so": "a7b97cf9a4868663d4569918951f0cd644e836a2fb52caa4a71e7a374d8a892d",
+        "flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de"
+      },
+      "serving_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "eae6d972534378b5a8f8a0a76c3dd06ca83901a3bbe0922170ac38e214939283",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "aee1b5853726ab4c1a27fdd9e97965b401d3334e164969669aba49ba8578f811",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
+      },
+      "cargo_lock_sha256": {
+        "rust/Cargo.lock": "6a1e51746e3433bd443347dcac0f01c537763a8130214efa2fa141a1cdbce9cf",
+        "rust/mem-cache/Cargo.lock": "1981a006a8ecb66b416413af5c6c1bb3b03080c616321d6e8584b8bfd6c3ef8b"
+      }
+    }
+  },
+  "launcher_upgrade": {
+    "native": "Update editable 3.5.3 or 3.5.2 checkout in place, rebuild mem_cache.so, verify, and restart.",
+    "docker": "Refresh the host files and the image pin together.",
+    "setup_guide": "../../CONFIGURE.md#upgrading-from-353",
+    "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.4.zip"
+  },
+  "container": {
+    "repository": "ghcr.io/jpezzulli/pennyroyal",
+    "profiles": [
+      "next",
+      "lechonk"
+    ],
+    "expected_distributions": 219,
+    "expected_shared_external": 217,
+    "omitted_native_dev": 14,
+    "index_pins": 216,
+    "image_only": {
+      "types-pyyaml": "6.0.12.20260906"
+    },
+    "status": "published",
+    "published": true,
+    "source_revision": "9c4887bfa072a1dab440193ac9eb1824edf4dcb7",
+    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52839908232",
+    "build_duration_s": 5111,
+    "promotion_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52857349587",
+    "verified_reference": "ghcr.io/jpezzulli/pennyroyal@sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985",
+    "hosted": {
+      "size_bytes": 16982986726,
+      "python": "3.12.13",
+      "sglang": "0.5.19+g9c4887bfa072",
+      "installed_distributions": 219,
+      "matching_shared_external": 217,
+      "omitted_native_dev": 14,
+      "flashinfer_sm120_sha256": "da27fa02cd0da4ac1f129407578989efb1a118cd0c5d5ee09f142db8b5f30f84",
+      "version_banner": "Penny Royal 3.5.4 | source 9c4887bfa0",
+      "platform": "linux/amd64",
+      "digest": "sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985",
+      "linux_amd64_manifest": "sha256:eeffb014f518d9404aa95a1dc38a9e6bcf2bfb9760bae484f2f2fbaa420f84f4",
+      "image_id": "sha256:e70a63a00338c3f59d46c4924e2d913b8c8ba2cd9eff955cec00096813526109",
+      "anonymous_pull": true,
+      "nixl_posix": "available",
+      "status": "passed",
+      "tested_local_date": "2026-12-30",
+      "device": "RTX PRO 6000 Blackwell 96 GB",
+      "engine": "Podman 5.8.11",
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "mounted_launchers": true,
+      "initial_compiler_cache": "empty, separate mounts per profile",
+      "startup_clock": "Service start to timestamped Rust listener and first LAN model discovery, sampled every 5 seconds.",
+      "healthcheck": "Dockerfile command and timing supplied at launch after Podman omitted the probe on import. Both in-service checks passed.",
+      "profiles": {
+        "next": {
+          "checkpoint": "OrcaRouter Flash-Next ModelOpt NVFP4",
+          "rust_listen_s": 460.866147,
+          "first_lan_discovery_s": 461.490715,
+          "width": "fixed W4",
+          "tree": "RustUnifiedTreeCore",
+          "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+          "mapped_rejection": false,
+          "host_kv_tokens": 2591680,
+          "health": "passed",
+          "in_container_http_status": 200,
+          "model_name": "pennyroyal",
+          "context": 524288,
+          "gpu_kv_tokens": 1513408,
+          "streamed_answer": "85",
+          "first_stream_elapsed_s": 53.003016,
+          "first_stream_ttft_s": 51.436944,
+          "stream_stop": "stop",
+          "tool_call_s": 6.160987,
+          "tool_result_s": 1.918364,
+          "matched_fresh_result": true
+        },
+        "nano": {
+          "checkpoint": "Mistral 5 Nano Unbound MXFP4",
+          "rust_listen_s": 226.794493,
+          "first_lan_discovery_s": 231.365839,
+          "width": "fixed W4",
+          "tree": "RustUnifiedTreeCore",
+          "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+          "mapped_rejection": true,
+          "host_kv_tokens": 7419392,
+          "health": "passed",
+          "in_container_http_status": 200,
+          "model_name": "pennyroyal",
+          "context": 1048576,
+          "gpu_kv_tokens": 5047360,
+          "streamed_answer": "85",
+          "first_stream_elapsed_s": 2.802208,
+          "first_stream_ttft_s": 2.157698,
+          "stream_stop": "stop",
+          "tool_call_s": 8.359092,
+          "tool_result_s": 2.94429,
+          "matched_fresh_result": true,
+          "startup_metadata_probe": {
+            "endpoint": "/server_info",
+            "initial_timeout_s": 6,
+            "initial_result": "timeout during first-use compilation",
+            "retry": "passed on same invocation",
+            "automatic_restarts": 0
+          }
+        }
+      }
+    },
+    "build_cache": {
+      "registry_manifest_imported": true,
+      "main_build_steps_reported_cached": 0,
+      "flashinfer_cache_image_downloaded": true,
+      "flashinfer_sm120_restored": false,
+      "flashinfer_recompiled_s": 3606.7,
+      "sm120_bytes": 61812776,
+      "cache_exported": true
+    }
+  },
+  "pull_requests": {
+    "511": {
+      "title": "[P2][Maintenance] Use Rust TreeCore for LeChonk on one GPU",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/511",
+      "status": "merged"
+    },
+    "512": {
+      "title": "[P2][Maintenance] Require Rust serving backends on both Penny Royal profiles",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/512",
+      "status": "merged"
+    },
+    "513": {
+      "title": "[P2][Performance] Retain useful Mamba checkpoints when a long prompt branches",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/513",
+      "status": "merged"
+    }
+  },
+  "reuse": [
+    {
+      "release": "3.5.3",
+      "date": "2026-12-29",
+      "source": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+      "scope": "Nano structured output and budget tests. Grammar unchanged.",
+      "link": "../3.5.3/qualification.md#structured-output"
+    },
+    {
+      "date": "2026-12-30",
+      "source": "a72c5a4fa467242b0e36c570e59b83802b559842",
+      "scope": "Two CPU Gloo ranks, paired reclaim and peer veto on unchanged #513 implementation."
+    }
+  ],
+  "release_checks": {
+    "configurator_and_launcher_passed": 320,
+    "configurator_and_launcher_skipped": 3,
+    "hosted_verified_by_digest": true,
+    "version_digest_matches": true,
+    "help_checks": 5
+  }
+}

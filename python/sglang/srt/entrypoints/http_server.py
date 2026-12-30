@@ -166,6 +166,7 @@ from sglang.srt.observability.trace import (
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.serving_policy import rust_serving
 from sglang.srt.utils import (
     add_prometheus_middleware,
     add_prometheus_track_response_middleware,
@@ -2512,34 +2513,25 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
-    # Launch subprocesses
-    (
-        tokenizer_manager,
-        template_manager,
-        port_args,
-        scheduler_init_result,
-        subprocess_watchdog,
-        _weight_cache_daemon_procs,
-    ) = Engine._launch_subprocesses(
-        server_args=server_args,
-        init_tokenizer_manager_func=init_tokenizer_manager_func,
-        run_scheduler_process_func=run_scheduler_process_func,
-        run_detokenizer_process_func=run_detokenizer_process_func,
-    )
-
-    if envs.SGLANG_RUST_SERVER.get():
-        # Embedded Rust frontend. The launch dispatch normally enters
-        # entrypoints.rust_launch.launch_rust_server directly; this branch
-        # keeps callers that already import this module on the same path.
-        warmup_and_announce_ready(server_args, scheduler_init_result, launch_callback)
-    else:
-        _setup_and_run_http_server(
-            server_args,
+    # Direct callers bypass launch_server.run_server; keep the same scoped
+    # policy around rank workers and the Rust warmup.
+    with rust_serving(server_args):
+        # Launch subprocesses
+        (
             tokenizer_manager,
             template_manager,
             port_args,
-            scheduler_init_result.scheduler_infos,
+            scheduler_init_result,
             subprocess_watchdog,
-            execute_warmup_func=execute_warmup_func,
-            launch_callback=launch_callback,
+            _weight_cache_daemon_procs,
+        ) = Engine._launch_subprocesses(
+            server_args=server_args,
+            init_tokenizer_manager_func=init_tokenizer_manager_func,
+            run_scheduler_process_func=run_scheduler_process_func,
+            run_detokenizer_process_func=run_detokenizer_process_func,
         )
+
+        # Embedded Rust frontend. The launch dispatch normally enters
+        # entrypoints.rust_launch.launch_rust_server directly; this branch keeps
+        # callers that already import this module on the same path.
+        warmup_and_announce_ready(server_args, scheduler_init_result, launch_callback)

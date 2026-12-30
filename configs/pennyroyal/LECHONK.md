@@ -12,8 +12,8 @@ profile. Choose this recipe at startup and use Flash-Next again to switch back.
 ## What you need
 
 - The [prebuilt image](../../docker/pennyroyal/README.md#get-the-launch-files)
-  or a [native Penny Royal 3.5.3 build](../../BUILD.md#fresh-install) with its
-  compiled Rust server. The standard
+  or a [native Penny Royal build](../../BUILD.md#fresh-install) with the
+  Rust HTTP server and Rust cache tree (`mem_cache.so`). The standard
   Linux x86-64 Python 3.12 installation pins `mistral-common==1.13.0` for
   Tekken v15.
 - The default uses one SM120 GPU and CPU preprocessing. If you select `cuda:N`,
@@ -141,12 +141,14 @@ Asking for 32 GB gave you a 64 GB host cache budget. In 3.5.1 and later, keep
 `--hicache-size 32` or leave it unset for 32 GB total. If you halved the
 setting to 16 to work around the bug, change it back to 32.
 
-TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
+Penny Royal 3.5.4 uses Rust TreeCore on one or two GPUs.
+On TP2 it coordinates restores across the two GPUs. The mounted launcher loads its helper from the image. Upgrade the image as
+well as the launcher to move TP1 from the 3.5.3 Python tree to Rust.
 [Coverage and limits](../../LIMITATIONS.md#nano-on-two-gpus)
 
 ## Qualified profile
 
-**The 3.5.3 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
+**The 3.5.4 launchers enable the optimized path by default.** On official Nano and Heretic, Penny selects fixed W4, the bundled coding map, mapped rejection sampling, the FP8 draft head and early vocabulary sharing. Set the model and cache paths and start the native recipe.
 
 ```bash
 configs/pennyroyal/serve-lechonk.sh --model-path "$MODEL_PATH" --cache-base "$CACHE_BASE"

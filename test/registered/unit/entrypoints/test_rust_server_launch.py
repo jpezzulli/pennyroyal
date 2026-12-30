@@ -1,21 +1,20 @@
-"""CPU unit tests for the SGLANG_RUST_SERVER=1 launch dispatch.
+"""CPU unit tests for Rust-only serving.
 
 Proves the embedded Rust recipe dispatches without importing the Python
 HTTP app (whose FastAPI ``app`` is constructed at import time -- asserted in
 a fresh interpreter child so prior collection cannot skew the proof), that
 the real generation warmup still runs -- with the api_key Authorization
 header -- before readiness is announced, that warmup/launch errors
-propagate with no runtime fallback, that unrelated entrypoints keep Python
-dispatch, and that the launch-time server_args logs redact API keys.
+propagate with no runtime fallback, that incompatible routes are refused,
+and that the launch-time server_args logs redact API keys.
 """
 
-import asyncio
 import inspect
 import os
 import subprocess
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
@@ -33,6 +32,16 @@ READY_MESSAGE = "The server is fired up and ready to roll!"
 API_KEY_HEADER = {"Authorization": "Bearer penny-test-key"}
 _CHILD_ENV = "SGLANG_TEST_RUST_DISPATCH_CHILD"
 _CHILD_METHOD = "test_a1_child_keeps_app_module_absent"
+_CALLER_BACKENDS = {
+    "SGLANG_RUST_SERVER": "0",
+    "SGLANG_RUST_BUILD_MODE": "auto",
+    "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python",
+    "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "1",
+}
+
+
+def _backend_settings():
+    return {key: os.getenv(key) for key in _CALLER_BACKENDS}
 
 
 def _fake_server_args(**overrides):
@@ -224,59 +233,64 @@ class TestRustServerLaunch(_WarmupPatchMixin, unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rust_launch.launch_rust_server(_fake_server_args())
 
-    def test_e_unrelated_entrypoints_keep_python_dispatch(self):
-        calls = []
-        # Pin a plain policy so this branch's asyncio.run does not depend on
-        # the process-wide loop policy tokenizer_manager installs at import.
-        old_policy = asyncio.get_event_loop_policy()
-        asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
-        self.addCleanup(asyncio.set_event_loop_policy, old_policy)
-
-        encoder_module = ModuleType("sglang.srt.disaggregation.encoder.http_server")
-        encoder_module.launch_server = lambda server_args: calls.append("encoder")
+    def test_e_incompatible_routes_are_refused_before_dispatch(self):
+        routes = {
+            "encoder_only": "sglang.srt.disaggregation.encoder.http_server",
+            "smg_grpc_mode": "sglang.srt.entrypoints.grpc_server",
+            "grpc_mode": "sglang.srt.entrypoints.grpc_server",
+            "use_ray": "sglang.srt.ray.http_server",
+        }
         with (
-            envs.SGLANG_RUST_SERVER.override(True),
+            patch.dict(os.environ, _CALLER_BACKENDS),
             patch.dict(
-                sys.modules,
-                {"sglang.srt.disaggregation.encoder.http_server": encoder_module},
+                sys.modules, dict.fromkeys((*routes.values(), HTTP_SERVER_MODULE))
             ),
+            patch.object(rust_launch, "launch_rust_server") as dispatch,
         ):
-            run_server(_fake_server_args(encoder_only=True))
+            os.environ.pop("PENNYROYAL_NATIVE_ROOT", None)
+            for field in routes:
+                with self.subTest(field=field):
+                    option = "--" + field.replace("_", "-")
+                    with self.assertRaisesRegex(ValueError, option):
+                        run_server(_fake_server_args(**{field: True}))
+                    self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
 
-        self.assertEqual(calls, ["encoder"])
+            # A complete certificate pair must not reach a plaintext listener.
+            tls = _fake_server_args(ssl_certfile="cert.pem", ssl_keyfile="key.pem")
+            with self.assertRaisesRegex(ValueError, "--ssl-certfile"):
+                run_server(tls)
+            self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
+            dispatch.assert_not_called()
 
-        grpc_module = ModuleType("sglang.srt.entrypoints.grpc_server")
+    def test_f_direct_launch_overrides_conflicts_then_restores_caller(self):
+        required = {
+            "SGLANG_RUST_SERVER": "1",
+            "SGLANG_RUST_BUILD_MODE": "never",
+            "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "rust",
+            "SGLANG_EXPERIMENTAL_CPP_RADIX_TREE": "0",
+        }
 
-        async def serve_grpc(server_args):
-            calls.append("grpc")
+        def check_backends(*_):
+            self.assertEqual(_backend_settings(), required)
 
-        grpc_module.serve_grpc = serve_grpc
+        args = _fake_server_args()
         with (
-            envs.SGLANG_RUST_SERVER.override(True),
-            patch.dict(
-                sys.modules, {"sglang.srt.entrypoints.grpc_server": grpc_module}
-            ),
+            patch.dict(os.environ, _CALLER_BACKENDS),
+            patch.dict(sys.modules, {HTTP_SERVER_MODULE: None}),
+            patch.object(args, "resolve_once", side_effect=check_backends) as resolve,
+            patch.object(rust_launch, "launch_rust_server") as dispatch,
         ):
-            run_server(_fake_server_args(smg_grpc_mode=True))
+            os.environ.pop("PENNYROYAL_NATIVE_ROOT", None)
+            dispatch.side_effect = check_backends
+            run_server(args)
+            resolve.assert_called_once_with()
+            dispatch.assert_called_once_with(args)
+            self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
 
-        self.assertEqual(calls, ["encoder", "grpc"])
-
-    def test_f_plain_http_mode_still_dispatches_to_http_server(self):
-        calls = []
-        module = ModuleType(HTTP_SERVER_MODULE)
-        module.launch_server = lambda server_args: calls.append(server_args)
-        with (
-            envs.SGLANG_RUST_SERVER.override(False),
-            patch.dict(sys.modules, {HTTP_SERVER_MODULE: module}),
-            patch.object(
-                rust_launch,
-                "launch_rust_server",
-                side_effect=AssertionError("unexpected Rust dispatch"),
-            ),
-        ):
-            run_server(_fake_server_args())
-
-        self.assertEqual(len(calls), 1)
+            dispatch.side_effect = RuntimeError("dispatch failed")
+            with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+                run_server(args)
+            self.assertEqual(_backend_settings(), _CALLER_BACKENDS)
 
     def test_g_launch_logs_redact_credentials(self):
         from sglang.srt.entrypoints import engine as engine_module

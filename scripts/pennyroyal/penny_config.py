@@ -89,7 +89,7 @@ CONTAINER_NIXL_TOML = CONTAINER_NIXL_TOMLS[PROFILE]
 # host pool sizes itself at host_size * 1e9 bytes), not GiB.
 PROFILE_HICACHE_SIZE_GB = "32"
 CONTAINER_MODELS_TARGET = "/models"
-DEFAULT_IMAGE = "ghcr.io/jpezzulli/pennyroyal:v3.5.3"
+DEFAULT_IMAGE = "ghcr.io/jpezzulli/pennyroyal:v3.5.4"
 COMPOSE_RELPATH = "docker/pennyroyal/compose.yaml"
 # The accepted manual container path: an ordinary host run.sh plus a mounted,
 # user-editable directory of SGLang startup scripts and NIXL TOMLs. The beta

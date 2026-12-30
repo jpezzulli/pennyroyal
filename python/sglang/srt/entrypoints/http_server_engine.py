@@ -8,46 +8,51 @@ import torch
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.serving_policy import rust_serving
 from sglang.srt.utils import kill_process_tree
 
 
 def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
-    # Resolve here, not in the child: the pipeline probes the device, and a
-    # forked child cannot re-initialize CUDA if this process already has. The
-    # child's gate then finds nothing left to do.
-    server_args.resolve_once()
+    # Resolve in this process, with the serving selections active for the
+    # pipeline's device probes and inherited by the child at process creation.
+    with rust_serving(server_args):
+        server_args.resolve_once()
+        with rust_serving(server_args):
+            p = multiprocessing.Process(target=launch_server, args=(server_args,))
+            p.start()
 
-    p = multiprocessing.Process(target=launch_server, args=(server_args,))
-    p.start()
+            base_url = server_args.url()
+            timeout = (
+                300.0  # Increased timeout to 5 minutes for downloading large models
+            )
+            start_time = time.perf_counter()
 
-    base_url = server_args.url()
-    timeout = 300.0  # Increased timeout to 5 minutes for downloading large models
-    start_time = time.perf_counter()
+            ssl_verify = server_args.ssl_verify()
 
-    ssl_verify = server_args.ssl_verify()
+            with requests.Session() as session:
+                while time.perf_counter() - start_time < timeout:
+                    try:
+                        headers = {
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Authorization": f"Bearer {server_args.api_key}",
+                        }
+                        response = session.get(
+                            f"{base_url}/health_generate",
+                            headers=headers,
+                            verify=ssl_verify,
+                        )
+                        if response.status_code == 200:
+                            return p
+                    except requests.RequestException:
+                        pass
 
-    with requests.Session() as session:
-        while time.perf_counter() - start_time < timeout:
-            try:
-                headers = {
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Authorization": f"Bearer {server_args.api_key}",
-                }
-                response = session.get(
-                    f"{base_url}/health_generate", headers=headers, verify=ssl_verify
-                )
-                if response.status_code == 200:
-                    return p
-            except requests.RequestException:
-                pass
+                    if not p.is_alive():
+                        raise Exception("Server process terminated unexpectedly.")
 
-            if not p.is_alive():
-                raise Exception("Server process terminated unexpectedly.")
+                    time.sleep(2)
 
-            time.sleep(2)
-
-    p.terminate()
-    raise TimeoutError("Server failed to start within the timeout period.")
+            p.terminate()
+            raise TimeoutError("Server failed to start within the timeout period.")
 
 
 class HttpServerEngineAdapter(EngineBase):

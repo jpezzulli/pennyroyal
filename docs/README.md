@@ -15,7 +15,7 @@ Choose a checkpoint, then choose the native build or the published Docker image.
 2. [Install natively](../BUILD.md#fresh-install) or [get the Docker launch files](../docker/pennyroyal/README.md#get-the-launch-files).
 3. Use [guided setup](../CONFIGURE.md) or the launch instructions above. [Send a first request](../RUN.md#smoke-through-the-normal-api).
 
-Already running Penny? Check the [3.5.3 upgrade steps](../releases/3.5.3/README.md#upgrade) and [saved settings](../CONFIGURE.md#changing-an-existing-configuration).
+Already running Penny? Check the [3.5.4 upgrade steps](../releases/3.5.4/README.md#upgrade) and [saved settings](../CONFIGURE.md#changing-an-existing-configuration).
 
 ## Operate a server
 
