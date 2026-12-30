@@ -98,3 +98,21 @@ We reused the [December 29 Nano JSON tests](../3.5.3/qualification.md#structured
 ## Hosted image
 
 [Build and verification record](release.json) · [GitHub Actions](https://github.com/jpezzulli/pennyroyal/actions/runs/52839908232)
+
+On December 30 we pulled the Linux amd64 image anonymously by digest. We used the same image for both models on one RTX PRO 6000, each with its own empty compiler cache, external launcher, read-only checkpoint, 48 GB of HiCache and a separate NIXL FILE directory with a 96 GiB quota.
+
+Both profiles selected Rust HTTP and Rust TreeCore, streamed 85 and returned the exact code supplied by a new Oslo tool call. The map hashes matched the native runs. The times below include first-use compilation. We checked model discovery every five seconds.
+
+| Seconds | Flash-Next | Unbound |
+|---|---:|---:|
+| Service start to Rust listening | 460.866147 | 226.794493 |
+| Service start to LAN model discovery | 461.490715 | 231.365839 |
+| First streamed request, total | 53.003016 | 2.802208 |
+| Tool selection | 6.160987 | 8.359092 |
+| Reply using the tool result | 1.918364 | 2.944290 |
+
+On Unbound the model list was available before the first-use kernels had finished compiling. A separate `/server_info` probe exceeded a six-second timeout, then succeeded on the same invocation. The first streamed request followed that retry.
+
+Podman omitted the health check on import. We supplied the Dockerfile probe and timing at launch. Both in-container probes passed. The image held 219 Python distributions. All 217 external packages shared with native matched. The image excludes 14 development tools and adds `types-PyYAML`. GitHub imported the registry cache manifest and downloaded the FlashInfer cache image. This build recompiled the SM120 module in 3,607 seconds. The [version tag](https://github.com/jpezzulli/pennyroyal/actions/runs/52857349587) points to the tested index digest.
+
+`ghcr.io/jpezzulli/pennyroyal@sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985`

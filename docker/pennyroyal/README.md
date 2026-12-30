@@ -256,7 +256,9 @@ IMAGE='ghcr.io/jpezzulli/pennyroyal:v3.5.4'
 For Compose, set `PENNYROYAL_IMAGE` to the same reference.
 For a digest pin, pass the full image name followed by `@sha256:` and the digest to `./run.sh --image` or save it in `PENNYROYAL_IMAGE`. Both profiles use the same image.
 
-Find the immutable reference for both models in the [3.5.4 package record](../../releases/3.5.4/release.json).
+To pin the 3.5.4 image for either model, use this reference.
+
+`ghcr.io/jpezzulli/pennyroyal@sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985`
 
 [Hosted image checks](../../releases/3.5.4/qualification.md#hosted-image) · [Package record](../../releases/3.5.4/release.json)
 

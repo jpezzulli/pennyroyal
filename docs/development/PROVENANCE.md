@@ -7,7 +7,7 @@
 | Upstream | `https://github.com/sgl-project/sglang.git` |
 | Public documentation and distribution branch | `pennyroyal-main-sm120-final`; continues above the runtime release tag |
 | 3.5.4 source | [`9c4887bfa072`](https://github.com/jpezzulli/pennyroyal/commit/9c4887bfa072a1dab440193ac9eb1824edf4dcb7) · [Qualification](../../releases/3.5.4/qualification.md) · [Package record](../../releases/3.5.4/release.json) |
-| 3.5.4 container | [GitHub Actions 52839908232](https://github.com/jpezzulli/pennyroyal/actions/runs/52839908232) · [Image checks](../../releases/3.5.4/qualification.md#hosted-image) |
+| 3.5.4 container | [GitHub Actions 52839908232](https://github.com/jpezzulli/pennyroyal/actions/runs/52839908232) · [Image checks](../../releases/3.5.4/qualification.md#hosted-image) · `sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985` |
 | 3.5.4 dependencies | Rebuilt Rust cache module. All 231 external native package versions, the other three serving modules, 14 supporting binaries and both Cargo locks match 3.5.3. |
 | 3.5.4 changes | [LeChonk TP1](https://github.com/jpezzulli/pennyroyal/pull/511), [Rust serving selection](https://github.com/jpezzulli/pennyroyal/pull/512) and [Mamba checkpoint retention](https://github.com/jpezzulli/pennyroyal/pull/513). |
 | 3.5.3 source | [`b5ba7f859bd7`](https://github.com/jpezzulli/pennyroyal/commit/b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc) · [Native checks](../../releases/3.5.3/qualification.md) · [Package record](../../releases/3.5.3/release.json) |

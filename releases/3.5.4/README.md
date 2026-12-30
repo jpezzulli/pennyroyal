@@ -27,4 +27,4 @@ Both launchers and direct `sglang serve` starts use Rust HTTP and Rust TreeCore.
 
 Keep your model, map and cache settings. A new revision can select a fresh disk namespace. Check for **Penny Royal 3.5.4** and **Tree Core: RustUnifiedTreeCore** at startup.
 
-[Previous release](../3.5.3/README.md) · [Cache and generation results](../../RESULTS.md#penny-royal-354) · [Contributors and thanks](../../README.md#contributors-and-thanks)
+[Verified Docker image](https://github.com/jpezzulli/pennyroyal/pkgs/container/pennyroyal) · [Image checks](qualification.md#hosted-image) · [Previous release](../3.5.3/README.md) · [Cache and generation results](../../RESULTS.md#penny-royal-354) · [Contributors and thanks](../../README.md#contributors-and-thanks)
