@@ -23,7 +23,9 @@ code or cutting another release.
 - [ ] Add the version to the [release index](releases/README.md), newest
   first. Update the [change history](CHANGES.md), [results](RESULTS.md),
   [README](README.md) and [assistant guide](llms.txt) for the new release.
-  Check the links from the containing document, including JSON references.
+  Resolve guide and report links from the containing document, including
+  JSON links. Keep build input paths relative to the source checkout at
+  the recorded revision.
 - [ ] Pin links in the published announcement to the release tag or verified
   commit. Verify older public links before retiring any original path.
 

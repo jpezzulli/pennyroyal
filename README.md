@@ -38,7 +38,7 @@ Penny builds on [SGLang](https://github.com/sgl-project/sglang) and [FlashInfer]
 | Qwen3.8 Flash-Next | **221.48** | **667.95** |
 | Mistral 5 Nano (LeChonk) | **207.48** | **683.85** |
 
-**Coding with 98K tokens of input.** LeChonk averaged **245.88 tok/s** with one request, **961.85 tok/s** across eight and **1,261 tok/s** across sixteen. At sixteen, the median stream delivered **79 tok/s**. The concurrent runs reused a shared prefix and reached the output cap.
+**Coding with 98K tokens of input.** LeChonk averaged **245.88 tok/s** with one request, **961.85 tok/s** across eight and **1,261 tok/s** across sixteen. Nano defaults to eight active requests. With the limit raised to sixteen, the median stream delivered **79 tok/s**. The concurrent runs reused a shared prefix and reached the output cap.
 
 **A million tokens in one request.** On 3.5.0, Nano found all three keys we buried in 1,000,000 uncached tokens. The first token reached the client in **84.06 seconds**.
 
@@ -88,7 +88,7 @@ After setup, run the command Penny prints. [Send a first request](RUN.md#smoke-t
 
 [3.5.3](releases/3.5.3/README.md) lets LeChonk reason before returning JSON when the client omits the thinking budget. It also fixes a two-GPU startup failure after a successful cache retry. [3.5.2](releases/3.5.2/README.md) sped up Nano generation and added room for **594,176 more GPU cache tokens** on the same card.
 
-[Release archive](releases/README.md) · [Change history](CHANGES.md)
+[Release archive](releases/README.md) · [Change history](CHANGES.md) · [Downloads](https://github.com/jpezzulli/pennyroyal/releases)
 
 **Upgrading to 3.5.3?** From 3.5.2, [switch your editable checkout and restart](BUILD.md#from-352). From 3.5.0 or 3.5.1, [rebuild the native HTTP server](BUILD.md#from-351). For Docker, [update the image and host files together](CONFIGURE.md#upgrading-from-352).
 
@@ -100,7 +100,7 @@ After setup, run the command Penny prints. [Send a first request](RUN.md#smoke-t
 
 ## Qualification
 
-In [3.5.3 checks](releases/3.5.3/qualification.md), both profiles started natively and in Docker, streamed an answer and used a tool result on the next turn. Two processes on one A4000 verified the cache retry. [Testing under memory pressure on two physical GPUs](https://github.com/jpezzulli/pennyroyal/issues/492) remains open. The performance figures above come from earlier runs.
+In [3.5.3 checks](releases/3.5.3/qualification.md), both profiles started natively and in Docker, streamed an answer and used a tool result on the next turn. Two processes on one A4000 verified the cache retry. Those checks did not cover [startup under memory pressure on two physical GPUs](https://github.com/jpezzulli/pennyroyal/issues/492). The performance figures above come from earlier runs.
 
 [Qualification data](releases/3.5.3/qualification.json) · [Previous runs](docs/performance/README.md#qualification) · [Two-GPU field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
 
