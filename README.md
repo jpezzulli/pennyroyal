@@ -9,14 +9,11 @@
 
 <a id="penny-royal--qwen38-flash-next-and-mistral-5-nano-lechonk-on-rtx-pro-6000"></a>
 
-<a id="penny-royal--qwen38-flash-next-on-rtx-pro-6000"></a>
-<a id="penny-royal-dev--qwen38-flash-next-and-mistral-5-nano-lechonk-on-rtx-pro-6000"></a>
-
-# Penny Royal DEV
+# Penny Royal
 
 **High-performance inference for NVIDIA RTX PRO 6000 Blackwell**
 
-[Native development preview](#development-preview) · [Performance](#performance) · [Architecture](#architecture-and-engineering) · [Model profiles](#choose-a-model) · [Build and launch](#build-and-launch) · [Documentation](docs/README.md)
+[Release 3.5.4](releases/3.5.4/README.md) · [Performance](#performance) · [Architecture](#architecture-and-engineering) · [Model profiles](#choose-a-model) · [Build and launch](#build-and-launch) · [Documentation](docs/README.md)
 
 > [!TIP]
 > **🔔 Subscribe to Penny Royal releases**
@@ -34,9 +31,9 @@ On **one 96 GB GPU**, Flash-Next supports **524,288 tokens per request** and Nem
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
-## Performance
+**New in [3.5.4](releases/3.5.4/README.md)** · When an agent returns with a tool result, Penny now gives the checkpoint at the end of the prompt a better chance of surviving cache pressure. In [one 192K-token follow-up with Rust TreeCore on both versions](releases/3.5.4/qualification.md#when-the-host-cache-was-full), LeChonk reused 192,384 tokens instead of 34,048. The first token arrived in **0.43 seconds**, down from **10.46 seconds**. [Native upgrades need a Rust cache rebuild](BUILD.md#from-353).
 
-The measurements below come from tagged releases. [Native development preview](#development-preview) builds identify their source revision at startup.
+## Performance
 
 <a id="352-on-one-rtx-pro-6000"></a>
 <a id="generation"></a>
@@ -75,7 +72,7 @@ C1 used one cold prompt and one with 94,208 tokens reused. Concurrent requests e
 
 [Individual coding runs](releases/3.5.2/qualification.md#coding-at-98k) · [C10 through C16 and per-stream measurements](RESULTS.md#coding-at-98k)
 
-[Full results](RESULTS.md) · [3.5.3 qualification](releases/3.5.3/qualification.md) · **[Real-world deployments and independent validation](COMMUNITY-RESULTS.md)**
+[Full results](RESULTS.md) · [3.5.4 qualification](releases/3.5.4/qualification.md) · **[Real-world deployments and independent validation](COMMUNITY-RESULTS.md)**
 
 <a id="what-makes-penny-different"></a>
 <a id="why-this-runtime-exists"></a>
@@ -149,7 +146,7 @@ Penny also shares the mapped draft vocabulary before sizing the cache and packs 
 
 ## Choose a model
 
-The [native development build](BUILD.md#development-checkouts) and the [released Docker image](docker/pennyroyal/README.md) each support both models. The launch profile selects the checkpoint, kernel backends and cache layout.
+The same [native build](BUILD.md#fresh-install) or [Docker image](docker/pennyroyal/README.md) supports both models. The launch profile selects the checkpoint, kernel backends and cache layout.
 
 | On one GPU | Flash-Next | LeChonk |
 |---|---:|---:|
@@ -202,12 +199,6 @@ Use the original **ModelOpt NVFP4** shards. We measured [our OrcaRouter conversi
 
 Allow additional memory for loading the model, the operating system and any RAM-backed embeddings. [Memory planning](docs/architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation) · [Enabling disk persistence on Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts)
 
-## Development preview
-
-[Install from `dev`](BUILD.md#development-checkouts), then [run guided setup](CONFIGURE.md#native-setup). The native banner shows `Penny Royal DEV` and the short revision. Include the full output of `git rev-parse HEAD` in bug reports. [Recent changes on `dev`](https://github.com/jpezzulli/pennyroyal/commits/dev)
-
-The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md) runs the published 3.5.3 release. [Release setup](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch) · [3.5.3 checks](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-353)
-
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
 <a id="model-profiles-and-launch-recipes"></a>
@@ -218,7 +209,7 @@ The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-
 
 ## Build and launch
 
-[Native development build](BUILD.md#development-checkouts) · [Docker](docker/pennyroyal/README.md#get-the-launch-files) · [Setup wizard](CONFIGURE.md) · [Flash-Next](RUN.md#launch-flash-next-with-fr-spec) · [LeChonk](configs/pennyroyal/LECHONK.md#launch-options) · [Clients](CONFIGURATION.md#codex-and-claude-code)
+[Native build](BUILD.md#fresh-install) · [Docker](docker/pennyroyal/README.md#get-the-launch-files) · [Setup wizard](CONFIGURE.md) · [Flash-Next](RUN.md#launch-flash-next-with-fr-spec) · [LeChonk](configs/pennyroyal/LECHONK.md#launch-options) · [Clients](CONFIGURATION.md#codex-and-claude-code)
 
 <a id="whats-new-in-33"></a>
 <a id="whats-new-in-351"></a>
@@ -246,8 +237,8 @@ The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-
 
 | Topic | Guides and records |
 |---|---|
-| Release 3.5.3 | [What changed](releases/3.5.3/README.md) · [Upgrade](releases/3.5.3/README.md#upgrade) · [Package record](releases/3.5.3/release.json) |
-| Qualification | [3.5.3 report](releases/3.5.3/qualification.md) · [Structured results](releases/3.5.3/qualification.json) · [Validation suite](https://github.com/jpezzulli/pennyroyal-validation) · [Coverage and limits](RESULTS.md#configuration-coverage) |
+| Release 3.5.4 | [What changed](releases/3.5.4/README.md) · [Upgrade](releases/3.5.4/README.md#upgrade) · [Package record](releases/3.5.4/release.json) |
+| Qualification | [3.5.4 report](releases/3.5.4/qualification.md) · [Structured results](releases/3.5.4/qualification.json) · [Validation suite](https://github.com/jpezzulli/pennyroyal-validation) · [Coverage and limits](RESULTS.md#configuration-coverage) |
 | Configuration | [Model profiles](docs/models/README.md) · [Settings](CONFIGURATION.md) · [Cache sizing](docs/architecture/MEMORY-AND-PERSISTENCE.md) · [Known limits](LIMITATIONS.md) |
 | Performance | [Benchmarks](RESULTS.md) · [Reasoning and tool use](RESULTS.md#reasoning-and-tools) · [Workload guide](docs/performance/README.md) |
 | Engineering | [Architecture](docs/architecture/README.md) · [Backends](docs/architecture/BACKENDS.md) · [Source history](docs/development/PROVENANCE.md) |

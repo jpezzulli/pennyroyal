@@ -45,9 +45,7 @@ CPU and tested serving on one GPU; 3.5.0 checks launch settings on CPU as well.
 
 ## Serving path (Rust)
 
-The maintained Flash-Next NEXTN launches require the Rust HTTP frontend and
-the Rust cache tree. The old Python HTTP app and the C++ tree are not offered
-there. The frontend enforces the configured API key and can return opt-in
+Flash-Next and LeChonk require [Rust HTTP and Rust TreeCore](../../CONFIGURATION.md#serving-requirements). The frontend enforces the configured API key and can return opt-in
 prompt and response token IDs on a non-streaming chat call. Image placeholders
 are read as typed slots in the request layout, and quoted vision markers in
 message text stay plain text. Rendered token prefixes are reused across

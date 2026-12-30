@@ -4,14 +4,14 @@
 
 ## Choose a model
 
-The same [native development install](../../BUILD.md#development-checkouts) or [Penny Royal image](../../docker/pennyroyal/README.md) runs either model. Pick one at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
+The same [native install](../../BUILD.md#fresh-install) or [Penny Royal image](../../docker/pennyroyal/README.md) runs either model. Pick one at startup. Both answer to `pennyroyal` by default. To switch models, restart the server with the other profile and checkpoint.
 
 | Checkpoint | [Guided setup](../../CONFIGURE.md) | Manual launch |
 |---|---|---|
 | [Qwen3.8 Flash-Next](../../BUILD.md#reference-and-measured-checkpoints) · ModelOpt NVFP4 | `./configure-penny --profile next` | [Native](../../RUN.md#launch-flash-next-with-fr-spec) · [Docker](../../docker/pennyroyal/README.md#flash-next) |
 | [Mistral 5 Nano (LeChonk)](../../configs/pennyroyal/LECHONK.md#what-you-need) · MXFP4, including Heretic | `./configure-penny --profile lechonk` | [Native](../../configs/pennyroyal/LECHONK.md#launch-options) · [Docker](../../docker/pennyroyal/README.md#lechonk-nano) |
 
-For [Docker](../../CONFIGURE.md#container-setup), add `--container` to either setup command. The 3.5.3 wizard handles both profiles. [Upgrading a saved setup](../../CONFIGURE.md#upgrading-from-352)
+For [Docker](../../CONFIGURE.md#container-setup), add `--container` to either setup command. The 3.5.4 wizard handles both profiles. [Upgrading a saved setup](../../CONFIGURE.md#upgrading-from-353)
 
 ## Build and launch
 

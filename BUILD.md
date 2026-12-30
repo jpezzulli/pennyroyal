@@ -6,13 +6,13 @@ Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 [LeChonk Nano](configs/pennyroyal/LECHONK.md) on RTX PRO 6000 Blackwell. Choose a [fresh install](#fresh-install) or
 [update an existing install](#update-an-existing-install).
 
-Install Penny Royal 3.5.3 from the `pennyroyal-v3.5.3` ref used below.
-[Release notes](releases/3.5.3/README.md) · [Release record](releases/3.5.3/release.json)
+Install Penny Royal 3.5.4 from the `pennyroyal-v3.5.4` ref used below.
+[Release notes](releases/3.5.4/README.md) · [Release record](releases/3.5.4/release.json)
 
 If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
 The [guided setup](CONFIGURE.md#before-you-start) handles both models.
 
-Penny Royal 3.5.3 uses four compiled modules. Set
+Penny Royal 3.5.4 uses four compiled modules. Set
 `SGLANG_BUILD_RUST_EXTS=_server` before the first editable install to
 build the Rust HTTP server. Two more scripts install the Rust cache tree
 and the pair of W4 sampling libraries. Both installation paths below include
@@ -79,7 +79,7 @@ For the **stable release**, check out the release tag in Bash, then continue
 with the native build steps in the same shell.
 
 ```bash
-RELEASE_REF='pennyroyal-v3.5.3'
+RELEASE_REF='pennyroyal-v3.5.4'
 git clone https://github.com/jpezzulli/pennyroyal.git pennyroyal
 cd pennyroyal
 git fetch origin tag "$RELEASE_REF"
@@ -151,7 +151,7 @@ your installed version. For releases older than 3.1.7,
 
 ```bash
 cd /path/to/pennyroyal
-RELEASE_REF='pennyroyal-v3.5.3'
+RELEASE_REF='pennyroyal-v3.5.4'
 git fetch origin tag "$RELEASE_REF"
 git switch --detach "$RELEASE_REF"
 source .venv/bin/activate
@@ -161,37 +161,44 @@ export SGLANG_BUILD_RUST_EXTS=_server   # the editable rebuild builds the Rust H
 ```
 
 For upgrades that require a rebuild, use the [fresh install prerequisites](#prerequisites).
-From 3.5.2, [verify your existing installation and restart](#from-352).
+From 3.5.3 or 3.5.2, [rebuild the Rust cache module](#from-353) before restarting.
 
-From 3.5.1 or 3.5.0, go to [the HTTP rebuild](#from-351). For older installations, install
+From 3.5.1 or 3.5.0, [rebuild both Rust modules](#from-351). For older installations, install
 the tokenizer package explicitly because the editable rebuild skips dependency resolution.
 
 ```bash
 uv pip install --python .venv/bin/python 'mistral-common==1.13.0'
 ```
 
-### From 3.5.2
+<a id="from-352"></a>
 
-Both changes are in Python. If you use the editable install in the same checkout, keep its virtual environment and compiled modules. After the [common checkout steps](#update-an-existing-install), verify the version and imported files.
+### From 3.5.3
+
+The same steps apply to 3.5.2. Both models need a new **Rust cache module**. It tells the cache which checkpoints ended a prompt. A previous `mem_cache.so` lacks that operation even if Python can import it.
+
+After the [common checkout steps](#update-an-existing-install), run these commands in the same checkout and virtual environment. Keep the Rust HTTP server, W4 sampler pair and FlashInfer module.
 
 ```bash
-test "$(cat configs/pennyroyal/pennyroyal.version)" = 3.5.3
-.venv/bin/python -c "import pathlib, torch, sglang, sglang.srt.rust_extensions._server as http; print(pathlib.Path(sglang.__file__).resolve(), http.__file__)"
+test "$(cat configs/pennyroyal/pennyroyal.version)" = 3.5.4
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py --check
+.venv/bin/python -c 'import pathlib, torch, sglang, sglang.srt.rust_extensions._server as http; print(pathlib.Path(sglang.__file__).resolve(), http.__file__)'
 ```
 
-Both paths should point into this checkout. [Restart Penny](#restart-penny) and check the **Penny Royal 3.5.3** banner. If you moved to a different checkout or changed environments, use the [fresh install steps](#fresh-install).
+Check that both paths point into the updated checkout. [Restart Penny](#restart-penny) and look for **Penny Royal 3.5.4** and **Tree Core: RustUnifiedTreeCore**. If you moved the checkout or changed environments, use the [fresh installation steps](#fresh-install).
 
 <a id="from-350"></a>
 
 ### From 3.5.1
 
-The same steps apply to 3.5.0. After the [common checkout steps](#update-an-existing-install), rebuild the Rust HTTP server for the new thinking-budget handling. The Python package pins, Rust cache tree, compact sampler and FlashInfer binaries carry over when you keep the same checkout and environment. For video, keep the matching [FFmpeg development headers](#optional-video-support) installed during the rebuild.
+The same steps apply to 3.5.0. After the [common checkout steps](#update-an-existing-install), rebuild the Rust HTTP server and cache tree. The Python package pins, compact sampler and FlashInfer binaries carry over when you keep the same checkout and environment. For video, keep the matching [FFmpeg development headers](#optional-video-support) installed during the rebuild.
 
 ```bash
-test "$(cat configs/pennyroyal/pennyroyal.version)" = 3.5.3
+test "$(cat configs/pennyroyal/pennyroyal.version)" = 3.5.4
 export SGLANG_BUILD_RUST_EXTS=_server
 uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e python
 .venv/bin/python -c 'import pathlib, torch, sglang, sglang.srt.rust_extensions._server as http; print(pathlib.Path(sglang.__file__).resolve(), http.__file__)'
+.venv/bin/python scripts/pennyroyal/rust_tree/install.py
 .venv/bin/python scripts/pennyroyal/rust_tree/install.py --check
 .venv/bin/python scripts/pennyroyal/w4_sampler/install.py --check
 .venv/bin/python scripts/pennyroyal/flashinfer/install.py --check
@@ -199,7 +206,7 @@ uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e pyth
 
 Check the printed module paths against the updated checkout. If you moved directories or a check fails, follow the [fresh installation steps](#fresh-install). Keep your old environment with its original checkout for rollback.
 
-Refresh any copied launcher and [check your saved setup](CONFIGURE.md#update-the-setup-files). For Nano, keep the model and map, check the [host budget](configs/pennyroyal/LECHONK.md#two-gpus) and expect a fresh [disk namespace](configs/pennyroyal/LECHONK.md#data-and-cache-restarts). [Restart Penny](#restart-penny), allow new kernels to compile on first use and check the **Penny Royal 3.5.3** banner.
+Refresh any copied launcher and [check your saved setup](CONFIGURE.md#update-the-setup-files). For Nano, keep the model and map, check the [host budget](configs/pennyroyal/LECHONK.md#two-gpus) and expect a fresh [disk namespace](configs/pennyroyal/LECHONK.md#data-and-cache-restarts). [Restart Penny](#restart-penny), allow new kernels to compile on first use and check the **Penny Royal 3.5.4** banner.
 
 ### From 3.3.1 or 3.3.0
 
@@ -235,11 +242,11 @@ limits. The 3.5 recipes call `sglang serve` and accept command-line options.
 For an external environment, set `SGLANG_EXE` to its `bin/sglang`. With
 only `PYTHON` set, the recipe uses the adjacent `sglang`. Otherwise it uses
 the checkout’s `.venv`. [Restart Penny](#restart-penny) and check the
-**Penny Royal 3.5.3** banner and the [effective settings](RUN.md#startup-checks).
+**Penny Royal 3.5.4** banner and the [effective settings](RUN.md#startup-checks).
 
 ### From 3.2.2
 
-3.5.3 keeps the same FlashInfer `0.7.5.post1` pin and the same SM120 module a
+3.5.4 keeps the same FlashInfer `0.7.5.post1` pin and the same SM120 module a
 3.2.2 build already compiled, so no FlashInfer step is needed. What is new is
 the set of native modules a 3.2.2 build did not carry: rebuild the editable
 package so it picks up the Rust HTTP module (`SGLANG_BUILD_RUST_EXTS` was
@@ -319,7 +326,7 @@ HTTP module is the editable install's own output:
 .venv/bin/python -c "import torch, sglang.srt.rust_extensions._server"
 ```
 
-3.5.3 keeps the FlashInfer `0.7.5.post1` family and patches used by 3.3.0.
+3.5.4 keeps the FlashInfer `0.7.5.post1` family and patches used by 3.3.0.
 The [3.3.0 performance measurements](RESULTS.md#penny-royal-33) used CUDA 13.4.92.
 
 Continue with [Restart Penny](#restart-penny).
@@ -509,7 +516,7 @@ the packaged environment.
 
 The [3.5.0 dependency baseline](docker/pennyroyal/native-baseline.json) covers
 232 distributions. The image excludes 14 development tools and adds the
-pinned `types-PyYAML` package. See the [release record](releases/3.5.3/release.json).
+pinned `types-PyYAML` package. See the [release record](releases/3.5.4/release.json).
 
 <a id="operator-tuning"></a>
 

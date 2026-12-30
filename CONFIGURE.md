@@ -1,10 +1,5 @@
 # Guided setup for Penny Royal
 
-On `dev`, [build the native preview](BUILD.md#development-checkouts) and run
-the wizard from this checkout. Native startup reports `Penny Royal DEV` with
-the source revision. Docker uses the [published 3.5.3 image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md)
-by default.
-
 Run `./configure-penny` for a native installation or
 `./configure-penny --container` for Docker. Choose the model family, then
 point setup at the directory containing your weights.
@@ -26,17 +21,21 @@ Have Python 3 and a Penny Royal checkout. For native use, finish the
 prepare Docker/NVIDIA support and model/cache directories as described in the
 [container guide](docker/pennyroyal/README.md).
 
-## Upgrading from 3.5.2
+<a id="upgrading-from-352"></a>
 
-Keep your model and saved settings. For an [editable native install](BUILD.md#from-352), switch to the new tag in place and restart. For Docker, [regenerate your launch folder](#update-the-setup-files) with the new setup tool and update any saved image pin to `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. An explicit pin takes precedence over the default.
+## Upgrading from 3.5.3
+
+The same steps apply to 3.5.2. Keep your checkpoint, map and cache sizes. For an [editable native install](BUILD.md#from-353), switch to the new tag and rebuild `mem_cache.so` before restarting. For Docker, [regenerate your launch folder](#update-the-setup-files) with the updated setup tool and change any saved image pin to `ghcr.io/jpezzulli/pennyroyal:v3.5.4`. An explicit pin takes precedence over the default.
+
+Both profiles select Rust HTTP and Rust TreeCore. If you used server certificate options in a custom launch command, move TLS to a reverse proxy before the upgrade.
 
 ## Upgrading from 3.5.1
 
-Keep a copy of your configuration and [rebuild native HTTP](BUILD.md#from-351) or [regenerate your Docker folder](#update-the-setup-files) with the 3.5.3 setup files. An old image pin still selects that image. For Nano, the [default draft settings](configs/pennyroyal/LECHONK.md#qualified-profile) include the coding map and rejection sampling. Check saved overrides before starting.
+Keep a copy of your configuration and [rebuild both Rust modules](BUILD.md#from-351) or [regenerate your Docker folder](#update-the-setup-files) with the 3.5.4 setup files. An old image pin still selects that image. For Nano, the [default draft settings](configs/pennyroyal/LECHONK.md#qualified-profile) include the coding map and rejection sampling. Check saved overrides before starting.
 
 ## Upgrading from 3.5.0
 
-Use the wizard from the [3.5.3 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.3.zip)
+Use the wizard from the [3.5.4 source archive](https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.4.zip)
 or the checkout used for your [native upgrade](BUILD.md#update-an-existing-install).
 It includes both model profiles and accepts image pins by tag or digest.
 
@@ -51,12 +50,12 @@ It includes both model profiles and accepts image pins by tag or digest.
 
 ## Upgrading from 3.3.1
 
-| How you start Penny | What to do on 3.5.3 |
+| How you start Penny | What to do on 3.5.4 |
 |---|---|
 | Native `./run-penny --config` | Keep the saved `next` file. After the [native rebuild](BUILD.md#from-331-or-330), run the same command with `--check`. |
 | Native script you maintain | Follow the [before and after example](RUN.md#before-and-after). The new recipe accepts options directly. |
 | Docker folder from setup | [Update any image pin and regenerate the folder](#update-the-setup-files). Use the new folder's `run.sh` and `config/` together. |
-| Docker folder you maintain | Download the [3.5.3 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
+| Docker folder you maintain | Download the [3.5.4 files](docker/pennyroyal/README.md#get-the-launch-files) into a fresh folder and transfer your settings. |
 
 On native installs, `run-penny` reads the saved file. To pass switches
 such as `--model-path` and `--hicache-size` directly, use the
@@ -101,7 +100,7 @@ The checkout's `.venv` is the default.
 ```
 
 To go straight to LeChonk, run `./configure-penny --container --profile lechonk`.
-Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.3`.
+Both profiles default to `ghcr.io/jpezzulli/pennyroyal:v3.5.4`.
 
 To keep a specific build, enter the full image reference under **Advanced**
 (`PENNYROYAL_IMAGE`). Use the full image name with its `@sha256:` digest. See the [container guide](docker/pennyroyal/README.md#start-and-verify).
@@ -232,7 +231,7 @@ MAX_MAMBA_CACHE_SIZE=
 ```
 
 For Docker, set `PENNYROYAL_IMAGE=` in that copy to use the release image
-even if your shell exports an older pin. Run this from the 3.5.3 checkout or extracted 3.5.3 archive.
+even if your shell exports an older pin. Run this from the 3.5.4 checkout or extracted 3.5.4 archive.
 
 ```bash
 ./configure-penny --container --config /path/to/copied.env

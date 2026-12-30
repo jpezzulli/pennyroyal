@@ -2,7 +2,7 @@
 
 # Real-world deployments and independent validation
 
-[Penny Royal](README.md) · [Release benchmarks](RESULTS.md) · [Qualification](releases/3.5.3/qualification.md) · [Share a field report](#share-a-field-report)
+[Penny Royal](README.md) · [Release benchmarks](RESULTS.md) · [Qualification](releases/3.5.4/qualification.md) · [Share a field report](#share-a-field-report)
 
 These reports describe what teams run on their own hardware, which settings they chose and what changed in day-to-day use. Each report identifies its source. The [release archive](releases/README.md) holds the project’s own qualification results.
 

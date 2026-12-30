@@ -2,8 +2,6 @@
 
 [Home](../README.md) · [Model guide](models/README.md) · [Performance](performance/README.md) · [Releases](../releases/README.md)
 
-**Development preview.** [Build from dev](../BUILD.md#development-checkouts) for the native preview. The [published Docker image](../docker/pennyroyal/README.md) and release measurements cover their stated releases.
-
 ## Get running
 
 Choose a checkpoint, then choose the native build or the published Docker image. The same installation runs either model. Pick the profile at startup.
@@ -14,10 +12,10 @@ Choose a checkpoint, then choose the native build or the published Docker image.
 | **Mistral 5 Nano (LeChonk)** | [Native MXFP4](../configs/pennyroyal/LECHONK.md#what-you-need) | [Nano launch options](../configs/pennyroyal/LECHONK.md#launch-options) | [Nano startup](../docker/pennyroyal/README.md#lechonk-nano) |
 
 1. Check [hardware and software requirements](../BUILD.md#prerequisites) and [host memory](architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation).
-2. [Install the native preview](../BUILD.md#development-checkouts) or [get the Docker launch files](../docker/pennyroyal/README.md#get-the-launch-files).
+2. [Install natively](../BUILD.md#fresh-install) or [get the Docker launch files](../docker/pennyroyal/README.md#get-the-launch-files).
 3. Use [guided setup](../CONFIGURE.md) or the launch instructions above. [Send a first request](../RUN.md#smoke-through-the-normal-api).
 
-Already running Penny? Check the [3.5.3 upgrade steps](../releases/3.5.3/README.md#upgrade) and [saved settings](../CONFIGURE.md#changing-an-existing-configuration).
+Already running Penny? Check the [3.5.4 upgrade steps](../releases/3.5.4/README.md#upgrade) and [saved settings](../CONFIGURE.md#changing-an-existing-configuration).
 
 ## Operate a server
 

@@ -1,6 +1,6 @@
 # LeChonk 64K FR-Spec maps
 
-The Penny Royal 3.5.3 Nano launchers select the **coding map** by default. Both the native checkout and the image include the 65,536 ordered token IDs. The target still checks all 262,144 tokens. The commands below reproduce the map or build the original variant for comparison.
+The Penny Royal 3.5.4 Nano launchers select the **coding map** by default. Both the native checkout and the image include the 65,536 ordered token IDs. The target still checks all 262,144 tokens. The commands below reproduce the map or build the original variant for comparison.
 
 ## Prepare the seed and checkpoint
 
