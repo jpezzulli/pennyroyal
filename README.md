@@ -30,7 +30,7 @@ For [Docker](CONFIGURE.md#container-setup), add `--container` to either setup co
 
 **These optimizations ship on by default.** Select LeChonk and point Penny at your checkpoint. The native and Docker launchers use the bundled 64K coding map, fixed W4 and rejection sampling. The draft uses FP8 weights for its output projection and shares the vocabulary before Penny sizes the cache.
 
-**5,047,360 GPU KV tokens shared across eight slots.** That’s 594,176 more than 3.5.1 on the same card. A single request can still use up to 1,048,576 tokens including the answer. [GPU and host memory](QUALIFICATION_3.5.2.md#settings)
+**5,047,360 GPU KV tokens shared across eight slots.** That’s 594,176 more than 3.5.1 on the same card. A single request can still use up to 1,048,576 tokens including the answer. [GPU and host memory](releases/3.5.2/qualification.md#settings)
 
 In 3.5.0 we sent **1,000,000 uncached tokens in a single request**. Nano found all three keys we’d buried in the text. The first token reached the client in **84.06 seconds**. [The million-token run](QUALIFICATION_3.5.0.md#long-context)
 
@@ -45,9 +45,9 @@ In 3.5.0 we sent **1,000,000 uncached tokens in a single request**. Nano found a
 
 | Release notes | Highlights |
 |---|---|
-| [3.5.3](RELEASE_NOTES_3.5.3.md) | Nano can reason before returning JSON even when you omit the thinking budget. On two GPUs, a successful cache retry now clears the original CUDA error. |
-| [3.5.2](RELEASE_NOTES_3.5.2.md) | Faster Nano generation, more room for long conversations and per-request thinking budgets on both models. |
-| [3.5.1](RELEASE_NOTES_3.5.1.md) | Lower memory use for image-heavy chats, one shared host cache budget for Nano on two GPUs and a new Docker image name. |
+| [3.5.3](releases/3.5.3/README.md) | Nano can reason before returning JSON even when you omit the thinking budget. On two GPUs, a successful cache retry now clears the original CUDA error. |
+| [3.5.2](releases/3.5.2/README.md) | Faster Nano generation, more room for long conversations and per-request thinking budgets on both models. |
+| [3.5.1](releases/3.5.1/README.md) | Lower memory use for image-heavy chats, one shared host cache budget for Nano on two GPUs and a new Docker image name. |
 
 **Upgrading to 3.5.3?** From 3.5.2, [switch your editable checkout and restart](BUILD.md#from-352). From 3.5.0 or 3.5.1, [rebuild the native HTTP server](BUILD.md#from-351). For Docker, [update the image and host files together](CONFIGURE.md#upgrading-from-352).
 
@@ -63,7 +63,7 @@ In 3.5.0 we sent **1,000,000 uncached tokens in a single request**. Nano found a
 
 Mistral calls a 95-billion-parameter model Nano. We call it LeChonk.
 
-At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said we’d try Nano next. I wanted to see whether we could fit the full context on one card, keep several coding agents moving and pick up their conversations after a restart. Here’s what we got working.
+At the end of [3.3](releases/3.3.0/README.md#where-flash-next-goes-from-here) I said we’d try Nano next. I wanted to see whether we could fit the full context on one card, keep several coding agents moving and pick up their conversations after a restart. Here’s what we got working.
 
 - **A million tokens on one GPU.** Nano’s sparse attention uses an index to choose which parts of the conversation to read. Our bundled B12x kernels score earlier positions and pick up to 2,048 for each query. Each of the four positions checked together during single-request generation can choose a different set. [How the indexer works](BACKENDS.md#lechonk-nano)
 - **Eight active requests.** Penny runs the model’s packed MXFP4 experts on Blackwell, uses MXFP8 for expert computation while reading the prompt, and stores both target and draft KV in FP8. Automatic sizing gives the requests a shared pool, so a long conversation can use space that shorter ones leave free.
@@ -79,18 +79,18 @@ At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said
 - **Images, video and tool results.** Claude Code can ask about a JPEG returned by Read. Codex can resume a conversation with page selections between tool calls. The Rust server also handles inline GIF and WebP and can sample frames from [video in Chat Completions](CONFIGURATION.md#video-input).
 - **Editable launchers.** Both native recipes put the `sglang serve` settings together. Choose the number of active requests and recurrent state slots independently. Penny sizes the GPU KV cache automatically unless you supply a cap.
 
-[3.5.0 update instructions](RELEASE_NOTES_3.5.0.md#update) · [3.3.1 notes](RELEASE_NOTES_3.3.1.md) · [3.3 release notes](RELEASE_NOTES_3.3.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
+[3.5.0 update instructions](RELEASE_NOTES_3.5.0.md#update) · [3.3.1 notes](releases/3.3.1/README.md) · [3.3 release notes](releases/3.3.0/README.md) · [All releases](https://github.com/jpezzulli/pennyroyal/releases)
 
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
 ## Performance
 
-[3.5.2 qualification](QUALIFICATION_3.5.2.md) · [Machine-readable measurements](qualification-3.5.2.json) · [3.5.1 reference](QUALIFICATION_3.5.1.md)
+[3.5.2 qualification](releases/3.5.2/qualification.md) · [Machine-readable measurements](releases/3.5.2/qualification.json) · [3.5.1 reference](releases/3.5.1/qualification.md)
 
 ### 3.5.2 on one RTX PRO 6000
 
-**Coding at 98K.** LeChonk averaged [245.88 tok/s for one request, 798.66 across six and 961.85 across eight](QUALIFICATION_3.5.2.md#coding-at-98k). With 16 requests running together, throughput reached **1,261 tok/s** on average and peaked at **1,372 tok/s**. [Full results](RESULTS.md#coding-at-98k)
+**Coding at 98K.** LeChonk averaged [245.88 tok/s for one request, 798.66 across six and 961.85 across eight](releases/3.5.2/qualification.md#coding-at-98k). With 16 requests running together, throughput reached **1,261 tok/s** on average and peaked at **1,372 tok/s**. [Full results](RESULTS.md#coding-at-98k)
 
 | Concurrency | Aggregate tok/s | Peak tok/s | Median tok/s per stream | Intervals |
 |---|---:|---:|---:|---:|
@@ -110,15 +110,15 @@ At the end of [3.3](RELEASE_NOTES_3.3.md#where-flash-next-goes-from-here) I said
 | Nano | 6 | 646.96 | 683.85 / 833.74 | +5.70% | 137 | 0.708 s |
 | Nano | 8 | 759.00 | 805.99 / 1,037.16 | +6.19% | 154 | 0.518 s |
 
-Rates are aggregate over complete intervals while every listed request was generating. Flash-Next loaded kernels during the first concurrent batch. Its warmer 3.5.1 repeats averaged 227.82 and 683.29 tok/s at one and six requests. [Method and timings](QUALIFICATION_3.5.2.md#generation)
+Rates are aggregate over complete intervals while every listed request was generating. Flash-Next loaded kernels during the first concurrent batch. Its warmer 3.5.1 repeats averaged 227.82 and 683.29 tok/s at one and six requests. [Method and timings](releases/3.5.2/qualification.md#generation)
 
-**Returning to a 64K conversation.** After GPU eviction, the first token arrived in 0.192 s on Flash-Next and 0.294 s on Nano from RAM. After a restart, disk restores took 4.820 s and 1.426 s to first token. [Hits, edits and concurrent writes](QUALIFICATION_3.5.2.md#cache-recovery)
+**Returning to a 64K conversation.** After GPU eviction, the first token arrived in 0.192 s on Flash-Next and 0.294 s on Nano from RAM. After a restart, disk restores took 4.820 s and 1.426 s to first token. [Hits, edits and concurrent writes](releases/3.5.2/qualification.md#cache-recovery)
 
-**Starting with an uncached prompt.** Flash-Next processed 489,921 tokens in 38.237 s and Nano processed 489,874 in 33.759 s. The first token reached the LAN client in 39.868 s and 34.394 s respectively. Both models recovered all three keys. [Both long prefixes](QUALIFICATION_3.5.2.md#cold-prefix-prefill)
+**Starting with an uncached prompt.** Flash-Next processed 489,921 tokens in 38.237 s and Nano processed 489,874 in 33.759 s. The first token reached the LAN client in 39.868 s and 34.394 s respectively. Both models recovered all three keys. [Both long prefixes](releases/3.5.2/qualification.md#cold-prefix-prefill)
 
 ### 3.5.1 on one RTX PRO 6000
 
-[Previous writing, image and cache measurements](QUALIFICATION_3.5.1.md) · [3.5.1 JSON](qualification-3.5.1.json)
+[Previous writing, image and cache measurements](releases/3.5.1/qualification.md) · [3.5.1 JSON](releases/3.5.1/qualification.json)
 
 ### 3.5.0 reference runs
 
@@ -176,11 +176,11 @@ For real application workloads, our [December 3 runs on 3.2.0](RESULTS.md#decode
 
 ## Qualification
 
-**3.5.3 passed focused checks on native and [Docker](QUALIFICATION_3.5.3.md#hosted-image).** Both profiles started, streamed a correct answer and used a tool result on the next turn. Nano returned valid JSON in all 12 native cases and four container checks. It solved the counting task in all six runs with the budget omitted or set to 4,096. [Results and tight-budget cases](QUALIFICATION_3.5.3.md)
+**3.5.3 passed focused checks on native and [Docker](releases/3.5.3/qualification.md#hosted-image).** Both profiles started, streamed a correct answer and used a tool result on the next turn. Nano returned valid JSON in all 12 native cases and four container checks. It solved the counting task in all six runs with the budget omitted or set to 4,096. [Results and tight-budget cases](releases/3.5.3/qualification.md)
 
-**3.5.2 passed focused native and local container checks.** On one RTX PRO 6000, both models recovered edited and original conversations from RAM and disk and honored per-request thinking budgets. Both ran from the [same local image](QUALIFICATION_3.5.2.md#container-verification), matched their native KV capacity and completed the dependent tool and image checks. CPU and Gloo checks covered two-rank behavior. [Timing tables and limits](QUALIFICATION_3.5.2.md) · [Package status](release-3.5.2.json)
+**3.5.2 passed focused native and local container checks.** On one RTX PRO 6000, both models recovered edited and original conversations from RAM and disk and honored per-request thinking budgets. Both ran from the [same local image](releases/3.5.2/qualification.md#container-verification), matched their native KV capacity and completed the dependent tool and image checks. CPU and Gloo checks covered two-rank behavior. [Timing tables and limits](releases/3.5.2/qualification.md) · [Package status](releases/3.5.2/release.json)
 
-**3.5.1 passed focused native and container testing.** We ran both models on the [same hosted image](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) after checking the local build. [Boot and request times](QUALIFICATION_3.5.1.md#container-verification) Both profiles completed the dependent tool and vision checks. We tested cache recovery on one GPU and checked two-rank behavior with CPU and Gloo. [Full timing tables](QUALIFICATION_3.5.1.md) · [Package status](release-3.5.1.json)
+**3.5.1 passed focused native and container testing.** We ran both models on the [same hosted image](https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822) after checking the local build. [Boot and request times](releases/3.5.1/qualification.md#container-verification) Both profiles completed the dependent tool and vision checks. We tested cache recovery on one GPU and checked two-rank behavior with CPU and Gloo. [Full timing tables](releases/3.5.1/qualification.md) · [Package status](releases/3.5.1/release.json)
 
 For 3.5.0 we ran **Codex, Claude Code, Open WebUI and Pi** against both models. Codex and Claude Code recalled a value after we deleted the file they had read. On one Nano request containing a JPEG from Claude Code, Penny counted 2,692 input tokens. On replay it reused 2,688 tokens and processed four new ones.
 
@@ -345,13 +345,13 @@ I have one RTX PRO 6000 here. **[thatcori and Paulo (@paulorsjr)](COMMUNITY-RESU
 | Try guided setup | [Guided configurator](CONFIGURE.md) |
 | Watch a running server in Grafana | [Optional Grafana Live push](configs/pennyroyal/GRAFANA-LIVE.md) |
 | Understand the FP8 and SSD options | [Online FP8](FP8.md) · [NVMe PLE](NVME-PLE.md) |
-| Inspect 3.5.3 qualification | [Focused checks](QUALIFICATION_3.5.3.md) · [JSON](qualification-3.5.3.json) |
-| Inspect 3.5.2 qualification | [Point-release tests](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) |
-| Inspect 3.5.1 qualification | [Point-release tests](QUALIFICATION_3.5.1.md) · [JSON](qualification-3.5.1.json) |
+| Inspect 3.5.3 qualification | [Focused checks](releases/3.5.3/qualification.md) · [JSON](releases/3.5.3/qualification.json) |
+| Inspect 3.5.2 qualification | [Point-release tests](releases/3.5.2/qualification.md) · [JSON](releases/3.5.2/qualification.json) |
+| Inspect 3.5.1 qualification | [Point-release tests](releases/3.5.1/qualification.md) · [JSON](releases/3.5.1/qualification.json) |
 | Inspect 3.5.0 qualification | [Full qualification report](QUALIFICATION_3.5.0.md) · [Machine-readable results (JSON)](qualification-3.5.0.json) |
 | See measurements | [Results and history](RESULTS.md) · [Community reports](COMMUNITY-RESULTS.md) |
 | Read the implementation details | [Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md) |
-| Check changes and source lineage | [3.5.3 notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
+| Check changes and source lineage | [3.5.3 notes](releases/3.5.3/README.md) · [Release record](releases/3.5.3/release.json) · [History](CHANGES.md) · [Provenance](PROVENANCE.md) |
 | Check known issues | [Limitations](LIMITATIONS.md) · [Open issues](https://github.com/jpezzulli/pennyroyal/issues) |
 | Use an AI assistant for setup | [llms.txt](llms.txt) |
 

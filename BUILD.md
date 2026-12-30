@@ -7,7 +7,7 @@ Build Penny Royal for Flash-Next ModelOpt NVFP4 or
 [update an existing install](#update-an-existing-install).
 
 Install Penny Royal 3.5.3 from the `pennyroyal-v3.5.3` ref used below.
-[Release notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json)
+[Release notes](releases/3.5.3/README.md) · [Release record](releases/3.5.3/release.json)
 
 If you maintain your own startup script, see [the launcher changes](RUN.md#upgrading-your-launcher).
 The [guided setup](CONFIGURE.md#before-you-start) handles both models.
@@ -509,7 +509,7 @@ the packaged environment.
 
 The [3.5.0 dependency baseline](docker/pennyroyal/native-baseline.json) covers
 232 distributions. The image excludes 14 development tools and adds the
-pinned `types-PyYAML` package. See the [release record](release-3.5.3.json).
+pinned `types-PyYAML` package. See the [release record](releases/3.5.3/release.json).
 
 <a id="operator-tuning"></a>
 

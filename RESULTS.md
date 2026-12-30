@@ -13,17 +13,17 @@ The older H3PO raw table remains at its existing link.
 
 ## Penny Royal 3.5.3
 
-On December 29 both models passed the [hosted image checks](QUALIFICATION_3.5.3.md#hosted-image). On the native build, both started on one RTX PRO 6000, streamed the correct answer and used a tool result in the next turn. Nano returned valid JSON on all 12 requests. It counted correctly on all six runs with the thinking budget omitted or set to 4,096. With zero or one reasoning token, all four counts were wrong. Two direct-answer controls passed.
+On December 29 both models passed the [hosted image checks](releases/3.5.3/qualification.md#hosted-image). On the native build, both started on one RTX PRO 6000, streamed the correct answer and used a tool result in the next turn. Nano returned valid JSON on all 12 requests. It counted correctly on all six runs with the thinking budget omitted or set to 4,096. With zero or one reasoning token, all four counts were wrong. Two direct-answer controls passed.
 
-[Startup times and focused checks](QUALIFICATION_3.5.3.md) · [JSON](qualification-3.5.3.json) · [Release notes](RELEASE_NOTES_3.5.3.md) · [3.5.2 speed and cache measurements](#penny-royal-352)
+[Startup times and focused checks](releases/3.5.3/qualification.md) · [JSON](releases/3.5.3/qualification.json) · [Release notes](releases/3.5.3/README.md) · [3.5.2 speed and cache measurements](#penny-royal-352)
 
 ## Penny Royal 3.5.2
 
-[Native qualification](QUALIFICATION_3.5.2.md) · [JSON](qualification-3.5.2.json) · [Release notes](RELEASE_NOTES_3.5.2.md)
+[Native qualification](releases/3.5.2/qualification.md) · [JSON](releases/3.5.2/qualification.json) · [Release notes](releases/3.5.2/README.md)
 
 ### Coding at 98K
 
-**LeChonk averaged 245.88 tok/s at C1 and 1,261 tok/s at C16** on one 96 GB RTX PRO 6000. The [first runs](QUALIFICATION_3.5.2.md#coding-at-98k) averaged 798.66 tok/s across six requests and 961.85 across eight. Each concurrent request reused 97,920 prompt tokens and reached its 2,048-token cap. On December 28 we extended the series to 16 concurrent requests with fixed W4, the 64K coding map, rejection sampling and xhigh reasoning.
+**LeChonk averaged 245.88 tok/s at C1 and 1,261 tok/s at C16** on one 96 GB RTX PRO 6000. The [first runs](releases/3.5.2/qualification.md#coding-at-98k) averaged 798.66 tok/s across six requests and 961.85 across eight. Each concurrent request reused 97,920 prompt tokens and reached its 2,048-token cap. On December 28 we extended the series to 16 concurrent requests with fixed W4, the 64K coding map, rejection sampling and xhigh reasoning.
 
 | Concurrency | Aggregate tok/s | Peak tok/s | Median tok/s per stream | Intervals |
 |---|---:|---:|---:|---:|
@@ -49,9 +49,9 @@ December 27, 2026. Native Rust, one RTX PRO 6000, TP1 fixed W4, xhigh, 48 GB HiC
 | Nano | 6 | 646.96 | 683.85 / 833.74 | +5.70% | 137 | 0.708 s |
 | Nano | 8 | 759.00 | 805.99 / 1,037.16 | +6.19% | 154 | 0.518 s |
 
-The same writing requests supplied the 3.5.1 reference. Flash-Next also had warmer 3.5.1 runs of 227.82 and 683.29 tok/s at one and six requests. [Exact intervals, wall time and input processing](QUALIFICATION_3.5.2.md#generation)
+The same writing requests supplied the 3.5.1 reference. Flash-Next also had warmer 3.5.1 runs of 227.82 and 683.29 tok/s at one and six requests. [Exact intervals, wall time and input processing](releases/3.5.2/qualification.md#generation)
 
-[Previous results and launch details](QUALIFICATION_3.5.1.md#generation)
+[Previous results and launch details](releases/3.5.1/qualification.md#generation)
 
 ### KV capacity and restore
 
@@ -60,11 +60,11 @@ The same writing requests supplied the 3.5.1 reference. Flash-Next also had warm
 | Flash-Next | 1,513,408 | 2,591,680 | 524,288 | 0.192229 s | 4.820441 s |
 | Nano | 5,047,360 | 7,419,392 | 1,048,576 | 0.293893 s | 1.426187 s |
 
-Nano gained 594,176 GPU and 186,688 host slots over 3.5.1. Flash-Next reused 63,872 tokens and Nano reused 63,808 on both replays. [Edited prefixes, original forks and concurrent I/O](QUALIFICATION_3.5.2.md#cache-recovery)
+Nano gained 594,176 GPU and 186,688 host slots over 3.5.1. Flash-Next reused 63,872 tokens and Nano reused 63,808 on both replays. [Edited prefixes, original forks and concurrent I/O](releases/3.5.2/qualification.md#cache-recovery)
 
 ## Penny Royal 3.5.1
 
-[Point-release qualification](QUALIFICATION_3.5.1.md) · [Structured results](qualification-3.5.1.json) · [Package record](release-3.5.1.json)
+[Point-release qualification](releases/3.5.1/qualification.md) · [Structured results](releases/3.5.1/qualification.json) · [Package record](releases/3.5.1/release.json)
 
 ### Long-form decode and cache reuse
 
@@ -83,9 +83,9 @@ We repeated the 3.5.0 long-form writing tasks on December 27 with xhigh reasonin
 
 Rates count complete intervals with every listed request generating. The first six-request Flash-Next batch saw a long delay as kernels loaded. Median time to first token fell from **15.691 s to 0.455 s** on repeat. The original batch reused zero tokens, the repeat 64 per request. At seven requests, throughput averaged **3.05% below** 3.5.0.
 
-**Returning to a 64K conversation.** After eviction from GPU memory, the first token arrived in **0.253 s on Flash-Next** and **0.290 s on Nano** from RAM. After restarting the server and loading from disk, those times were **3.676 s** and **1.321 s**. [Restore checks, edited turns and concurrent writes](QUALIFICATION_3.5.1.md#cache-recovery)
+**Returning to a 64K conversation.** After eviction from GPU memory, the first token arrived in **0.253 s on Flash-Next** and **0.290 s on Nano** from RAM. After restarting the server and loading from disk, those times were **3.676 s** and **1.321 s**. [Restore checks, edited turns and concurrent writes](releases/3.5.1/qualification.md#cache-recovery)
 
-**Starting with an uncached prompt.** Flash-Next processed 489,921 tokens in **35.421 s** and Nano processed 489,874 in **33.717 s**. The first token reached the LAN client in 37.487 s and 34.355 s respectively. Both found all three keys. [Exact timings and the disk limit comparison](QUALIFICATION_3.5.1.md#cold-prefix-prefill)
+**Starting with an uncached prompt.** Flash-Next processed 489,921 tokens in **35.421 s** and Nano processed 489,874 in **33.717 s**. The first token reached the LAN client in 37.487 s and 34.355 s respectively. Both found all three keys. [Exact timings and the disk limit comparison](releases/3.5.1/qualification.md#cold-prefix-prefill)
 
 ### Images and a shorter restart check
 
@@ -100,7 +100,7 @@ The December 27 checks used [`4ed38adee06a`](https://github.com/jpezzulli/pennyr
 | Flash-Next, edit the longer branch | 63,908 | 28,672 | 8.464 s | 8.914 s |
 | Flash-Next, return to the original | 63,908 | 63,872 | 4.701 s | 5.069 s |
 
-Heretic used the 64K coding map with NIXL off. Flash-Next used RAM PLE, 48 GB of HiCache and NIXL FILE with a 96 GiB quota. [Input, output, cache tiers and concurrent load](QUALIFICATION_3.5.1.md#cache-recovery)
+Heretic used the 64K coding map with NIXL off. Flash-Next used RAM PLE, 48 GB of HiCache and NIXL FILE with a 96 GiB quota. [Input, output, cache tiers and concurrent load](releases/3.5.1/qualification.md#cache-recovery)
 
 ## Penny Royal 3.5.0
 
@@ -442,10 +442,10 @@ The cold 489,921-token prompt returned all three keys. In a separate restart che
 - **Start-up.** Two warm boots of the accepted source were answering the LAN readiness check in **2:47.6** and **2:13.8**, with the packed-scale and bulk-plan caches populated on the qualification host: 48 packed expert-scale entries occupying **3.88 GiB** and one **16 MiB** scatter plan. No cold boot of the accepted source was timed, and the **4:43.7** cold figure belongs to the predecessor revision `aeeaae6c1ad`, so this release publishes no cold-start number.
 - **Packed gate/up tile at 4,096 rows.** The paired warm-kernel, cold-prefix runs recorded with the accepted kernel source on December 10 are listed as the 32-row baseline and then the 64-row selection: **4.686 s → 4.888 s** over a 63,906-token scheduler prefill and **44.462 s → 40.261 s** over a 489,921-token one. The long prefill gains **4.2 s** and the short one gives up **0.2 s**, so the tile is scoped to that dispatch rather than made a general policy. The 64-row output matched the qualified 32-row bytes bit for bit on balanced and skewed frozen routing with actual scales.
 - **Comparison to 3.2.1.** The December 8 packed-scale run at `97cfa361d02` reported 210.05 / 381.27 at one request and 660.46 / 771.26 across six at a 32 GB host cache. The two launches differ in host cache size, source and start path, so that pairing is an observation and not a matched before-and-after.
-- **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](releases/release-3.2.2.json)
+- **Container startup.** The local and GitHub Actions images built from `d8828e6a9a9` both generated `READY` on cold and warm starts. With NIXL off and the same writable `/cache` across each pair of starts, each image reused its bulk plan and all 48 packed-scale files. Both passed the two-step tool check. [Image details](releases/3.2.2/release.json)
 - **Topology.** We tested 3.2.2 on one GPU and checked the two-GPU launch settings on CPU. Community members ran the test image, 3.2.1 and 3.2.2 on two GPUs. [Community field reports](COMMUNITY-RESULTS.md#flash-next-on-two-gpus) · [Discussion #215](https://github.com/jpezzulli/pennyroyal/discussions/215)
 
-[Release record](releases/release-3.2.2.json) · [Release notes](releases/RELEASE_NOTES_3.2.2.md)
+[Release record](releases/3.2.2/release.json) · [Release notes](releases/3.2.2/README.md)
 
 ## Penny Royal 3.2.1
 
@@ -465,7 +465,7 @@ The December 8 native qualification used source `5a1ce0d3004`, one RTX PRO 6000,
 Long-context retrieval recovered all needles. HiCache reused **63,872 host tokens** on replay. A fresh server restored **31,936 tokens** from NIXL FILE after restart. Vision and the sealed agent workflow passed.
 
 - **Earlier local container.** The packed local image built from `5a1ce0d3004` used four request slots and 24 Mamba slots, yielding **1,387,072 KV tokens**. It returned `READY` over the LAN, completed two dependent tool calls, and processed a cold 63,906-token prompt. Its first request included TileLang/Triton compilation and reached first token in 48.56 s.
-- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With the model’s default scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](releases/release-3.2.1.json)
+- **Packed-default release image.** The local and hosted images from `b98b459f0a9` each selected packed scales on the standard one-GPU launch and held **1,387,072 GPU KV tokens** at four requests and 24 Mamba slots. Both generated `READY` and used a customer lookup result to fetch that customer’s orders. With the model’s default scales explicitly selected, the local image held **1,185,664 tokens** and returned `READY`. [Image digests](releases/3.2.1/release.json)
 - **Reasoning.** Sequential scored **96.31/100**. Three-user reasoning scored **95.90/100** before the fatal-error cap and **35/100** officially. In case C5 the model proposed an SQL update without restricting which rows it would modify.
 - **Tools.** All 30 calls parsed. In the full run, 29/30 matched tool selection and arguments, and 28/30 passed the automatic scorer. One correct invalid-date answer used different wording. The schedule case misclassified an exclusion clause and passed on rerun.
 - **Decode control and CPU coverage.** The control completed its 3,072-token window. Its direct streamed token IDs were missing, so the token-ID check failed. The final focused CPU run passed 226 tests and skipped three Compose CLI checks.
@@ -545,7 +545,7 @@ The wide-verify build gained **37.2% in mean throughput** over the earlier build
 | Simulated agent | Six model turns and five mock tool calls completed. The model revised its artifact after inspection and passed the final check. |
 | Natural decode control | The model completed the 3,072-token window. The recorder captured zero direct token IDs, so the token-level control failed. |
 
-The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](releases/release-3.2.json)
+The local build and hosted candidate were checked separately at the public defaults. Each streamed a response and returned two parallel tool calls with the expected JSON and distinct IDs. [Image verification](releases/3.2.0/release.json)
 
 ### FastSafetensors startup comparison (intermediate, December 2)
 
@@ -576,7 +576,7 @@ highest eligible native rate from the same windows, with reasoning included and 
 figures given as full-batch aggregates, as defined in
 [How we measure current Penny performance](#how-we-measure-current-penny-performance).
 These are dated native measurements on the candidate source. Container verification
-is recorded in [release-3.1.6.json](releases/release-3.1.6.json).
+is recorded in [release-3.1.6.json](releases/3.1.6/release.json).
 
 ### Decode rates
 
@@ -931,7 +931,7 @@ memory, C6 arithmetic, post-concurrency continuation, a tool call and a tool
 result. The TP2 capture support (PR89) passed 21 focused capture
 tests with pinned lint and an independent review.
 
-[Machine-readable release record](releases/release-3.1.json) includes the exact source
+[Machine-readable release record](releases/3.1.0/release.json) includes the exact source
 identities, settings, validation scope, and published image digest for
 [Penny Royal 3.1.0](https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.1.0).
 The 3.0 and earlier entries below remain dated history with their original
@@ -1011,7 +1011,7 @@ originally recorded: the older queued 12/18-request ShareGPT protocol, 128
 input / 1,024 output tokens, three repeats, normal non-greedy sampling with
 xhigh, private diagnostics on. The corrected values replace the drain-inclusive
 means 496.12604 and 457.50336 in
-[release-3.0.2.json](releases/release-3.0.2.json); no new tests were run.
+[release-3.0.2.json](releases/3.0.2/release.json); no new tests were run.
 
 ### Recorded comparison with 2.5.3
 
