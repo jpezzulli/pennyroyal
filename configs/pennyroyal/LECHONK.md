@@ -152,7 +152,7 @@ TP2 uses Rust TreeCore to coordinate restores. TP1 keeps the Python tree.
 configs/pennyroyal/serve-lechonk.sh --model-path "$MODEL_PATH" --cache-base "$CACHE_BASE"
 ```
 
-We measured [245.88 tokens/s on the 98K coding workload](../../QUALIFICATION_3.5.2.md#coding-at-98k) with one active request on the official checkpoint. The runs used one 96 GB RTX PRO 6000 Blackwell, eight request slots and 40 device Mamba slots.
+We measured [245.88 tokens/s on the 98K coding workload](../../releases/3.5.2/qualification.md#coding-at-98k) with one active request on the official checkpoint. The runs used one 96 GB RTX PRO 6000 Blackwell, eight request slots and 40 device Mamba slots.
 
 For the disk tests we also passed `--nixl on --nixl-storage-base DIR --nixl-max-cache-gb 96`. Use a writable storage directory. The [Docker example](../../docker/pennyroyal/README.md#lechonk-nano) uses paths inside the container. The launcher shares the mapped vocabulary before measuring available KV capacity. Keep automatic sizing to let Penny use that space.
 
@@ -178,7 +178,7 @@ You can [rebuild the map](../../scripts/pennyroyal/frspec/README.md#coding-map) 
 
 ## Structured output
 
-For JSON with optional reasoning, keep strict thinking off and omit the thinking budget. With either `json_object` or `json_schema`, the model can answer directly or reason first. The final object still has to satisfy the requested format. [See the 3.5.3 counting example](../../QUALIFICATION_3.5.3.md#structured-output).
+For JSON with optional reasoning, keep strict thinking off and omit the thinking budget. With either `json_object` or `json_schema`, the model can answer directly or reason first. The final object still has to satisfy the requested format. [See the 3.5.3 counting example](../../releases/3.5.3/qualification.md#structured-output).
 
 ## Data and cache restarts
 

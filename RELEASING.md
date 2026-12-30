@@ -14,6 +14,21 @@ branch. After independent QA and verified integration, carry the applicable
 edits to `dev`. This keeps the live guides current without shipping development
 code or cutting another release.
 
+## Prepare the release documentation
+
+- [ ] Create `releases/<version>/` using the full version, for example
+  `releases/3.5.3/`. Put the release notes in `README.md`, the package
+  record in `release.json`, the qualification report in `qualification.md`
+  and its data in `qualification.json`. Link the four files to each other.
+- [ ] Add the version to the [release index](releases/README.md), newest
+  first. Update the [change history](CHANGES.md), [results](RESULTS.md),
+  [README](README.md) and [assistant guide](llms.txt) for the new release.
+  Resolve guide and report links from the containing document, including
+  JSON links. Keep build input paths relative to the source checkout at
+  the recorded revision.
+- [ ] Pin links in the published announcement to the release tag or verified
+  commit. Verify older public links before retiring any original path.
+
 ## Stamp the release candidate
 
 - [ ] Cut `release/<version>` from the agreed `dev` commit. On that branch
@@ -74,7 +89,7 @@ settings used. Separate CPU launch checks from hardware results.
 
 - [ ] Configuration reference completed after release scope and defaults are agreed: all supported settings and overrides, defaults and recommendations for each profile, where to set them, interactions, and restart/cache effects (see [CONFIGURATION.md](CONFIGURATION.md)). Record the checked revision on the release item.
 - [ ] Update the [README](README.md#documentation), `llms.txt`, release notes, qualification report and companion JSON files together. Document how to migrate copied launchers and saved settings. Follow their links to the current setup and download instructions, including the native and Docker upgrade paths.
-- [ ] Check [limitations](LIMITATIONS.md), [memory and persistence](MEMORY-AND-PERSISTENCE.md), [backends](BACKENDS.md) and affected specialist guides against the actual launchers. Check defaults, supported checkpoints, cache locations, units, and what a restart reuses.
+- [ ] Check [limitations](LIMITATIONS.md), [memory and persistence](docs/architecture/MEMORY-AND-PERSISTENCE.md), [backends](docs/architecture/BACKENDS.md) and affected specialist guides against the actual launchers. Check defaults, supported checkpoints, cache locations, units, and what a restart reuses.
 - [ ] Separate [community reports](COMMUNITY-RESULTS.md) from [release measurements](RESULTS.md). Label the tested version, hardware, topology and settings. Keep prior measurements with their original conditions. Record the checked revision on the release item.
 - [ ] Human-readable wording; no defensive qualification boilerplate. In public copy, call the model’s original FP8 expert scales “default scales” and the losslessly compressed representation “packed scales.”
 - [ ] Search terms, descriptive headings and canonical links preserved.

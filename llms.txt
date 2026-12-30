@@ -2,9 +2,11 @@
 
 > Penny Royal is an SGLang-derived inference engine for Qwen3.8 Flash-Next and Mistral 5 Nano (LeChonk) on NVIDIA RTX PRO 6000 Blackwell. One native install or Docker image runs either model. Select the profile and checkpoint at startup. Both profiles use the API model name `pennyroyal` by default.
 
-[3.5.3 upgrade](RELEASE_NOTES_3.5.3.md#upgrade) · [Test results](QUALIFICATION_3.5.3.md) · [Structured results](qualification-3.5.3.json) · [Package status](release-3.5.3.json)
+[3.5.3 upgrade](releases/3.5.3/README.md#upgrade) · [Test results](releases/3.5.3/qualification.md) · [Structured results](releases/3.5.3/qualification.json) · [Package status](releases/3.5.3/release.json)
 
-[3.5.3 focused checks](QUALIFICATION_3.5.3.md) cover native and container startup on one GPU and both models’ tool calls. Nano can start with JSON or reason first without a budget. Budgets of zero or one limited reasoning and reduced accuracy on the counting task. [Two-GPU cache registration](QUALIFICATION_3.5.3.md#shared-cache-registration) clears the original CUDA error on a successful retry. The physical two-card check remains open.
+[3.5.3 focused checks](releases/3.5.3/qualification.md) cover native and container startup on one GPU and both models’ tool calls. Nano can start with JSON or reason first without a budget. Budgets of zero or one limited reasoning and reduced accuracy on the counting task. [Two-GPU cache registration](releases/3.5.3/qualification.md#shared-cache-registration) clears the original CUDA error on a successful retry. The physical two-card check remains open.
+
+[Penny Royal guides](docs/README.md) · [All releases and qualification data](releases/README.md) · [Benchmark scope](docs/performance/README.md)
 
 ## Choose the 3.5.3 launcher
 
@@ -14,20 +16,20 @@
 - Native scripts that copied a 3.3.x recipe should call the current checkout’s launcher. Keep GPU visibility and process settings in the environment. Both recipes run `sglang serve`. Pass `--model-path DIR`, `--cache-base DIR` and, for NIXL FILE, `--nixl-storage-base DIR`. Explicit switches override matching environment inputs. Give each option once. See the [before and after example](RUN.md#before-and-after).
 - Pass recipe options directly to `configs/pennyroyal/serve-flash-next-frspec.sh` ([example](configs/pennyroyal/flash-next.sh.example)) or `configs/pennyroyal/serve-lechonk.sh`. Use `--help` on the selected recipe to inspect options without loading a model.
 - Docker upgrades need a [new or regenerated host folder](docker/pennyroyal/README.md#get-the-launch-files) and a matching image. Put host options before `--`, recipe switches after it, e.g. `./run.sh --gpu 0 -- --tp-size 1 --hicache-size 32`. To disable NIXL on Flash-Next for one launch use `./run.sh --no-nixl -- --nixl off`. [Docker options](docker/pennyroyal/README.md#recipe-switches)
-- Both profiles use `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. [Digest and checks](QUALIFICATION_3.5.3.md#hosted-image).
+- Both profiles use `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. [Digest and checks](releases/3.5.3/qualification.md#hosted-image).
 
 ## Run Penny Royal
 
-- [Release notes](RELEASE_NOTES_3.5.3.md) · [Release record](release-3.5.3.json) · [Limits](LIMITATIONS.md)
+- [Release notes](releases/3.5.3/README.md) · [Release record](releases/3.5.3/release.json) · [Limits](LIMITATIONS.md)
 - [Native installation](BUILD.md#fresh-install) and [upgrade](BUILD.md#update-an-existing-install). From 3.5.2, [keep the editable environment and restart](BUILD.md#from-352). On 3.3.x update mistral-common to 1.13.0 and rebuild both the Rust HTTP server and Rust cache tree. For video install FFmpeg development headers first.
 - [Flash-Next](RUN.md). Use the original distributed checkpoint shards and native NEXTN with FR-Spec. TP1 uses fixed W4, strict thinking, packed scales, FP8 KV, seven requests and 36 Mamba slots. TP2 uses default scales, tiered width, four requests and 24 slots. Leave the total token cap unset for automatic sizing.
 - [Container](docker/pennyroyal/README.md). The 3.5.3 release uses `ghcr.io/jpezzulli/pennyroyal:v3.5.3`. Check the [image reference](docker/pennyroyal/README.md#start-and-verify) with matching host files and your own checkpoint. `run.sh` defaults to Flash-Next. For Nano, select `--startup config/start-lechonk.sh` and follow the [Nano example](docker/pennyroyal/README.md#lechonk-nano) or use `./configure-penny --container --profile lechonk` to generate the folder.
 - [LeChonk](configs/pennyroyal/LECHONK.md). The same profile runs official Nano and Heretic. Default launch uses fixed W4, bundled coding 64K, mapped rejection, early sharing, FP8 draft head, B12x and MXFP8 prefill. An explicit map overrides the bundle. Use adaptive mode separately. The target still scores all 262,144 tokens.
 - [Client settings](CONFIGURATION.md#codex-and-claude-code). Both models support images in Chat Completions, Codex Responses and Claude Code Messages, including image token counts. [Video](CONFIGURATION.md#video-input) samples frames and ignores audio.
-- [Memory and persistence](MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB total at TP2 with disk caching off. Nano 3.5.0 doubled the requested TP2 host budget. Keep 32 for 32 GB total in 3.5.1 and later. If 16 was a workaround for the bug, restore 32. Explicit Nano sizes use decimal GB across the machine. NIXL FILE disk limits use GiB and allow temporary overruns.
-- [3.5.2 measurements](RESULTS.md#penny-royal-352) · [Full JSON](qualification-3.5.2.json). Official Nano measured 245.88/798.66/961.85 tok/s at 1/6/8 active requests on two 98K coding tasks. Concurrent coding runs reused 97,920 prompt tokens per request and reached their output cap. Long-form writing means were 207.48/683.85/805.99 for Nano at 1/6/8 and 221.48/667.95/748.99 for Flash-Next at 1/6/7 on one RTX PRO 6000.
-- [Cache evidence](QUALIFICATION_3.5.2.md#cache-recovery). GPU/host KV tokens across requests were 1,513,408/2,591,680 on Flash-Next and 5,047,360/7,419,392 on Nano. Nano FILE uses `packed_kv_gdp_index_kv_exp8_v2`. Expect a fresh cache on upgrade. Two-rank tests used CPU and Gloo.
-- [3.5.1 reference](QUALIFICATION_3.5.1.md) · [3.5.1 JSON](qualification-3.5.1.json)
+- [Memory and persistence](docs/architecture/MEMORY-AND-PERSISTENCE.md). Flash-Next defaults to 32 GB of host cache per rank and disk caching on. Nano defaults to 48 GB at TP1 or 32 GB total at TP2 with disk caching off. Nano 3.5.0 doubled the requested TP2 host budget. Keep 32 for 32 GB total in 3.5.1 and later. If 16 was a workaround for the bug, restore 32. Explicit Nano sizes use decimal GB across the machine. NIXL FILE disk limits use GiB and allow temporary overruns.
+- [3.5.2 measurements](RESULTS.md#penny-royal-352) · [Full JSON](releases/3.5.2/qualification.json). Official Nano measured 245.88/798.66/961.85 tok/s at 1/6/8 active requests on two 98K coding tasks. Concurrent coding runs reused 97,920 prompt tokens per request and reached their output cap. Long-form writing means were 207.48/683.85/805.99 for Nano at 1/6/8 and 221.48/667.95/748.99 for Flash-Next at 1/6/7 on one RTX PRO 6000.
+- [Cache evidence](releases/3.5.2/qualification.md#cache-recovery). GPU/host KV tokens across requests were 1,513,408/2,591,680 on Flash-Next and 5,047,360/7,419,392 on Nano. Nano FILE uses `packed_kv_gdp_index_kv_exp8_v2`. Expect a fresh cache on upgrade. Two-rank tests used CPU and Gloo.
+- [3.5.1 reference](releases/3.5.1/qualification.md) · [3.5.1 JSON](releases/3.5.1/qualification.json)
 
 - [3.5.0 results](RESULTS.md#penny-royal-350). Single-GPU, xhigh, native decode means at one active request were 208.46 tok/s on Flash-Next and 184.31 tok/s on Nano. Nano processed a million uncached tokens in 82.976 seconds of prefill, with a first token at 84.058 seconds over the LAN. [Full qualification](QUALIFICATION_3.5.0.md) · [Structured results](qualification-3.5.0.json). Two-GPU evidence is CPU and source only for 3.5.0.
 
@@ -35,7 +37,7 @@
 
 The 3.3.1 native tests covered Codex, Claude Code, Open WebUI and Pi. That release added Codex client metadata and encrypted reasoning request compatibility to the stateless Responses API. [Current client settings](CONFIGURATION.md#codex-and-claude-code) · [Image URLs and download limits](CONFIGURATION.md#image-urls)
 
-Chat Completions again honors sampling, stopping and reasoning options. The [December 19 native run](RESULTS.md#penny-royal-331) on `332aa244c55` measured 224.64 tok/s for one request and 750.20 tok/s across seven. The [tested 3.3.1 image](release-3.3.1.json) passed Codex, tool, vision and remote image checks. The GPU held 1,513,408 KV tokens. The 493,837-token input with four images took 36.13 and 37.26 seconds to first token on two cold passes and 5.15 seconds on replay.
+Chat Completions again honors sampling, stopping and reasoning options. The [December 19 native run](RESULTS.md#penny-royal-331) on `332aa244c55` measured 224.64 tok/s for one request and 750.20 tok/s across seven. The [tested 3.3.1 image](releases/3.3.1/release.json) passed Codex, tool, vision and remote image checks. The GPU held 1,513,408 KV tokens. The 493,837-token input with four images took 36.13 and 37.26 seconds to first token on two cold passes and 5.15 seconds on replay.
 
 ## 3.3.0 qualification
 
@@ -51,7 +53,7 @@ Cold retrieval with warm kernels returned `READY` on 63,906 tokens (5.16 s to fi
 
 ## 3.2.1 qualification
 
-On one RTX PRO 6000, matched launches with the model’s default scales and with packed scales held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec uses SM12x with the model’s default scales. The local and hosted packed images each held 1,387,072 tokens at four request slots. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](releases/RELEASE_NOTES_3.2.1.md) · [December 8 results](RESULTS.md#penny-royal-321)
+On one RTX PRO 6000, matched launches with the model’s default scales and with packed scales held 1,134,720 and 1,336,128 GPU KV tokens at C6/36. Packed scales are lossless and are the single-GPU FR-Spec default in 3.2.1. TP2 FR-Spec uses SM12x with the model’s default scales. The local and hosted packed images each held 1,387,072 tokens at four request slots. FR-Spec enables parallel tokenization and accepts `TOKENIZERS_PARALLELISM=false`. [3.2.1 notes](releases/3.2.1/README.md) · [December 8 results](RESULTS.md#penny-royal-321)
 
 John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), arXiv:2612.19178, December 2026.
 
@@ -63,6 +65,6 @@ On December 3 the sequential reasoning score was 98.10/100 and the official thre
 
 ## Implementation and history
 
-- [Backends](BACKENDS.md): FlashInfer SM12x for FR-Spec, CUTLASS for the native draft head, QSA, GDN and wide verification.
-- [Memory and persistence](MEMORY-AND-PERSISTENCE.md), [online FP8](FP8.md), [optional NVMe PLE](NVME-PLE.md).
-- [Release history](CHANGES.md), [source attribution](PROVENANCE.md), [independent field reports](COMMUNITY-RESULTS.md), and [validation suite](https://github.com/jpezzulli/pennyroyal-validation).
+- [Backends](docs/architecture/BACKENDS.md): FlashInfer SM12x for FR-Spec, CUTLASS for the native draft head, QSA, GDN and wide verification.
+- [Memory and persistence](docs/architecture/MEMORY-AND-PERSISTENCE.md), [online FP8](docs/configuration/FP8.md), [optional NVMe PLE](docs/configuration/NVME-PLE.md).
+- [Release history](CHANGES.md), [source attribution](docs/development/PROVENANCE.md), [independent field reports](COMMUNITY-RESULTS.md), and [validation suite](https://github.com/jpezzulli/pennyroyal-validation).

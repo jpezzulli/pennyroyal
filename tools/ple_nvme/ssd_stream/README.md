@@ -3,7 +3,7 @@
 > **Pennyroyal users:** this is the retained upstream README for attribution
 > and background, not the installation guide for this adapted package. The
 > upstream CLI and replacement-runtime installer are deliberately not exposed.
-> Use [Pennyroyal's NVMe PLE guide](../../../NVME-PLE.md) and its existing
+> Use [Pennyroyal's NVMe PLE guide](../../../docs/configuration/NVME-PLE.md) and its existing
 > Flash-Next launchers. Upstream speed, hardware and setup claims below do not
 > describe Pennyroyal qualification.
 

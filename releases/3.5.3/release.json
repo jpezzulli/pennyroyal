@@ -1,0 +1,240 @@
+{
+  "schema": "release-notes/3.5.3",
+  "version": "3.5.3",
+  "status": {
+    "is_draft": false,
+    "published": true,
+    "publication_approved": true,
+    "release_url": "https://github.com/jpezzulli/pennyroyal/releases/tag/pennyroyal-v3.5.3",
+    "published_date": "2026-12-29"
+  },
+  "source": {
+    "candidate": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+    "tree": "08b7496ff25250396743b4ab2775ae1a67b38a63",
+    "dev_base": "484be36a3e8c8754b469a82c73382c24b5af6c44",
+    "published": true,
+    "baseline": "pennyroyal-v3.5.2",
+    "release_tag": "pennyroyal-v3.5.3",
+    "main_at_merge_preview": "0e5a324bd87421a45d8a3f785861ce0ab53786b2",
+    "package_differences": "Documentation and structured release records only. The tagged runtime matches the verified image source."
+  },
+  "qualification_report": "qualification.md",
+  "qualification_data": "qualification.json",
+  "release_notes": "README.md",
+  "native_qualification": {
+    "passed": true,
+    "scope": "Focused one-GPU startup, generation, tool use and Nano structured output",
+    "local_date": "2026-12-29",
+    "native_distributions": 232,
+    "external_versions_matching_3_5_2": 231,
+    "inventory": {
+      "native_packages_sha256": "4af5369c378823eadd0c4e8a4a9cca0c1e37fd65fa28696be4cf093f68e9f1e3",
+      "checked_in_baseline_sha256": "25b66f397a52dad0ca69e5d921a73850c50d02edbfa2b2d21c293143e7825099",
+      "python": "3.12.13",
+      "captured_utc": "2026-12-29T17:06:53.345520+00:00",
+      "sglang_installed_version": "0.5.24.dev1687+gb5ba7f859",
+      "local_binary_sha256": {
+        ".nixl_cu13.mesonpy.libs/liburing.so.2.14": "96321bdef73a815ca7ad5183b8e22865c9fef38f96e8398d064b7328ab8c11bd",
+        ".nixl_cu13.mesonpy.libs/libnixl_common.so": "495b475b56be10dc5d29149fcac8d9b5b20b2bb9c682aa85129a0ffcef225c8e",
+        ".nixl_cu13.mesonpy.libs/libserdes.so": "5f7bbf9bf759f33fbbddadc0b5e44c05eec817541df5e0e201b45407659e9964",
+        ".nixl_cu13.mesonpy.libs/libstream.so": "f0259ad3866c3c7280c691243dc5a3b731e4da51b7ee35bdcbcb33b4af8bc6a4",
+        ".nixl_cu13.mesonpy.libs/libfile_utils.so": "304bad3cefbf0b1a843146ea9ebe002fedd459e8f840303d2cdcd7c26e35c61c",
+        ".nixl_cu13.mesonpy.libs/libnixl_build.so": "ea46134fc6eb699161ceaa5e21c4174f3fa4676dddf91a0e20428a9a5920cc4f",
+        ".nixl_cu13.mesonpy.libs/libcore.so.1.3.0": "b5fc975d429b3115cc6f30afbcd48eb15dbc693ed4cc241b759f11c97c285edf",
+        ".nixl_cu13.mesonpy.libs/libpull.so.1.3.0": "006c9c45ba17c18aa7c8a61816e2ad51936a8bd5d60b337f88d1030cd02b3888",
+        ".nixl_cu13.mesonpy.libs/libnixl.so": "0d0c13a87454cb89617f6f2738f08f7a15628ded48fbfbad1bb31a662ebb1876",
+        ".nixl_cu13.mesonpy.libs/libnixl_test_utils.so": "22fe9c599d7599a31c59f4f273e54fbcb46a8ee603edaf02fef3b53485aa91eb",
+        ".nixl_cu13.mesonpy.libs/libnixl_capi.so": "1484ae10d4f466f4ecd10e5fc652a75a288c64d9a91066c5163c8698d69d4dc2",
+        "nixl_cu13/_bindings.cpython-312-x86_64-linux-gnu.so": "214a695017aad3db095d2f915141fdf2aebd9f5ff1464cbc13388c1358e44ca2",
+        "nixl_cu13/_utils.cpython-312-x86_64-linux-gnu.so": "a7b97cf9a4868663d4569918951f0cd644e836a2fb52caa4a71e7a374d8a892d",
+        "flashinfer/data/aot/fused_moe_120/fused_moe_120.so": "5561e4cccf43bfc9a7ec40940b089beeeefbb769509603b9622f2c307e0904de"
+      },
+      "serving_module_sha256": {
+        "python/sglang/srt/rust_extensions/_server.cpython-312-x86_64-linux-gnu.so": "eae6d972534378b5a8f8a0a76c3dd06ca83901a3bbe0922170ac38e214939283",
+        "python/sglang/srt/mem_cache/rust_tree_core/mem_cache.so": "298eee61925a3d585d20d605888b3917e2181940eafee8ab532e90dc21346850",
+        "python/sglang/srt/speculative/csrc/compact_air.so": "ce8a829b2410ac45494a995d1730daef130d6d6da08e2b5f3b0ac5e9671fcea0",
+        "python/sglang/srt/speculative/csrc/compact_chain.so": "7cdec5ac222faf0db82d48f40bc56055ba1e5e00f941163b8adae294de811178"
+      },
+      "cargo_lock_sha256": {
+        "rust/Cargo.lock": "6a1e51746e3433bd443347dcac0f01c537763a8130214efa2fa141a1cdbce9cf",
+        "rust/mem-cache/Cargo.lock": "1981a006a8ecb66b416413af5c6c1bb3b03080c616321d6e8584b8bfd6c3ef8b"
+      }
+    }
+  },
+  "launcher_upgrade": {
+    "native": "Switch the existing editable 3.5.2 checkout in place and restart.",
+    "docker": "Refresh the 3.5.3 host files and any image override.",
+    "setup_guide": "../../CONFIGURE.md#upgrading-from-352",
+    "setup_download": "https://github.com/jpezzulli/pennyroyal/archive/refs/tags/pennyroyal-v3.5.3.zip"
+  },
+  "container": {
+    "repository": "ghcr.io/jpezzulli/pennyroyal",
+    "status": "published",
+    "published": true,
+    "profiles": [
+      "next",
+      "lechonk"
+    ],
+    "expected_distributions": 219,
+    "expected_shared_external": 217,
+    "omitted_native_dev": 14,
+    "index_pins": 216,
+    "image_only": {
+      "types-pyyaml": "6.0.12.20260906"
+    },
+    "source_revision": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+    "build_run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52573695762",
+    "build_duration_s": 1606,
+    "verified_reference": "ghcr.io/jpezzulli/pennyroyal@sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+    "hosted": {
+      "platform": "linux/amd64",
+      "digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+      "linux_amd64_manifest": "sha256:9309974936a222e86998ecb902732b4bb658d330319223fb879e4bd317b9b7d7",
+      "image_id": "sha256:5aa314509752ef9f356527b68255a57174ce1914eda6ea38f4fb06111935c4e4",
+      "size_bytes": 16982809579,
+      "anonymous_pull": true,
+      "python": "3.12.13",
+      "sglang": "0.5.19+gb5ba7f859bd7",
+      "version_banner": "Penny Royal 3.5.3 | source b5ba7f859b",
+      "installed_distributions": 219,
+      "matching_shared_external": 217,
+      "omitted_native_dev": 14,
+      "nixl_posix": true,
+      "flashinfer_sm120_sha256": "cdcf50668db70ca4e108e766bc812ea3809f33fb44c7e2f8298dcef4b2518902",
+      "status": "passed",
+      "tested_local_date": "2026-12-29",
+      "device": "RTX PRO 6000 Blackwell 96 GB",
+      "engine": "Podman",
+      "tp": 1,
+      "host_budget_gb": 48,
+      "file_quota_gib": 96,
+      "mounted_launchers": true,
+      "initial_compiler_cache": "empty",
+      "startup_clock": "Service process start to first successful LAN GET /v1/models",
+      "healthcheck": "Podman omitted the health metadata on import. The launch used the command and timing from the published Dockerfile. Both checks passed in the service context.",
+      "profiles": {
+        "nano": {
+          "rust_listen_s": 260.443464,
+          "first_lan_discovery_s": 261.649792,
+          "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+          "width": "fixed W4",
+          "gpu_kv_tokens": 5047360,
+          "host_kv_tokens": 7419392,
+          "first_stream_elapsed_s": 20.23897,
+          "first_stream_ttft_s": 20.042818,
+          "streamed_answer": 85,
+          "stream_complete": true,
+          "tool_request_s": 8.107543,
+          "tool_follow_up_s": 2.650122,
+          "tool_code_correct": true,
+          "health_http": 200,
+          "restarts": 0,
+          "structured_output": [
+            {
+              "format": "json_schema",
+              "budget": null,
+              "expected": 401,
+              "answer": 401,
+              "correct": true,
+              "reasoning_tokens": 276,
+              "valid": true,
+              "elapsed_s": 2.039641
+            },
+            {
+              "format": "json_object",
+              "budget": null,
+              "expected": 401,
+              "answer": 401,
+              "correct": true,
+              "reasoning_tokens": 336,
+              "valid": true,
+              "elapsed_s": 1.846736
+            },
+            {
+              "format": "json_schema",
+              "budget": 4096,
+              "expected": 401,
+              "answer": 401,
+              "correct": true,
+              "reasoning_tokens": 338,
+              "valid": true,
+              "elapsed_s": 1.569959
+            },
+            {
+              "format": "json_object",
+              "budget": 0,
+              "expected": 401,
+              "answer": 274,
+              "correct": false,
+              "reasoning_tokens": 2,
+              "valid": true,
+              "elapsed_s": 0.213589
+            }
+          ],
+          "rejection_sampling": true
+        },
+        "next": {
+          "rust_listen_s": 416.373766,
+          "first_lan_discovery_s": 421.047564,
+          "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+          "width": "fixed W4",
+          "gpu_kv_tokens": 1513408,
+          "host_kv_tokens": 2591680,
+          "first_stream_elapsed_s": 47.883794,
+          "first_stream_ttft_s": 47.571598,
+          "streamed_answer": 85,
+          "stream_complete": true,
+          "tool_request_s": 5.029814,
+          "tool_follow_up_s": 1.930268,
+          "tool_code_correct": true,
+          "health_http": 200,
+          "restarts": 0,
+          "rejection_sampling": false
+        }
+      }
+    },
+    "build_cache": {
+      "registry_manifest_imported": true,
+      "base_image_changed": true,
+      "main_build_steps_reported_cached": 0,
+      "flashinfer_sm120_restored": true,
+      "sm120_bytes": 61812776
+    },
+    "tag": "ghcr.io/jpezzulli/pennyroyal:v3.5.3",
+    "promoted": true,
+    "promoted_digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+    "promotion_url": "https://github.com/jpezzulli/pennyroyal/actions/runs/52626367430",
+    "rebuilt_during_promotion": false
+  },
+  "pull_requests": {
+    "504": {
+      "title": "[P1][Bug] Clear the stale CUDA error after a successful Nano TP2 registration retry",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/504",
+      "status": "merged"
+    },
+    "506": {
+      "title": "[Enhancement] Allow optional reasoning before LeChonk JSON answers",
+      "url": "https://github.com/jpezzulli/pennyroyal/pull/506",
+      "status": "merged"
+    }
+  },
+  "reuse": [
+    {
+      "release": "3.5.2",
+      "dates": [
+        "2026-12-27",
+        "2026-12-28"
+      ],
+      "timed_source": "dc92239bb8a27cb3f3a404712db4dae753a29826",
+      "launch_source": "aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+      "scope": "Prior performance, long context, client, cache and media results under their original conditions",
+      "details": "../3.5.2/qualification.md"
+    }
+  ],
+  "release_checks": {
+    "configurator_and_launcher_tests": 27,
+    "help_checks": 3,
+    "hosted_verified_by_digest": true,
+    "version_digest_matches": true
+  }
+}

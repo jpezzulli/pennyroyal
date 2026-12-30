@@ -194,7 +194,7 @@ and all [width policies](CONFIGURATION.md#speculation-width-policy).
 
 - A manual GPU token cap must be a positive multiple of 64.
 - The RAM-backed PLE embedding table uses about 48 GiB more.
-  You can move [PLE to NVMe](NVME-PLE.md)
+  You can move [PLE to NVMe](docs/configuration/NVME-PLE.md)
   independently of the conversation cache.
 - NIXL caches prefixes on disk by default. Its optional budget
   uses GiB. Zero removes the byte cap. Choose `NIXL=off` to disable disk

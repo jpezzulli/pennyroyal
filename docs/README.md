@@ -1,168 +1,57 @@
-# SGLang Documentation
+# Penny Royal documentation
 
-**Looking for Penny Royal?** [Choose Qwen3.8 Flash-Next or Mistral 5 Nano (LeChonk)](../README.md#choose-a-model) or go straight to [guided setup](../CONFIGURE.md).
+[Home](../README.md) · [Model guide](models/README.md) · [Performance](performance/README.md) · [Releases](../releases/README.md)
 
-This directory contains the documentation and cookbook from [upstream SGLang](https://github.com/sgl-project/sglang). The cookbook covers additional models and hardware outside Penny Royal’s supported profiles.
+## Get running
 
-- **Docs**: Getting started guides, installation, and reference
-- **Cookbook**: Battle-tested recipes for deploying specific models (Qwen, DeepSeek, Llama, GLM, etc.) on various hardware
+Choose a checkpoint, then choose the native build or the published Docker image. The same installation runs either model. Pick the profile at startup.
 
+| Model | Weights | Native | Docker |
+| --- | --- | --- | --- |
+| **Qwen3.8 Flash-Next** | [ModelOpt NVFP4](../BUILD.md#reference-and-measured-checkpoints) | [Flash-Next with FR-Spec](../RUN.md#launch-flash-next-with-fr-spec) | [Flash-Next startup](../docker/pennyroyal/README.md#flash-next) |
+| **Mistral 5 Nano (LeChonk)** | [Native MXFP4](../configs/pennyroyal/LECHONK.md#what-you-need) | [Nano launch options](../configs/pennyroyal/LECHONK.md#launch-options) | [Nano startup](../docker/pennyroyal/README.md#lechonk-nano) |
 
-## Project structure
+1. Check [hardware and software requirements](../BUILD.md#prerequisites) and [host memory](architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation).
+2. [Install natively](../BUILD.md#fresh-install) or [get the Docker launch files](../docker/pennyroyal/README.md#get-the-launch-files).
+3. Use [guided setup](../CONFIGURE.md) or the launch instructions above. [Send a first request](../RUN.md#smoke-through-the-normal-api).
 
-```
-.
-├── docs.json              # Site configuration (navigation, theme, metadata)
-├── index.mdx              # Homepage
-├── docs/                  # Documentation pages
-│   └── get-started/
-│       └── install.mdx    # Installation guide
-├── cookbook/              # Model deployment recipes (one .mdx page per model)
-│   ├── intro.mdx          # Cookbook overview and recipe index
-│   └── autoregressive/    # Autoregressive recipes (also: diffusion/, omni/, …)
-│       └── DeepSeek/
-│           └── DeepSeek-V4.mdx
-└── src/snippets/          # Config-driven cookbook engine
-    ├── _deployment.jsx    # Shared deploy-matrix engine (no model-specific code)
-    ├── _playground.jsx    # Shared override-playground engine
-    └── configs/
-        └── deepseek-ai/   # Per-model config + benchmarks (HF-org folder)
-            └── deepseek-v4.jsx
-```
+Already running Penny? Check the [3.5.3 upgrade steps](../releases/3.5.3/README.md#upgrade) and [saved settings](../CONFIGURE.md#changing-an-existing-configuration).
 
-Pages are `.mdx` files with YAML frontmatter. Navigation is defined in `docs.json`.
+## Operate a server
 
-## Local development
+| Task | Guide |
+| --- | --- |
+| Choose cache, GPU, context and precision settings | [Configuration](configuration/README.md) · [Full reference](../CONFIGURATION.md) |
+| Connect clients or send images and video | [Client settings](../CONFIGURATION.md#codex-and-claude-code) · [Video input](../CONFIGURATION.md#video-input) |
+| Understand how conversation state survives eviction or restart | [How caching works](architecture/README.md#conversation-cache-and-host-memory) · [Persistence](architecture/MEMORY-AND-PERSISTENCE.md) |
+| Diagnose a problem or monitor a running server | [Known limits](../LIMITATIONS.md) · [Grafana Live](../configs/pennyroyal/GRAFANA-LIVE.md) · [Issues](https://github.com/jpezzulli/pennyroyal/issues) |
 
-### Prerequisites
+## Compare results
 
-- Node.js >= 20
+[Performance and qualification](performance/README.md) separates speed, time to first token and correctness checks. See the [measurement history](../RESULTS.md) for exact conditions and [community results](../COMMUNITY-RESULTS.md) for other systems.
 
-### Setup
+## Explore the project
 
-```bash
-# Install the CLI
-npm i -g mint
+- [Architecture](architecture/README.md) and [backend choices](architecture/BACKENDS.md)
+- [Contributors](development/README.md), [source revisions](development/PROVENANCE.md) and [research](development/README.md#research)
+- [Release notes and data](../releases/README.md), [change history](../CHANGES.md) and [release checklist](../RELEASING.md)
+- [Setup references for AI assistants](../llms.txt)
 
-# From docs/ (where docs.json lives), start the dev server (hot reload)
-mint dev
-```
+<a id="sglang-documentation"></a>
+<a id="project-structure"></a>
+<a id="local-development"></a>
+<a id="prerequisites"></a>
+<a id="setup"></a>
+<a id="useful-commands"></a>
+<a id="contributing"></a>
+<a id="quick-edit-github"></a>
+<a id="local-development-workflow"></a>
+<a id="adding-a-new-cookbook-recipe"></a>
+<a id="writing-guidelines"></a>
+<a id="acknowledgements"></a>
+<a id="community"></a>
+<a id="license"></a>
 
-Preview at `http://localhost:3000`.
+## Upstream SGLang reference
 
-### Useful commands
-
-```bash
-mint dev            # Start local preview server
-mint broken-links   # Check for broken links
-mint update         # Update the CLI
-```
-
-## Contributing
-
-We welcome contributions! Whether you want to add a recipe for a new model, improve existing docs, or fix a typo — PRs are appreciated.
-
-### Quick edit (GitHub)
-
-1. Navigate to the file you want to edit on GitHub
-2. Click the pencil icon to edit
-3. Submit a pull request
-
-### Local development workflow
-
-```bash
-# 1. Fork sgl-project/sglang and clone your fork
-git clone https://github.com/<YOUR_USERNAME>/sglang.git
-cd sglang/docs
-
-# 2. Create a branch
-git checkout -b my-changes
-
-# 3. Start the dev server and make your changes
-mint dev
-
-# 4. Verify links aren't broken
-mint broken-links
-
-# 5. Commit and push
-git add <files>
-git commit -m "docs: describe your change"
-git push origin my-changes
-
-# 6. Open a pull request on GitHub
-```
-
-### Adding a new cookbook recipe
-
-The autoregressive cookbook is **config-driven**: two shared engines —
-`src/snippets/_deployment.jsx` (the deploy matrix) and `src/snippets/_playground.jsx`
-(the override playground) — contain **no** model-specific code. Adding a model means adding
-*data*: a per-model config (plus optional benchmarks) that both engines consume, and an
-`.mdx` page that imports them. Copy [`DeepSeek-V4`](cookbook/autoregressive/DeepSeek/DeepSeek-V4.mdx)
-as the reference instance.
-
-**Recommended — use the Claude Code skill `/cookbook-add-model`.** It walks the whole flow
-interactively: collect the model card + verified `sglang serve` recipes → instantiate the
-template → wire up the nav/card → validate → fill in measured benchmarks. Related skills:
-`/cookbook-migrate-model` (port an existing legacy-template page) and `/cookbook-review-pr`
-(review a cookbook PR against the checklist).
-
-**The files it creates / edits — using DeepSeek-V4 as the example:**
-
-| File | Purpose |
-|---|---|
-| `src/snippets/configs/deepseek-ai/deepseek-v4.jsx` | Per-model config: `supportedHardware`, `variants`, `quantizations`, `strategies`, the `cells[]` deploy matrix (verified env + flags per `hw × variant × quant × strategy × nodes`), and `playgroundFeatures`. |
-| `src/snippets/configs/deepseek-ai/deepseek-v4-benchmarks.jsx` | One entry per cell with measured speed/accuracy + the `sglang_version` it ran on. Optional — skip until you have numbers. |
-| `cookbook/autoregressive/DeepSeek/DeepSeek-V4.mdx` | The page: imports the engines + config, renders `<Deployment>` / `<Playground>`, and adds prose (intro + specs + license, config tips, advanced usage). |
-| `docs.json` | Nav entry under Cookbook → category → vendor. |
-| `cookbook/autoregressive/intro.mdx` | Vendor `<Card>` on the category homepage. |
-
-Note the two folder conventions: under `configs/` the folder is the **HuggingFace org**
-(`deepseek-ai`); under `cookbook/` it's the **display vendor** (`DeepSeek`). The page wires
-everything together with data only — no engine edits:
-
-```mdx
-import { Deployment } from "/src/snippets/_deployment.jsx";
-import { Playground } from "/src/snippets/_playground.jsx";
-import { config }     from "/src/snippets/configs/deepseek-ai/deepseek-v4.jsx";
-import { benchmarks } from "/src/snippets/configs/deepseek-ai/deepseek-v4-benchmarks.jsx";
-
-<Deployment config={config} benchmarks={benchmarks} />
-<Playground config={config} />
-```
-
-Keep `tag: NEW` on the new page and strip it from same-vendor siblings (≤1 per vendor), then
-validate from `docs/`: `mint validate`, `mint broken-links`, and `mint dev` for a visual
-smoke test.
-
-> Diffusion / omni / specbundle pages follow their own category structure — don't force the
-> autoregressive config-driven template on them.
-
-### Writing guidelines
-
-- Use active voice: "Run the command" not "The command should be run"
-- Address the reader as "you"
-- Keep sentences concise — one idea per sentence
-- Lead with the goal, then the steps
-- Use consistent terminology
-- Include concrete examples and code snippets
-
-## Acknowledgements
-
-Thank you to all the authors who contributed to the original documentation in `sglang/docs/` and the original cookbook in [`sgl-cookbook`](https://github.com/sgl-project/sgl-cookbook). The migration to the new Mintlify-based documentation was led by the following [ACM-VIT](https://github.com/ACM-VIT) students:
-
-[@Adhyan Jain](https://github.com/Adhyan-Jain), [@Maitri-shah29](https://github.com/Maitri-shah29), [@architnigam](https://github.com/architnigam), [@Nakul-Sinha](https://github.com/Nakul-Sinha), [@divyamagrawal06](https://github.com/divyamagrawal06), [@A-Taman](https://github.com/A-Taman), [@nimeshas](https://github.com/nimeshas), [@IshhanKheria](https://github.com/IshhanKheria), [@Krishang-Zinzuwadia](https://github.com/Krishang-Zinzuwadia), [@pokymono](https://github.com/pokymono), [@Ishitajoshii](https://github.com/Ishitajoshii), [@AdityaVKochar](https://github.com/AdityaVKochar)
-
-Advised by [@adarshxs](https://github.com/adarshxs) (ACM-VIT) and [@wisclmy0611](https://github.com/wisclmy0611), [@Richardczl98](https://github.com/Richardczl98) (LMSYS).
-
-## Community
-
-- [GitHub](https://github.com/sgl-project/sglang)
-- [Slack](https://slack.sglang.io/)
-- [Discord](https://discord.gg/4ugb2t6YY2)
-- [X / Twitter](https://x.com/lmsysorg)
-- [LinkedIn](https://www.linkedin.com/company/sgl-project/)
-
-## License
-
-Apache License 2.0 — see the [LICENSE](LICENSE) for details.
+The [upstream documentation and cookbook](upstream/README.md) cover a wider range of models and hardware. Use the Penny Royal guides above for the supported profiles in this repository.
