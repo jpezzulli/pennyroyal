@@ -46,4 +46,4 @@ the [docker guide](../../docker/pennyroyal/README.md); native setup: [BUILD.md](
 ## Thanks
 
 [@BoneGoat](https://github.com/BoneGoat) for the report and reproduction, and
-Penny Royal for the fixes. Upstream lineage: [PROVENANCE.md](../../PROVENANCE.md).
+Penny Royal for the fixes. Upstream lineage: [PROVENANCE.md](../../docs/development/PROVENANCE.md).

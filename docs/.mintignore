@@ -5,3 +5,10 @@
 # Draft content
 drafts/
 *.draft.mdx
+
+# Penny Royal reference guides for GitHub
+architecture/BACKENDS.md
+architecture/MEMORY-AND-PERSISTENCE.md
+configuration/FP8.md
+configuration/NVME-PLE.md
+development/PROVENANCE.md

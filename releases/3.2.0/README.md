@@ -16,18 +16,18 @@ Six requests drafting four tokens each give Flash-Next 24 token positions to ver
 
 On one RTX PRO 6000, our warm 128K comparison averaged **526.31 aggregate tok/s** on that SM12x build and **722.10 tok/s** on the wide-verify build, a **37.2% increase**. With grouped sparse-attention scoring added, the same workload averaged **743.47 tok/s**. The separate December 3 release qualification averaged **676.31 tok/s** at six requests on short prompts. [Measurements and run settings](../../RESULTS.md#warm-128k-decode-with-six-requests)
 
-Thanks to **Jim Smith** for pointing us to **Lesilva’s work**. Penny used Lesilva’s kernels for wider verification and grouped sparse-attention scoring. [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv) · [Penny’s integration](../../PROVENANCE.md#wide-verification-and-grouped-qsa)
+Thanks to **Jim Smith** for pointing us to **Lesilva’s work**. Penny used Lesilva’s kernels for wider verification and grouped sparse-attention scoring. [Lesilva’s repository](https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv) · [Penny’s integration](../../docs/development/PROVENANCE.md#wide-verification-and-grouped-qsa)
 
 ## Faster startup for the target and the NEXTN head
 
 Flash-Next stores the target model and its native prediction head in one checkpoint. The old draft loader read the checkpoint again to find the head’s weights. Penny now checks each file’s safetensors header first and reads weight data only from the files the head needs. On the tested Flash-Next checkpoint, that narrowed the draft load to **3 of 206 shards**. [NEXTN loader change](https://github.com/jpezzulli/sglang-rtxpro6000/pull/187)
 
-The target load uses FastSafetensors and an index of expert weight names. Shards that contain RAM-backed PLE embedding rows use the buffered CPU reader. Penny also releases FastSafetensors shard buffers after each loader pass. [Loader details](../../BACKENDS.md#precision-and-weight-loading)
+The target load uses FastSafetensors and an index of expert weight names. Shards that contain RAM-backed PLE embedding rows use the buffered CPU reader. Penny also releases FastSafetensors shard buffers after each loader pass. [Loader details](../../docs/architecture/BACKENDS.md#precision-and-weight-loading)
 
 ## Serving and operations
 
 - **Native NEXTN supports `min_p` sampling.** Thanks to aiueo52 for the original implementation. [PR #47](https://github.com/jpezzulli/sglang-rtxpro6000/pull/47)
-- **Conversation caching.** Each request reports how much history it reused from GPU, host RAM, and disk. If a disk write stops partway through a prefix, HiCache records how far it got and can write the rest later. Waiting requests get another chance to run when a host backup finishes. [Memory and persistence](../../MEMORY-AND-PERSISTENCE.md)
+- **Conversation caching.** Each request reports how much history it reused from GPU, host RAM, and disk. If a disk write stops partway through a prefix, HiCache records how far it got and can write the rest later. Waiting requests get another chance to run when a host backup finishes. [Memory and persistence](../../docs/architecture/MEMORY-AND-PERSISTENCE.md)
 - **Persistent cache recovery.** A refused cache restore releases its reserved Mamba slot. Storage attachment checks that native page hashing works before accepting traffic. NIXL also warns as disk usage approaches its configured cleanup threshold.
 - **Sparse attention.** Flash-Next avoids unnecessary GPU synchronization when extending a prompt. Captured graphs use page-table metadata sized to the allocated storage.
 - **Deployment settings.** Set `SERVED_MODEL_NAME` to choose the name API clients see, as requested by partizanna. WSL2 users can explicitly disable CUDA expandable segments on a single GPU using the override reported by lordfist. [Model identity](../../CONFIGURATION.md#models-paths-and-identity) · [WSL2 report](https://github.com/jpezzulli/sglang-rtxpro6000/issues/177)

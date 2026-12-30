@@ -1,7 +1,7 @@
 # Qwen3.8 Flash-Next online FP8 on RTX PRO 6000
 
 Penny Royal automatically converts eligible Flash-Next weights to row-wise
-FP8 when the model loads. The [automatic selection](python/sglang/kernels/ops/gemm/sm120_online_fp8.py)
+FP8 when the model loads. The [automatic selection](../../python/sglang/kernels/ops/gemm/sm120_online_fp8.py)
 requires a recognized Flash-Next checkpoint, an SM120 CUDA device, BF16
 compute and untied input and output embeddings. If any condition is missing,
 automatic selection leaves the weights in their original format.
@@ -14,12 +14,12 @@ The observed difference was about 3.86 GiB; 7.52 GiB is the total available
 after graphs. Those September 2026 numbers were taken with the then-default
 824,384-token KV pool and are not extrapolated to other pool sizes or later
 releases.
-See [RESULTS.md](RESULTS.md#pennyroyal-v250--optional-online-fp8)
+See [RESULTS.md](../../RESULTS.md#pennyroyal-v250--optional-online-fp8)
 for measurements and timing definitions.
 
 ## Launching it
 
-The [Flash-Next launcher](RUN.md#launch-flash-next-with-fr-spec) selects
+The [Flash-Next launcher](../../RUN.md#launch-flash-next-with-fr-spec) selects
 online FP8 automatically. This example keeps the default disk tier.
 
 ```bash
@@ -41,7 +41,7 @@ mixed-MXFP8 build and cannot claim rowwise-FP8 caches.
 
 The small-batch kernels follow the automatic selection unless overridden.
 The wider verification kernels have their own switches and still need
-compatible weights and shapes. [Expert scale packing](BACKENDS.md#precision-and-weight-loading)
+compatible weights and shapes. [Expert scale packing](../architecture/BACKENDS.md#precision-and-weight-loading)
 is independent of online FP8.
 
 ### Donor W8A16 GEMV for the output heads
@@ -54,7 +54,7 @@ row scales and the FR-Spec token map are used as they are; nothing is
 re-quantized. The original low-row kernel covers up to 16 rows. In 3.2 and
 3.3, eligible 17–64-row projection and head calls can use the wide kernels
 where the conversion is engaged and the weight and shape qualify. Other calls
-use their standard dispatch. [Backend selection](BACKENDS.md#precision-and-weight-loading)
+use their standard dispatch. [Backend selection](../architecture/BACKENDS.md#precision-and-weight-loading)
 The low-row path reserves about 16 MiB of split-K scratch per device when enabled, allocated
 before CUDA-graph capture. `SGLANG_FP8_W8A16_GEMV_MAX_M` (default 16) can only
 narrow the row budget. `SGLANG_FP8_W8A16_GEMV=false` disables this low-row output-head kernel
@@ -85,7 +85,7 @@ The conversion does not change KV. A separate experimental opt-in can store KV
 in NVFP4 (`--kv-cache-dtype nvfp4` with `SGLANG_QSA_NVFP4_KV=1`): off by
 default, no configurator selector, unqualified, and limited to SM120, the
 FlashInfer attention paths and a RAM-only host tier.
-[Known limitations](LIMITATIONS.md#hicachenixl)
+[Known limitations](../../LIMITATIONS.md#hicachenixl)
 
 <a id="qualified-scope"></a>
 
@@ -115,7 +115,7 @@ precision modes.
 
 That review used
 [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4).
-The [setup guide](BUILD.md#reference-and-measured-checkpoints) lists current checkpoints.
+The [setup guide](../../BUILD.md#reference-and-measured-checkpoints) lists current checkpoints.
 Use the Qwen3.8 Flash-Next architecture, ModelOpt NVFP4
 expert layout, tokenizer/FR-Spec mapping, native-MTP shape and expected
 unquantized projection structure.

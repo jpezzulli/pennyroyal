@@ -67,7 +67,7 @@ preprocessing. Python cache settings do not control the Rust image cache.
   embedding table alone occupies 47.68 GiB of host RAM. Its default HiCache
   budget adds 32 GB per rank. Nano defaults to 48 GB at TP1 or 32 GB total
   at TP2. Nano 3.5.0 doubled the requested TP2 budget. Both recipes reserve host Mamba state within the HiCache budget.
-  [Sizing examples](MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
+  [Sizing examples](docs/architecture/MEMORY-AND-PERSISTENCE.md#planning-a-single-gpu-installation)
 - **Both recipes require the Rust HTTP server.** Flash-Next also requires
   the Rust cache tree, which rejects a buffer-only host cache. Nano uses
   UnifiedTreeCore on one GPU and Rust TreeCore on two. The offline engine interface cannot start the Rust
@@ -83,13 +83,13 @@ preprocessing. Python cache settings do not control the Rust image cache.
 - **NVMe PLE** requires the matching reader and an immutable local snapshot.
   Invalid snapshots stop startup. If PLE and NIXL share a drive, they compete
   for I/O. The 3.3.0 startup checks used RAM-backed PLE.
-  [SSD setup and earlier measurements](NVME-PLE.md)
+  [SSD setup and earlier measurements](docs/configuration/NVME-PLE.md)
 
 ## HiCache/NIXL
 
 The client still needs to send conversation history. Penny can skip processing
 the matching prefix while its complete state is available. A cache miss,
-eviction, incomplete state or changed [namespace](MEMORY-AND-PERSISTENCE.md#representation-namespaces)
+eviction, incomplete state or changed [namespace](docs/architecture/MEMORY-AND-PERSISTENCE.md#representation-namespaces)
 can require recomputation. Keep an independent copy of any conversation you
 need to retain.
 
@@ -118,12 +118,12 @@ pool filled on 3.1.7 and 3.2.0. On the same host, a
 restored 24,064 tokens after a full-pool write. The problem recurred on
 [3.3.0 with 16 host slots and 48 GPU slots](https://github.com/jpezzulli/pennyroyal/issues/217#issuecomment-7878831356).
 On 3.3.1 the reporter restored 24,064 tokens after increasing host capacity
-to 87 slots per rank. See [host Mamba sizing and restart checks](MEMORY-AND-PERSISTENCE.md#host-mamba-slots)
+to 87 slots per rank. See [host Mamba sizing and restart checks](docs/architecture/MEMORY-AND-PERSISTENCE.md#host-mamba-slots)
 for the workaround. These runs do not establish a minimum slot count.
 
 Filesystem watermarks include other data on the drive. The optional NIXL
 byte budget applies to the active namespace and can be exceeded between
-cleanup passes. [Disk cleanup](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
+cleanup passes. [Disk cleanup](docs/architecture/MEMORY-AND-PERSISTENCE.md#disk-cleanup)
 
 ## Reasoning, tools, and vision
 
@@ -192,12 +192,12 @@ retains the full test conditions and exceptions for earlier releases.
 
 #### Online FP8
 
-The [original measurements](FP8.md) used an older KV pool and short test
+The [original measurements](docs/configuration/FP8.md) used an older KV pool and short test
 windows. They do not predict current GPU headroom or output quality.
 
 #### NVMe PLE
 
-[Earlier SSD measurements](NVME-PLE.md) covered a local drive and one GPU.
+[Earlier SSD measurements](docs/configuration/NVME-PLE.md) covered a local drive and one GPU.
 The RAM and SSD runs had different cache and compilation histories.
 
 #### Startup and media controls
@@ -231,4 +231,4 @@ The experiment did not measure bit-for-bit sampled-output parity.
 The original sparse-prefill correction covered unit-scale FP8 cache data.
 The broader calibrated-scale proposal in
 [upstream #36644](https://github.com/sgl-project/sglang/pull/36644) closed
-without merging. [Backend guide](BACKENDS.md)
+without merging. [Backend guide](docs/architecture/BACKENDS.md)

@@ -265,7 +265,7 @@ For Flash-Next, allow **32 GB per rank** for HiCache by default (64 GB total on 
 about **47.68 GiB** for the RAM-backed PLE table on the measured checkpoint.
 For Nano, allow **48 GB total on one GPU or 32 GB total on two** for HiCache.
 Leave headroom for loading, the OS, drivers and the filesystem cache.
-[Moving PLE to NVMe](NVME-PLE.md) trades the table’s permanent RAM allocation
+[Moving PLE to NVMe](docs/configuration/NVME-PLE.md) trades the table’s permanent RAM allocation
 for SSD reads. It works independently of the NIXL disk cache.
 
 Allow disk space for the checkpoint, compiler caches and NIXL data.
@@ -296,7 +296,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
 ## Startup checks
 
 - Check the banner and short source revision against the checkout or
-  [image source](PROVENANCE.md#source-identity). Expect **Penny Royal 3.5.3**.
+  [image source](docs/development/PROVENANCE.md#source-identity). Expect **Penny Royal 3.5.3**.
 - Check the GPU count, width policy, request limit and Mamba slots.
 - Check the actual GPU KV allocation and the host pool sizes. Both the
   target and draft use FP8 E4M3 KV by default.
@@ -307,7 +307,7 @@ your `.env` file using the [host configuration reference](CONFIGURATION.md#host-
   reader opened the prepared snapshot.
 - Verify the model ID and [generate a response](#smoke-through-the-normal-api).
 
-[Backends](BACKENDS.md) · [Memory and persistence](MEMORY-AND-PERSISTENCE.md)
+[Backends](docs/architecture/BACKENDS.md) · [Memory and persistence](docs/architecture/MEMORY-AND-PERSISTENCE.md)
 
 ## Distinguish cache paths
 
@@ -330,7 +330,7 @@ TOML takes precedence. Zero leaves disk caching uncapped.
 
 The budget is a soft target for the active cache namespace. On shared drives,
 other activity can delay detection of an overrun until the next
-[cache scan](MEMORY-AND-PERSISTENCE.md#disk-cleanup). Cleanup aims for 90%
+[cache scan](docs/architecture/MEMORY-AND-PERSISTENCE.md#disk-cleanup). Cleanup aims for 90%
 of the budget. Filesystem watermarks still apply. Old caches from other
 versions or configurations and model files are left alone.
 
@@ -354,7 +354,7 @@ The launch sets `FLASHINFER_GDN_FP16_ACCUM_MMA=1` for the patched
 [FlashInfer SM12x prefill kernels](BUILD.md#flashinfer-sm120-source-integration).
 Set it to `0` to opt out. The resolved mode is part of the NIXL namespace.
 
-On eligible SM120 systems, [online FP8](FP8.md) automatically converts
+On eligible SM120 systems, [online FP8](docs/configuration/FP8.md) automatically converts
 otherwise-BF16 transformer projections, HyperConnection mix weights and the
 output head during loading. NVFP4 experts, routers and PLE keep their
 checkpoint formats. GDN state remains BF16 and KV remains FP8. See the
@@ -366,7 +366,7 @@ To stream from a prepared local SSD overlay, replace that option with
 Saved files use `PENNY_PLE_BACKEND` and `PENNY_PLE_NVME_MODEL`.
 
 NVMe mode requires the isolated reader and prepared overlay in
-[NVME-PLE.md](NVME-PLE.md). Explicit NVMe errors stop startup. Either PLE
+[NVME-PLE.md](docs/configuration/NVME-PLE.md). Explicit NVMe errors stop startup. Either PLE
 placement can be combined with online FP8.
 
 `nixl-posix-frspec.toml` uses 85%/80% cleaner watermarks for a dedicated cache
@@ -375,7 +375,7 @@ filesystem. Review them for your storage.
 The [map builder](scripts/pennyroyal/frspec/build_token_map.py) supports a
 different tokenizer or corpus. The bundled map defines the supported FR-Spec
 profile. A custom map needs separate validation and changes the NIXL namespace. See
-[PROVENANCE.md](PROVENANCE.md#v23-fr-spec-provenance) for hashes and source
+[PROVENANCE.md](docs/development/PROVENANCE.md#v23-fr-spec-provenance) for hashes and source
 details.
 
 <a id="optional-1000000-token-flash-next-kv-pool"></a>
@@ -391,7 +391,7 @@ limit or create extra GPU memory.
 To keep a six-request Flash-Next setup, use `--max-running-requests 6`
 and `--max-mamba-cache-size 36`. Saved files use `MAX_RUNNING_REQUESTS`
 and `MAX_MAMBA_CACHE_SIZE`. Clear both saved overrides to use the topology
-defaults. [Measured capacities](MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
+defaults. [Measured capacities](docs/architecture/MEMORY-AND-PERSISTENCE.md#what-fit-in-322)
 
 <a id="cpu-model-gpu-or-secondary-gpu-media-preprocessing"></a>
 

@@ -73,7 +73,7 @@ Published October 27, 2026. [Image and source details](release.json).
 
 The QSA, NIXL, hybrid-prefill and admission fixes adapt accepted upstream work
 (#46125, #46131, #45607 and #46643); the original authors and the adaptation are
-recorded in the commit messages and in [PROVENANCE.md](../../PROVENANCE.md). Features
+recorded in the commit messages and in [PROVENANCE.md](../../docs/development/PROVENANCE.md). Features
 from #80 and the remaining #47 work are not included.
 
 ## DFlash2 maturity correction
@@ -210,4 +210,4 @@ record and in [RESULTS.md](../../RESULTS.md#penny-royal-313-october-27-2026).
   integration and this release's documentation.
 
 The upstream authors whose corrections were adapted here are credited in the
-commit messages and in [PROVENANCE.md](../../PROVENANCE.md).
+commit messages and in [PROVENANCE.md](../../docs/development/PROVENANCE.md).

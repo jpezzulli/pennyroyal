@@ -2,6 +2,8 @@
 
 # Penny Royal benchmarks on one RTX PRO 6000
 
+[Compare workloads](docs/performance/README.md) · [3.5.3 checks](releases/3.5.3/qualification.md) · [Release data](releases/README.md) · [How we measure](#how-we-measure-current-penny-performance)
+
 Each section records its own hardware, settings and revision. We report
 [how we measure performance](#how-we-measure-current-penny-performance)
 separately from historical methods.
@@ -187,7 +189,7 @@ rest of the request path and counts the first reasoning token.
 Compared with `50338b41558`, two stretches of slower batches accounted
 for **5.29 of the 6.10 extra seconds**. The 3.5 run used a 96 GiB FILE
 quota. A positive quota makes the cleaner scan the active cache and sort
-page groups by age even below the limit. The [default configuration](MEMORY-AND-PERSISTENCE.md#disk-cleanup)
+page groups by age even below the limit. The [default configuration](docs/architecture/MEMORY-AND-PERSISTENCE.md#disk-cleanup)
 sets no quota and skips that scan below 85% filesystem use.
 
 The same scan policy existed in 3.3.1. The slow stretches began 30.13
@@ -530,7 +532,7 @@ On one 450 W RTX PRO 6000, the earlier 3.2 build and the wide-verify build ran t
 | Wide verification (`226930aa9ded`) | 722.10 | 867.96 | 35 |
 | Wide verification plus grouped QSA (`aae809debbf1`) | 743.47 | 905.53 | 34 |
 
-The wide-verify build gained **37.2% in mean throughput** over the earlier build. The comparison spans two release revisions, including intervening runtime fixes. Both wide-verify trials generated six 2,048-token responses and averaged 720.00 and 723.71 tok/s. The grouped build added only grouped QSA scoring to the wide-verify parent. Its two trials averaged 724.93 and 761.72 tok/s. [Kernel sources and attribution](PROVENANCE.md#wide-verification-and-grouped-qsa)
+The wide-verify build gained **37.2% in mean throughput** over the earlier build. The comparison spans two release revisions, including intervening runtime fixes. Both wide-verify trials generated six 2,048-token responses and averaged 720.00 and 723.71 tok/s. The grouped build added only grouped QSA scoring to the wide-verify parent. Its two trials averaged 724.93 and 761.72 tok/s. [Kernel sources and attribution](docs/development/PROVENANCE.md#wide-verification-and-grouped-qsa)
 
 ### Correctness, cache and behaviour on this candidate
 

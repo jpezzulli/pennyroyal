@@ -19,7 +19,7 @@ weights load. The loader pins the table in memory once the reads finish and
 uses the system page cache for expert weights when there’s enough free RAM.
 Two-GPU startup defaults stay the same.
 
-Thanks to **aiueo52** for the [Hyperburst bulk loader and parallel reader](../../PROVENANCE.md#322-startup-and-prefill-source)
+Thanks to **aiueo52** for the [Hyperburst bulk loader and parallel reader](../../docs/development/PROVENANCE.md#322-startup-and-prefill-source)
 that these changes build on.
 
 ## One process to start FR-Spec

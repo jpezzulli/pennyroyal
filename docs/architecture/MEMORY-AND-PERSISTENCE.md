@@ -13,15 +13,15 @@ off NIXL leaves the embedding table, startup caches and RAM tier in place.
 
 ## Planning a single-GPU installation
 
-For [LeChonk Nano](configs/pennyroyal/LECHONK.md#data-and-cache-restarts),
+For [LeChonk Nano](../../configs/pennyroyal/LECHONK.md#data-and-cache-restarts),
 the host cache defaults to 48 GB on one GPU or 32 GB total on two and disk
 caching starts off. In 3.5.0, Nano doubled the two-GPU budget. Keep a
 setting of 32 for 32 GB total in 3.5.1 and later.
 For both models, use `--hicache-size` for the host budget and
 `--nixl-storage-base` for the native FILE storage root when disk caching
-is on. [Launcher upgrade](RUN.md#upgrading-your-launcher)
+is on. [Launcher upgrade](../../RUN.md#upgrading-your-launcher)
 
-On [3.5.2](releases/3.5.2/qualification.md#settings), official Nano held 5,047,360 tokens on the GPU and 7,419,392 in RAM with the same 48 GB host allocation. Those tokens are shared across requests. A single request still has a 1,048,576-token limit. The mapped vocabulary is shared before GPU sizing and the four KV scale values now take four bytes in total. New Nano disk writes use a separate `packed_kv_gdp_index_kv_exp8_v2` namespace. Old pages remain available to the matching older installation. [Restore timings](releases/3.5.2/qualification.md#cache-recovery)
+On [3.5.2](../../releases/3.5.2/qualification.md#settings), official Nano held 5,047,360 tokens on the GPU and 7,419,392 in RAM with the same 48 GB host allocation. Those tokens are shared across requests. A single request still has a 1,048,576-token limit. The mapped vocabulary is shared before GPU sizing and the four KV scale values now take four bytes in total. New Nano disk writes use a separate `packed_kv_gdp_index_kv_exp8_v2` namespace. Old pages remain available to the matching older installation. [Restore timings](../../releases/3.5.2/qualification.md#cache-recovery)
 
 These are the defaults for `next`, the Flash-Next ModelOpt NVFP4 recipe with
 native NEXTN and FR-Spec, in Penny Royal 3.5.3. The conversation cache runs on
@@ -34,7 +34,7 @@ startup before any pool is mounted.
 | GPU KV pool | Automatic | Check `max_total_num_tokens` after startup. The pool must serve all active requests. |
 | Request and recurrent state capacity | 7 requests, 36 device Mamba slots | More slots reserve memory that could otherwise hold KV. |
 | HiCache | 32 GB of host RAM | `PENNY_HICACHE_SIZE_GB` uses decimal GB. This one budget covers cached KV, sparse index keys and the host Mamba pool. |
-| RAM-backed PLE | 47.68 GiB for the tested FP8 table | Allow this **in addition** to HiCache, or use the [NVMe option](NVME-PLE.md). |
+| RAM-backed PLE | 47.68 GiB for the tested FP8 table | Allow this **in addition** to HiCache, or use the [NVMe option](../configuration/NVME-PLE.md). |
 | Startup files | Under `$CACHE_BASE/sglang` or `/cache/sglang` in Docker | The tested model used 3.88 GiB for packed scales and 16 MiB for a bulk loading plan, plus separate compiler caches. |
 | Conversation storage | NIXL on | Use a writable local filesystem. [Disk cleanup](#disk-cleanup) depends on the selected recipe. |
 
@@ -67,7 +67,7 @@ The static fraction covers model and cache allocations together.
 the context limit or guarantee that several maximum-length requests will fit
 together.
 
-The [matched December 8 comparison](RESULTS.md#packed-expert-scales) kept
+The [matched December 8 comparison](../../RESULTS.md#packed-expert-scales) kept
 six request slots and 36 Mamba slots throughout. The pool held 1,134,720
 tokens with default scales, 1,336,128 with packed scales and 1,134,720 after
 switching back. Packing made room for **201,408 more tokens (+17.75%)**.
@@ -78,17 +78,17 @@ switching back. Packing made room for **201,408 more tokens (+17.75%)**.
 
 | One 96 GB RTX PRO 6000, packed scales | Request / Mamba slots | HiCache | Shared GPU KV tokens |
 |---|---:|---:|---:|
-| [December 18 native run](RESULTS.md#penny-royal-33), fixed W4, xhigh | 7 / 36 | 48 GB, host Mamba share 11.34 GB | 1,513,408 |
-| [December 19 container](releases/3.3.0/release.json), fixed W4, NIXL off | 7 / 36 | 32 GB | 1,513,408 |
-| [December 11 native run](RESULTS.md#penny-royal-322), adaptive width | 6 / 36 | 37 GB | 1,335,936 |
-| [Local and hosted images](releases/3.2.2/release.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
+| [December 18 native run](../../RESULTS.md#penny-royal-33), fixed W4, xhigh | 7 / 36 | 48 GB, host Mamba share 11.34 GB | 1,513,408 |
+| [December 19 container](../../releases/3.3.0/release.json), fixed W4, NIXL off | 7 / 36 | 32 GB | 1,513,408 |
+| [December 11 native run](../../RESULTS.md#penny-royal-322), adaptive width | 6 / 36 | 37 GB | 1,335,936 |
+| [Local and hosted images](../../releases/3.2.2/release.json), tiered width with NIXL off | 4 / 24 | 32 GB | 1,386,880 cold, 1,386,752 warm |
 
 These are measured allocations. The launches used different settings. On the
 host side, the December 18 tier stored **2,591,680 tokens** and **193 host
 Mamba slots** within its 48 GB budget, and the December 19 container launch with the
 default 32 GB tier stored **2,046,912 tokens**. Both of those checks turned
 the disk tier off; `NIXL=off` is an opt-out, not the default. To
-adjust concurrency, see the [six-request example](RUN.md#optional-six-request-flash-next-profile)
+adjust concurrency, see the [six-request example](../../RUN.md#optional-six-request-flash-next-profile)
 and check the pool and request limit your own server reports.
 
 Flash-Next also needs recurrent state. The `none` setting for GDN MTP cache
@@ -118,7 +118,7 @@ the host Mamba pool. Each write needs room in RAM for recurrent state.
 A prompt can hit the GPU cache on an immediate retry even if nothing
 survives a restart.
 
-After [adjusting the host Mamba share](CONFIGURATION.md#adjust-the-host-mamba-pool),
+After [adjusting the host Mamba share](../../CONFIGURATION.md#adjust-the-host-mamba-pool),
 restart and check each rank. At startup, `Mamba host pool bias` shows the
 old and new allocations when the share increases. Send a request and look
 for `mamba_used` and `mamba_total` in the `mamba match` log. Compare the
@@ -137,18 +137,18 @@ workload. Check `cached_storage_len` after restart to verify disk reuse.
 | Data | Location | When it helps |
 |---|---|---|
 | Conversation state | `NIXL_STORAGE_BASE`, or `/nixl` in Docker | A later request has the same prefix, including after a restart. |
-| Expert placement plan and packed scales | `bulk_plan/` and `packed_scales/` under the [startup cache root](CONFIGURATION.md#startup-caching) | The next single-GPU FR-Spec launch can reuse verified model-loading work. |
+| Expert placement plan and packed scales | `bulk_plan/` and `packed_scales/` under the [startup cache root](../../CONFIGURATION.md#startup-caching) | The next single-GPU FR-Spec launch can reuse verified model-loading work. |
 | Optional NVMe PLE table | Prepared snapshot selected by `PENNY_PLE_NVME_MODEL` | Streams embedding rows from SSD instead of keeping the full table pinned in RAM. |
 
 A warm model start can still have a cold conversation cache. In particular,
 `NIXL=off` keeps the GPU and HiCache tiers active but removes disk-backed
 conversation reuse. For mounted Docker startup files, pair that setting with
-`--no-nixl` in `run.sh`. [Container instructions](docker/pennyroyal/README.md#optional-disk-caching)
+`--no-nixl` in `run.sh`. [Container instructions](../../docker/pennyroyal/README.md#optional-disk-caching)
 
 ## Representation namespaces
 
 At startup, check the reported NIXL directory. Penny looks there for
-compatible prefix data. The [namespace helper](scripts/pennyroyal/derive_namespace.py)
+compatible prefix data. The [namespace helper](../../scripts/pennyroyal/derive_namespace.py)
 adds a 12-character hash suffix and checks the full identity in
 `namespace-identity.json`. A conflicting manifest stops startup.
 
@@ -163,13 +163,13 @@ previous one. These changes can select a new directory.
 - Changing the chat template, media backend or device, FR-Spec token map,
   width policy or GDN prefill accumulation mode.
 
-The [FR-Spec launcher](configs/pennyroyal/serve-flash-next-frspec.sh) and
-[Python startup helper](scripts/pennyroyal/frspec_launch.py) supply the full
+The [FR-Spec launcher](../../configs/pennyroyal/serve-flash-next-frspec.sh) and
+[Python startup helper](../../scripts/pennyroyal/frspec_launch.py) supply the full
 set of fields, including the effective online FP8 mode and PyTorch version.
 Changing only `MAX_TOTAL_TOKENS` affects available capacity and leaves the
 stored page format alone. Within a namespace, changing `SERVED_MODEL_NAME`
 can also cause a miss. Slashes in the name become hyphens, so `team/model` and
-`team-model` use the same key. [Model identity](CONFIGURATION.md#models-paths-and-identity)
+`team-model` use the same key. [Model identity](../../CONFIGURATION.md#models-paths-and-identity)
 
 ### Disk cleanup
 
@@ -188,13 +188,13 @@ usage stays below 85% with the supplied settings. In the published 3.5.0
 release, a positive budget caused a scan and an age sort on every check.
 In 3.5.1 the cleaner skips the sort when the cache is within budget and
 no page group sits on a filesystem under pressure.
-See the [Flash-Next prefill measurements](RESULTS.md#flash-next-prefill-slowdown).
+See the [Flash-Next prefill measurements](../../RESULTS.md#flash-next-prefill-slowdown).
 
 <a id="disk-limits-on-dev"></a>
 
 #### Disk limits in 3.5.1
 
-Two limits can trigger cleanup. The supplied [FR-Spec configuration](configs/pennyroyal/nixl-posix-frspec.toml)
+Two limits can trigger cleanup. The supplied [FR-Spec configuration](../../configs/pennyroyal/nixl-posix-frspec.toml)
 starts cleanup at **85%** filesystem use and targets **80%**.
 Other files on the same filesystem count
 toward these thresholds.
@@ -204,7 +204,7 @@ for the active namespace. At `200`, cleanup aims for 180 GiB after usage
 exceeds 200 GiB. Writes can temporarily exceed the budget. Zero disables
 the byte limit and leaves filesystem thresholds active. Neither mechanism
 cleans up inactive namespaces. Before retiring one, check which directory
-each running server uses. [Disk budget settings](RUN.md#limit-nixl-disk-use)
+each running server uses. [Disk budget settings](../../RUN.md#limit-nixl-disk-use)
 
 With a positive budget, the cleaner measures the active cache on its first
 check. Between scans it adds increases in filesystem usage to that estimate.
@@ -219,20 +219,20 @@ pages for the budget. Leave enough free space for temporary overruns.
 
 ## Restart evidence
 
-[3.5.1 cache checks](releases/3.5.1/qualification.md#cache-recovery) distinguish a RAM
+[3.5.1 cache checks](../../releases/3.5.1/qualification.md#cache-recovery) distinguish a RAM
 restore on a running server from a FILE restore after a process restart.
 
-[3.5.0 restore tests](RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.
+[3.5.0 restore tests](../../RESULTS.md#disk-restore-and-branching) cover Flash-Next and Nano, including changes in the middle of a cached conversation.
 
 In 3.3,
 the December 18 run at `50338b41558` cold-retrieved all three keys in
 **489,921 tokens**, and a separate
 fresh-process check at `7e32f9f4b5f` restored **31,936 of 31,940 tokens**
 plus Mamba state from NIXL FILE and returned all three keys
-([results](RESULTS.md#penny-royal-33) ·
-[qualification by revision](RESULTS.md#qualification-by-revision)). The
+([results](../../RESULTS.md#penny-royal-33) ·
+[qualification by revision](../../RESULTS.md#qualification-by-revision)). The
 December 11 3.2.2 checks at `0e1ce6eadcf` recorded the same pair against two
-different prompts ([earlier results](RESULTS.md#penny-royal-322)). The focused December 18 run
+different prompts ([earlier results](../../RESULTS.md#penny-royal-322)). The focused December 18 run
 and the December 19 container check each disabled NIXL explicitly;
 `NIXL=off` is an opt-out, not the default. The 3.2.2 local and hosted images
 both reused startup files with NIXL off.
@@ -241,10 +241,10 @@ To check a restore, restart with the same namespace and resend the same
 serialized prefix. In the request timing log, `cached_storage_len` counts
 tokens actually reused from disk. `storage_loaded_len` can include data
 fetched but never used. The total cached-token count alone can also include
-GPU and host hits. [Request counters](python/sglang/srt/managers/schedule_batch.py)
+GPU and host hits. [Request counters](../../python/sglang/srt/managers/schedule_batch.py)
 
-For field reports and limits, see [two-GPU results](COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
-and [known limitations](LIMITATIONS.md#hicachenixl).
+For field reports and limits, see [two-GPU results](../../COMMUNITY-RESULTS.md#flash-next-on-two-gpus)
+and [known limitations](../../LIMITATIONS.md#hicachenixl).
 
 ## Earlier measurements and implementation history
 
@@ -265,7 +265,7 @@ conversation. The token-map content hash separates FR-Spec cache identities.
 
 ### v2.5.0 Flash-Next precision and PLE placement
 
-The [online FP8 checks](FP8.md) and [NVMe PLE tests](NVME-PLE.md) used the
+The [online FP8 checks](../configuration/FP8.md) and [NVMe PLE tests](../configuration/NVME-PLE.md) used the
 older 824,384-token pool. A separate explicit 1,000,000-token run kept the
 same 524,288-token request limit. In one v2.5.0 online FP8 restart, Penny
 restored 489,984 KV tokens and two Mamba states and recomputed five tokens.

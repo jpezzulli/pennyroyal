@@ -52,8 +52,8 @@ Use `--ple-backend ram` to return to the original pinned table. If the NVMe
 reader fails to start, the launcher reports the error and stops.
 
 Eligible SM120 Flash-Next launches select row-wise FP8 automatically.
-See [online FP8](../../FP8.md) for the launch options and
-[Docker setup](../../NVME-PLE.md#inside-the-container) for mounted paths.
+See [online FP8](../../docs/configuration/FP8.md) for the launch options and
+[Docker setup](../../docs/configuration/NVME-PLE.md#inside-the-container) for mounted paths.
 The optional reader is imported only in NVMe mode; its registration also requires
 the explicit mode, so RAM launches skip plugin discovery.
 The launcher requires Pennyroyal adapter build `0.2.0+pennyroyal2`; older local
