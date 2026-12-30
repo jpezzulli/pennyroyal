@@ -18,7 +18,9 @@ LeChonk now uses Rust TreeCore on one GPU as well as two. That brings the checkp
 
 ## [P2][Maintenance] Make startup predictable · [#512](https://github.com/jpezzulli/pennyroyal/pull/512)
 
-Both launchers and direct `sglang serve` starts use Rust HTTP and Rust TreeCore. If a required module is missing, startup identifies it. If you pass server TLS options, Penny stops before it creates workers. To serve HTTPS, put a reverse proxy in front of Penny and keep the HTTP listener on a trusted network.
+**One serving stack.** We’ve deprecated the Python HTTP server and the Python cache tree because we can’t effectively maintain and test two serving stacks in parallel. Flash-Next and LeChonk now require Rust HTTP and Rust TreeCore, whether you use a launcher or run `sglang serve` directly.
+
+If a required module is missing, startup identifies it. If you pass server TLS options, Penny stops before it creates workers. To serve HTTPS, put a reverse proxy in front of Penny and keep the HTTP listener on a trusted network.
 
 ## Upgrade
 
