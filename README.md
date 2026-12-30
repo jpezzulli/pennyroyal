@@ -134,7 +134,7 @@ Flash-Next stores a scale value alongside each block of low-precision expert wei
 
 In a [controlled six-slot comparison](RESULTS.md#packed-expert-scales), the GPU cache held 1,134,720 tokens with the original scales, 1,336,128 with packing and 1,134,720 after switching back. The **201,408 additional tokens** increased capacity by **17.75%**. An earlier six-request throughput test measured a 2.3% reduction in mean decode speed. Packing is the single-GPU default.
 
-**Research** · John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), December 2026. [Measurement data](https://arxiv.org/src/2612.19178v1/anc/measurements.json)
+**Research** · John Pezzulli, [Lossless Compression of NVFP4 Expert Scales for Long-Context MoE Serving](https://arxiv.org/abs/2612.19178), December 2026. [Measurement data](https://arxiv.org/src/2612.19178v1/anc/measurements.json) <!-- codespell:ignore anc -->
 
 ### Nano memory allocation
 
