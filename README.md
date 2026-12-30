@@ -34,6 +34,8 @@ On **one 96 GB GPU**, Flash-Next supports **524,288 tokens per request** and Nem
 <a id="performance-and-qualification"></a>
 <a id="performance-and-testing"></a>
 
+**New in [3.5.4](releases/3.5.4/README.md)** · When an agent returns with a tool result, Penny now gives the checkpoint at the end of the prompt a better chance of surviving cache pressure. In [one 192K-token follow-up with Rust TreeCore on both versions](releases/3.5.4/qualification.md#when-the-host-cache-was-full), LeChonk reused 192,384 tokens instead of 34,048. The first token arrived in **0.43 seconds**, down from **10.46 seconds**. [Native upgrades need a Rust cache rebuild](BUILD.md#from-353).
+
 ## Performance
 
 The measurements below come from tagged releases. [Native development preview](#development-preview) builds identify their source revision at startup.
@@ -75,7 +77,7 @@ C1 used one cold prompt and one with 94,208 tokens reused. Concurrent requests e
 
 [Individual coding runs](releases/3.5.2/qualification.md#coding-at-98k) · [C10 through C16 and per-stream measurements](RESULTS.md#coding-at-98k)
 
-[Full results](RESULTS.md) · [3.5.3 qualification](releases/3.5.3/qualification.md) · **[Real-world deployments and independent validation](COMMUNITY-RESULTS.md)**
+[Full results](RESULTS.md) · [3.5.4 qualification](releases/3.5.4/qualification.md) · **[Real-world deployments and independent validation](COMMUNITY-RESULTS.md)**
 
 <a id="what-makes-penny-different"></a>
 <a id="why-this-runtime-exists"></a>
@@ -206,7 +208,7 @@ Allow additional memory for loading the model, the operating system and any RAM-
 
 [Install from `dev`](BUILD.md#development-checkouts), then [run guided setup](CONFIGURE.md#native-setup). The native banner shows `Penny Royal DEV` and the short revision. Include the full output of `git rev-parse HEAD` in bug reports. [Recent changes on `dev`](https://github.com/jpezzulli/pennyroyal/commits/dev)
 
-The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md) runs the published 3.5.3 release. [Release setup](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch) · [3.5.3 checks](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-353)
+The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md) runs the published 3.5.4 release. [Release setup](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md#build-and-launch) · [3.5.4 checks](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md#penny-royal-354)
 
 <a id="models-and-launch-recipes"></a>
 <a id="qualified-model-profiles-and-launch-recipes"></a>
@@ -246,8 +248,8 @@ The [Docker image](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-main-
 
 | Topic | Guides and records |
 |---|---|
-| Release 3.5.3 | [What changed](releases/3.5.3/README.md) · [Upgrade](releases/3.5.3/README.md#upgrade) · [Package record](releases/3.5.3/release.json) |
-| Qualification | [3.5.3 report](releases/3.5.3/qualification.md) · [Structured results](releases/3.5.3/qualification.json) · [Validation suite](https://github.com/jpezzulli/pennyroyal-validation) · [Coverage and limits](RESULTS.md#configuration-coverage) |
+| Release 3.5.4 | [What changed](releases/3.5.4/README.md) · [Upgrade](releases/3.5.4/README.md#upgrade) · [Package record](releases/3.5.4/release.json) |
+| Qualification | [3.5.4 report](releases/3.5.4/qualification.md) · [Structured results](releases/3.5.4/qualification.json) · [Validation suite](https://github.com/jpezzulli/pennyroyal-validation) · [Coverage and limits](RESULTS.md#configuration-coverage) |
 | Configuration | [Model profiles](docs/models/README.md) · [Settings](CONFIGURATION.md) · [Cache sizing](docs/architecture/MEMORY-AND-PERSISTENCE.md) · [Known limits](LIMITATIONS.md) |
 | Performance | [Benchmarks](RESULTS.md) · [Reasoning and tool use](RESULTS.md#reasoning-and-tools) · [Workload guide](docs/performance/README.md) |
 | Engineering | [Architecture](docs/architecture/README.md) · [Backends](docs/architecture/BACKENDS.md) · [Source history](docs/development/PROVENANCE.md) |

@@ -1,12 +1,18 @@
 # Penny Royal configuration reference
 
-Penny Royal 3.5.3 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
+Penny Royal 3.5.4 defaults to Qwen3.8 Flash-Next ModelOpt NVFP4 with the native
 NEXTN head and FR-Spec. Use the published checkpoint shards in their
 original layout. The launch profile is `next` on one or two GPUs.
 For Nano, see [LeChonk settings](configs/pennyroyal/LECHONK.md#launch-options)
 and the [container example](docker/pennyroyal/README.md#lechonk-nano).
 
 [Native startup](RUN.md) · [Docker](docker/pennyroyal/README.md) · [Guided setup](CONFIGURE.md) · [Measured results](RESULTS.md#penny-royal-350)
+
+## Serving requirements
+
+Both profiles require Rust HTTP and Rust TreeCore on one or two GPUs. Penny selects both when you start the server, including through `sglang serve`. Python and C++ backend overrides in your shell cannot change this selection. If an extension is missing, [build the native modules](BUILD.md#native-extensions-for-the-release) before starting.
+
+The listener serves plain HTTP. If clients need HTTPS, terminate TLS at a reverse proxy and restrict the backend to trusted hosts. Remove server certificate, key, password, CA and refresh options. Penny rejects those options at startup, including a complete certificate and key pair. This applies to the listener. Fetching images over HTTPS still works.
 
 ## Where settings live
 
@@ -518,7 +524,7 @@ Both settings can be exported for a native launch, saved through the container c
 
 | Setting | Default | Notes |
 |---|---|---|
-| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.3` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
+| `PENNYROYAL_IMAGE` / `--image` | `ghcr.io/jpezzulli/pennyroyal:v3.5.4` | Use matching launch files. You can pin the release image by digest. An explicit image pin survives setup saves. Update that pin when upgrading. In a hand-edited `run.sh`, keep the `IMAGE=` assignment. In saved setup settings or Compose’s `.env`, removing the pin follows the launcher default. |
 | `PENNYROYAL_PORT` / `--port` | 8001 | Published API port. |
 | `PENNYROYAL_USER` / `--user`, `USER_ID`/`GROUP_ID` | `1000:1000` | Numeric identity that must own the writable cache mounts. |
 | `PENNYROYAL_STARTUP` / `--startup` | `config/start-flash-next-frspec.sh` | Selected host startup file; the whole directory is mounted read-only at `/config`. |

@@ -2,7 +2,7 @@
 
 # Penny Royal benchmarks on one RTX PRO 6000
 
-[Compare workloads](docs/performance/README.md) · [3.5.3 checks](releases/3.5.3/qualification.md) · [Release data](releases/README.md) · [How we measure](#how-we-measure-current-penny-performance)
+[Compare workloads](docs/performance/README.md) · [3.5.4 checks](releases/3.5.4/qualification.md) · [Release data](releases/README.md) · [How we measure](#how-we-measure-current-penny-performance)
 
 Each section records its own hardware, settings and revision. We report
 [how we measure performance](#how-we-measure-current-penny-performance)
@@ -12,6 +12,20 @@ separately from historical methods.
 keeps credited external field reports separate from our measurements, including
 week-long agentic use, Max-Q, both model profiles and multi-GPU deployments.
 The older H3PO raw table remains at its existing link.
+
+## Penny Royal 3.5.4
+
+**Returning to a long conversation with a full host cache.** We replayed three follow-ups on Unbound with all 202 host Mamba slots occupied. Both versions had the same attention cache matches. The extra usable tokens came from retaining the recurrent state at the point where the next request branched.
+
+| Follow-up | Usable tokens, 3.5.3 Rust → 3.5.4 | Scheduled input, 3.5.3 → 3.5.4 | First token, 3.5.3 → 3.5.4 |
+|---|---:|---:|---:|
+| Primary | 358,656 → 358,656 | 64 → 64 | 1.733 → 0.696 s |
+| Guest two | 34,048 → 205,056 | 171,136 → 128 | 11.496 → 0.434 s |
+| Guest three | 34,048 → 192,384 | 158,464 → 128 | 10.462 → 0.425 s |
+
+One paired observation on one RTX PRO 6000, fixed W4, 48 GB of HiCache and disk caching off. The 3.5.3 comparison selected Rust explicitly. Guest two used the entire 1,024-token allowance on reasoning and returned no visible answer. With 8,192 available on a later RAM replay, all three answers were correct.
+
+[Full pressure test](releases/3.5.4/qualification.md#when-the-host-cache-was-full) · [64K prefill and capped decode](releases/3.5.4/qualification.md#prefill-and-decode) · [RAM and FILE restores](releases/3.5.4/qualification.md#cache-recovery) · [JSON](releases/3.5.4/qualification.json)
 
 ## Penny Royal 3.5.3
 

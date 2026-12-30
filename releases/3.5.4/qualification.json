@@ -1,0 +1,543 @@
+{
+  "schema": "pennyroyal-qualification/3.5.4",
+  "release": "3.5.4",
+  "status": "focused_native_and_hosted_container_pass",
+  "candidate_at_review": "9c4887bfa072a1dab440193ac9eb1824edf4dcb7",
+  "candidate_tree": "924da9efeba720b6285643c7823e6cc820e253af",
+  "native_qualification_passed": true,
+  "timezone": "America/New_York",
+  "measurement_dates_local": [
+    "2026-12-30"
+  ],
+  "hardware": "RTX PRO 6000 Blackwell 96 GB",
+  "gpu_count": 1,
+  "server": "Native Rust HTTP",
+  "cache_tree": "RustUnifiedTreeCore",
+  "units": {
+    "time": "seconds",
+    "host_budget": "decimal GB",
+    "file_quota": "GiB",
+    "rates": "tokens/s"
+  },
+  "links": {
+    "readout": "qualification.md",
+    "package": "release.json",
+    "notes": "README.md",
+    "previous_performance": "../../RESULTS.md#penny-royal-352"
+  },
+  "profiles": {
+    "next": {
+      "profile": "Flash-Next",
+      "checkpoint": "jpezzulli/OrcaRouter-Qwen3.8-Flash-Next-Uncensored-ModelOpt-NVFP4",
+      "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+      "tp": 1,
+      "width": 4,
+      "kv": "fp8_e4m3",
+      "host_budget_gb": 48,
+      "nixl": "FILE",
+      "quota_gib": 96,
+      "memory_fraction": 0.97,
+      "max_running_requests": 7,
+      "chunked_prefill": 4096,
+      "startup": {
+        "discovery_s": 164.427221,
+        "warmup_done_s": 205.203369
+      },
+      "restart": {
+        "discovery_s": 127.255409,
+        "warmup_done_s": 132.109584
+      },
+      "smoke": {
+        "answer": "85",
+        "reasoning": true,
+        "generation_s": 36.10337,
+        "overlap_with_startup": true,
+        "tool_call_s": 3.86133,
+        "tool_reply_s": 0.42311,
+        "tool_match": true,
+        "vision_s": 4.933825,
+        "two_screenshots_correct_order": true
+      },
+      "prefill": {
+        "tokens": 63906,
+        "cache_hits": 0,
+        "scheduler_s": 5.380323,
+        "input_tps": 11877.73,
+        "lan_ttft_s": 5.560496,
+        "wall_s": 5.681414,
+        "generated": 35
+      },
+      "decode": [
+        {
+          "concurrency": 1,
+          "mean_tps": 193.51,
+          "peak_tps": 282.72,
+          "intervals": 41,
+          "eligible_s": 15.689719,
+          "median_ttft_s": 3.010697,
+          "generated": 3072,
+          "wall_s": 18.812179,
+          "cached_tokens": 0
+        },
+        {
+          "concurrency": 6,
+          "mean_tps": 653.29,
+          "peak_tps": 801.01,
+          "intervals": 35,
+          "eligible_s": 24.858838,
+          "median_ttft_s": 3.161921,
+          "generated": 18432,
+          "wall_s": 31.501535,
+          "cached_tokens": 0
+        }
+      ],
+      "replays": {
+        "ram": {
+          "input_tokens": 63911,
+          "usable": 63872,
+          "device": 0,
+          "host": 63872,
+          "host_mamba": true,
+          "storage_delta": 0,
+          "lan_ttft_s": 0.18911,
+          "wall_s": 0.626076,
+          "keys_correct": true
+        },
+        "full": {
+          "input_tokens": 31906,
+          "usable": 31872,
+          "device": 0,
+          "host": 31872,
+          "host_mamba": true,
+          "storage_delta": 31872,
+          "lan_ttft_s": 4.58546,
+          "wall_s": 5.208567,
+          "keys_correct": true
+        },
+        "edited": {
+          "input_tokens": 63911,
+          "usable": 28672,
+          "device": 0,
+          "host": 28672,
+          "host_mamba": true,
+          "storage_delta": 28672,
+          "lan_ttft_s": 8.307447,
+          "wall_s": 9.01492,
+          "keys_correct": true
+        },
+        "original": {
+          "input_tokens": 63917,
+          "usable": 63872,
+          "device": 28672,
+          "host": 35200,
+          "host_mamba": true,
+          "storage_delta": 31936,
+          "lan_ttft_s": 0.764841,
+          "wall_s": 1.211518,
+          "keys_correct": true
+        }
+      },
+      "shared_replay": {
+        "workers": 2,
+        "wall_s": 1.353369,
+        "cached_tokens": [
+          31872,
+          31872
+        ],
+        "keys_correct": true
+      },
+      "checkpoint_revision": "f24d2b68ff2814f24455ae86717be276619b5664",
+      "mapped_rejection": false
+    },
+    "nano": {
+      "profile": "LeChonk Unbound",
+      "checkpoint": "nokeepai/Mistral-5-Nano-95B-A7B-Unbound",
+      "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+      "tp": 1,
+      "width": 4,
+      "kv": "fp8_e4m3",
+      "host_budget_gb": 48,
+      "nixl": "FILE",
+      "quota_gib": 96,
+      "memory_fraction": 0.95,
+      "max_running_requests": 8,
+      "chunked_prefill": 5888,
+      "startup": {
+        "discovery_s": 126.496601,
+        "warmup_done_s": 128.714207
+      },
+      "restart": {
+        "discovery_s": 121.60309,
+        "warmup_done_s": 123.772085
+      },
+      "early_sharing": true,
+      "mapped_rejection": true,
+      "map_variant": "coding",
+      "smoke": {
+        "answer": "85",
+        "reasoning": true,
+        "generation_s": 0.65753,
+        "overlap_with_startup": false,
+        "tool_call_s": 0.51101,
+        "tool_reply_s": 0.47205,
+        "tool_match": true,
+        "vision_s": 3.673104,
+        "two_screenshots_correct_order": true
+      },
+      "prefill": {
+        "tokens": 63870,
+        "cache_hits": 0,
+        "scheduler_s": 3.957322,
+        "input_tps": 16139.7,
+        "lan_ttft_s": 4.105256,
+        "wall_s": 4.326093,
+        "generated": 44
+      },
+      "decode": [
+        {
+          "concurrency": 1,
+          "mean_tps": 204.05,
+          "peak_tps": 259.98,
+          "intervals": 37,
+          "eligible_s": 14.545528,
+          "median_ttft_s": 0.211921,
+          "generated": 3072,
+          "wall_s": 15.145267,
+          "cached_tokens": 0
+        },
+        {
+          "concurrency": 8,
+          "mean_tps": 791.37,
+          "peak_tps": 983.6,
+          "intervals": 37,
+          "eligible_s": 28.978932,
+          "median_ttft_s": 0.549495,
+          "generated": 24576,
+          "wall_s": 32.106578,
+          "cached_tokens": 512
+        }
+      ],
+      "replays": {
+        "ram": {
+          "input_tokens": 63863,
+          "usable": 63808,
+          "device": 0,
+          "host": 63808,
+          "host_mamba": true,
+          "storage_delta": 0,
+          "lan_ttft_s": 0.454414,
+          "wall_s": 0.933882,
+          "keys_correct": true
+        },
+        "full": {
+          "input_tokens": 31884,
+          "usable": 31872,
+          "device": 0,
+          "host": 31872,
+          "host_mamba": true,
+          "storage_delta": 31872,
+          "lan_ttft_s": 1.117449,
+          "wall_s": 5.767589,
+          "keys_correct": true
+        },
+        "edited": {
+          "input_tokens": 63865,
+          "usable": 29440,
+          "device": 0,
+          "host": 29440,
+          "host_mamba": true,
+          "storage_delta": 29440,
+          "lan_ttft_s": 4.373557,
+          "wall_s": 7.357642,
+          "keys_correct": true
+        },
+        "original": {
+          "input_tokens": 63870,
+          "usable": 63808,
+          "device": 29440,
+          "host": 34368,
+          "host_mamba": true,
+          "storage_delta": 31936,
+          "lan_ttft_s": 0.895906,
+          "wall_s": 1.954871,
+          "keys_correct": true
+        }
+      },
+      "shared_replay": {
+        "workers": 2,
+        "wall_s": 1.880696,
+        "cached_tokens": [
+          31872,
+          31872
+        ],
+        "keys_correct": true
+      },
+      "checkpoint_revision": "2207d6527b64bff64b0f5288db3dda460087eb6b"
+    }
+  },
+  "branch_reuse": {
+    "checkpoint": "nano",
+    "startup": {
+      "discovery_s": 119.788452,
+      "warmup_done_s": 121.965169
+    },
+    "nixl": "off",
+    "host_mamba_slots": 202,
+    "occupied": 202,
+    "buildup_requests": 160,
+    "temperature": 0.1,
+    "top_p": 0.95,
+    "effort": "max",
+    "same_prompt_ids": true,
+    "initial_values_correct": 9,
+    "initial_values_total": 9,
+    "comparison": "3.5.3 with Rust selected on Unbound vs 3.5.4, one paired observation",
+    "timing": "local streaming helper, seconds to first token including reasoning",
+    "scheduled_includes_page_padding": true,
+    "followups": [
+      {
+        "label": "primary-followup",
+        "prompt_tokens": 358704,
+        "full_kv_both": 358656,
+        "stock_rust_353": {
+          "usable": 358656,
+          "scheduled": 64,
+          "ttft_s": 1.733102
+        },
+        "candidate_354": {
+          "usable": 358656,
+          "scheduled": 64,
+          "tier": "device",
+          "max_tokens": 1024,
+          "ttft_s": 0.696432,
+          "wall_s": 1.30743,
+          "reasoning_tokens": 131,
+          "finish": "stop",
+          "visible_answer_correct": true
+        },
+        "later_354": {
+          "tier": "ram",
+          "additional_primes": 64,
+          "max_tokens": 8192,
+          "scheduled": 64,
+          "ttft_s": 0.557461,
+          "wall_s": 1.276521,
+          "reasoning_tokens": 159,
+          "finish": "stop",
+          "visible_answer_correct": true
+        }
+      },
+      {
+        "label": "guest-two-followup",
+        "prompt_tokens": 205128,
+        "full_kv_both": 205056,
+        "stock_rust_353": {
+          "usable": 34048,
+          "scheduled": 171136,
+          "ttft_s": 11.496038
+        },
+        "candidate_354": {
+          "usable": 205056,
+          "scheduled": 128,
+          "tier": "ram",
+          "max_tokens": 1024,
+          "ttft_s": 0.43355,
+          "wall_s": 4.644437,
+          "reasoning_tokens": 1024,
+          "finish": "length",
+          "visible_answer_correct": false
+        },
+        "later_354": {
+          "tier": "ram",
+          "additional_primes": 64,
+          "max_tokens": 8192,
+          "scheduled": 64,
+          "ttft_s": 0.409495,
+          "wall_s": 19.164284,
+          "reasoning_tokens": 4608,
+          "finish": "stop",
+          "visible_answer_correct": true
+        }
+      },
+      {
+        "label": "guest-three-followup",
+        "prompt_tokens": 192470,
+        "full_kv_both": 192384,
+        "stock_rust_353": {
+          "usable": 34048,
+          "scheduled": 158464,
+          "ttft_s": 10.462368
+        },
+        "candidate_354": {
+          "usable": 192384,
+          "scheduled": 128,
+          "tier": "ram",
+          "max_tokens": 1024,
+          "ttft_s": 0.425084,
+          "wall_s": 2.280249,
+          "reasoning_tokens": 477,
+          "finish": "stop",
+          "visible_answer_correct": true
+        },
+        "later_354": {
+          "tier": "ram",
+          "additional_primes": 64,
+          "max_tokens": 8192,
+          "scheduled": 64,
+          "ttft_s": 0.402147,
+          "wall_s": 0.856798,
+          "reasoning_tokens": 113,
+          "finish": "stop",
+          "visible_answer_correct": true
+        }
+      }
+    ],
+    "reordered_at_4096_correct": 3,
+    "greedy_probe_at_4096_incomplete": 1,
+    "short_group": {
+      "first_correct": 7,
+      "total": 8,
+      "cap": 180,
+      "repeats_correct": [
+        8,
+        8,
+        8
+      ],
+      "repeat_caps": [
+        180,
+        180,
+        512
+      ]
+    },
+    "effort_control": {
+      "changed_token_position": 34075,
+      "valid_match": 34048,
+      "excluded_from_comparison": true
+    }
+  },
+  "decode_method": {
+    "workload": "3.5.2 writing fixtures",
+    "temperature": 1,
+    "reasoning_effort": "xhigh",
+    "flash_top_p": 0.95,
+    "nano_top_p": 1,
+    "nano_min_p": 0.005,
+    "nano_top_k": "unrestricted",
+    "output_cap_per_request": 3072,
+    "intervals": "complete all-generating intervals, elapsed-weighted mean, peak from same observations",
+    "scoring": "timing only"
+  },
+  "regressions": {
+    "cpu": {
+      "passed": 29,
+      "subtests": 6,
+      "skipped": 1,
+      "tls_configurations_refused": 224,
+      "plain_http_controls": 32,
+      "caller_restorations": 288,
+      "previous_paired_tls_failures": 32,
+      "missing_rust_extensions_refused": 2,
+      "mamba_key_cases": 6
+    },
+    "tp2": "CPU and Gloo only",
+    "media": "Two screenshots, ordered authors and claims",
+    "tool": "Oslo function followed by answer using a new value"
+  },
+  "reuse": [
+    {
+      "release": "3.5.3",
+      "date": "2026-12-29",
+      "source": "b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+      "scope": "Nano structured output and budget tests. Grammar unchanged.",
+      "link": "../3.5.3/qualification.md#structured-output"
+    },
+    {
+      "date": "2026-12-30",
+      "source": "a72c5a4fa467242b0e36c570e59b83802b559842",
+      "scope": "Two CPU Gloo ranks, paired reclaim and peer veto on unchanged #513 implementation."
+    }
+  ],
+  "pending": [],
+  "hosted_container_verification": {
+    "size_bytes": 16982986726,
+    "python": "3.12.13",
+    "sglang": "0.5.19+g9c4887bfa072",
+    "installed_distributions": 219,
+    "matching_shared_external": 217,
+    "omitted_native_dev": 14,
+    "flashinfer_sm120_sha256": "da27fa02cd0da4ac1f129407578989efb1a118cd0c5d5ee09f142db8b5f30f84",
+    "version_banner": "Penny Royal 3.5.4 | source 9c4887bfa0",
+    "platform": "linux/amd64",
+    "digest": "sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985",
+    "linux_amd64_manifest": "sha256:eeffb014f518d9404aa95a1dc38a9e6bcf2bfb9760bae484f2f2fbaa420f84f4",
+    "image_id": "sha256:e70a63a00338c3f59d46c4924e2d913b8c8ba2cd9eff955cec00096813526109",
+    "anonymous_pull": true,
+    "nixl_posix": "available",
+    "status": "passed",
+    "tested_local_date": "2026-12-30",
+    "device": "RTX PRO 6000 Blackwell 96 GB",
+    "engine": "Podman 5.8.11",
+    "tp": 1,
+    "host_budget_gb": 48,
+    "file_quota_gib": 96,
+    "mounted_launchers": true,
+    "initial_compiler_cache": "empty, separate mounts per profile",
+    "startup_clock": "Service start to timestamped Rust listener and first LAN model discovery, sampled every 5 seconds.",
+    "healthcheck": "Dockerfile command and timing supplied at launch after Podman omitted the probe on import. Both in-service checks passed.",
+    "profiles": {
+      "next": {
+        "checkpoint": "OrcaRouter Flash-Next ModelOpt NVFP4",
+        "rust_listen_s": 460.866147,
+        "first_lan_discovery_s": 461.490715,
+        "width": "fixed W4",
+        "tree": "RustUnifiedTreeCore",
+        "map_sha256": "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25",
+        "mapped_rejection": false,
+        "host_kv_tokens": 2591680,
+        "health": "passed",
+        "in_container_http_status": 200,
+        "model_name": "pennyroyal",
+        "context": 524288,
+        "gpu_kv_tokens": 1513408,
+        "streamed_answer": "85",
+        "first_stream_elapsed_s": 53.003016,
+        "first_stream_ttft_s": 51.436944,
+        "stream_stop": "stop",
+        "tool_call_s": 6.160987,
+        "tool_result_s": 1.918364,
+        "matched_fresh_result": true
+      },
+      "nano": {
+        "checkpoint": "Mistral 5 Nano Unbound MXFP4",
+        "rust_listen_s": 226.794493,
+        "first_lan_discovery_s": 231.365839,
+        "width": "fixed W4",
+        "tree": "RustUnifiedTreeCore",
+        "map_sha256": "7ce8d169407acbfb77357ddfade7252b9254507d1bf381ec35fce1c56cc7743f",
+        "mapped_rejection": true,
+        "host_kv_tokens": 7419392,
+        "health": "passed",
+        "in_container_http_status": 200,
+        "model_name": "pennyroyal",
+        "context": 1048576,
+        "gpu_kv_tokens": 5047360,
+        "streamed_answer": "85",
+        "first_stream_elapsed_s": 2.802208,
+        "first_stream_ttft_s": 2.157698,
+        "stream_stop": "stop",
+        "tool_call_s": 8.359092,
+        "tool_result_s": 2.94429,
+        "matched_fresh_result": true,
+        "startup_metadata_probe": {
+          "endpoint": "/server_info",
+          "initial_timeout_s": 6,
+          "initial_result": "timeout during first-use compilation",
+          "retry": "passed on same invocation",
+          "automatic_restarts": 0
+        }
+      }
+    },
+    "source_revision": "9c4887bfa072a1dab440193ac9eb1824edf4dcb7",
+    "run": "https://github.com/jpezzulli/pennyroyal/actions/runs/52839908232"
+  }
+}
