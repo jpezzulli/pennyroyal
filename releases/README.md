@@ -2,6 +2,8 @@
 
 Start with [3.5.3](3.5.3/README.md) for the current release. For upgrade steps across versions, see the [change history](../CHANGES.md). Compare [benchmark results](../RESULTS.md) or browse [all published tags and downloads](https://github.com/jpezzulli/pennyroyal/releases).
 
+Follow guide and report links from the file that contains them. Paths to build inputs such as `docker/pennyroyal/native-baseline.json` refer to the root of the source revision recorded for that build.
+
 ## Flash-Next and LeChonk
 
 The 3.5 series supports both models. Each report identifies the tested revision, hardware, results and any checks reused from an earlier release.
@@ -9,7 +11,7 @@ The 3.5 series supports both models. Each report identifies the tested revision,
 | Version | Highlights | Qualification | Records |
 | --- | --- | --- | --- |
 | [3.5.3](3.5.3/README.md) | Nano JSON answers and two-GPU startup recovery | [Report](3.5.3/qualification.md) · [Data](3.5.3/qualification.json) | [JSON](3.5.3/release.json) |
-| [3.5.2](3.5.2/README.md) | More Nano context capacity, faster drafting and thinking budgets | [Report](3.5.2/qualification.md) · [Data](3.5.2/qualification.json) | [JSON](3.5.2/release.json) |
+| [3.5.2](3.5.2/README.md) | More shared KV cache for Nano, faster drafting and thinking budgets | [Report](3.5.2/qualification.md) · [Data](3.5.2/qualification.json) | [JSON](3.5.2/release.json) |
 | [3.5.1](3.5.1/README.md) | Vision memory, host cache sizing and the new image name | [Report](3.5.1/qualification.md) · [Data](3.5.1/qualification.json) | [JSON](3.5.1/release.json) |
 | [3.5.0](3.5.0/README.md) | Mistral 5 Nano, video input and disk cache reuse | [Report](../QUALIFICATION_3.5.0.md) · [Data](../qualification-3.5.0.json) | [JSON](../release-3.5.0.json) |
 

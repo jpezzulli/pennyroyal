@@ -42,6 +42,11 @@ Restart the server after changing settings.
 configuration. The [3.2.2 instructions](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v3.2.2/RUN.md)
 remain available for the retired `next-plain`, `27b` and `next-dflash2` launchers.
 
+<a id="launch-flash-next-with-fr-spec-v23"></a>
+
+For the 2.3 release, see the [original Flash-Next command](https://github.com/jpezzulli/pennyroyal/blob/pennyroyal-v2.3.0/RUN.md#launch-flash-next-with-fr-spec-23).
+For current installations use the [current Flash-Next recipe](#launch-flash-next-with-fr-spec).
+
 ## Upgrading your launcher
 
 After the [3.3.x rebuild](BUILD.md#from-331-or-330), keep your model and
