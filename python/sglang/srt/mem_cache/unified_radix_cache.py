@@ -1240,6 +1240,13 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params.key = radix_key
         insert_params.value = values
         result = self.insert(insert_params)
+        if (
+            not chunked
+            and ComponentType.MAMBA in self.tree_components
+            and getattr(self, "_tree_core_backend", "python") == "rust"
+            and result.last_device_node is not None
+        ):
+            self.tree_core.mark_mamba_prefill_boundary(result.last_device_node)
 
         # Match prefix. SWA insertion retains one extra window before the
         # page-aligned boundary, so the normal match remains safe to repoint.

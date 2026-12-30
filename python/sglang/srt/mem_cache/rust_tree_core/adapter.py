@@ -951,6 +951,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         result = DropSubtreeNoHostResult(is_dropped=binding_result.dropped)
         return _fill_evict_result(binding_result, result)
 
+    def mark_mamba_prefill_boundary(self, node_id: NodeId) -> None:
+        self._binding.mark_mamba_prefill_boundary(node_id)
+
     def mark_write_through_pending(self, node_id: NodeId) -> None:
         self._binding.mark_write_through_pending(node_id)
 

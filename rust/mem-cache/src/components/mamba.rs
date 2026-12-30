@@ -121,6 +121,11 @@ impl MambaComponent {
         tree_core: &UnifiedTreeCore<K>,
         node_id: NodeIdx_,
     ) -> bool {
+        // A final prefill checkpoint remains useful with a generated tail.
+        // Keep it in ordinary LRU fallback rather than preferring it as interior.
+        if tree_core.arena.node(node_id).mamba_prefill_boundary {
+            return false;
+        }
         let root = tree_core.arena.root();
         let mut validators: Vec<_> = tree_core
             .component_drivers()
@@ -374,6 +379,8 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         _child_id: NodeIdx_,
     ) {
         let new_parent = tree_core.arena.node_mut(new_parent_id);
+        // Mamba data stays on the child; the new prefix is not a boundary.
+        new_parent.mamba_prefill_boundary = false;
         if new_parent.has_device_value(MAMBA) {
             let _ = new_parent.take_device_value(MAMBA);
         }
@@ -421,6 +428,14 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if host_lru.in_list(Some(node_id)) {
                 host_lru.remove_node(node_id);
             }
+        }
+
+        let no_mamba_value = {
+            let node = tree_core.arena.node(node_id);
+            !node.has_device_value(MAMBA) && !node.has_host_value(MAMBA)
+        };
+        if no_mamba_value {
+            tree_core.arena.node_mut(node_id).mamba_prefill_boundary = false;
         }
 
         // After device tombstone: if only host_value remains, insert into host LRU
