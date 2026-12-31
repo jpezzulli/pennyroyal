@@ -1074,6 +1074,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._verify_plan = False
         self._verify_row_width = 0
         self._verify_b12x_w4 = False
+        self._verify_fused_w4_store = False
         self._verify_w4_logged = False
         self._verify_request_maps: dict = {}
         self._verify_context_buffers: dict = {}
@@ -1295,6 +1296,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         self._verify_plan = False
         self._verify_row_width = 0
         self._verify_b12x_w4 = False
+        self._verify_fused_w4_store = False
         self._dense_prep_skipped = False
         self._reset_slot_window()
         if mode.is_target_verify():
@@ -1402,6 +1404,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
         ``b12x`` selections raise -- verify is never silently handed to the
         dense backend.
         """
+        self._verify_fused_w4_store = False
         if self._b12x is not None or self._b12x_bundled:
             if not self._b12x_bundled:
                 raise NotImplementedError(
@@ -1498,6 +1501,21 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             self._verify_plan = True
             self._verify_row_width = draft_token_num
             self._verify_b12x_w4 = True
+            # ``_verify_b12x_w4`` covers every supported W2..W8 width.  The
+            # writer is eligible only for the actual W4 TARGET_VERIFY metadata
+            # and the already audited TP1/TP2 native launch routes.
+            self._verify_fused_w4_store = (
+                use_b12x_native
+                and draft_token_num == 4
+                and (legacy_w4 or _native_chain_metadata_matches(spec, 4))
+                and _native_w4_target_verify_launch(self._model_runner)
+                and self._model_runner.model_config.dtype is torch.bfloat16
+                and _sm120_device(self.device)
+            )
+            if self._verify_fused_w4_store:
+                from sglang.kernels.ops.attention.mistral5_w4_store import prepare
+
+                prepare(self.device)
             request_map = self._verify_request_map(num_rows, draft_token_num)
             self.rows = _Mistral5DsaRows(
                 requests=request_map,
@@ -2763,14 +2781,36 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # same chain (the row plan, the graph rules and the refusals are in
             # ``_init_verify_metadata``).
             if save_kv_cache:
-                self._store_kv(layer, forward_batch, k, v)
-                self._store_index_k(
-                    layer,
-                    forward_batch.out_cache_loc,
-                    dsa_index_k_fp8,
-                    dsa_index_k_scale,
-                    index_k_raw=dsa_index_k_raw,
-                )
+                if (
+                    self._verify_fused_w4_store
+                    and layer.layer_id in self.full_layer_to_idx
+                    and dsa_index_k_raw is None
+                    and dsa_index_k_fp8 is not None
+                    and dsa_index_k_scale is not None
+                    and k.is_cuda
+                    and v.is_cuda
+                    and k.dtype is torch.bfloat16
+                    and v.dtype is torch.bfloat16
+                ):
+                    # One launch writes K/V, their four exponent bytes, and the
+                    # already quantized index K/scale before any layer scores.
+                    self._kv_pool.set_fused_w4_buffer(
+                        layer,
+                        forward_batch.out_cache_loc,
+                        k,
+                        v,
+                        dsa_index_k_fp8,
+                        dsa_index_k_scale,
+                    )
+                else:
+                    self._store_kv(layer, forward_batch, k, v)
+                    self._store_index_k(
+                        layer,
+                        forward_batch.out_cache_loc,
+                        dsa_index_k_fp8,
+                        dsa_index_k_scale,
+                        index_k_raw=dsa_index_k_raw,
+                    )
             return self._sparse_attention(
                 q,
                 layer,
