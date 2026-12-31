@@ -435,6 +435,49 @@ class Mistral5DsaTokenToKVPool(HybridLinearKVPool):
             scales,
         )
 
+    def set_fused_w4_buffer(
+        self,
+        layer,
+        loc,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        index_k_fp8: torch.Tensor,
+        index_k_scale: torch.Tensor,
+    ) -> None:
+        """Write the native W4 K/V and index rows with one CUDA launch."""
+        from sglang.kernels.ops.attention.mistral5_w4_store import fused_store_w4
+        from sglang.srt.mem_cache.memory_pool import (
+            maybe_detect_oob,
+            unwrap_write_loc,
+        )
+
+        write_loc, _, full_loc = unwrap_write_loc(loc)
+        physical_loc = full_loc if full_loc is not None else write_loc
+        maybe_detect_oob(
+            physical_loc,
+            0,
+            self.full_kv_pool.size + self.full_kv_pool.page_size,
+            "set_fused_w4_buffer (MHA)",
+        )
+        self._wait_for_layer(layer.layer_id)
+        layer_id = (
+            self._transfer_full_attention_id(layer.layer_id)
+            - self.full_kv_pool.start_layer
+        )
+        fused_store_w4(
+            cache_k,
+            cache_v,
+            physical_loc,
+            index_k_fp8,
+            index_k_scale,
+            self.full_kv_pool.k_buffer[layer_id],
+            self.full_kv_pool.v_buffer[layer_id],
+            self.get_kv_scale_rows(layer.layer_id),
+            self.get_index_k_packed_buffer(layer.layer_id),
+            scale_floor=self.kv_scale_floor,
+            size_limit=self.full_kv_pool.size + self.full_kv_pool.page_size,
+        )
+
     def _write_kv_scale_rows(
         self, layer_id: int, loc: torch.Tensor, scales: torch.Tensor
     ) -> None:
