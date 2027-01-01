@@ -296,7 +296,7 @@ class Mistral5SingleBranchLayer(nn.Module):
     ):
         super().__init__()
         self.layer_type = layer_type
-        # Nano TP1/SM120 device metadata; None keeps the original ops.
+        # Nano SM120 TP1/exact-native-TP2 metadata; None keeps the original ops.
         self.prefill_device = prefill_device
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = Mistral5WideResidualConnection(config)
@@ -427,6 +427,29 @@ def _routed_side_stream(config: PretrainedConfig) -> Optional[torch.cuda.Stream]
     return get_stream("alt")
 
 
+def _tp2_residual_device(
+    config: PretrainedConfig,
+) -> Optional[torch.device]:
+    """Current device for residual fusion on the exact native TP2 launch.
+
+    TP2 has no routed side stream. Prove its native topology and Nano geometry
+    once at construction; TP1 callers supply the device from their alt stream.
+    """
+    if not (config.moe_router_bias_space == "score" and is_sm120()):
+        return None
+    parallel = get_parallel()
+    if parallel.world_size != 2:
+        return None
+    from sglang.srt.layers.attention.mistral5_gdp_backend import (
+        _native_tp2_config,
+        _native_tp2_topology,
+    )
+
+    if not (_native_tp2_topology(parallel) and _native_tp2_config(config)):
+        return None
+    return torch.cuda.current_stream().device
+
+
 def _fork_routed(
     moe: nn.Module, routed_input: torch.Tensor, side_stream: torch.cuda.Stream
 ) -> tuple[torch.Tensor, torch.cuda.Stream]:
@@ -550,12 +573,19 @@ class Mistral5ShortcutMoELayer(nn.Module):
         quant_config: Optional[QuantizationConfig],
         prefix: str,
         alt_stream: Optional[torch.cuda.Stream] = None,
+        residual_device: Optional[torch.device] = None,
     ):
         super().__init__()
         self.layer_type = layer_type
         # The model's side stream for the overlapped routed branch, or None to
         # keep this block serial. See ``_routed_side_stream``.
         self.alt_stream = alt_stream
+        # Residual fusion is independent of routed side-stream ownership.
+        self.residual_device = (
+            residual_device
+            if residual_device is not None
+            else getattr(alt_stream, "device", None)
+        )
         # Static half of the fused wide-residual gate: host metadata only, so
         # per-call dispatch never re-reads the config or the published bags
         # (see ``_wide_native_draft``).
@@ -707,11 +737,11 @@ class Mistral5ShortcutMoELayer(nn.Module):
         """The fused wide-residual helper for this call, or ``None`` to keep
         the original ops.
 
-        The positive gate only: a Nano launch verified single-rank on SM120
-        (the same fact that handed this block its side stream) whose draft is
-        the MTP block bundled in the target's own checkpoint -- the static
-        half proven once at construction (``_wide_native_draft``) and the
-        step's algorithm read as the exact resolved
+        The positive gate only: a Nano launch verified on SM120 TP1 or the
+        exact native TP2 topology (proven at construction as ``residual_device``)
+        whose draft is the MTP block bundled in the target's own checkpoint --
+        the static half proven once at construction (``_wide_native_draft``) and
+        the step's algorithm read as the exact resolved
         ``SpeculativeAlgorithm.EAGLE`` (NEXTN is EAGLE by now; the broad
         ``is_eagle`` also admits EAGLE3 and FROZEN_KV_MTP, and shape proves
         nothing: STANDALONE, EAGLE3 and a width-4 DFLASH reach the same verify
@@ -737,7 +767,9 @@ class Mistral5ShortcutMoELayer(nn.Module):
             or not getattr(mode, "is_target_verify", lambda: False)()
         ):
             return None
-        if self.alt_stream is None or not 2 <= rows <= 64:
+        if (
+            self.alt_stream is None and self.residual_device is None
+        ) or not 2 <= rows <= 64:
             return None
         if not self._wide_native_draft:
             return None
@@ -793,10 +825,10 @@ class Mistral5ShortcutMoELayer(nn.Module):
     ):
         """The fused helper for ordinary target EXTEND, or ``None``.
 
-        The alt_stream-present signal is the established Nano SM120
-        single-rank eligibility proof. This path additionally requires exact
-        ``ForwardMode.EXTEND`` identity, matching stream/tensor CUDA devices,
-        and physical rows 64..16384; it does not require a draft or a
+        The construction-time residual device is the established Nano SM120
+        TP1/exact-native-TP2 eligibility proof. This path additionally requires
+        exact ``ForwardMode.EXTEND`` identity, matching stream/tensor CUDA
+        devices, and physical rows 64..16384; it does not require a draft or a
         speculative algorithm. Draft ``spec_info`` inputs are declined, while
         missing/None ``spec_info`` remains eligible for ordinary target
         prefill. Non-None spec objects without a callable ``is_draft_input()``
@@ -808,7 +840,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
         serial.
         """
         if not _wide_residual_prefill_eligible(
-            getattr(self.alt_stream, "device", None), forward_batch, streams
+            self.residual_device, forward_batch, streams
         ):
             return None
         read = self.shortcut_read
@@ -962,10 +994,12 @@ class Mistral5TextModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         layers = []
-        # One side stream for the whole model, shared by every shortcut-MoE block:
-        # the eligible launch is single-device, and creating it here keeps stream
-        # creation out of graph capture and out of the decode loop.
+        # TP1 shares one side stream across shortcut-MoE blocks. TP2 has no
+        # side stream; its residual device proof is independent of that stream.
         alt_stream = _routed_side_stream(config)
+        residual_device = getattr(alt_stream, "device", None)
+        if residual_device is None and alt_stream is None:
+            residual_device = _tp2_residual_device(config)
         for layer_id, layer_type in enumerate(config.layer_types):
             if layer_type in MOE_LAYER_TYPES:
                 layers.append(
@@ -976,6 +1010,7 @@ class Mistral5TextModel(nn.Module):
                         quant_config,
                         prefix=add_prefix(f"layers.{layer_id}", prefix),
                         alt_stream=alt_stream,
+                        residual_device=residual_device,
                     )
                 )
             else:
@@ -986,7 +1021,7 @@ class Mistral5TextModel(nn.Module):
                         layer_id,
                         quant_config,
                         prefix=add_prefix(f"layers.{layer_id}", prefix),
-                        prefill_device=getattr(alt_stream, "device", None),
+                        prefill_device=residual_device,
                     )
                 )
         self.layers = nn.ModuleList(layers)
