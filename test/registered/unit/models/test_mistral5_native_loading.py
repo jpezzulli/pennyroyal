@@ -2111,6 +2111,72 @@ class TestMistral5NativeLoading(unittest.TestCase):
         readout.refresh_cached_weights()
         self.assertTrue(torch.allclose(readout(written), read))
 
+    def test_tp2_residual_dispatch_does_not_lease_routed_overlap(self):
+        """TP2 residual lanes are eligible without a routed side stream."""
+        from sglang.srt.layers.attention import mistral5_gdp_backend as backend
+        from sglang.srt.layers.attention import mistral5_wide_residual as wide
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        config = self._nano_config().get_text_config()
+        # The setUp launch already supplies rank 0 and plain sibling sizes.
+        with get_parallel().config.override(tp_size=2), get_parallel().override(
+            tp_size=2, attn_tp_size=2, world_size=2, pp_size=1
+        ), mock.patch.multiple(
+            mistral5,
+            is_sm120=lambda: True,
+            get_stream=lambda name: self.fail("TP2 leased a routed side stream"),
+        ), mock.patch.object(
+            torch, "get_default_dtype", return_value=torch.bfloat16
+        ), mock.patch.object(
+            torch.cuda,
+            "current_stream",
+            lambda *args: SimpleNamespace(device=_CUDA0),
+        ), mistral5.get_spec().override(
+            speculative_draft_model_path=mistral5.get_model().model_path,
+            speculative_draft_model_revision=mistral5.get_model().revision,
+        ), _lane_fakes():
+            for name in ("_native_tp2_topology", "_native_tp2_config"):
+                setattr(sys.modules[LANE_MODULES[1]], name, getattr(backend, name))
+            self.assertIsNone(mistral5._routed_side_stream(config))
+            with torch.device("meta"):
+                model = mistral5.Mistral5TextModel(config, object(), prefix="")
+            layers = model.layers
+            shortcut = next(
+                layer
+                for layer in layers
+                if isinstance(layer, mistral5.Mistral5ShortcutMoELayer)
+            )
+            single = next(
+                layer
+                for layer in layers
+                if isinstance(layer, mistral5.Mistral5SingleBranchLayer)
+            )
+            self.assertTrue(shortcut._wide_native_draft)
+
+            prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND, spec_info=None)
+            prefill_streams = SimpleNamespace(
+                device=_CUDA0, shape=(64, 3 * config.hidden_size)
+            )
+            for layer in (single, shortcut):
+                self.assertIs(
+                    layer._wide_residual_prefill_lane(prefill, prefill_streams), wide
+                )
+
+            verify = SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                spec_info=SimpleNamespace(
+                    draft_token_num=2, topk=1, ragged_verify_layout=None
+                ),
+                batch_size=1,
+            )
+            verify_streams = SimpleNamespace(
+                device=_CUDA0, shape=(2, 3 * config.hidden_size)
+            )
+            self.assertIs(shortcut._wide_residual_lane(verify, 2), wide)
+            self.assertIsNone(shortcut.alt_stream)
+            self.assertIsNone(shortcut._routed_overlap_stream(verify_streams, verify))
+
     def test_loader_rejects_tensors_it_does_not_know(self):
         cfg = _tiny_config()
         with self.subTest("unknown mixer tensor"), self.assertRaises(KeyError):
