@@ -1501,14 +1501,19 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             self._verify_plan = True
             self._verify_row_width = draft_token_num
             self._verify_b12x_w4 = True
-            # ``_verify_b12x_w4`` covers every supported W2..W8 width.  The
-            # writer is eligible only for the actual W4 TARGET_VERIFY metadata
-            # and the already audited TP1/TP2 native launch routes.
+            # ``_verify_b12x_w4`` covers every supported W2..W8 width.  Keep
+            # fixed W4's original launch proof; other fixed and adaptive widths
+            # must match the active native EAGLE state used by the selection.
             self._verify_fused_w4_store = (
                 use_b12x_native
-                and draft_token_num == 4
-                and (legacy_w4 or _native_chain_metadata_matches(spec, 4))
-                and _native_w4_target_verify_launch(self._model_runner)
+                and (
+                    legacy_w4
+                    or _native_chain_metadata_matches(spec, draft_token_num)
+                )
+                and (
+                    _native_w4_target_verify_launch(self._model_runner)
+                    or draft_token_num == _native_verify_width(self._model_runner)
+                )
                 and self._model_runner.model_config.dtype is torch.bfloat16
                 and _sm120_device(self.device)
             )
