@@ -1506,10 +1506,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             # must match the active native EAGLE state used by the selection.
             self._verify_fused_w4_store = (
                 use_b12x_native
-                and (
-                    legacy_w4
-                    or _native_chain_metadata_matches(spec, draft_token_num)
-                )
+                and (legacy_w4 or _native_chain_metadata_matches(spec, draft_token_num))
                 and (
                     _native_w4_target_verify_launch(self._model_runner)
                     or draft_token_num == _native_verify_width(self._model_runner)
