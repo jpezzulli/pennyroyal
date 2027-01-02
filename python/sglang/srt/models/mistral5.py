@@ -709,14 +709,27 @@ class Mistral5ShortcutMoELayer(nn.Module):
             else:
                 shared_read = self.moe_residual_connection.read(streams)
             shared_input = self.pre_moe_layernorm(shared_read)
+            shared_actpack_w4 = (
+                not prefill
+                and wide is not None
+                and forward_batch.spec_info.draft_token_num == 4
+            )
+            from sglang.srt.layers.quantization.mistral5_quant import (
+                nano_shared_actpack_w4_scope,
+            )
+
             if not overlapped:
-                update = self.moe.finish_routed(
+                routed_out = self.moe.finish_routed(
                     self.moe.forward_routed_local(routed_input)
-                ) + self.moe.shared_experts(shared_input)
+                )
+                with nano_shared_actpack_w4_scope(shared_actpack_w4):
+                    shared_out = self.moe.shared_experts(shared_input)
+                update = routed_out + shared_out
             else:
                 # Launch the shared MLP before joining, so it runs while the
                 # routed experts do; the two are independent by construction.
-                shared_partial = self.moe.shared_experts(shared_input)
+                with nano_shared_actpack_w4_scope(shared_actpack_w4):
+                    shared_partial = self.moe.shared_experts(shared_input)
                 _join_routed(routed_local, main_stream, side_stream)
                 if wide is None:
                     routed_local = self.moe.finish_routed(routed_local)
