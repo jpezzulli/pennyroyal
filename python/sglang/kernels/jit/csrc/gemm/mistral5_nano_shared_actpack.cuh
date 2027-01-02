@@ -1,4 +1,4 @@
-// Mistral 5 Nano shared-expert W4 activation + MXFP8 pack for SM120.
+// Mistral 5 Nano shared-expert activation + MXFP8 pack for SM120.
 // One warp owns one 32-element UE8M0 group. It reads BF16 up-projection
 // output, applies clamped_relu2_torch's FP32 -> BF16 -> squared-ReLU -> BF16
 // sequence in registers, and writes the E4M3 payload plus the flat 128x4
@@ -23,7 +23,7 @@ namespace sglang {
 namespace m5shared {
 
 constexpr uint32_t kThreads = 128;  // four 32-element groups per CTA
-constexpr uint32_t kMaxRows = 64;   // W4 x C1..C16
+constexpr uint32_t kMaxRows = 128;  // W2..W8 x C1..C16
 constexpr uint32_t kPaddedRows = 128;
 
 __device__ __forceinline__ float clamped_relu2_bf16(float pre, float clamp_value) {
@@ -108,7 +108,7 @@ struct NanoSharedActpackKernel {
     TensorMatcher({M, K}).with_dtype<fp8_e4m3_t>().with_strides({K, 1}).with_device(device).verify(q);
     const int64_t m = M.unwrap();
     RuntimeCheck(
-        m >= 4 && m <= kMaxRows && m % 4 == 0, "Nano shared activation packing requires W4 rows M=4..64, got ", m);
+        m >= 2 && m <= kMaxRows, "Nano shared activation packing requires native verify rows M=2..128, got ", m);
     RuntimeCheck(
         std::isfinite(clamp_value) && clamp_value > 0.0,
         "Nano shared activation packing requires a positive finite clamp");

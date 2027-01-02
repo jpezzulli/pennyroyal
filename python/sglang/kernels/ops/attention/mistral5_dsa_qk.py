@@ -1,8 +1,8 @@
-"""SM120 Nano W4 Q/K preparation in one CUDA launch.
+"""SM120 Nano Q/K preparation in one CUDA launch.
 
 Call ``quantize_qk(q, k)`` with contiguous BF16 ``q [R,4,128]`` and ``k
-[R,128]`` on one SM120 device. ``R`` is four times a request count in 1..8 or
-16 (physical rows 4..32 or 64). It returns ``(q_fp8, q_scale, k_fp8, k_scale)``
+[R,128]`` on one SM120 device. ``R`` is any row count in 2..128 (native verify
+W2..W8 times B1..16). It returns ``(q_fp8, q_scale, k_fp8, k_scale)``
 with the exact layouts of the two incumbent calls::
 
     q_fp8, q_scale = quantize_fp8_pow2(q.reshape(-1, 128))
@@ -86,8 +86,7 @@ def _supported(q: torch.Tensor, k: torch.Tensor, rows: int) -> bool:
     if not q.is_cuda or q.device != k.device:
         return False
     if not (
-        rows % 4 == 0
-        and (4 <= rows <= 32 or rows == 64)
+        2 <= rows <= 128
         and q.dtype is torch.bfloat16
         and k.dtype is torch.bfloat16
         and q.shape == (rows, 4, 128)
