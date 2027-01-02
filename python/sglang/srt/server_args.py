@@ -10063,6 +10063,9 @@ class ServerArgs:
             supported_gpu=is_sm120(),
             storage=cfg.hicache_storage_backend,
             draft=cfg.speculative_draft_kv_cache_dtype,
+            tp_size=cfg.tp_size,
+            pp_size=cfg.pp_size,
+            algorithm=cfg.speculative_algorithm,
         )
 
     def _resolved_attention_backends(self):
