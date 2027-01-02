@@ -62,7 +62,7 @@ SM120 attention support and limits
   read from the buffers a replay updates, this step's K/V, index keys and
   block scales stored through every spec-V2-mapped location *before*
   selection. Stock captured steps use the paged selection; eligible bundled
-  native W2..W8 verifiers use grouped b12x selection; native TP2 uses stable
+  native W1..W8 verifiers use grouped b12x selection; native TP2 uses stable
   ties at every width. Upstream ports this through its
   DeepGEMM/TRT-LLM
   verify readers, which ship no SM120 builds, so the adaptation is to this
@@ -434,18 +434,24 @@ def _native_verify_width(model_runner: ModelRunner) -> int:
 
     EAGLE's adaptive worker publishes each candidate's steps and width through
     ``get_spec`` while it builds and restores a runtime state. Read that live
-    per-state value rather than the launch-max server argument.
+    per-state value rather than the launch-max server argument. Adaptive's
+    zero-step candidate is the one-row root-only exception to the W2..W8 range.
     """
     try:
         spec = get_spec()
         steps = int(spec.speculative_num_steps)
         width = int(spec.speculative_num_draft_tokens)
+        adaptive_w1 = (
+            bool(getattr(spec, "speculative_adaptive", False))
+            and steps == 0
+            and width == 1
+        )
         if (
             model_runner.is_draft_worker
             or model_runner.spec_algorithm != SpeculativeAlgorithm.EAGLE
             or int(spec.speculative_eagle_topk) != 1
             or width != steps + 1
-            or not 2 <= width <= 8
+            or not (2 <= width <= 8 or adaptive_w1)
         ):
             return 0
         return width
@@ -1420,7 +1426,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
 
         Like a captured decode, a captured stock verify step plans for the whole
         clamped table and ranks through the paged selection. An eligible bundled
-        native W2..W8 plan uses grouped b12x selection instead; its per-row bounds
+        native W1..W8 plan uses grouped b12x selection instead; its per-row bounds
         are copied out of the graph, from the batch's ``positions`` buffer into
         this backend's per-bucket buffer, at every plan -- capture, each
         replay's out-of-graph init after the replay refreshed the buffers, and
@@ -1495,7 +1501,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             legacy_w4 = draft_token_num == 4 and not adaptive
             use_b12x_native = (
                 self._b12x is not None
-                and 2 <= draft_token_num <= 8
+                and 1 <= draft_token_num <= 8
                 and self.is_fp8_kv
                 and self.page_size == MISTRAL5_DSA_INDEX_PAGE
                 and (self._dense_verify_prep_is_dead or self._b12x_stable_ties)
@@ -1518,8 +1524,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 raise NotImplementedError(
                     "Mistral 5 DSA target-verify selection does not run through the "
                     f"{DSA_INDEXER_B12X} index on this launch: only the explicitly "
-                    "bundled FP8-KV, 64-page native uniform W2..W8 SM120 TP1 or "
-                    "native TP2 W2..W8 launch is supported. Another draft, a "
+                    "bundled FP8-KV, 64-page native uniform W1..W8 SM120 TP1 or "
+                    "native TP2 W1..W8 launch is supported. Another draft, a "
                     "tree, ragged or missing metadata, another width, or malformed "
                     "rows are refused; remove the "
                     f"{DSA_INDEXER_OVERRIDE} choice to use the selection this tree "
@@ -1528,13 +1534,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             self._verify_plan = True
             self._verify_row_width = draft_token_num
             self._verify_b12x_w4 = True
-            # ``_verify_b12x_w4`` covers every supported W2..W8 width. Keep
+            # ``_verify_b12x_w4`` covers every supported W1..W8 width. Keep
             # fixed W4's original launch proof; other fixed and adaptive widths
             # must match the active native EAGLE state used by the selection.
             # The legacy fused-store attribute also gates Q/K preparation at
             # the active per-state verify width, without broadening the writer.
             self._verify_fused_w4_store = (
                 use_b12x_native
+                and draft_token_num >= 2
                 and (legacy_w4 or _native_chain_metadata_matches(spec, draft_token_num))
                 and (
                     _native_w4_target_verify_launch(self._model_runner)
@@ -1931,7 +1938,7 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             if self._b12x_bundled or self._b12x is not None:
                 raise NotImplementedError(
                     "Mistral 5 DSA target-verify selection has no eligible "
-                    "bundled W4 b12x route or supported native W2..W8 route; "
+                    "bundled W4 b12x route or supported native W1..W8 route; "
                     "check the verify plan."
                 )
         if self._b12x_take_over(forward_batch):
@@ -2179,9 +2186,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 torch.zeros(0, dtype=torch.int32, device=index_q_fp8.device),
             )
         draft_token_num = rows.spans[0] if rows.spans else 0
-        if not 2 <= draft_token_num <= 8 or num_rows % draft_token_num:
+        if not 1 <= draft_token_num <= 8 or num_rows % draft_token_num:
             raise ValueError(
-                f"grouped b12x selection needs a uniform W2..W8 row width; "
+                f"grouped b12x selection needs a uniform W1..W8 row width; "
                 f"got {num_rows} rows and spans={rows.spans}"
             )
         num_requests = num_rows // draft_token_num
