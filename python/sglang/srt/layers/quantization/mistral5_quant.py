@@ -608,7 +608,7 @@ _B12X_MIN_DSL = "4.6.0"  # nvidia-cutlass-dsl (cute.nvgpu.warp.MmaMXF8Op)
 _B12X_MIN_DIM = 128  # flashinfer _check_mm_mxfp8_problem_size (N and K floors)
 
 _NANO_SHARED_ACT_LOCAL_K = (2048, 4096)  # TP2 / TP1 down-projection widths
-_NANO_SHARED_ACT_ROWS = frozenset(range(4, 65, 4))  # W4 x C1..C16
+_NANO_SHARED_ACT_ROWS = frozenset(range(2, 129))  # W2..W8 x C1..C16
 _NANO_SHARED_ACT_BUILDS: dict[int, bool] = {}
 
 
@@ -1263,7 +1263,7 @@ _NANO_SHARED_ACT_W4 = contextvars.ContextVar(
 
 
 def nano_shared_actpack_call_ok(layer: torch.nn.Module, x: torch.Tensor) -> bool:
-    """Whether this shared down projection can use its fused W4 pack."""
+    """Whether this shared down projection can use its fused native pack."""
     return bool(
         _NANO_GEMV_VERIFY.get()
         and _NANO_SHARED_ACT_W4.get()
@@ -1291,7 +1291,7 @@ def nano_shared_actpack_scope(clamp_value: float):
 
 @contextlib.contextmanager
 def nano_shared_actpack_w4_scope(enabled: bool):
-    """Prove the model's exact W4 verify geometry for this shared MLP call."""
+    """Prove the model's native verify geometry for this shared MLP call."""
     token = _NANO_SHARED_ACT_W4.set(bool(enabled))
     try:
         yield

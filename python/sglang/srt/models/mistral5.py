@@ -745,10 +745,8 @@ class Mistral5ShortcutMoELayer(nn.Module):
             else:
                 shared_read = self.moe_residual_connection.read(streams)
             shared_input = self.pre_moe_layernorm(shared_read)
-            shared_actpack_w4 = (
-                not prefill
-                and wide is not None
-                and forward_batch.spec_info.draft_token_num == 4
+            shared_actpack = not prefill and (
+                self._native_verify_width(forward_batch, streams.shape[0]) is not None
             )
             from sglang.srt.layers.quantization.mistral5_quant import (
                 nano_shared_actpack_w4_scope,
@@ -758,13 +756,13 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 routed_out = self.moe.finish_routed(
                     self.moe.forward_routed_local(routed_input)
                 )
-                with nano_shared_actpack_w4_scope(shared_actpack_w4):
+                with nano_shared_actpack_w4_scope(shared_actpack):
                     shared_out = self.moe.shared_experts(shared_input)
                 update = routed_out + shared_out
             else:
                 # Launch the shared MLP before joining, so it runs while the
                 # routed experts do; the two are independent by construction.
-                with nano_shared_actpack_w4_scope(shared_actpack_w4):
+                with nano_shared_actpack_w4_scope(shared_actpack):
                     shared_partial = self.moe.shared_experts(shared_input)
                 if early_routed_verify:
                     routed_local = _run_routed(
@@ -786,9 +784,10 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 **wide_kwargs,
             )
 
-    def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
-        """The fused wide-residual helper for this call, or ``None`` to keep
-        the original ops.
+    def _native_verify_width(
+        self, forward_batch: ForwardBatch, rows: int, max_rows: int = 128
+    ) -> Optional[int]:
+        """The native uniform verify width for this call, or ``None``.
 
         The positive gate only: a Nano launch verified on SM120 TP1 or the
         exact native TP2 topology (proven at construction as ``residual_device``)
@@ -803,8 +802,9 @@ class Mistral5ShortcutMoELayer(nn.Module):
         it, an ngram verify input has no topk at all and a tree carries more
         than one), ``draft_token_num`` 2..8, batch size 1..16, no ragged verify
         layout, and ``rows == batch_size * draft_token_num`` within physical
-        rows 2..64. This block's own modules must say BF16 out and three
-        streams. Ordinary target EXTEND uses the separate prefill lane; MIXED
+        rows 2..``max_rows``. Callers use 64 for residual fusion and 128 for
+        shared activation packing. This block's own modules must say BF16 out
+        and three streams. Ordinary target EXTEND uses the separate prefill lane; MIXED
         chunks, draft and decode steps, idle workers, tree,
         ragged or ngram verifies, non-native drafts, multi-replica launches
         and CPU keep the PyTorch ops, which stay the unsupported path and the
@@ -822,7 +822,7 @@ class Mistral5ShortcutMoELayer(nn.Module):
             return None
         if (
             self.alt_stream is None and self.residual_device is None
-        ) or not 2 <= rows <= 64:
+        ) or not 2 <= rows <= max_rows:
             return None
         if not self._wide_native_draft:
             return None
@@ -866,6 +866,16 @@ class Mistral5ShortcutMoELayer(nn.Module):
         if is_batch_invariant_mode_enabled():
             # _read_mix changes rounding at 39 physical rows; keep the ordinary
             # invariant ops so rows do not depend on batch size.
+            return None
+        return draft_width
+
+    def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
+        """The fused wide-residual helper, limited to 64 rows for its arithmetic.
+
+        Shared activation packing uses :meth:`_native_verify_width` directly so
+        its independent 128-row capacity does not activate residual fusion.
+        """
+        if self._native_verify_width(forward_batch, rows, max_rows=64) is None:
             return None
         # Local import, like the other lane resolutions in this file: registry
         # discovery imports every models.* module, and this one pulls in Triton.
