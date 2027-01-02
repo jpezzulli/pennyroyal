@@ -1,0 +1,73 @@
+{
+  "collected_at": "2027-01-02T06:12:40Z",
+  "first_collected_at": "2026-12-27T09:07:45Z",
+  "package": "ghcr.io/jpezzulli/pennyroyal",
+  "package_html_url": "https://github.com/users/jpezzulli/packages/container/package/pennyroyal",
+  "package_published_date": null,
+  "repository": "jpezzulli/pennyroyal",
+  "schema_version": 1,
+  "source_sha256": "61445b7eec20b4afa3bb16376fe0bf3cc78c0e0d3a8a1107f393e72e90362d8f",
+  "total_downloads": 910,
+  "versions": {
+    "1852092822": {
+      "available": true,
+      "digest": "sha256:eeed0be254965e51901f4ed436bf97c57a6c62bdc622662055c12085ccad9a58",
+      "downloads": 123,
+      "html_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1852092822",
+      "last_observed_at": "2027-01-02T06:12:40Z",
+      "tags": [
+        "build-4ed38adee06ab10e2c3a386004f3093b3110c2b8",
+        "v3.5.1"
+      ],
+      "version_id": 1852092822
+    },
+    "1858195563": {
+      "available": true,
+      "digest": "sha256:ed2740b706abec0976d73d32472ab36874a2c007958051578502232c67e12c25",
+      "downloads": 140,
+      "html_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1858195563",
+      "last_observed_at": "2027-01-02T06:12:40Z",
+      "tags": [
+        "build-aaeb185ea3f85f9e2478632614b44f55e3abeaae",
+        "v3.5.2"
+      ],
+      "version_id": 1858195563
+    },
+    "1867741332": {
+      "available": true,
+      "digest": "sha256:ca1d00a28a30a92efbab0d103d08bde1be10b332da68d0201fd711fbf0b5b201",
+      "downloads": 71,
+      "html_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1867741332",
+      "last_observed_at": "2027-01-02T06:12:40Z",
+      "tags": [
+        "build-b5ba7f859bd7ea64f82628b256dc5c0c17bc70fc",
+        "v3.5.3"
+      ],
+      "version_id": 1867741332
+    },
+    "1875967190": {
+      "available": true,
+      "digest": "sha256:2bbb5fa7a9c62aa2ff372605065481d1aba3adee62f65ac83173462ccebce985",
+      "downloads": 92,
+      "html_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1875967190",
+      "last_observed_at": "2027-01-02T06:12:40Z",
+      "tags": [
+        "build-9c4887bfa072a1dab440193ac9eb1824edf4dcb7",
+        "build-cache",
+        "v3.5.4"
+      ],
+      "version_id": 1875967190
+    },
+    "1875967584": {
+      "available": true,
+      "digest": "sha256:b0d6d02ae36692e1ed883e794dbc9c9ae0b5a4b71144b4499d3001cb0e8d5e97",
+      "downloads": 0,
+      "html_url": "https://github.com/users/jpezzulli/packages/container/pennyroyal/1875967584",
+      "last_observed_at": "2027-01-02T06:12:40Z",
+      "tags": [
+        "flashinfer-sm120-cache"
+      ],
+      "version_id": 1875967584
+    }
+  }
+}
