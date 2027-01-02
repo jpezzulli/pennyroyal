@@ -869,6 +869,9 @@ def eagle_sample(
             target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
             if use_rejection_sampling:
                 draft_probs = verify_input.draft_probs
+                if verify_input.draft_token_num == 1 and verify_input.spec_steps == 0:
+                    # With no proposals, the chain samples only the target bonus.
+                    draft_probs = target_probs[:, :0, :]
             elif penny is not None:
                 # pr_chain keeps the sole rejected id in a register, so the dense
                 # zeros_like scratch the tree kernel zeroes out is not allocated.
