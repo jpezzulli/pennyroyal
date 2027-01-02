@@ -607,6 +607,10 @@ _B12X_MIN_CUDA = "13"  # flashinfer gemm_mm_mxfp8_cute_dsl._b12x_gemm_mxfp8_requ
 _B12X_MIN_DSL = "4.6.0"  # nvidia-cutlass-dsl (cute.nvgpu.warp.MmaMXF8Op)
 _B12X_MIN_DIM = 128  # flashinfer _check_mm_mxfp8_problem_size (N and K floors)
 
+_NANO_SHARED_ACT_LOCAL_K = (2048, 4096)  # TP2 / TP1 down-projection widths
+_NANO_SHARED_ACT_ROWS = frozenset(range(4, 65, 4))  # W4 x C1..C16
+_NANO_SHARED_ACT_BUILDS: dict[int, bool] = {}
+
 
 def b12x_gate_ok(
     n: int,
@@ -725,6 +729,30 @@ def _b12x_supported(n: int, k: int, device: torch.device) -> bool:
     )
 
 
+def _nano_shared_actpack_build(capability: Tuple[int, int], k: int) -> bool:
+    """Build once per TP local width; failure keeps the ordinary path."""
+    if capability != _B12X_CAPABILITY or k not in _NANO_SHARED_ACT_LOCAL_K:
+        return False
+    decided = _NANO_SHARED_ACT_BUILDS.get(k)
+    if decided is not None:
+        return decided
+    try:
+        from sglang.kernels.ops.gemm.mistral5_nano_shared_actpack import prepare
+
+        prepare(k)
+    except Exception as err:
+        logger.warning(
+            "Mistral 5 Nano shared activation packing disabled for local "
+            "width %d: %s",
+            k,
+            err,
+        )
+        _NANO_SHARED_ACT_BUILDS[k] = False
+        return False
+    _NANO_SHARED_ACT_BUILDS[k] = True
+    return True
+
+
 def mxfp8_scale_swizzle_128x4(scale_u8: torch.Tensor) -> torch.Tensor:
     """Row-major UE8M0 bytes ``[R, C]`` -> FlashInfer's flat 128x4-swizzled scale
     layout, i.e. the bytes ``flashinfer.block_scale_interleave`` writes: rows
@@ -758,6 +786,8 @@ def mistral5_mxfp8_linear_b12x(
     weight: torch.Tensor,
     weight_scale_swizzled: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
+    *,
+    clamp_value: Optional[float] = None,
 ) -> torch.Tensor:
     """Paired-MXFP8 linear on the real SM120 MXFP8 GEMM: the same e4m3/UE8M0
     block-32 activation the Triton path produces (written straight into the
@@ -784,29 +814,38 @@ def mistral5_mxfp8_linear_b12x(
         )
         return out if bias is None else out + bias
 
-    import triton
+    if clamp_value is not None:
+        from sglang.kernels.ops.gemm.mistral5_nano_shared_actpack import (
+            fused_clamped_relu2_mxfp8_pack,
+        )
 
-    _, _, act_quant, _ = _get_triton_kernels()
-    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x_2d.device)
-    # Rows past M are never multiplied but must not be garbage: UE8M0 byte 255
-    # decodes to NaN under OCP, which would poison an accumulator lane.
-    xs = torch.zeros(
-        ((m + 127) // 128) * 128 * groups, dtype=torch.uint8, device=x_2d.device
-    )
-    bg = min(16, triton.next_power_of_2(groups))
-    act_quant[(m, triton.cdiv(groups, bg))](
-        x_2d,
-        q,
-        xs,
-        m,
-        K=k,
-        GROUPS=groups,
-        stride_xm=x_2d.stride(0),
-        stride_qm=q.stride(0),
-        BG=bg,
-        SF_SWIZZLE=True,
-        num_warps=4,
-    )
+        q, xs = fused_clamped_relu2_mxfp8_pack(x_2d, clamp_value)
+    else:
+        import triton
+
+        _, _, act_quant, _ = _get_triton_kernels()
+        q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x_2d.device)
+        # Rows past M are never multiplied but must not be garbage: UE8M0 byte
+        # 255 decodes to NaN under OCP, which would poison an accumulator lane.
+        xs = torch.zeros(
+            ((m + 127) // 128) * 128 * groups,
+            dtype=torch.uint8,
+            device=x_2d.device,
+        )
+        bg = min(16, triton.next_power_of_2(groups))
+        act_quant[(m, triton.cdiv(groups, bg))](
+            x_2d,
+            q,
+            xs,
+            m,
+            K=k,
+            GROUPS=groups,
+            stride_xm=x_2d.stride(0),
+            stride_qm=q.stride(0),
+            BG=bg,
+            SF_SWIZZLE=True,
+            num_warps=4,
+        )
     from sglang.srt.layers.quantization.fp8_utils import flashinfer_mm_mxfp8
 
     out = flashinfer_mm_mxfp8(
@@ -911,6 +950,9 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
             # here (see rejects_weight_update), so a repeat call is a no-op
             # rather than a requantization on already-packed storage.
             return
+        shared_actpack = getattr(layer, "_mistral5_shared_actpack_target", False)
+        if shared_actpack:
+            layer._mistral5_shared_actpack = False
         w = layer.weight.data
         s = layer.weight_scale_inv.data
         if w.dtype != torch.bfloat16 or s.dtype != torch.float32:
@@ -962,6 +1004,14 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
                 "weight_scale_inv_b12x",
                 mxfp8_scale_swizzle_128x4(layer.weight_scale_inv.data),
             )
+        if (
+            shared_actpack
+            and layer._mistral5_mxfp8_b12x
+            and layer.weight.is_cuda
+            and k in _NANO_SHARED_ACT_LOCAL_K
+        ):
+            capability = torch.cuda.get_device_capability(layer.weight.device)
+            layer._mistral5_shared_actpack = _nano_shared_actpack_build(capability, k)
 
     def rejects_weight_update(self, layer: torch.nn.Module, op: str) -> Optional[str]:
         """No hot mutation on a packed paired-MXFP8 layer (any layout)."""
@@ -981,6 +1031,21 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        clamp_value = _M5_SHARED_ACT_CLAMP.get()
+        if clamp_value is not None:
+            if getattr(
+                layer, "_mistral5_mxfp8_b12x", False
+            ) and nano_shared_actpack_call_ok(layer, x):
+                return mistral5_mxfp8_linear_b12x(
+                    x,
+                    layer.weight,
+                    layer.weight_scale_inv_b12x,
+                    bias,
+                    clamp_value=clamp_value,
+                )
+            # The MLP scope normally guarantees the fused gate above. Keep the
+            # raw-input contract correct if a direct caller enters it elsewhere.
+            x = clamped_relu2_torch(x, clamp_value)
         if getattr(layer, "_mistral5_mxfp8_native", False):
             return super().apply(layer, x, bias)
         if getattr(layer, "_mistral5_mxfp8_b12x", False):
@@ -1189,7 +1254,49 @@ _NANO_GEMV_VERIFY = contextvars.ContextVar("mistral5_nano_gemv_verify", default=
 _NANO_GEMV_DRAFT_EXTEND = contextvars.ContextVar(
     "mistral5_nano_gemv_draft_extend", default=False
 )
+_NANO_GEMV_MTP = contextvars.ContextVar("mistral5_nano_gemv_mtp", default=False)
 _M5_GROUPED_EXTEND = contextvars.ContextVar("mistral5_grouped_extend", default=False)
+_M5_SHARED_ACT_CLAMP = contextvars.ContextVar("mistral5_shared_act_clamp", default=None)
+_NANO_SHARED_ACT_W4 = contextvars.ContextVar(
+    "mistral5_nano_shared_act_w4", default=False
+)
+
+
+def nano_shared_actpack_call_ok(layer: torch.nn.Module, x: torch.Tensor) -> bool:
+    """Whether this shared down projection can use its fused W4 pack."""
+    return bool(
+        _NANO_GEMV_VERIFY.get()
+        and _NANO_SHARED_ACT_W4.get()
+        and not _NANO_GEMV_MTP.get()
+        and getattr(layer, "_mistral5_shared_actpack", False)
+        and getattr(layer, "_mistral5_mxfp8_b12x", False)
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[0] in _NANO_SHARED_ACT_ROWS
+        and x.shape[1] in _NANO_SHARED_ACT_LOCAL_K
+        and x.is_contiguous()
+    )
+
+
+@contextlib.contextmanager
+def nano_shared_actpack_scope(clamp_value: float):
+    """Pass the raw up-projection clamp to this down projection only."""
+    token = _M5_SHARED_ACT_CLAMP.set(clamp_value)
+    try:
+        yield
+    finally:
+        _M5_SHARED_ACT_CLAMP.reset(token)
+
+
+@contextlib.contextmanager
+def nano_shared_actpack_w4_scope(enabled: bool):
+    """Prove the model's exact W4 verify geometry for this shared MLP call."""
+    token = _NANO_SHARED_ACT_W4.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _NANO_SHARED_ACT_W4.reset(token)
 
 
 def _nano_gemv_proven_mode(forward_mode) -> Optional[str]:
@@ -1245,11 +1352,13 @@ def nano_gemv_decode_step(forward_mode, *, mtp: bool = False):
     token = _NANO_GEMV_DECODE.set(proven == "DECODE")
     vtoken = _NANO_GEMV_VERIFY.set(proven == "TARGET_VERIFY")
     dtoken = _NANO_GEMV_DRAFT_EXTEND.set(bool(mtp) and proven == "DRAFT_EXTEND_V2")
+    mtoken = _NANO_GEMV_MTP.set(bool(mtp))
     etoken = _M5_GROUPED_EXTEND.set(extend)
     try:
         yield
     finally:
         _M5_GROUPED_EXTEND.reset(etoken)
+        _NANO_GEMV_MTP.reset(mtoken)
         _NANO_GEMV_DRAFT_EXTEND.reset(dtoken)
         _NANO_GEMV_VERIFY.reset(vtoken)
         _NANO_GEMV_DECODE.reset(token)

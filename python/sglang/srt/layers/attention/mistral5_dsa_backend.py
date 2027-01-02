@@ -806,7 +806,7 @@ class Mistral5DSAIndexer(nn.Module):
         return quantize_fp8_pow2(k)
 
     def forward(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, _fuse_qk: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(q_fp8, weights, k_fp8, k_scale)`` for the split store path."""
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(
@@ -818,8 +818,18 @@ class Mistral5DSAIndexer(nn.Module):
 
             q = rotate_activation(q)
             k = rotate_activation(k)
-        q_fp8, q_scale = quantize_fp8_pow2(q.reshape(-1, self.head_dim))
-        k_fp8, k_scale = quantize_fp8_pow2(k)
+        qk = None
+        if _fuse_qk:
+            from sglang.kernels.ops.attention.mistral5_dsa_qk import (
+                quantize_qk,
+            )
+
+            qk = quantize_qk(q, k)
+        if qk is None:
+            q_fp8, q_scale = quantize_fp8_pow2(q.reshape(-1, self.head_dim))
+            k_fp8, k_scale = quantize_fp8_pow2(k)
+        else:
+            q_fp8, q_scale, k_fp8, k_scale = qk
         weights = self.weights_proj(hidden_states)[0].float() * self.weight_scale
         weights = weights * q_scale.view(-1, self.n_heads)
         return q_fp8.view(-1, self.n_heads, self.head_dim), weights, k_fp8, k_scale
@@ -902,7 +912,21 @@ class Mistral5Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None or not self._backend_supports_dsa():
             return self.attn(q, k, v, forward_batch)
-        q_fp8, weights, k_fp8, k_scale = self.indexer(hidden_states)
+        backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
+        requests = getattr(forward_batch, "batch_size", 0)
+        fuse_qk = (
+            forward_batch.forward_mode.is_target_verify()
+            and isinstance(requests, int)
+            and getattr(backend, "_verify_fused_w4_store", False)
+            and getattr(backend, "_verify_row_width", 0) == 4
+            and (1 <= requests <= 8 or requests == 16)
+            and hidden_states.shape[0] == requests * 4
+        )
+        if fuse_qk:
+            q_fp8, weights, k_fp8, k_scale = self.indexer(hidden_states, _fuse_qk=True)
+        else:
+            q_fp8, weights, k_fp8, k_scale = self.indexer(hidden_states)
         return self.attn(
             q,
             k,
@@ -1518,6 +1542,14 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 from sglang.kernels.ops.attention.mistral5_w4_store import prepare
 
                 prepare(self.device)
+                if draft_token_num == 4 and (
+                    1 <= num_requests <= 8 or num_requests == 16
+                ):
+                    from sglang.kernels.ops.attention.mistral5_dsa_qk import (
+                        prepare as prepare_qk,
+                    )
+
+                    prepare_qk(self.device)
             request_map = self._verify_request_map(num_rows, draft_token_num)
             self.rows = _Mistral5DsaRows(
                 requests=request_map,

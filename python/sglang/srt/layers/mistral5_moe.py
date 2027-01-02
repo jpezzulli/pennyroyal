@@ -58,6 +58,8 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization.mistral5_quant import (
     clamped_relu2_torch,
+    nano_shared_actpack_call_ok,
+    nano_shared_actpack_scope,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import add_prefix
@@ -199,6 +201,8 @@ class Mistral5MLP(nn.Module):
             ),
             prefix=add_prefix("down_proj", prefix),
         )
+        if prefix == "shared_experts" or prefix.endswith(".shared_experts"):
+            self.down_proj._mistral5_shared_actpack_target = True
 
     def _activate(self, x: torch.Tensor) -> torch.Tensor:
         return clamped_relu2(x, self.clamp_value)
@@ -207,7 +211,13 @@ class Mistral5MLP(nn.Module):
         self, x: torch.Tensor, *, skip_all_reduce: bool = False
     ) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x, _ = self.down_proj(self._activate(x), skip_all_reduce=skip_all_reduce)
+        if self.clamp_value is not None and nano_shared_actpack_call_ok(
+            self.down_proj, x
+        ):
+            with nano_shared_actpack_scope(self.clamp_value):
+                x, _ = self.down_proj(x, skip_all_reduce=skip_all_reduce)
+        else:
+            x, _ = self.down_proj(self._activate(x), skip_all_reduce=skip_all_reduce)
         return x
 
     def forward_sp(

@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
 from sglang.srt.mem_cache.mistral5_dsa_kv_pool import (
     Mistral5DsaTokenToKVPool,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -1801,7 +1802,16 @@ class TestModelIndexerContract(unittest.TestCase):
         try:
             hidden = torch.randn(4, 1024)
             qkv, _ = self.attention.qkv_proj(hidden)
-            out = self.attention._forward_qkv(hidden, qkv, SimpleNamespace())
+            batch = ForwardBatch(
+                forward_mode=ForwardMode.EXTEND,
+                batch_size=1,
+                input_ids=torch.arange(4),
+                req_pool_indices=torch.tensor([1]),
+                seq_lens=torch.tensor([4], dtype=torch.int32),
+                out_cache_loc=torch.arange(FIRST_SLOT, FIRST_SLOT + 4),
+                seq_lens_sum=4,
+            )
+            out = self.attention._forward_qkv(hidden, qkv, batch)
         finally:
             B.get_attn_backend = original
         self.assertEqual(self.attention.qkv_proj.output_size, 16 * 256 + 2 * 256)
