@@ -1,27 +1,27 @@
 # GitHub traffic archive
 
 Repository: `jpezzulli/pennyroyal`. Launch: **2026-08-24**.
-Collected: **2027-01-01T06:53:08Z**. Coverage through **2026-12-31** (UTC).
+Collected: **2027-01-02T06:12:10Z**. Coverage through **2027-01-01** (UTC).
 
 Counts are exact sums of GitHub-reported daily counts for the covered dates; the newest dates may be partial and GitHub can revise the overlapping window.
 
 | Metric | Value |
 | --- | ---: |
-| Exact cumulative views since launch through 2026-12-31 | 25,539 |
-| Current rolling-window views | 2,440 |
-| Current rolling-window unique visitors | 607 |
-| views: `sum_of_daily_uniques` | 9,655 |
-| Exact cumulative clones since launch through 2026-12-31 | 283,462 |
-| Current rolling-window clones | 84,417 |
-| Current rolling-window unique cloners | 1,899 |
-| clones: `sum_of_daily_uniques` | 9,991 |
+| Exact cumulative views since launch through 2027-01-01 | 25,614 |
+| Current rolling-window views | 2,402 |
+| Current rolling-window unique visitors | 600 |
+| views: `sum_of_daily_uniques` | 9,678 |
+| Exact cumulative clones since launch through 2027-01-01 | 285,205 |
+| Current rolling-window clones | 73,922 |
+| Current rolling-window unique cloners | 1,847 |
+| clones: `sum_of_daily_uniques` | 10,070 |
 | Current stars | 242 |
 | Current forks | 30 |
 
 **No exact lifetime unique-person count is available.** Daily unique values and rolling-window unique values are GitHub metrics. Summing daily uniques does not deduplicate people across days or windows.
 
 Missing dates through latest exposed date: none.
-Not yet exposed: 2027-01-01.
+Not yet exposed: 2027-01-02.
 
 ## Daily history
 
@@ -157,38 +157,39 @@ Not yet exposed: 2027-01-01.
 | 2026-12-29 | 119 | 54 | 1872 | 126 |
 | 2026-12-30 | 114 | 48 | 2784 | 134 |
 | 2026-12-31 | 106 | 45 | 179 | 69 |
+| 2027-01-01 | 75 | 23 | 1743 | 79 |
 
 ## Referring sites — current rolling-window snapshot
 
 | Source/path | Views | Unique visitors within this snapshot |
 | --- | ---: | ---: |
-| github.com | 176 | 68 |
-| Google | 141 | 81 |
-| reddit.com | 91 | 71 |
+| github.com | 168 | 68 |
+| Google | 151 | 84 |
+| reddit.com | 95 | 73 |
 | com.reddit.frontpage | 28 | 24 |
-| huggingface.co | 25 | 20 |
-| chiphell.com | 18 | 9 |
+| huggingface.co | 27 | 21 |
+| chiphell.com | 17 | 8 |
 | t.co | 13 | 12 |
-| search.brave.com | 12 | 6 |
-| forums.developer.nvidia.com | 8 | 6 |
+| search.brave.com | 11 | 5 |
+| forums.developer.nvidia.com | 7 | 5 |
 | Bing | 4 | 3 |
 
 ## Popular paths — current rolling-window snapshot
 
 | Source/path | Views | Unique visitors within this snapshot |
 | --- | ---: | ---: |
-| /jpezzulli/pennyroyal | 862 | 404 |
-| /jpezzulli/pennyroyal/issues | 154 | 34 |
-| /jpezzulli/pennyroyal/pulls | 124 | 19 |
+| /jpezzulli/pennyroyal | 892 | 418 |
+| /jpezzulli/pennyroyal/issues | 155 | 35 |
+| /jpezzulli/pennyroyal/pulls | 125 | 20 |
 | /jpezzulli/pennyroyal/actions | 68 | 7 |
-| /jpezzulli/pennyroyal/releases | 65 | 37 |
-| /jpezzulli/sglang-rtxpro6000 | 44 | 29 |
-| /jpezzulli/pennyroyal/tree/pennyroyal-main-sm120-final | 43 | 30 |
+| /jpezzulli/pennyroyal/releases | 66 | 37 |
+| /jpezzulli/pennyroyal/tree/pennyroyal-main-sm120-final | 46 | 32 |
 | /jpezzulli/pennyroyal/discussions | 40 | 11 |
-| /jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md | 32 | 23 |
-| /jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/README.md | 29 | 23 |
+| /jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/RESULTS.md | 36 | 24 |
+| /jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/docker/pennyroyal/README.md | 34 | 24 |
+| /jpezzulli/pennyroyal/blob/pennyroyal-main-sm120-final/configs/pennyroyal/LECHONK.md | 31 | 16 |
 
-[Latest full snapshot](snapshots/2027-01-01/2027-01-01T065308Z-53103262637-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
+[Latest full snapshot](snapshots/2027-01-02/2027-01-02T061210Z-53258551148-1.json) · [Daily JSON](daily.json) · [Repository stars and forks](repository-metrics.json) · [GHCR package downloads](PACKAGE-DOWNLOADS.md) · [Hugging Face model downloads](HUGGINGFACE-DOWNLOADS.md) · [Immutable first-run raw responses](raw/first-run/)
 
 Snapshots retain the aggregate totals, daily arrays, referrers and popular paths as reported together in each collection. They overlap and must not be added together.
 
