@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Nano W4 DSA Q/K: five independent 128-wide E4M3FN blocks per row in one
-// launch. Warps 0..3 quantize the four Q heads; warp 4 quantizes K.
+// Nano DSA Q/K: five independent 128-wide E4M3FN blocks per row in one
+// launch. Warps 0..3 quantize the four index Q heads; warp 4 quantizes K.
+// R is the verify W*B row product; the four index heads and five warps per
+// CTA are independent of verify W.
 
 #pragma once
 
@@ -126,24 +128,24 @@ struct Mistral5DsaQkKernel {
       tvm::ffi::TensorView k_scale) {
     using namespace host;
     const int64_t rows = k.size(0);
-    const bool supported_rows = rows % 4 == 0 && ((rows >= 4 && rows <= 32) || rows == 64);
+    const bool supported_rows = rows >= 2 && rows <= 128;
     RuntimeCheck(
         supported_rows && q.ndim() == 3 && k.ndim() == 2 && q.size(0) == rows && q.size(1) == kHeads &&
             q.size(2) == kDim && k.size(1) == kDim && q.is_contiguous() && k.is_contiguous(),
-        "Nano W4 Q/K must be contiguous BF16 [R,4,128]/[R,128], R=4C (C=1..8,16)");
+        "Nano Q/K must be contiguous BF16 [R,4,128]/[R,128], R=2..128");
     RuntimeCheck(
         q.dtype().code == kDLBfloat && q.dtype().bits == 16 && k.dtype().code == kDLBfloat && k.dtype().bits == 16,
-        "Nano W4 Q/K inputs must be BF16");
+        "Nano Q/K inputs must be BF16");
     RuntimeCheck(
         q_fp8.ndim() == 2 && q_fp8.size(0) == rows * kHeads && q_fp8.size(1) == kDim && q_fp8.is_contiguous() &&
             k_fp8.ndim() == 2 && k_fp8.size(0) == rows && k_fp8.size(1) == kDim && k_fp8.is_contiguous() &&
             is_type<fp8_e4m3_t>(q_fp8.dtype()) && is_type<fp8_e4m3_t>(k_fp8.dtype()),
-        "Nano W4 FP8 outputs have unsupported shapes or layout");
+        "Nano FP8 outputs have unsupported shapes or layout");
     RuntimeCheck(
         q_scale.ndim() == 2 && q_scale.size(0) == rows * kHeads && q_scale.size(1) == 1 && q_scale.is_contiguous() &&
             k_scale.ndim() == 2 && k_scale.size(0) == rows && k_scale.size(1) == 1 && k_scale.is_contiguous() &&
             is_type<float>(q_scale.dtype()) && is_type<float>(k_scale.dtype()),
-        "Nano W4 scales must be contiguous FP32 [4R,1]/[R,1]");
+        "Nano scales must be contiguous FP32 [4R,1]/[R,1]");
 
     Params p{};
     p.q = static_cast<const uint16_t*>(q.data_ptr());

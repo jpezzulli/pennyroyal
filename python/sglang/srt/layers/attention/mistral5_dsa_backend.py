@@ -808,7 +808,9 @@ class Mistral5DSAIndexer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, *, _fuse_qk: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(q_fp8, weights, k_fp8, k_scale)`` for the split store path."""
+        """Return ``(q_fp8, weights, k_fp8, k_scale)``, optionally preparing
+        index Q/K together for native target verification.
+        """
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(
             -1, self.n_heads, self.head_dim
         )
@@ -915,13 +917,14 @@ class Mistral5Attention(nn.Module):
         backend = get_attn_backend()
         backend = getattr(backend, "full_attn_backend", backend)
         requests = getattr(forward_batch, "batch_size", 0)
+        verify_width = getattr(backend, "_verify_row_width", 0)
         fuse_qk = (
             forward_batch.forward_mode.is_target_verify()
             and isinstance(requests, int)
             and getattr(backend, "_verify_fused_w4_store", False)
-            and getattr(backend, "_verify_row_width", 0) == 4
-            and (1 <= requests <= 8 or requests == 16)
-            and hidden_states.shape[0] == requests * 4
+            and 2 <= verify_width <= 8
+            and 1 <= requests <= 16
+            and hidden_states.shape[0] == requests * verify_width
         )
         if fuse_qk:
             q_fp8, weights, k_fp8, k_scale = self.indexer(hidden_states, _fuse_qk=True)
@@ -1525,9 +1528,11 @@ class Mistral5DsaAttnBackend(AttentionBackend):
             self._verify_plan = True
             self._verify_row_width = draft_token_num
             self._verify_b12x_w4 = True
-            # ``_verify_b12x_w4`` covers every supported W2..W8 width.  Keep
+            # ``_verify_b12x_w4`` covers every supported W2..W8 width. Keep
             # fixed W4's original launch proof; other fixed and adaptive widths
             # must match the active native EAGLE state used by the selection.
+            # The legacy fused-store attribute also gates Q/K preparation at
+            # the active per-state verify width, without broadening the writer.
             self._verify_fused_w4_store = (
                 use_b12x_native
                 and (legacy_w4 or _native_chain_metadata_matches(spec, draft_token_num))
@@ -1542,8 +1547,9 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 from sglang.kernels.ops.attention.mistral5_w4_store import prepare
 
                 prepare(self.device)
-                if draft_token_num == 4 and (
-                    1 <= num_requests <= 8 or num_requests == 16
+                if (
+                    1 <= num_requests <= 16
+                    and num_rows == num_requests * draft_token_num
                 ):
                     from sglang.kernels.ops.attention.mistral5_dsa_qk import (
                         prepare as prepare_qk,
