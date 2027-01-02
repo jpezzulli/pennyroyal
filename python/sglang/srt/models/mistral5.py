@@ -298,6 +298,8 @@ class Mistral5SingleBranchLayer(nn.Module):
         self.layer_type = layer_type
         # Nano SM120 TP1/exact-native-TP2 metadata; None keeps the original ops.
         self.prefill_device = prefill_device
+        # Resolve the bundled-draft proof once, not on every verify call.
+        self._wide_native_draft = _wide_native_draft(config)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = Mistral5WideResidualConnection(config)
         self.is_mlp = layer_type == "mlp"
@@ -347,10 +349,18 @@ class Mistral5SingleBranchLayer(nn.Module):
         else:
             update = self.self_attn(branch_input, forward_batch)
         wide = self._wide_residual_prefill_lane(forward_batch, streams)
+        wide_kwargs = {"prefill": True}
+        if wide is None:
+            wide = self._wide_residual_lane(forward_batch, streams.shape[0])
+            wide_kwargs = {}
+            if wide is not None:
+                draft_width = forward_batch.spec_info.draft_token_num
+                if draft_width != 4:
+                    wide_kwargs["draft_width"] = draft_width
         if wide is None:
             return self.residual_connection.write(streams, update)
         return wide.write_wide_residual(
-            streams, update, self.residual_connection, prefill=True
+            streams, update, self.residual_connection, **wide_kwargs
         )
 
     def _wide_residual_prefill_lane(
@@ -365,6 +375,28 @@ class Mistral5SingleBranchLayer(nn.Module):
         if connection.num_streams != 3 or connection.out_dtype is not torch.bfloat16:
             return None
         # Local import: registry discovery must not import the Triton module.
+        from sglang.srt.layers.attention import mistral5_wide_residual
+
+        return mistral5_wide_residual
+
+    def _native_verify_width(
+        self, forward_batch: ForwardBatch, rows: int, max_rows: int = 64
+    ) -> Optional[int]:
+        """The single connection's native verify width, capped at 64 rows."""
+        return _native_verify_width(
+            forward_batch,
+            rows,
+            max_rows=max_rows,
+            residual_device=getattr(self, "prefill_device", None),
+            wide_native_draft=self._wide_native_draft,
+            connections=(self.residual_connection,),
+        )
+
+    def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
+        """The fused write helper for an eligible native verify, or ``None``."""
+        if self._native_verify_width(forward_batch, rows, max_rows=64) is None:
+            return None
+        # Keep Triton out of registry-time model discovery.
         from sglang.srt.layers.attention import mistral5_wide_residual
 
         return mistral5_wide_residual
@@ -567,6 +599,63 @@ def _wide_native_draft(config: PretrainedConfig) -> bool:
         )
     except (AssertionError, AttributeError, ValueError):
         return False
+
+
+def _native_verify_width(
+    forward_batch: ForwardBatch,
+    rows: int,
+    max_rows: int,
+    residual_device: Optional[torch.device],
+    wide_native_draft: bool,
+    connections: Iterable,
+    alt_stream: Optional[torch.cuda.Stream] = None,
+) -> Optional[int]:
+    """Return the uniform native verify width admitted for these connections.
+
+    The caller supplies construction-time device and bundled-draft proofs plus
+    its BF16 three-stream connections. The live batch must be a contiguous,
+    top-k-1 EAGLE TARGET_VERIFY with W2--W8 and a 1--16 row product within
+    ``max_rows``. Batch-invariant execution keeps the ordinary operations.
+    """
+    mode = forward_batch.forward_mode
+    name = getattr(mode, "name", None)
+    if (
+        name != "TARGET_VERIFY"
+        or not getattr(mode, "is_target_verify", lambda: False)()
+    ):
+        return None
+    if (alt_stream is None and residual_device is None) or not 2 <= rows <= max_rows:
+        return None
+    if not wide_native_draft:
+        return None
+    # Exact identity admits EAGLE only, not EAGLE3 or FROZEN_KV_MTP.
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if getattr(forward_batch, "spec_algorithm", None) is not SpeculativeAlgorithm.EAGLE:
+        return None
+    spec = getattr(forward_batch, "spec_info", None)
+    draft_width = getattr(spec, "draft_token_num", None)
+    batch_size = getattr(forward_batch, "batch_size", 0)
+    if (
+        spec is None
+        or getattr(spec, "ragged_verify_layout", None) is not None
+        or getattr(spec, "topk", None) != 1
+        or draft_width not in range(2, 9)
+        or batch_size not in range(1, 17)
+        or rows != batch_size * draft_width
+    ):
+        return None
+    connections = tuple(connections)
+    if any(connection.num_streams != 3 for connection in connections):
+        return None
+    if any(connection.out_dtype is not torch.bfloat16 for connection in connections):
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        # Keep the ordinary invariant reads' rounding independent of batch size.
+        return None
+    return draft_width
 
 
 class Mistral5ShortcutMoELayer(nn.Module):
@@ -813,61 +902,19 @@ class Mistral5ShortcutMoELayer(nn.Module):
         ``torch.get_default_dtype`` is not the answer. What the live operands
         are is the helper's own metadata check, per call.
         """
-        mode = forward_batch.forward_mode
-        name = getattr(mode, "name", None)
-        if (
-            name != "TARGET_VERIFY"
-            or not getattr(mode, "is_target_verify", lambda: False)()
-        ):
-            return None
-        if (
-            self.alt_stream is None and self.residual_device is None
-        ) or not 2 <= rows <= max_rows:
-            return None
-        if not self._wide_native_draft:
-            return None
-        # Exact identity, not ``is_eagle()``: EAGLE3 and FROZEN_KV_MTP share
-        # the verify input, and a plugin's stand-in object is not the builtin
-        # enum. Both the captured and the eager verify batch carry the
-        # runner's resolved algorithm, so the two intended paths gate alike.
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-        if (
-            getattr(forward_batch, "spec_algorithm", None)
-            is not SpeculativeAlgorithm.EAGLE
-        ):
-            return None
-        spec = getattr(forward_batch, "spec_info", None)
-        draft_width = getattr(spec, "draft_token_num", None)
-        batch_size = getattr(forward_batch, "batch_size", 0)
-        if (
-            spec is None
-            or getattr(spec, "ragged_verify_layout", None) is not None
-            or getattr(spec, "topk", None) != 1
-            or draft_width not in range(2, 9)
-            or batch_size not in range(1, 17)
-            or rows != batch_size * draft_width
-        ):
-            return None
-        read = self.shortcut_read
-        mixer_connection = self.mixer_residual_connection
-        moe_connection = self.moe_residual_connection
-        if (
-            read.num_streams != 3
-            or mixer_connection.num_streams != 3
-            or moe_connection.num_streams != 3
-            or read.out_dtype is not torch.bfloat16
-            or mixer_connection.out_dtype is not torch.bfloat16
-            or moe_connection.out_dtype is not torch.bfloat16
-        ):
-            return None
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-        if is_batch_invariant_mode_enabled():
-            # _read_mix changes rounding at 39 physical rows; keep the ordinary
-            # invariant ops so rows do not depend on batch size.
-            return None
-        return draft_width
+        return _native_verify_width(
+            forward_batch,
+            rows,
+            max_rows,
+            self.residual_device,
+            self._wide_native_draft,
+            (
+                self.shortcut_read,
+                self.mixer_residual_connection,
+                self.moe_residual_connection,
+            ),
+            self.alt_stream,
+        )
 
     def _wide_residual_lane(self, forward_batch: ForwardBatch, rows: int):
         """The fused wide-residual helper, limited to 64 rows for its arithmetic.
