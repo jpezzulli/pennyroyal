@@ -15,21 +15,41 @@ dtype with the following settings (do not pass duplicate flags):
 Set `--hicache-size` in decimal GB. Disk storage is rejected both at launch and
 at runtime, and the RAM tier is screened with NIXL disabled. Run one GPU (TP1):
 this is a single-card path, and SM100 and SM121 are not supported. Use
-FlashInfer for both prefill and decode. Leave the draft KV dtype unset so it
-inherits the target format. Keep the linear attention flags and native MTP
-policy from the recipe. To return to FP8, unset the environment variable and
-restore `--kv-cache-dtype fp8_e4m3`.
+FlashInfer for both prefill and decode. Keep the linear attention flags and
+native MTP policy from the recipe. By default the draft inherits NVFP4.
+To return both caches to FP8, unset the environment variable, remove any
+draft override and restore `--kv-cache-dtype fp8_e4m3`.
 
 Each group of 16 values uses eight E2M1 bytes and one E4M3 scale byte.
 The QSA prefix and top-k gathers unpack the selected rows into attention
 scratch rather than reserving a pool-wide FP8 workspace. The RAM cache
-uses the same page indices for packed values and scales across target and
-draft layers. Compressed index keys and recurrent state retain their own
+uses the same page indices for target and draft layers. Compressed index
+keys and recurrent state retain their own
 host pools. Capacity depends on all of these pools, and no fixed capacity or
 decode-speed gain follows from the format alone; check model quality with
 representative prompts before changing the default KV precision.
 
-### Experimental SM120 direct attention
+## Optional FP8 draft cache
+
+The MTP layer proposes tokens that the target checks. To give that layer
+more precision while keeping the target cache in NVFP4, add this flag to
+the recipe above and restart the server:
+
+```bash
+--speculative-draft-kv-cache-dtype fp8_e4m3
+```
+
+Use native NEXTN on one GPU (TP1, PP1) with one draft layer matching the
+target KV heads and head dimension. The RAM tier stores draft K and V
+separately from the packed target bytes and scales. Removing the flag and
+restarting restores the inherited format.
+
+On Flash-Next the draft costs 448 extra GPU bytes per token. Both cache
+tiers hold fewer tokens. Check capacity, time to first token and throughput
+at your usual concurrency before choosing a format.
+See the [Flash-Next measurements](qsa-fp8-mtp-results.md).
+
+## Experimental SM120 direct attention
 
 Set `SGLANG_QSA_NATIVE_FP4=decode` for decode and speculative paged rows,
 `prefill` for prefix chunks or `all` for both. Unset it for the gather path.

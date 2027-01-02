@@ -1415,6 +1415,33 @@ def get_mha_host_pool_cls(device_pool: MHATokenToKVPool) -> type:
     return MHATokenToKVPoolHost
 
 
+def qsa_host_head_width(target, drafts):
+    """Width of the uniform host allocation shared by sizing and transfer setup."""
+    if not getattr(getattr(target, "quant_method", None), "qsa_packed_kv", False):
+        return target.head_dim
+    packed = target.head_dim // 2 + target.head_dim // 16
+    if not drafts or all(
+        getattr(getattr(d, "quant_method", None), "qsa_packed_kv", False)
+        for d in drafts
+    ):
+        return packed
+    draft = drafts[0]
+    if (
+        len(drafts) != 1
+        or draft.layer_num != 1
+        or draft.dtype != torch.float8_e4m3fn
+        or draft.head_num != target.head_num
+        or draft.head_dim != target.head_dim
+        or draft.v_head_dim != target.head_dim
+    ):
+        raise ValueError("Expected one FP8 MTP layer matching the QSA KV heads")
+    # The allocator takes one width for all layers. Round the average up to
+    # a 16-byte boundary; the planes below leave the tail padding unused.
+    width = target.layer_num * packed + draft.head_dim
+    block = 16 * (target.layer_num + 1)
+    return ((width + block - 1) // block) * 16
+
+
 class NVFP4MHAHost(MHATokenToKVPoolHost):
     """One page allocator for packed data and block scales, including MTP."""
 
@@ -1426,7 +1453,9 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
             or self.head_dim % 16
         ):
             raise ValueError("NVFP4 HiCache requires page_first packed byte storage")
-        self.head_dim = self.head_dim // 2 + self.head_dim // 16
+        self.head_dim = qsa_host_head_width(
+            self.device_pool, self.mtp_draft_device_pools
+        )
         return 2 * self.layer_num * self.head_num * self.head_dim
 
     def _init_write_back_staging_buffers(self):
@@ -1434,20 +1463,37 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
         self.planes = []
         flat = self.kv_buffer.view(-1)
         offset = 0
-        for names, width in [
-            (("k_buffer", "v_buffer"), self.device_pool.head_dim // 2),
-            (("k_scale_buffer", "v_scale_buffer"), self.device_pool.head_dim // 16),
-        ]:
+        self.fp8_draft = any(
+            getattr(p, "dtype", None) == torch.float8_e4m3fn
+            for p in self.mtp_draft_device_pools
+        )
+        packed = (self.device_pool,) if self.fp8_draft else pools
+        dim = self.device_pool.head_dim
+        specs = [
+            (("k_buffer", "v_buffer"), dim // 2, packed, 0),
+            (("k_scale_buffer", "v_scale_buffer"), dim // 16, packed, 0),
+        ]
+        if self.fp8_draft:
+            specs.append(
+                (
+                    ("k_buffer", "v_buffer"),
+                    dim,
+                    self.mtp_draft_device_pools,
+                    self.target_layer_num,
+                )
+            )
+        for names, width, group, first_layer in specs:
+            layers = sum(p.layer_num for p in group)
             row = self.head_num * width
-            count = self.size * self.layer_num * row
+            count = self.size * layers * row
             host = flat[offset : offset + 2 * count].view(
-                2, self.size, self.layer_num, self.head_num, width
+                2, self.size, layers, self.head_num, width
             )
             offset += 2 * count
             ptrs = []
             for name in names:
-                ts = [t for p in pools for t in getattr(p, name)]
-                if len(ts) != self.layer_num or any(
+                ts = [t for p in group for t in getattr(p, name)]
+                if len(ts) != layers or any(
                     t.shape[1:] != (self.head_num, width)
                     or not t.is_contiguous()
                     or t.element_size() != 1
@@ -1461,15 +1507,16 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
                         device=self.device_pool.device,
                     )
                 )
-            self.planes.append((names, row, host, ptrs))
-        assert offset == flat.numel()
+            self.planes.append((names, row, host, ptrs, first_layer))
+        assert offset <= flat.numel() if self.fp8_draft else offset == flat.numel()
 
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
         if io_backend != "kernel" or device_pool is not self.device_pool:
             raise ValueError("NVFP4 HiCache requires kernel I/O from the target pool")
-        for _, row, host, ptrs in self.planes:
+        for _, row, host, ptrs, _ in self.planes:
+            layers = host.shape[2]
             transfer_kv_all_layer_lf_pf(
                 src_k_layers=ptrs[0],
                 src_v_layers=ptrs[1],
@@ -1478,8 +1525,8 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
                 src_indices=device_indices,
                 dst_indices=host_indices,
                 item_size=row,
-                dst_layout_dim=row * self.layer_num,
-                num_layers=self.layer_num,
+                dst_layout_dim=row * layers,
+                num_layers=layers,
             )
 
     def load_to_device_per_layer(
@@ -1495,7 +1542,13 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
         if io_backend != "kernel" or not 0 <= layer_id < self.layer_num:
             raise ValueError("Invalid NVFP4 HiCache transfer")
         local = 0 if is_draft else layer_id
-        for names, row, host, _ in self.planes:
+        if self.fp8_draft and is_draft != (layer_id == self.target_layer_num):
+            raise ValueError("Invalid mixed QSA host layer mapping")
+        for names, row, host, _, first_layer in self.planes:
+            layers = host.shape[2]
+            plane_layer = layer_id - first_layer
+            if not 0 <= plane_layer < layers:
+                continue
             transfer_kv_per_layer_pf_lf(
                 src_k=host[0],
                 src_v=host[1],
@@ -1503,7 +1556,7 @@ class NVFP4MHAHost(MHATokenToKVPoolHost):
                 dst_v=getattr(device_pool, names[1])[local],
                 src_indices=host_indices,
                 dst_indices=device_indices,
-                layer_id=layer_id,
+                layer_id=plane_layer,
                 item_size=row,
-                src_layout_dim=row * self.layer_num,
+                src_layout_dim=row * layers,
             )

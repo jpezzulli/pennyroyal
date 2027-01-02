@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     get_mha_host_pool_cls,
+    qsa_host_head_width,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.qsa import QSACompressedPoolHost
@@ -1568,18 +1569,9 @@ def build_hybrid_mamba_stack(
             mamba_host_size = _bias_mamba_host_size(mamba_host_size)
             kv_qsa_budget = get_memory().hicache_size - mamba_host_size
             kv_bytes_per_token = (
-                (
-                    kv_pool.head_dim * 9 // 16
-                    if getattr(
-                        getattr(kv_pool, "quant_method", None), "qsa_packed_kv", False
-                    )
-                    else kv_pool.head_dim
-                )
+                qsa_host_head_width(kv_pool, mtp_draft_device_pools)
                 * kv_pool.head_num
-                * (
-                    kv_pool.layer_num
-                    + sum(pool.layer_num for pool in mtp_draft_device_pools)
-                )
+                * (kv_pool.layer_num + sum(p.layer_num for p in mtp_draft_device_pools))
                 * kv_pool.store_dtype.itemsize
                 * 2
             )

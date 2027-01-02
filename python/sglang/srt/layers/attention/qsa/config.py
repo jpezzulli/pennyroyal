@@ -191,7 +191,17 @@ def is_qwen_qsa(config) -> bool:
     return parse_qsa_profile(config) is not None
 
 
-def validate_nvfp4_qsa(config, *, backend, supported_gpu, storage, draft) -> bool:
+def validate_nvfp4_qsa(
+    config,
+    *,
+    backend,
+    supported_gpu,
+    storage,
+    draft,
+    tp_size=1,
+    pp_size=1,
+    algorithm=None,
+) -> bool:
     """Return False for non-QSA models; reject unsupported packed QSA setups."""
     profile = parse_qsa_profile(config)
     if profile is None:
@@ -212,10 +222,11 @@ def validate_nvfp4_qsa(config, *, backend, supported_gpu, storage, draft) -> boo
         raise ValueError("QSA NVFP4 sparse decode requires SM120 (not SM100 or SM121)")
     if storage:
         raise ValueError("QSA NVFP4 supports RAM HiCache only")
-    if draft not in (None, "nvfp4"):
-        raise ValueError(
-            "QSA NVFP4 requires inherited draft KV; omit --speculative-draft-kv-cache-dtype"
-        )
+    if draft == "fp8_e4m3":
+        if tp_size != 1 or pp_size != 1 or algorithm not in ("NEXTN", "EAGLE"):
+            raise ValueError("QSA NVFP4 with FP8 draft KV requires single-GPU NEXTN")
+    elif draft not in (None, "nvfp4"):
+        raise ValueError("QSA NVFP4 draft KV must be inherited, nvfp4 or fp8_e4m3")
     return True
 
 

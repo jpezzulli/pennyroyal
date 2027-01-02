@@ -279,6 +279,14 @@ class MemoryPoolConfigurator:
         return config
 
 
+def _qsa_fp8_draft_extra_bytes(num_heads, head_dim, draft_layers):
+    """The layer ratio already paid for packed K/V, scales and the QSA index."""
+    if draft_layers != 1 or head_dim % 16:
+        raise ValueError("Mixed QSA KV requires one MTP layer and 16-value blocks")
+    packed_bytes = head_dim // 2 + head_dim // 16
+    return 2 * num_heads * (head_dim - packed_bytes)
+
+
 class DefaultPoolConfigurator(MemoryPoolConfigurator):
     """Configurator for standard models: MHA, MLA, DSA, FP4.
 
@@ -299,6 +307,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         else:
             num_layers = kvc.layer_info.num_effective_layers
 
+        self._packed_qsa = False
         self._cell_size = self._compute_cell_size(kvc, num_layers)
         has_kv_on_another_pp_stage = (
             self._cell_size == 0
@@ -362,6 +371,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     self._cell_size = int(
                         self._cell_size * (1 + draft_num_layers / int(num_layers))
                     )
+                    if (
+                        self._packed_qsa
+                        and get_spec().speculative_draft_kv_cache_dtype == "fp8_e4m3"
+                    ):
+                        self._cell_size += _qsa_fp8_draft_extra_bytes(
+                            kvc.model_config.get_num_kv_heads(
+                                get_parallel().attn_tp_size
+                            ),
+                            kvc.model_config.head_dim,
+                            draft_num_layers,
+                        )
 
         # DFLASH/DSPARK: account for the draft model's KV cache.
         # A windowed draft (``--speculative-draft-window-size``) reads only its
@@ -513,12 +533,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
 
                 profile = parse_qsa_profile(model_config.hf_text_config)
-                if not (
+                self._packed_qsa = (
                     self.kv_cache_dtype_str == "nvfp4"
                     and profile is not None
                     and profile.variant == QSA_VARIANT_COMPRESSED
                     and kvc.server_args._validate_nvfp4_qsa(model_config.hf_config)
-                ):
+                )
+                if not self._packed_qsa:
                     cell_size += n * k * 2 * kv_size
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32

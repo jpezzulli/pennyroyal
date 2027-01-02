@@ -52,14 +52,51 @@ class TestPackedKVGuards(unittest.TestCase):
                 config.validate_nvfp4_qsa(model, **args)
         with patch.dict("os.environ", SGLANG_QSA_NVFP4_KV="1"):
             self.assertTrue(config.validate_nvfp4_qsa(model, **args))
+            mixed = dict(args, draft="fp8_e4m3", algorithm="EAGLE")
+            self.assertTrue(config.validate_nvfp4_qsa(model, **mixed))
+            for override in (
+                dict(tp_size=2),
+                dict(pp_size=2),
+                dict(algorithm="STANDALONE"),
+            ):
+                with self.assertRaisesRegex(ValueError, "single-GPU"):
+                    config.validate_nvfp4_qsa(model, **{**mixed, **override})
             for key, value, message in [
                 ("backend", "trtllm_mha", "flashinfer"),
                 ("supported_gpu", False, "SM120"),
                 ("storage", "file", "RAM"),
-                ("draft", "fp8_e4m3", "draft"),
+                ("draft", "fp8_e5m2", "draft"),
             ]:
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, message):
                     config.validate_nvfp4_qsa(model, **{**args, key: value})
+
+    def test_mixed_capacity(self):
+        from sglang.srt.mem_cache.pool_host.mha import qsa_host_head_width
+        from sglang.srt.model_executor.pool_configurator import (
+            _qsa_fp8_draft_extra_bytes,
+        )
+
+        target = SimpleNamespace(
+            layer_num=12,
+            head_num=2,
+            head_dim=256,
+            quant_method=SimpleNamespace(qsa_packed_kv=True),
+        )
+        draft = SimpleNamespace(
+            layer_num=1,
+            head_num=2,
+            head_dim=256,
+            v_head_dim=256,
+            dtype=torch.float8_e4m3fn,
+        )
+        self.assertEqual(_qsa_fp8_draft_extra_bytes(2, 256, 1), 448)
+        self.assertEqual(qsa_host_head_width(target, ()), 144)
+        self.assertEqual(qsa_host_head_width(target, (draft,)), 160)
+        with self.assertRaises(ValueError):
+            _qsa_fp8_draft_extra_bytes(2, 256, 2)
+        draft.head_num = 1
+        with self.assertRaises(ValueError):
+            qsa_host_head_width(target, (draft,))
 
     def test_direct_slot_selector_declines_a_packed_pool(self):
         # The private direct-slot XQA (SGLANG_PENNY_QSA_DIRECT) reads FP8 slots
@@ -116,7 +153,7 @@ class TestPackedKVGuards(unittest.TestCase):
             fixture._nvfp4_view(SimpleNamespace(layer_id=2))
 
 
-def _pool(layers):
+def _pool(layers, fp8=False):
     method = QSANVFP4KVCacheMethod(layers, "cuda")
     pool = SimpleNamespace(
         size=256,
@@ -131,6 +168,12 @@ def _pool(layers):
         quant_method=method,
         **method.create_buffers(256, 2, 256, layers, "cuda"),
     )
+    if fp8:
+        pool.dtype = torch.float8_e4m3fn
+        pool.quant_method = None
+        pool.k_buffer = [torch.empty(256, 2, 256, dtype=torch.uint8, device="cuda")]
+        pool.v_buffer = [torch.empty_like(pool.k_buffer[0])]
+        pool.k_scale_buffer = pool.v_scale_buffer = None
     for key in ("k", "v"):
         pointers = [t.data_ptr() for t in getattr(pool, key + "_buffer")]
         setattr(
@@ -147,12 +190,18 @@ def _pool(layers):
 )
 class TestQSANVFP4(unittest.TestCase):
     def test_target_and_draft_page_round_trip(self):
-        p, draft = _pool(12), _pool(1)
+        self._round_trip(False)
+
+    def test_fp8_draft_page_round_trip(self):
+        self._round_trip(True)
+
+    def _round_trip(self, fp8):
+        p, draft = _pool(12), _pool(1, fp8)
         host = get_mha_host_pool_cls(p)(
             p, 2, 0, 64, "page_first", mtp_draft_device_pools=(draft,)
         )
         self.addCleanup(host.destroy)
-        self.assertEqual(host.size_per_token, 13 * 2 * (128 + 16) * 2)
+        self.assertEqual(host.size_per_token, 13 * 2 * (160 if fp8 else 144) * 2)
         src = torch.arange(64, 192, device="cuda")
         pages = torch.cat([src[64:], src[:64]])
         dst = src + 64
@@ -160,7 +209,7 @@ class TestQSANVFP4(unittest.TestCase):
             t
             for pool in (p, draft)
             for name in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer")
-            for t in getattr(pool, name)
+            for t in (getattr(pool, name) or [])
         ]
         for t in tensors:
             t.random_(0, 256)
