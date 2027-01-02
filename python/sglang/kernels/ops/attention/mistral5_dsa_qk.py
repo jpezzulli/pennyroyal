@@ -1,4 +1,4 @@
-"""Private SM120 Nano W4 Q/K preparation in one CUDA launch.
+"""SM120 Nano W4 Q/K preparation in one CUDA launch.
 
 Call ``quantize_qk(q, k)`` with contiguous BF16 ``q [R,4,128]`` and ``k
 [R,128]`` on one SM120 device. ``R`` is four times a request count in 1..8 or

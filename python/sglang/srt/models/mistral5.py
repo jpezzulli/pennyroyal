@@ -450,6 +450,30 @@ def _tp2_residual_device(
     return torch.cuda.current_stream().device
 
 
+def _establish_routed_fork(
+    routed_input: torch.Tensor, side_stream: torch.cuda.Stream
+) -> torch.cuda.Stream:
+    """Fence the pre-mixer input and return the current main stream."""
+    main_stream = torch.cuda.current_stream(routed_input.device)
+    side_stream.wait_stream(main_stream)
+    routed_input.record_stream(side_stream)
+    return main_stream
+
+
+def _run_routed(
+    moe: nn.Module,
+    routed_input: torch.Tensor,
+    side_stream: torch.cuda.Stream,
+    finish: bool = False,
+) -> torch.Tensor:
+    """Run the routed local experts, and optionally finish, on the side stream."""
+    with torch.cuda.stream(side_stream):
+        routed_local = moe.forward_routed_local(routed_input)
+        if finish:
+            routed_local = moe.finish_routed(routed_local)
+        return routed_local
+
+
 def _fork_routed(
     moe: nn.Module, routed_input: torch.Tensor, side_stream: torch.cuda.Stream
 ) -> tuple[torch.Tensor, torch.cuda.Stream]:
@@ -461,16 +485,12 @@ def _fork_routed(
     manages the router and latent projection workspaces by stream. Keep shared
     scratch out of this branch unless its use is ordered across both streams.
 
-    The wait makes the pre-mixer input available to the routed experts.
+    The fork wait makes the pre-mixer input available to the routed experts.
     Recording the side stream keeps the allocator from recycling that input
     while the experts still use it. :func:`_join_routed` protects the result.
     """
-    main_stream = torch.cuda.current_stream(routed_input.device)
-    side_stream.wait_stream(main_stream)
-    routed_input.record_stream(side_stream)
-    with torch.cuda.stream(side_stream):
-        routed_local = moe.forward_routed_local(routed_input)
-    return routed_local, main_stream
+    main_stream = _establish_routed_fork(routed_input, side_stream)
+    return _run_routed(moe, routed_input, side_stream), main_stream
 
 
 def _join_routed(
@@ -673,7 +693,23 @@ class Mistral5ShortcutMoELayer(nn.Module):
             mixer = self.mixer if self.uses_gdp else self.self_attn
             side_stream = self._routed_overlap_stream(routed_input, forward_batch)
             overlapped = side_stream is not None
-            if overlapped:
+            batch_size = getattr(forward_batch, "batch_size", 0)
+            early_routed_verify = (
+                overlapped
+                and wide is not None
+                and not prefill
+                and forward_batch.forward_mode.is_target_verify()
+                and torch.cuda.is_current_stream_capturing()
+                and isinstance(batch_size, int)
+                and 5 <= batch_size <= 8
+                and forward_batch.spec_info.draft_token_num == 4
+            )
+            if early_routed_verify:
+                # Establish the fork now, but defer both routed calls until the
+                # shared MLP has been submitted on main. The wide-lane and side
+                # stream proofs limit this ordering to native TP1 W4 verify.
+                main_stream = _establish_routed_fork(routed_input, side_stream)
+            elif overlapped:
                 routed_local, main_stream = _fork_routed(
                     self.moe, routed_input, side_stream
                 )
@@ -730,6 +766,10 @@ class Mistral5ShortcutMoELayer(nn.Module):
                 # routed experts do; the two are independent by construction.
                 with nano_shared_actpack_w4_scope(shared_actpack_w4):
                     shared_partial = self.moe.shared_experts(shared_input)
+                if early_routed_verify:
+                    routed_local = _run_routed(
+                        self.moe, routed_input, side_stream, finish=True
+                    )
                 _join_routed(routed_local, main_stream, side_stream)
                 if wide is None:
                     routed_local = self.moe.finish_routed(routed_local)

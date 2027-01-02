@@ -98,7 +98,6 @@ is owned and tested as one unit; the model file imports them from this module.
 from __future__ import annotations
 
 import logging
-import os
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -913,19 +912,17 @@ class Mistral5Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None or not self._backend_supports_dsa():
             return self.attn(q, k, v, forward_batch)
-        fuse_qk = False
-        if os.environ.get("SGLANG_NANO_INDEX_QK") == "1":
-            backend = get_attn_backend()
-            backend = getattr(backend, "full_attn_backend", backend)
-            requests = getattr(forward_batch, "batch_size", 0)
-            fuse_qk = (
-                forward_batch.forward_mode.is_target_verify()
-                and isinstance(requests, int)
-                and getattr(backend, "_verify_fused_w4_store", False)
-                and getattr(backend, "_verify_row_width", 0) == 4
-                and (1 <= requests <= 8 or requests == 16)
-                and hidden_states.shape[0] == requests * 4
-            )
+        backend = get_attn_backend()
+        backend = getattr(backend, "full_attn_backend", backend)
+        requests = getattr(forward_batch, "batch_size", 0)
+        fuse_qk = (
+            forward_batch.forward_mode.is_target_verify()
+            and isinstance(requests, int)
+            and getattr(backend, "_verify_fused_w4_store", False)
+            and getattr(backend, "_verify_row_width", 0) == 4
+            and (1 <= requests <= 8 or requests == 16)
+            and hidden_states.shape[0] == requests * 4
+        )
         if fuse_qk:
             q_fp8, weights, k_fp8, k_scale = self.indexer(hidden_states, _fuse_qk=True)
         else:
@@ -1545,10 +1542,8 @@ class Mistral5DsaAttnBackend(AttentionBackend):
                 from sglang.kernels.ops.attention.mistral5_w4_store import prepare
 
                 prepare(self.device)
-                if (
-                    os.environ.get("SGLANG_NANO_INDEX_QK") == "1"
-                    and draft_token_num == 4
-                    and (1 <= num_requests <= 8 or num_requests == 16)
+                if draft_token_num == 4 and (
+                    1 <= num_requests <= 8 or num_requests == 16
                 ):
                     from sglang.kernels.ops.attention.mistral5_dsa_qk import (
                         prepare as prepare_qk,

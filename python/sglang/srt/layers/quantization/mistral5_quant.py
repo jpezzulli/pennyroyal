@@ -70,7 +70,6 @@ import importlib.metadata
 import json
 import logging
 import math
-import os
 from functools import lru_cache
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -608,9 +607,6 @@ _B12X_MIN_CUDA = "13"  # flashinfer gemm_mm_mxfp8_cute_dsl._b12x_gemm_mxfp8_requ
 _B12X_MIN_DSL = "4.6.0"  # nvidia-cutlass-dsl (cute.nvgpu.warp.MmaMXF8Op)
 _B12X_MIN_DIM = 128  # flashinfer _check_mm_mxfp8_problem_size (N and K floors)
 
-# Private Nano W4 shared-expert trial. The environment is read once so graph
-# capture and replay use the same dispatch decision.
-_NANO_SHARED_ACTPACK = os.environ.get("SGLANG_NANO_SHARED_ACTPACK") == "1"
 _NANO_SHARED_ACT_LOCAL_K = (2048, 4096)  # TP2 / TP1 down-projection widths
 _NANO_SHARED_ACT_ROWS = frozenset(range(4, 65, 4))  # W4 x C1..C16
 _NANO_SHARED_ACT_BUILDS: dict[int, bool] = {}
@@ -1009,8 +1005,7 @@ class Mistral5Mxfp8LinearMethod(Fp8LinearMethod):
                 mxfp8_scale_swizzle_128x4(layer.weight_scale_inv.data),
             )
         if (
-            _NANO_SHARED_ACTPACK
-            and shared_actpack
+            shared_actpack
             and layer._mistral5_mxfp8_b12x
             and layer.weight.is_cuda
             and k in _NANO_SHARED_ACT_LOCAL_K
@@ -1268,10 +1263,9 @@ _NANO_SHARED_ACT_W4 = contextvars.ContextVar(
 
 
 def nano_shared_actpack_call_ok(layer: torch.nn.Module, x: torch.Tensor) -> bool:
-    """Private target-verify W4 gate; all other calls keep the old path."""
+    """Whether this shared down projection can use its fused W4 pack."""
     return bool(
-        _NANO_SHARED_ACTPACK
-        and _NANO_GEMV_VERIFY.get()
+        _NANO_GEMV_VERIFY.get()
         and _NANO_SHARED_ACT_W4.get()
         and not _NANO_GEMV_MTP.get()
         and getattr(layer, "_mistral5_shared_actpack", False)
