@@ -1,12 +1,70 @@
 # Flash-Next with an FP8 MTP cache
 
-On one RTX PRO 6000 Blackwell Workstation (96 GB, SM120), eight concurrent
-coding requests produced 8.26% more tokens per second with FP8 draft KV.
-The median time to first token rose 4.43% at that concurrency. A single
-fixed-length request was slightly slower. The default remains NVFP4 draft
-KV when the target uses NVFP4.
+Official v3.5.4 FP8 KV passed 119 of 130 coding tasks. Keeping FP8 on
+the draft layer and switching the target to NVFP4 passed 120. The mixed
+prototype took longer per task at the median. Its throughput gains on
+short coding requests are relative to an all-NVFP4 cache.
 
-## Setup
+## Coding results against the official FP8 baseline
+
+The baseline is unmodified Penny Royal v3.5.4 with FP8 E4M3 KV for both
+the target and draft. All rows use the same NVFP4 weights. We checked
+request hashes for all 130 tasks across the four runs below. The harness
+used a custom Aider Polyglot subset with visible public tests, one attempt
+per task and a 16,384-token limit. Tests ran in containers without network
+access.
+
+| Target / draft KV | Python /34 | Java /47 | JS /49 | Total /130 | Pass rate | Change vs FP8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Official FP8 / FP8 | 33 | 40 | 46 | 119 | 91.54% | — |
+| Official NVFP4 / NVFP4, initial | 34 | 43 | 43 | 120 | 92.31% | +0.77 pp |
+| Official NVFP4 / NVFP4, retest | 32 | 43 | 43 | 118 | 90.77% | −0.77 pp |
+| Prototype NVFP4 / FP8 | 33 | 42 | 45 | 120 | 92.31% | +0.77 pp |
+
+Compared with official FP8, the prototype gained eight passes and lost
+seven (two-sided exact McNemar p = 1.0). The sample does not establish
+a quality improvement or equivalence. Each run had two truncated answers.
+
+| Target / draft KV | Output tokens | Median seconds | p90 seconds | Median request tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Official FP8 / FP8 | 438,270 | 19.01 | 54.41 | 136.07 |
+| Official NVFP4 / NVFP4, initial | 478,714 | 22.19 | 63.16 | 123.29 |
+| Official NVFP4 / NVFP4, retest | 443,644 | 22.24 | 50.92 | 120.87 |
+| Prototype NVFP4 / FP8 | 486,071 | 23.36 | 71.12 | 117.92 |
+
+The FP8 run used six clients for 59 tasks and eight for 71. All other
+coding runs used eight. The initial NVFP4 run used default FP8 scratch.
+The retest and prototype used BF16 scratch and 32 GB HiCache. These
+differences and variable answer lengths limit timing comparisons.
+
+### Which tasks changed against FP8?
+
+- Gained: Python book-store, Java bottle-song, bowling, ledger, mazy-mice,
+  poker and zebra-puzzle, and JavaScript food-chain.
+- Lost: Python bowling, Java connect, pov, sgf-parsing and
+  variable-length-quantity, and JavaScript bowling and tournament.
+
+## Fixed-length results against FP8
+
+These are median batch output tokens per second with 5,485 input tokens
+and 1,024 generated tokens per request. The initial official pair had
+4, 5, 5 and 5 usable rounds. The prototype was timed in a separate
+series against the NVFP4 retest. Cross-series differences are descriptive.
+
+| Clients | Official FP8 | Initial NVFP4 | NVFP4 retest | Mixed prototype |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 279.68 | 267.31 | 279.64 | 276.28 |
+| 2 | 430.33 | 417.22 | 422.19 | 431.87 |
+| 4 | 631.25 | 584.59 | 604.89 | 609.74 |
+| 6 | 723.28 | 680.72 | 695.96 | 717.82 |
+
+## Matched comparison with the NVFP4 retest
+
+The remaining sections isolate the draft change under the same launch
+settings. All percentages below use the official NVFP4 retest as the
+control. There was no FP8 run of the short, warm coding throughput test.
+
+### Setup
 
 The January 2, 2027 comparison used the Penny Royal v3.5.4 container
 (image revision `9c4887bfa0`) and a prototype built on that image.
@@ -25,7 +83,7 @@ measurements below are from the prototype comparison.
   `--speculative-draft-kv-cache-dtype fp8_e4m3`. Both use NVFP4 target KV.
   Sampling used temperature 0, top-p 1 and seed 246.
 
-## Cache capacity
+### Cache capacity
 
 | Metric | NVFP4 draft | FP8 draft |
 | --- | ---: | ---: |
@@ -40,7 +98,7 @@ rounds the average width across 12 target layers and one draft layer up to
 a multiple of 16 bytes. The allocated KV component grows from 7,488 to
 8,320 bytes per token. Index keys and recurrent states have separate pools.
 
-## Coding throughput
+### Coding throughput
 
 The harness used 108 distinct coding prompts. Each concurrency had one
 warm-up batch and five measured batches with a 1,024-token output limit.
@@ -63,7 +121,7 @@ Keeping only matched batches where every request reached 1,024 tokens
 left 3, 2 and 4 pairs respectively. Throughput changed by +4.62%, +5.25%
 and +7.44% in those subsets.
 
-## Fixed-length generation
+### Fixed-length generation
 
 Each request had 5,485 input and 1,024 output tokens. After one warm-up
 batch we ran five rounds per concurrency and excluded pairs affected by
@@ -76,26 +134,9 @@ other traffic. The small sample at one client limits the comparison.
 | 4 | 5 | 604.887 → 609.735 | 192.175 → 200.095 | 3.055 → 3.180 |
 | 6 | 5 | 695.963 → 717.815 | 147.988 → 154.844 | 3.060 → 3.175 |
 
-## Coding correctness and completion time
+### Full coding tasks
 
-We used a custom 130-task Aider Polyglot subset with visible public tests,
-one attempt per task, eight concurrent requests and a 16,384-token limit.
-Local tests ran in containers with networking disabled. These scores apply
-only to this harness.
-
-| Language | Tasks | NVFP4 draft passes | FP8 draft passes |
-| --- | ---: | ---: | ---: |
-| Python | 34 | 32 | 33 |
-| Java | 47 | 43 | 42 |
-| JavaScript | 49 | 43 | 45 |
-| Total | 130 | 118 | 120 |
-
-Seven tasks switched to passing and five to failing (two-sided exact
-McNemar p = 0.7744). This sample does not establish a quality gain.
-Each run hit the output limit twice.
-
-Total output grew from 443,644 to 486,071 tokens. Median request duration
-rose from 22.24 to 23.36 seconds and p90 from 50.92 to 71.12 seconds.
-Median per-request end-to-end throughput fell from 120.87 to 117.92 tok/s.
-The short coding benchmark therefore does not predict faster completion
-of full tasks.
+Against the NVFP4 retest the prototype gained seven passes and lost five
+(two-sided exact McNemar p = 0.7744). Output increased 9.56% and median
+completion time rose from 22.24 to 23.36 seconds. Short-request throughput
+did not predict full-task completion time.
